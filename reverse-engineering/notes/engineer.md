@@ -200,3 +200,13 @@ Static analysis; not measured. Also covers camera/radar (items 4/5).
 - The bot can choose skills only after its first spawn, so without help the first life ran without the upgrade
   (Palmbay run 20261125-144235: `active repair=0` for 15 min). The bot now sets the slot-1 effect byte and active
   slot like a pre-spawn choice (`rcbot_empires_engineer_first_perk_now`).
+
+## Wall point counter reset needs a selected item (expert 2026-11-28, static)
+
+- `CWeaponNFEngineerKit::SecondaryAttack` 0x3cc2e0: with `m_iEngineerBuildItem` (+0x128c) == 0 it jumps to 0x3cc560;
+  `CBasePlayer::IsInAVehicle()` (vtable +0x4cc, 0x5d4030) false -> 0x3cc376, skipping the counter reset at 0x3cc330 (`kit+0x5c4 = 0`).
+- `kit+0x5c4` is otherwise cleared only in `Holster` (0x3cc25c) and the constructor (0x3cd51c); `engSelect` does not touch it.
+  The BE kit is the same class (no own `SecondaryAttack`).
+- Effect (coast 20261128-164103, engineer 13): wall chain leaves the counter at 1, a camera job ends with `engSelect 0`,
+  the next wall job's right-click reset does nothing and stage 2 waited for a zero counter until the 360 s job limit.
+- Bot fix: select item 6 (`engSelect 6`) before the right click when the item is 0 and the counter > 0; escalate after 3 resets.

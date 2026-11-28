@@ -675,6 +675,10 @@ public:
 	void requestEmpiresClassSwitch(int classId, int field, int quota, int players);
 	void sendEmpiresClassSwitch();
 	bool m_bEmpiresClassSwitchPending = false;
+	// Class of a requested switch until it is sent at death; m_iDesiredClass keeps the class the bot has, so the
+	// alive class-mismatch guard does not cancel the request (coast 20261128-164103: #3/#5 stayed riflemen).
+	int m_iEmpiresPendingClass = -1;
+	int empiresPlannedClass() const { return m_bEmpiresClassSwitchPending ? m_iEmpiresPendingClass : m_iDesiredClass; }
 	void tickEmpiresMatchFlow(); // bot_empires_match_flow.cpp, MATCH_FLOW.md
 	void tickEmpiresKillSpawn();
 	bool findNearestEmpiresSpawn(int team, const Vector& to, int& spawnId, Vector& at) const;
@@ -1091,6 +1095,27 @@ private:
 	bool m_bHealAttacking = false;
 	bool m_bHealInReach = false;
 	Vector m_vHealNavGoal;
+	// Non-engineers build/repair own unfinished buildings with +use (bot_empires_use_build.cpp).
+	bool handleEmpiresUseBuild();
+	void endEmpiresUseBuild(const char* reason, float skipFor);
+	int m_iUseBuildTarget = 0;
+	int m_iUseBuildStage = 0;
+	int m_iUseBuildStartHealth = 0;
+	int m_iUseBuildLastHealth = 0;
+	int m_iUseBuildSkip = 0;
+	float m_flUseBuildSkipUntil = 0.0f;
+	float m_flUseBuildNextSearch = 0.0f;
+	float m_flUseBuildStarted = 0.0f;
+	float m_flUseBuildProgressAt = 0.0f;
+	float m_flUseBuildBestDistance = 0.0f;
+	float m_flUseBuildNextNav = 0.0f;
+	float m_flUseBuildNextLog = 0.0f;
+	float m_flUseBuildPressAt = 0.0f;
+	float m_flUseBuildNextBlockLog = 0.0f;
+	bool m_bUseBuildInReach = false;
+	bool m_bUseBuildNavIssued = false;
+	Vector m_vUseBuildSpot;
+	Vector m_vUseBuildAim;
 	// 5.8a / 3.17: Engineer carcass deconstruction (VF bay & base wrecks) + Grenadier bay enemy clear.
 	int m_iWreckClearTarget = 0;
 	int m_iWreckClearLastHp = -1;
@@ -1204,6 +1229,7 @@ private:
 		float nextLog = 0.0f;
 		float lastTick = 0.0f;
 		bool resetChain = false; // walls: clear the kit point counter before the first point
+		int chainResets = 0;     // resets in this job; 3 without a cleared counter end it (stall-escalate)
 		bool sideFlip = false;
 		bool aimAlt = false;     // build-up: aim at the piece box center instead of the segment middle
 		int lastHealth = -1;
@@ -1904,6 +1930,12 @@ private:
 	bool m_bEmpiresTurretRetreating = false;
 	Vector m_vEmpiresTurretRetreatPoint;
 	float m_flEmpiresTurretRetreatDeadline = 0.0f;
+	// Re-asks of a drained retreat route; a point without a path is skipped for 30 s (coast 20261128-164103:
+	// #16/#8 re-planned an unreachable retreat point 480/307 times under turret fire).
+	int m_iEmpiresTurretRetreatReasks = 0;
+	float m_flEmpiresTurretRetreatNextAsk = 0.0f;
+	Vector m_vEmpiresTurretRetreatFailed;
+	float m_flEmpiresTurretRetreatFailedUntil = 0.0f;
 	MyEHandle m_hEmpiresTurretHitBy;
 	MyEHandle m_hEmpiresTurretFireTarget;
 	MyEHandle m_hEmpiresTurretRocketTarget;

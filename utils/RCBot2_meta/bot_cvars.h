@@ -130,6 +130,8 @@ extern ConVar rcbot_empires_self_preservation;
 extern ConVar rcbot_empires_buddy_repair;
 extern ConVar rcbot_empires_tank_escort;
 extern ConVar rcbot_empires_humans_first;
+extern ConVar rcbot_empires_use_build;
+extern ConVar rcbot_empires_squad_engineers;
 extern ConVar rcbot_empires_commander_far_core;
 extern ConVar rcbot_empires_factory_builders;
 extern ConVar rcbot_empires_engineer_quota;

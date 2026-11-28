@@ -605,6 +605,8 @@ void CBotEmpires::tickEmpiresEngineerQuota(int team, float now)
 	};
 	std::vector<Candidate> candidates;
 	bool squadHasEngineer[kMaxClients] = {};
+	int squadEngineers[kMaxClients] = {};
+	int squadMembers[kMaxClients] = {};
 	int players = 0, field = 0, grenadiers = 0;
 	for (int i = 1; i <= gpGlobals->maxClients && i < kMaxClients; ++i)
 	{
@@ -622,20 +624,28 @@ void CBotEmpires::tickEmpiresEngineerQuota(int team, float now)
 		readEmpiresClass(e, classId, desired, desiredKnown, classProperty);
 		CBot* bot = info->IsFakeClient() ? CBots::getBotPointer(e) : nullptr;
 		CBotEmpires* emp = bot != nullptr ? static_cast<CBotEmpires*>(bot) : nullptr;
-		if (emp != nullptr && emp->m_iDesiredClass >= EMP_CLASS_SCOUT && emp->m_iDesiredClass <= EMP_CLASS_ENGINEER)
-			classId = emp->m_iDesiredClass; // a pending switch counts as done
+		if (emp != nullptr && emp->empiresPlannedClass() >= EMP_CLASS_SCOUT && emp->empiresPlannedClass() <= EMP_CLASS_ENGINEER)
+			classId = emp->empiresPlannedClass(); // a pending switch counts as done
 		int squad = 0;
 		readEmpiresIntProperty(e, "m_iSquad", squad);
+		if (squad <= 0 || squad >= kMaxClients)
+			squad = 0;
 		if (classId == EMP_CLASS_ENGINEER)
 		{
 			// The engineer on his way into the CV is the commander-to-be.
 			if (emp != nullptr && emp->m_iCommanderEntryStage != 0)
 				continue;
 			++field;
-			if (squad > 0 && squad < kMaxClients)
+			if (squad > 0)
+			{
 				squadHasEngineer[squad] = true;
+				++squadEngineers[squad];
+				++squadMembers[squad];
+			}
 			continue;
 		}
+		if (squad > 0)
+			++squadMembers[squad];
 		if (classId == EMP_CLASS_GRENADIER)
 			++grenadiers;
 		if (emp == nullptr || emp->m_bEmpiresClassSwitchPending || emp->m_iCommanderEntryStage != 0 ||
@@ -644,8 +654,19 @@ void CBotEmpires::tickEmpiresEngineerQuota(int team, float now)
 			continue;
 		candidates.push_back({ emp, classId, info->IsDead() || info->GetHealth() <= 0, squad });
 	}
+	// Engineers per squad (user 28.11.: a squad should have 2 engineers, so it builds its own refinery;
+	// coast 20261128-164103: squads held unbuilt refineries while builders walked 9,000-12,700 from the base).
+	// A squad of n bots wants min(per squad, (n + 1) / 2) engineers; a short squad is filled before the
+	// team quota counts.
+	const int perSquad = setting < 0 ? (std::max)(0, rcbot_empires_squad_engineers.GetInt()) : 0;
+	const auto squadShort = [&](int squad) {
+		return perSquad > 0 && squad > 0 && squadEngineers[squad] < (std::min)(perSquad, (squadMembers[squad] + 1) / 2);
+	};
+	bool anyShort = false;
+	for (const Candidate& c : candidates)
+		anyShort = anyShort || squadShort(c.squad);
 	const int quota = setting > 0 ? setting : (std::max)(1, (players + 2) / 4);
-	if (field >= quota || candidates.empty())
+	if ((field >= quota && !anyShort) || candidates.empty())
 		return;
 	Candidate* best = nullptr;
 	int bestScore = -1;
@@ -653,9 +674,13 @@ void CBotEmpires::tickEmpiresEngineerQuota(int team, float now)
 	{
 		if (c.classId == EMP_CLASS_GRENADIER && grenadiers <= 1)
 			continue; // keep the only anti-vehicle infantry
+		if (anyShort && field >= quota && !squadShort(c.squad))
+			continue; // over the team quota only for a squad short of engineers
 		int score = c.dead ? 100 : 0;
-		if (c.squad > 0 && c.squad < kMaxClients && !squadHasEngineer[c.squad])
+		if (c.squad > 0 && !squadHasEngineer[c.squad])
 			score += 50;
+		else if (squadShort(c.squad))
+			score += 35;
 		score += c.classId == EMP_CLASS_RIFLEMAN ? 20 : c.classId == EMP_CLASS_SCOUT ? 10 : 0;
 		if (score > bestScore)
 		{
@@ -663,8 +688,26 @@ void CBotEmpires::tickEmpiresEngineerQuota(int team, float now)
 			best = &c;
 		}
 	}
-	if (best != nullptr)
-		best->bot->requestEmpiresClassSwitch(EMP_CLASS_ENGINEER, field, quota, players);
+	if (best == nullptr)
+		return;
+	best->bot->requestEmpiresClassSwitch(EMP_CLASS_ENGINEER, field, quota, players);
+	// The class applies only at the next spawn (sendEmpiresClassSwitch): a bot that just spawned for a squad
+	// short of engineers dies at once, as a player would re-pick in the spawn; otherwise the switch waited
+	// for the bot's death (coast 20261128-164103: #3 and #5 requested at the start, still riflemen minutes later).
+	CBotEmpires* bot = best->bot;
+	const float sinceSpawn = engine->Time() - bot->m_fSpawnTime;
+	// Still at a spawn of the own team (squads form after the first 20 s: 10-bot coast 20261128-172232 had no kill).
+	int spawnId = -1;
+	Vector spawnAt;
+	const float spawnDist = bot->findNearestEmpiresSpawn(team, bot->getOrigin(), spawnId, spawnAt) ?
+		(bot->getOrigin() - spawnAt).Length2D() : 1.0e9f;
+	if (perSquad > 0 && !best->dead && squadShort(best->squad) && (sinceSpawn < 20.0f || spawnDist < 1200.0f) &&
+		!bot->hasEnemy() && bot->m_iUseBuildTarget == 0 && helpers != nullptr)
+	{
+		RCBOT_DIAG("[RCBOT2] class-switch kill userid=%d team=%d squad=%d squad_engineers=%d since_spawn=%.1f spawn_dist=%.0f\n",
+			engine->GetPlayerUserId(bot->getEdict()), team, best->squad, squadEngineers[best->squad], sinceSpawn, spawnDist);
+		helpers->ClientCommand(bot->getEdict(), "kill\n");
+	}
 }
 
 void CBotEmpires::tickTeamDirector()
@@ -1203,7 +1246,7 @@ void CBotEmpires::tickTeamDirector()
 		bool desired = false, desiredKnown = false;
 		const char* classProperty = nullptr;
 		if ((readEmpiresClass(e, classId, desired, desiredKnown, classProperty) && classId == EMP_CLASS_ENGINEER) ||
-			emp->m_iDesiredClass == EMP_CLASS_ENGINEER)
+			emp->empiresPlannedClass() == EMP_CLASS_ENGINEER)
 			continue;
 		if (!info->IsDead() && EmpiresVehiclePlayerVehicle(this, e) >= 0)
 			continue;

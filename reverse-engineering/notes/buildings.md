@@ -91,3 +91,15 @@ Measurements (emp_streetsoffire, NF CV at (-7548 -14179 -192), probe `empires_co
 - `CTurret::Spawn` (0x6887c0) starts the sequence `"deploy"`; `CTurret::SetHealth` (0x688df0) switches to `"idle"` and the think once health reaches max. An unfinished turret (commander-placed at 25/100) is folded and looks sunk into the ground; finished it stands on its base (human test 26.11., confirmed by the user in game).
 - Map-placed turrets (as_escort, 10 inside the navmesh, BSP `level` 1 or 3) have their origin 0-5 above the nav ground; commander-built ones end up 14 below the requested ground z. A finished commander-built NF MG turret still stands visibly on its base (user screenshot 26.11.), so the offset is the game's and needs no bot fix.
 - Confirmed 26.11. (rainbowroad, ground 256): the user's own commander-placed MG and ML turrets have world_mins z 255.8 (origin on the ground), the bot commander's (request z = ground) 241.8. So bot turrets sat 14 lower than a human can place them. The user also saw all other bot buildings too deep: they land 10 below the requested ground (origin 246; radar, armory, factory, repair pad, barracks). Fix: `rcbot_empires_commander_build_lift` (1) adds 14 for turrets and 10 for the others to the requested z; refineries (`emp_build 0 <resIndex>`) are placed on the resource point by the game.
+
+## Building with +use (E-repair) by non-engineers (2026-11-28, static)
+
+- `CEmpBuilding::Use` 0x61df70: activator must be a player (dynamic_cast), building flag `+0x498` must be 0, `InSameTeam`,
+  and player class `+0x11c0` != 3 (engineers take another branch at 0x61e438). So every non-engineer class can build/repair by use.
+- Rate: next use only when `curtime >= player+0x1d9c + 60 / emp_sv_player_erepair_speed` (ConVar 0xc317e0, default and min/max 150,
+  help text "e-repair speed in health units per minute, not modifiable") -> one use per 0.4 s. `player+0x1d9c` = last use time.
+- Each use needs `player+0x1148 >= 2.0` and lowers it by 2 (clamped 0..100); likely stamina (unverified).
+- Then `CEmpBuilding::Repair(float)` 0x61deb0 adds the amount to health (clamped to max, no-op when full or flag `+0x498` set).
+  The amount passed is not settled from the listing (100.0 constant at 0x94fbc8 is also the clamp); the cvar text suggests
+  2.5 HP/s per player. Measure it in game (`use-build tick` hp in the bot log).
+- Bots: `bot_empires_use_build.cpp` (`rcbot_empires_use_build`) holds IN_USE with a new press edge every 0.45 s.

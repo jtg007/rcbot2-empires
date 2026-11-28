@@ -467,6 +467,7 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 		job.item = pickItem;
 		job.refinery = pickRefinery;
 		job.tries = 0;
+		job.chainResets = 0;
 		job.click = 0;
 		job.built = 0;
 		job.segment = 0;
@@ -760,11 +761,31 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 		}
 		if (job.item == 6 && job.resetChain)
 		{
-			// SecondaryAttack clears the kit's wall point counter (0x3cc330); it also cycles the item.
+			// SecondaryAttack clears the kit's wall point counter (0x3cc330) only with a build item selected:
+			// item 0 on foot skips the reset (0x3cc2fc), so select the wall item first (coast 20261128-164103:
+			// engineer 13 looped here for minutes after a camera had left item 0 and the counter at 1).
+			int current = -1;
+			readEmpiresDebugIntProperty(m_pEdict, "m_iEngineerBuildItem", current);
+			if (current == 0 && KitWallPoints(weapon) > 0)
+			{
+				if (now >= job.nextNav && helpers != nullptr)
+				{
+					job.nextNav = now + 0.5f;
+					helpers->ClientCommand(m_pEdict, "engSelect 6\n");
+				}
+				if (now - job.stageAt > 4.0f)
+				{
+					RCBOT_DIAG("[RCBOT2] stall-escalate who=deploy stage=2 reason=chain-reset-item points=%d\n",
+						KitWallPoints(weapon));
+					return stop("chain-reset-item", 120.0f, 10.0f);
+				}
+				return true;
+			}
 			secondaryAttack(false);
 			job.resetChain = false;
 			job.firstPoint = true;
 			job.stageAt = now;
+			++job.chainResets;
 			return true;
 		}
 		// After the reset tap give the kit time to accept the next primary (a swallowed first click made the
@@ -772,7 +793,15 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 		if (job.item == 6 && job.firstPoint && (now - job.stageAt < 0.8f || KitWallPoints(weapon) > 0))
 		{
 			if (now - job.stageAt > 4.0f)
+			{
+				if (job.chainResets >= 3)
+				{
+					RCBOT_DIAG("[RCBOT2] stall-escalate who=deploy stage=2 reason=chain-reset-failed points=%d resets=%d\n",
+						KitWallPoints(weapon), job.chainResets);
+					return stop("chain-reset-failed", 120.0f, 10.0f);
+				}
 				job.resetChain = true;
+			}
 			return true;
 		}
 		int item = -1;

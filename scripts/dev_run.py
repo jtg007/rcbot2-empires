@@ -62,6 +62,9 @@ FIXED_BOT_NAMES = os.environ.get("DEV_BOT_NAMES") == "fixed"
 MANUAL_JOIN_MIN = float(os.environ.get("DEV_MANUAL_JOIN_MIN", "30"))
 MANUAL_MAX_MIN = float(os.environ.get("DEV_MANUAL_MAX_MIN", "240"))
 HUMAN_CONNECT_RE = re.compile(r'"(.+?)<(\d+)><((?!BOT>|HLTV>)[^>]*)><[^>]*>" connected, address')
+# Without "log on" (real-economy runs replace server.cfg) only the console line appears; bots never print it
+# (coast 20261128-164103: the join was missed, the run waited for the join timeout after the player left).
+CONSOLE_CONNECT_RE = re.compile(r'Client "(.+?)" connected \(')
 DUMP_DIR = "/tmp/dumps"
 
 
@@ -268,13 +271,18 @@ def wait_for_human(server, args, demos):
     A new map (round end) stops the SourceTV demo: record the next one."""
     print(f"Waiting for a player (up to {MANUAL_JOIN_MIN:g} min): connect <server-ip>:{SERVER_PORT}", flush=True)
     end = time.monotonic() + MANUAL_MAX_MIN * 60
-    match = server.wait_for(HUMAN_CONNECT_RE.pattern, MANUAL_JOIN_MIN * 60)
+    match = server.wait_for(f"(?:{HUMAN_CONNECT_RE.pattern})|(?:{CONSOLE_CONNECT_RE.pattern})", MANUAL_JOIN_MIN * 60)
     if not match:
         print("No player connected, run ends.", flush=True)
         return
-    name, userid, steam = match.group(1), match.group(2), match.group(3)
-    print(f"Player connected: {name} (userid {userid}). Server runs until they disconnect.", flush=True)
-    gone = re.escape(f"<{userid}><{steam}>") + r'<[^>]*>" disconnected'
+    if match.group(1) is not None:
+        name, userid, steam = match.group(1), match.group(2), match.group(3)
+        print(f"Player connected: {name} (userid {userid}). Server runs until they disconnect.", flush=True)
+        gone = re.escape(f"<{userid}><{steam}>") + r'<[^>]*>" disconnected'
+    else:
+        name = match.group(4)
+        print(f"Player connected: {name}. Server runs until they disconnect.", flush=True)
+        gone = r"Dropped " + re.escape(name) + r" from server"
     map_mark = server.mark()
     while server.alive() and time.monotonic() < end:
         if server.find(gone):

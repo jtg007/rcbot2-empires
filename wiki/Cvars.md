@@ -34,7 +34,9 @@ this page lists all of them, including test and development switches. Set them o
 
 | Cvar | Default | Meaning | Read in |
 |---|---:|---|---|
-| `rcbot_empires_engineer_quota` | -1 | Field engineers per team (seated commander not counted): -1 = auto `max(1, (players + 2) / 4)`, N = fixed, 0 = off. Below quota, one bot switches to engineer at its next death (`class-switch`). | `bot_empires.cpp` |
+| `rcbot_empires_engineer_quota` | -1 | Field engineers per team (seated commander not counted): -1 = auto `max(1, (players + 2) / 4)`, raised by `rcbot_empires_squad_engineers`; N = fixed, 0 = off. Below quota, one bot is picked for engineer; the switch is sent at its death and stays pending while it lives (`class-switch`). | `bot_empires_team_director.cpp` |
+| `rcbot_empires_squad_engineers` | 2 | Engineers per bot squad (a squad of n bots wants `min(2, (n + 1) / 2)`), filled first; a bot picked for it within 20 s of its spawn or 1200 units of an own spawn respawns at once as engineer (`class-switch kill`). 0 = team quota only. | `bot_empires_team_director.cpp` |
+| `rcbot_empires_use_build` | 1 | Soldiers build/repair an own unfinished building or turret within 1000 units with +use when no own engineer is within 450 units, at most 3 per building (`use-build`). | `bot_empires_use_build.cpp` |
 | `rcbot_empires_engineer_first_perk_now` | 1 | An engineer's slot-1 perk (repair/revive) is active from its first life, as if picked before spawning. | `bot_empires.cpp` |
 | `rcbot_empires_vehicle_vf_grace` | 90 | Seconds after a team's first finished vehicle factory in a map before its bots start a vehicle purchase (infantry opening; base building, research and infantry go on). Once per map; a known living enemy vehicle or APC (fair intel, or all enemy vehicles with fair intel off) ends it at once; 0 = off. Vehicle test scripts run with 0. | `bot_empires_team_director.h/.cpp`, `bot_empires_vehicle.cpp` |
 | `rcbot_empires_tank_escort` | 1 | One free engineer per team follows an own driven tank within 3000 HU about 350 HU behind it and repairs it when it stands damaged. | `bot_empires_vehicle.cpp` |

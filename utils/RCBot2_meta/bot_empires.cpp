@@ -2896,7 +2896,7 @@ void CBotEmpires::requestEmpiresClassSwitch(int classId, int field, int quota, i
 	if (engine == nullptr || m_pEdict == nullptr)
 		return;
 	const int from = m_iDesiredClass;
-	m_iDesiredClass = classId;
+	m_iEmpiresPendingClass = classId;
 	m_bEmpiresClassSwitchPending = true;
 	const bool dead = m_pPlayerInfo != nullptr && (m_pPlayerInfo->IsDead() || m_pPlayerInfo->GetHealth() <= 0);
 	RCBOT_DIAG("[RCBOT2] class-switch request userid=%d team=%d from=%d to=%d field=%d quota=%d players=%d dead=%d\n",
@@ -2915,6 +2915,9 @@ void CBotEmpires::sendEmpiresClassSwitch()
 	if (!m_bEmpiresClassSwitchPending || helpers == nullptr || engine == nullptr || m_pEdict == nullptr)
 		return;
 	m_bEmpiresClassSwitchPending = false;
+	if (m_iEmpiresPendingClass >= EMP_CLASS_SCOUT && m_iEmpiresPendingClass <= EMP_CLASS_ENGINEER)
+		m_iDesiredClass = m_iEmpiresPendingClass;
+	m_iEmpiresPendingClass = -1;
 	const int team = getTeam();
 	char command[40];
 	snprintf(command, sizeof(command), "changeclass %d\n", m_iDesiredClass);
@@ -2972,6 +2975,8 @@ void CBotEmpires::died(edict_t* pKiller, const char* pszWeapon)
 	}
 	if (m_iHealTarget != 0)
 		endEmpiresHeal("died", 0.0f);
+	if (m_iUseBuildTarget != 0)
+		endEmpiresUseBuild("died", 0.0f);
 	endEmpiresSkirmish("died");
 	endEmpiresJoinFight("died");
 	endEmpiresShaken("died");
@@ -6779,6 +6784,10 @@ void CBotEmpires::getTasks(const unsigned iIgnore)
 			return;
 
 		if (handleEmpiresFactoryBayEnemy())
+			return;
+
+		// No engineer at an own unfinished building nearby: build it with +use (bot_empires_use_build.cpp).
+		if (handleEmpiresUseBuild())
 			return;
 
 		if (requestEmpiresCaptureApproach())
@@ -15314,8 +15323,7 @@ void CBotEmpires::observeNormalSpawn()
 	{
 		RCBOT_DIAG("[RCBOT2] normal-spawn class-mismatch-alive userid=%d actual=%d desired=%d\n",
 			userId, classId, m_iDesiredClass);
-		m_iDesiredClass = classId;
-		m_bEmpiresClassSwitchPending = false;
+		m_iDesiredClass = classId; // a requested switch stays pending (m_iEmpiresPendingClass) until death
 	}
 	const bool alive = aliveBase && (classMatches || validPlayableClass);
 
@@ -16555,7 +16563,6 @@ bool CBotEmpires::startGame()
 				RCBOT_DIAG("[RCBOT2] normal-spawn class-mismatch-alive userid=%d actual=%d desired=%d\n",
 					engine->GetPlayerUserId(m_pEdict), classId, m_iDesiredClass);
 				m_iDesiredClass = classId;
-				m_bEmpiresClassSwitchPending = false;
 			}
 			m_eNormalSpawnState = EmpiresNormalSpawnState::COMPLETE;
 			m_iNormalSpawnExcludeId = -1;
@@ -17115,6 +17122,7 @@ void CBotEmpires::freeMapMemory()
 	m_iHealTarget = 0;
 	m_iHealTargetUserId = -1;
 	m_iHealSkipUserId = -1;
+	m_iUseBuildTarget = 0;
 	m_flHealNextSearch = 0.0f;
 	m_bHealAttacking = false;
 	m_iWreckClearTarget = 0;

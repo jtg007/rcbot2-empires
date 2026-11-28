@@ -1479,9 +1479,26 @@ bool CBotEmpires::handleEmpiresTurretThreat()
 				dist, empiresNavGoalDistance2D(getOrigin(), m_vEmpiresTurretThreatOrigin));
 			return false;
 		}
-		// The route drained early: ask again.
-		if (m_pSchedules->isEmpty())
+		// The route drained early: ask again, at most once a second; after three drained routes the point has
+		// no path: skip it for 30 s and pick another one (stall-escalate).
+		if (m_pSchedules->isEmpty() && now >= m_flEmpiresTurretRetreatNextAsk)
+		{
+			m_flEmpiresTurretRetreatNextAsk = now + 1.0f;
+			if (++m_iEmpiresTurretRetreatReasks > 3)
+			{
+				// Stage 1: another point next frame; stage 2 (a second dead point within 30 s): fight on.
+				const bool again = now >= m_flEmpiresTurretRetreatFailedUntil;
+				RCBOT_DIAG("[RCBOT2] stall-escalate who=turret-retreat stage=%d reason=no-path userid=%d to=(%.0f %.0f %.0f)\n",
+					again ? 1 : 2, userId, m_vEmpiresTurretRetreatPoint.x, m_vEmpiresTurretRetreatPoint.y,
+					m_vEmpiresTurretRetreatPoint.z);
+				m_vEmpiresTurretRetreatFailed = m_vEmpiresTurretRetreatPoint;
+				m_flEmpiresTurretRetreatFailedUntil = now + 30.0f;
+				m_bEmpiresTurretRetreating = false;
+				m_bEmpiresTurretRetreatPending = again;
+				return false;
+			}
 			requestNavigation(m_vEmpiresTurretRetreatPoint, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0);
+		}
 		return true;
 	}
 	if (!m_bEmpiresTurretRetreatPending)
@@ -1509,7 +1526,8 @@ bool CBotEmpires::handleEmpiresTurretThreat()
 		Vector onMesh;
 		if (!RCBotNavMesh::ClosestPointOnMesh(Vector(wanted.x, wanted.y, getOrigin().z), 600.0f, onMesh) ||
 			empiresNavGoalDistance2D(onMesh, m_vEmpiresTurretThreatOrigin) < m_flEmpiresTurretThreatRange + 50.0f ||
-			std::fabs(onMesh.z - getOrigin().z) > 400.0f)
+			std::fabs(onMesh.z - getOrigin().z) > 400.0f ||
+			(now < m_flEmpiresTurretRetreatFailedUntil && empiresNavGoalDistance2D(onMesh, m_vEmpiresTurretRetreatFailed) < 400.0f))
 			continue;
 		const float distance = (onMesh - getOrigin()).Length();
 		if (!found || distance < bestDistance)
@@ -1536,6 +1554,8 @@ bool CBotEmpires::handleEmpiresTurretThreat()
 	m_bEmpiresTurretRetreating = true;
 	m_vEmpiresTurretRetreatPoint = best;
 	m_flEmpiresTurretRetreatDeadline = now + kTurretRetreatTimeout;
+	m_iEmpiresTurretRetreatReasks = 0;
+	m_flEmpiresTurretRetreatNextAsk = now + 1.0f;
 	RCBOT_DIAG("[RCBOT2] turret-retreat start userid=%d turret=%d to=(%.0f %.0f %.0f) dist=%.0f\n",
 		userId, m_iEmpiresTurretThreat, best.x, best.y, best.z, bestDistance);
 	return true;

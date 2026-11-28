@@ -44,6 +44,7 @@ Synergy, FF ... files that Empires does not use). `scripts/` and `tools/` are co
 | `bot_empires_deployables.cpp` | Refinery three-part wall and radar/camera behind it (engineer kit items 4/5/6). |
 | `bot_empires_ammo_crate.cpp` | Answers vehicle ammo calls with a supply crate (`engSelect 7`). |
 | `bot_empires_heal.cpp` | Engineer heals hurt teammates with the kit (5.31.1). |
+| `bot_empires_use_build.cpp` | Soldiers build/repair own unfinished buildings with +use when no engineer is near (`rcbot_empires_use_build`). |
 | `bot_empires_revive.cpp`, `bot_empires_vacancy_revive.h` | Individual revive (`emp_revive`) and vacancy Mass Revive policy. |
 | `bot_empires_seismic.cpp` / `bot_empires_seismic_logic.h` | Seismic grenade target choice, throw pitch solver (g about 320, standing/running), flight/damage tracing (`scripts/run_seismic_logic_tests.sh`). |
 | `bot_empires_grenadier.cpp` | Mortar and mine actions (`handleEmpiresMortarAction`, `handleEmpiresMineAction`). |
