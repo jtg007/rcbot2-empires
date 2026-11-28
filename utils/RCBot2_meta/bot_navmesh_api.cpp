@@ -2344,9 +2344,23 @@ PathResult BuildPath(const Vector &from, const Vector &to, Path &path,
 					(enginetrace->GetPointContents(ladder->m_bottom + normal * 24.0f + Vector(0, 0, 16)) & MASK_WATER) != 0 &&
 					ladder->m_bottom.z - 16.0f > foot.z + 32.0f)
 					AppendPoint(path, Vector(foot.x, foot.y, ladder->m_bottom.z - 16.0f));
-				AppendPoint(path, upper);
-				path.ladderPoints.push_back(upper);
-				previous = upper;
+				// Climb straight up the ladder rungs to its top before stepping sideways onto
+				// top_left/top_right areas (emp_coast bunker ladder 795 1775 -> area 306 at 725 1798:
+				// going directly from foot to upper missed the rungs by 70 HU and trapped 4 bots
+				// underneath the ceiling for 41-175 s, run 20261128-172232).
+				Vector climbTop = ladder->m_top - normal * 4.0f;
+				climbTop.z = ladder->m_top.z;
+				AppendPoint(path, climbTop);
+				path.ladderPoints.push_back(climbTop);
+				if ((upper - climbTop).Length2D() > 16.0f)
+				{
+					AppendPoint(path, upper);
+					previous = upper;
+				}
+				else
+				{
+					previous = climbTop;
+				}
 			}
 			else
 			{

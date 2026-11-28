@@ -92,7 +92,7 @@ int main()
 	inventory.count[MgTurret] = 1;
 	Require(NextBuild(inventory, 5000.0f, type) == Decision::Build && type == MlTurret, "ECON-9b base ML turret after MG turret");
 
-	// Everything built.
+	// Everything built in core order: Done below surplus threshold, surplus spending at >= 1500.
 	inventory = AllSites();
 	inventory.count[Refinery] = 4;
 	inventory.count[Barracks] = 1;
@@ -102,7 +102,13 @@ int main()
 	inventory.count[Repair] = 1;
 	inventory.count[MgTurret] = 2;
 	inventory.count[MlTurret] = 2;
-	Require(NextBuild(inventory, 5000.0f, type) == Decision::Done, "ECON-10 order complete");
+	Require(NextBuild(inventory, 1000.0f, type) == Decision::Done, "ECON-10 order complete below surplus");
+	Require(NextBuild(inventory, 1600.0f, type) == Decision::Build && type == Refinery, "ECON-10a surplus takes 5th refinery");
+	inventory.count[Refinery] = 6;
+	Require(NextBuild(inventory, 1600.0f, type) == Decision::Build && type == MgTurret, "ECON-10b surplus adds extra MG turret");
+	inventory.count[MgTurret] = 4;
+	inventory.count[MlTurret] = 4;
+	Require(NextBuild(inventory, 5000.0f, type) == Decision::Done, "ECON-10c surplus cap complete");
 
 	inventory.count[Barracks] = 0;
 	Require(NextBuild(inventory, 5000.0f, type) == Decision::Build && type == Barracks, "rebuild lost barracks");
@@ -126,9 +132,17 @@ int main()
 		done[kResearchStructural] = true;
 		Require(NextResearch(done, false, 0.0f) == kResearchVehicleFactory, "RES-2 unlocks Vehicle Factory next");
 		done[kResearchVehicleFactory] = true;
-		Require(NextResearch(done, false, 900.0f) == 0, "RES-3 no factory placed: keeps the factory price and the item free");
-		Require(NextResearch(done, false, 980.0f) == kResearchMgTurret2, "RES-3b no factory yet, pool covers factory + MG lvl 2 (500 + 480)");
-		Require(NextResearch(done, true, 0.0f) == kResearchMgTurret2, "RES-4 placed factory (also unfinished) is paid: research goes on");
+		Require(NextResearch(done, false, 700.0f) == 0, "RES-3 no factory placed: keeps the factory price and the item free");
+		Require(NextResearch(done, false, 740.0f) == kResearchMechanical, "RES-3b no factory yet, pool covers factory + Mechanical (500 + 240)");
+		Require(NextResearch(done, true, 0.0f) == kResearchMechanical, "RES-4 placed factory (also unfinished) is paid: Mechanical starts first");
+		done[kResearchMechanical] = true;
+		Require(NextResearch(done, true, 0.0f) == kResearchApcSpawn, "RES-4b APC spawn follows Mechanical (parent requirement)");
+		done[kResearchApcSpawn] = true;
+		Require(NextResearch(done, true, 0.0f) == kResearchUpgradedChassis, "RES-4c upgraded chassis follows APC spawn");
+		done[kResearchUpgradedChassis] = true;
+		Require(NextResearch(done, true, 0.0f) == kResearchMediumTank, "RES-4d medium tank before turret lvl 2");
+		done[kResearchMediumTank] = true;
+		Require(NextResearch(done, true, 0.0f) == kResearchMgTurret2, "RES-4e turret lvl 2 after medium tank");
 		Require(ResearchTotalCost(kResearchUpgradedChassis) == 900.0f && ResearchTotalCost(kResearchHeavyTank) == 1800.0f,
 			"RES-6 item prices from research_items.txt");
 		for (const int item : kResearchOrder)

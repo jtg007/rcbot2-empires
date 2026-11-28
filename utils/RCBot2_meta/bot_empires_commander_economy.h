@@ -33,24 +33,26 @@ constexpr int kResearchMgTurret3 = 63;        // Upgraded_Machine_Gun_Turrets_Lv
 constexpr int kResearchMlTurret2 = 64;        // Upgraded_Missile_Launcher_Turrets_Lvl_2, needs 60
 constexpr int kResearchMlTurret3 = 65;        // Upgraded_Missile_Launcher_Turrets_Lvl_3, needs 64
 
-// Ordered tech path (TODO 5.1): core VF unlock first, then turret upgrades, APC spawn,
-// and Mechanical chassis/armor/engine progression once the Vehicle Factory is standing.
+// Ordered tech path (TODO 5.1): core VF unlock first, then APC spawn and Medium Tank
+// progression before turret upgrades (coast 20261128-164103: turret lvl 2 delayed Medium Tank
+// past 15:30 while BE hoarded 3968 resources buying only AFVs), then armor/engine, Heavy Tank,
+// and level-3 turrets.
 constexpr int kResearchOrder[] = {
 	kResearchStructural,
 	kResearchVehicleFactory,
-	kResearchMgTurret2,
-	kResearchMlTurret2,
 	kResearchMechanical,
 	kResearchApcSpawn,
 	kResearchUpgradedChassis,
 	kResearchMediumTank,
+	kResearchMgTurret2,
+	kResearchMlTurret2,
 	kResearchAdvancedMachining,
 	kResearchCompositeArmor,
 	kResearchGasTurbineEngine,
-	kResearchMgTurret3,
-	kResearchMlTurret3,
 	kResearchAdvancedChassis,
 	kResearchHeavyTank,
+	kResearchMgTurret3,
+	kResearchMlTurret3,
 };
 
 constexpr float kCost[TypeCount] = {100.0f, 300.0f, 400.0f, 100.0f, 150.0f, 500.0f, 0.0f, 0.0f, 75.0f, 75.0f};
@@ -128,6 +130,14 @@ constexpr Step kBuildOrder[] = {
 };
 constexpr int kBuildOrderSize = sizeof(kBuildOrder) / sizeof(kBuildOrder[0]);
 
+// Surplus spending once the core base stands and resources exceed 1500 (coast 20261128-164103:
+// BE hoarded 1180->3968 after kBuildOrder returned Done): take more refineries and fortify.
+constexpr float kSurplusBuildResources = 1500.0f;
+constexpr Step kSurplusBuildOrder[] = {
+	{Refinery, 5}, {MgTurret, 3}, {MlTurret, 3},
+	{Refinery, 6}, {MgTurret, 4}, {MlTurret, 4},
+};
+
 struct Inventory
 {
 	int count[TypeCount] = {};        // own buildings including unfinished ones
@@ -165,6 +175,18 @@ inline Decision NextBuild(const Inventory& inventory, float resources, BuildType
 		}
 		type = step.type;
 		return resources >= kCost[step.type] ? Decision::Build : Decision::Saving;
+	}
+	if (resources >= kSurplusBuildResources)
+	{
+		for (const Step& step : kSurplusBuildOrder)
+		{
+			if (inventory.count[step.type] >= step.targetCount)
+				continue;
+			if (!inventory.siteAvailable[step.type])
+				continue;
+			type = step.type;
+			return Decision::Build;
+		}
 	}
 	return skippedForSite ? Decision::NoSite : Decision::Done;
 }

@@ -87,4 +87,23 @@ inline void LearnVehicleCost(TeamState& state, float poolAfter, float wagesAfter
 	if (paid >= 50.0f && paid <= 3000.0f)
 		state.vehicleCost = paid;
 }
+// Concurrent vehicle driver limit for a team: explicit cvar override when >= 0, otherwise ~40%
+// (minimum 2). When the team pool piles up past 1500/2500 (coast 20261128-164103: BE sat on
+// 3968 resources with 1-4 vehicles), allow +1/+2 extra drivers while keeping at least 3 teammates
+// (Commander + engineers/infantry) on foot.
+inline int VehicleDriverLimit(int teamBots, int configuredLimit, float teamPool)
+{
+	if (configuredLimit >= 0)
+		return configuredLimit;
+	const int base = (teamBots * 2 + 2) / 5 > 2 ? (teamBots * 2 + 2) / 5 : 2;
+	int bonus = 0;
+	if (teamPool >= 2500.0f)
+		bonus = 2;
+	else if (teamPool >= 1500.0f)
+		bonus = 1;
+	if (bonus <= 0)
+		return base;
+	const int footFloor = teamBots - 3 > base ? teamBots - 3 : base;
+	return base + bonus < footFloor ? base + bonus : footFloor;
+}
 } // namespace EmpiresTeamEconomy

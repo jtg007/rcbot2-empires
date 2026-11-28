@@ -79,6 +79,8 @@ Added 2026-11-23 in `bot_empires_skirmish.cpp` (item 3.25). Measured in two pair
 | `rcbot_empires_calm_look` | 1 | A bot standing without a route looks toward the last enemy it saw (20 s) or calmly around its facing (+-30 degrees, every 3-5 s) instead of at random points. | `bot_empires_skirmish.cpp` |
 | `rcbot_empires_move_look_own_sight` | 1 | A walking bot turns its view toward the last enemy only if it saw him itself; teammate reports still send it there. | `bot_empires_skirmish.cpp` |
 | `rcbot_empires_target_keep` | 600 | Units a newly seen enemy must be closer than the current target before the bot switches. | `bot_empires.cpp` |
+| `rcbot_empires_enemy_max_dist` | 3000 | A bot on foot takes no enemy player farther away as its target (current one kept up to 1.2×); vehicles not limited; 0 = off. | `bot_empires.cpp` |
+| `rcbot_empires_footstep_speed` | 150 | A bot hears enemy footsteps above this speed (within `rcbot_listen_dist`, out of sight) and turns to them; 0 = generic rule. | `bot_empires.cpp` |
 | `rcbot_empires_target_switch_reaction` | 1 | A target switch during a fight waits 0.05-0.15 s instead of the first-sight reaction of 0.20-0.55 s. | `bot_empires.cpp` |
 | `rcbot_empires_hurt_look` | 1 | A bot hit by an unseen shooter turns toward the damage origin for 1-1.5 s. | `bot_empires.cpp` |
 | `rcbot_empires_revive_getup` | 2 | A revived bot presses duck until it stands up (1 jump, 2 duck, 3 both; jump does not work). | `bot_empires.cpp` |

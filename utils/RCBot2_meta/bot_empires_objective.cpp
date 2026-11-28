@@ -921,10 +921,11 @@ namespace
 	// included (as_escort NF spawn ground is higher than flag 5). preferHigh asks
 	// for at least 64 above the flag first.
 	bool pickEmpiresDefendSpot(const Vector& flag, const bool preferHigh, Vector& spot,
-		const float kMin = 400.0f, const float kMax = 1200.0f)
+		const float kMin = 400.0f, const float kMax = 1200.0f, const Vector* avoidNear = nullptr)
 	{
 		const auto ground = RCBotNavMesh::CollectLocalGroundSamples(flag, kMax + 400.0f, 0, 0, 100000);
 		std::vector<Vector> all;
+		std::vector<Vector> moved;
 		std::vector<Vector> high;
 		for (const auto& sample : ground.samples)
 		{
@@ -932,12 +933,15 @@ namespace
 			if (d < kMin || d > kMax)
 				continue;
 			all.push_back(sample.origin);
-			if (sample.origin.z > flag.z + 64.0f)
+			const bool farEnough = avoidNear == nullptr || (sample.origin - *avoidNear).Length2D() >= 140.0f;
+			if (farEnough)
+				moved.push_back(sample.origin);
+			if (sample.origin.z > flag.z + 64.0f && farEnough)
 				high.push_back(sample.origin);
 		}
-		for (int pass = 0; pass < 2; ++pass)
+		for (int pass = 0; pass < 3; ++pass)
 		{
-			const std::vector<Vector>& pool = pass == 0 && preferHigh ? high : all;
+			const std::vector<Vector>& pool = (pass == 0 && preferHigh) ? high : (pass <= 1 && !moved.empty() ? moved : all);
 			for (int attempt = 0; attempt < 6 && !pool.empty(); ++attempt)
 			{
 				const Vector& candidate = pool[static_cast<std::size_t>(std::rand()) % pool.size()];
@@ -3285,50 +3289,56 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 	if (m_iEmpiresCommanderOrderType == 2 && m_bEmpiresCommanderMoveRouteIssued && !m_bEmpiresCommanderMoveFailed &&
 		EmpiresCommanderOrderIsOurs(team, engine->IndexOfEdict(m_pEdict)))
 	{
-		// Inside the 500 leash of an attack-location order, else the bot walks off and is pulled back
-		// (palmbay 20261121-160030 with 900: 111 rearms, median 875 away).
-		constexpr float kSectorRadius = 450.0f;
-		const Vector sector = m_vEmpiresCommanderMoveTarget;
-		bool any = false;
-		for (std::vector<EmpiresNavGoalCandidate>& list : tiers)
+		const EmpiresTeamDirector::Board* board = EmpiresTeamDirectorBoard(team);
+		const EmpiresTeamDirector::Goal* goal = board != nullptr ?
+			EmpiresTeamDirector::RoleGoal(*board, engine->IndexOfEdict(m_pEdict)) : nullptr;
+		edict_t* goalEdict = goal != nullptr && goal->entity > 0 ? INDEXENT(goal->entity) : nullptr;
+		const char* goalClass = goalEdict != nullptr && !goalEdict->IsFree() ? goalEdict->GetClassName() : nullptr;
+		// Only hold the bot inside kSectorRadius while the director still owns a live sector goal for it;
+		// once the role ended or its target vanished, fall through to normal global goals instead of idling
+		// on goal-roam none (canyon 20261128-215254: #4 stood frozen 45 s on no-candidates).
+		if (goalClass != nullptr)
 		{
-			list.erase(std::remove_if(list.begin(), list.end(),
-				[&](const EmpiresNavGoalCandidate& candidate)
-				{ return empiresNavGoalDistance2D(candidate.origin, sector) > kSectorRadius; }),
-				list.end());
-			any = any || !list.empty();
-		}
-		if (!any)
-		{
-			const EmpiresTeamDirector::Board* board = EmpiresTeamDirectorBoard(team);
-			const EmpiresTeamDirector::Goal* goal = board != nullptr ?
-				EmpiresTeamDirector::RoleGoal(*board, engine->IndexOfEdict(m_pEdict)) : nullptr;
-			edict_t* goalEdict = goal != nullptr && goal->entity > 0 ? INDEXENT(goal->entity) : nullptr;
-			const char* goalClass = goalEdict != nullptr && !goalEdict->IsFree() ? goalEdict->GetClassName() : nullptr;
-			// As a DEFEND goal a flag the enemy (or nobody) holds is dropped at once (point-lost): no fallback
-			// on it (palmbay 20261128-145417: flag 131, ~650 plans a minute).
-			if (goalClass != nullptr && std::strcmp(goalClass, "emp_cap_point") == 0)
+			constexpr float kSectorRadius = 450.0f;
+			const Vector sector = m_vEmpiresCommanderMoveTarget;
+			bool any = false;
+			for (std::vector<EmpiresNavGoalCandidate>& list : tiers)
 			{
-				for (const CEmpiresMod::CapturePointObservation& point : pMod->getCapturePoints())
-				{
-					if (point.entityIndex != goal->entity)
-						continue;
-					if (!EmpiresGoalRoam::SectorHoldEntityUsable(true, point.teamOwnerKnown, point.teamOwner, team))
-					{
-						RCBOT_DIAG("[RCBOT2] goal-roam sector-hold skip userid=%d entity=%d reason=flag-not-ours owner=%d\n",
-							userId, goal->entity, point.teamOwner);
-						goalClass = nullptr;
-					}
-					break;
-				}
+				list.erase(std::remove_if(list.begin(), list.end(),
+					[&](const EmpiresNavGoalCandidate& candidate)
+					{ return empiresNavGoalDistance2D(candidate.origin, sector) > kSectorRadius; }),
+					list.end());
+				any = any || !list.empty();
 			}
-			Vector spot;
-			if (goalClass != nullptr && pickEmpiresDefendSpot(sector, (m_iEmpiresNavGoalPicks % 2) == 0, spot, 120.0f, 420.0f))
+			if (!any)
 			{
-				// Real class name: the goal tick drops goals whose entity class differs (entity-gone loop,
-				// palmbay 20261121-154453: 18249 picks with class sector-hold).
-				tiers[NAVGOAL_DEFEND].push_back({ goal->entity, spot,
-					empiresNavGoalDistance2D(origin, spot), goalClass });
+				// As a DEFEND goal a flag the enemy (or nobody) holds is dropped at once (point-lost): no fallback
+				// on it (palmbay 20261128-145417: flag 131, ~650 plans a minute).
+				if (std::strcmp(goalClass, "emp_cap_point") == 0)
+				{
+					for (const CEmpiresMod::CapturePointObservation& point : pMod->getCapturePoints())
+					{
+						if (point.entityIndex != goal->entity)
+							continue;
+						if (!EmpiresGoalRoam::SectorHoldEntityUsable(true, point.teamOwnerKnown, point.teamOwner, team))
+						{
+							RCBOT_DIAG("[RCBOT2] goal-roam sector-hold skip userid=%d entity=%d reason=flag-not-ours owner=%d\n",
+								userId, goal->entity, point.teamOwner);
+							goalClass = nullptr;
+						}
+						break;
+					}
+				}
+				Vector spot;
+				if (goalClass != nullptr &&
+					(pickEmpiresDefendSpot(sector, (m_iEmpiresNavGoalPicks % 2) == 0, spot, 120.0f, 420.0f, &origin) ||
+					 pickEmpiresDefendSpot(origin, (m_iEmpiresNavGoalPicks % 2) == 0, spot, 150.0f, 420.0f, &origin)))
+				{
+					// Real class name: the goal tick drops goals whose entity class differs (entity-gone loop,
+					// palmbay 20261121-154453: 18249 picks with class sector-hold).
+					tiers[NAVGOAL_DEFEND].push_back({ goal->entity, spot,
+						empiresNavGoalDistance2D(origin, spot), goalClass });
+				}
 			}
 		}
 	}

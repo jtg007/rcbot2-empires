@@ -62,6 +62,13 @@ int main()
 	Check(!DeferToRicherBuyer(0.0f, 50.0f, 222.0f, 30.0f, 30.0f), "defer bounded");
 	Check(!DeferToRicherBuyer(0.0f, -1.0f, 222.0f, 0.0f, 30.0f), "nobody else");
 
+	Check(VehicleDriverLimit(11, 3, 5000.0f) == 3, "explicit driver limit respected");
+	Check(VehicleDriverLimit(11, -1, 800.0f) == 4, "11 bots normal pool -> 4 drivers");
+	Check(VehicleDriverLimit(11, -1, 1600.0f) == 5, "11 bots surplus >= 1500 -> +1 driver");
+	Check(VehicleDriverLimit(11, -1, 2600.0f) == 6, "11 bots surplus >= 2500 -> +2 drivers");
+	Check(VehicleDriverLimit(5, -1, 3000.0f) == 2, "5 bots keeps at least 3 on foot");
+	Check(VehicleDriverLimit(7, -1, 3000.0f) == 4, "7 bots caps at teamBots - 3 = 4");
+
 	Team(2).reserve = 7.0f;
 	Reset();
 	Check(Team(2).reserve == 0.0f && &Team(99) == &Team(0), "reset and range");

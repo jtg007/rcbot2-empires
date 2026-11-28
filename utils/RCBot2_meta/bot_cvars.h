@@ -119,6 +119,8 @@ extern ConVar rcbot_empires_smart_idle_look;
 extern ConVar rcbot_empires_combat_polish;
 extern ConVar rcbot_empires_combat_v2;
 extern ConVar rcbot_empires_target_keep;
+extern ConVar rcbot_empires_enemy_max_dist;
+extern ConVar rcbot_empires_footstep_speed;
 extern ConVar rcbot_empires_target_switch_reaction;
 extern ConVar rcbot_empires_hurt_look;
 extern ConVar rcbot_empires_commander_build_lift;

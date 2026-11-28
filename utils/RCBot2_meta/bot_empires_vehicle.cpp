@@ -1068,8 +1068,7 @@ bool EmpiresBotWantsVfSpawn(const CBotEmpires* bot, int team)
 		else if (s_vfSpawnClaim[slot] > 0.0f && now - s_vfSpawnClaim[slot] < kClaimFor)
 			++drivers;
 	}
-	const int limit = rcbot_empires_vehicle_drivers.GetInt() >= 0 ? rcbot_empires_vehicle_drivers.GetInt() :
-		(std::max)(2, (teamBots * 2 + 2) / 5);
+	const int limit = EmpiresTeamEconomy::VehicleDriverLimit(teamBots, rcbot_empires_vehicle_drivers.GetInt(), pool);
 	if (drivers >= limit)
 		return false;
 	for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
@@ -3009,8 +3008,10 @@ void CBotEmpires::tickEmpiresVehicle()
 					++drivers;
 			}
 			// 11 vs 11 on rainbowroad with a limit of 2: most bots walked (user).
-			const int limit = rcbot_empires_vehicle_drivers.GetInt() >= 0 ? rcbot_empires_vehicle_drivers.GetInt() :
-				(std::max)(2, (teamBots * 2 + 2) / 5);
+			// Coast 20261128-164103: raise cap when the team pool piles up past 1500/2500.
+			float teamPool = -1.0f;
+			EmpiresTeamResources(team, teamPool);
+			const int limit = EmpiresTeamEconomy::VehicleDriverLimit(teamBots, rcbot_empires_vehicle_drivers.GetInt(), teamPool);
 			if (drivers >= limit)
 				return;
 		}
@@ -3119,6 +3120,13 @@ void CBotEmpires::tickEmpiresVehicle()
 			return;
 		}
 
+		edict_t* factory = nullptr;
+		Vector factoryOrigin;
+		int factoryTeam = -1;
+		const bool debugBuy = rcbot_empires_vehicle_debug_buy.GetBool() && DebugBuildVehicles();
+		const bool hasFactory = !debugBuy && findEmpiresVehicleFactory(team, factory, factoryOrigin, factoryTeam);
+		if (hasFactory)
+			EmpiresTeamDirectorNotifyFactoryReady(team);
 		// Infantry opening: no purchase in the first rcbot_empires_vehicle_vf_grace seconds after the
 		// team's first finished factory, unless an enemy vehicle is known (team director).
 		if (const float graceLeft = EmpiresTeamDirectorVehicleGraceLeft(team); graceLeft > 0.0f)
@@ -3130,11 +3138,7 @@ void CBotEmpires::tickEmpiresVehicle()
 			}
 			return;
 		}
-		edict_t* factory = nullptr;
-		Vector factoryOrigin;
-		int factoryTeam = -1;
-		if (!(rcbot_empires_vehicle_debug_buy.GetBool() && DebugBuildVehicles()) &&
-			findEmpiresVehicleFactory(team, factory, factoryOrigin, factoryTeam))
+		if (hasFactory)
 		{
 			// TODO 5.5a: a purchase the buyer's wages do not cover comes from the team pool;
 			// leave the Commander's reserve for its next building/research in it.

@@ -705,6 +705,9 @@ const EmpiresTeamDirector::Board* EmpiresTeamDirectorBoard(int team);
 void EmpiresTeamDirectorLevelReset();
 // rcbot_empires_vehicle_vf_grace: seconds the team still waits before its first vehicle purchase (0 = free).
 float EmpiresTeamDirectorVehicleGraceLeft(int team);
+// Start the grace window immediately once a finished VF is observed (avoids the 1.5 s director tick race
+// where buyers entered goto-factory before vf-grace started, canyon 20261128-211331: BE #16/#20).
+void EmpiresTeamDirectorNotifyFactoryReady(int team);
 void EmpiresMatchFlowLevelReset(); // bot_empires_match_flow.cpp
 // TODO 8.1: a team member on foot was killed at pos (rcbot_empires_hot_zones).
 void EmpiresTeamDirectorRecordDeath(int team, float x, float y, float z, int userId, const char* how);

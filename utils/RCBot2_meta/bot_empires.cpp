@@ -1382,15 +1382,43 @@ bool CBotEmpires::wantToListenToPlayerAttack(edict_t* pPlayer, int)
 	return pPlayer != nullptr && CClassInterface::getTeam(pPlayer) != getTeam();
 }
 
+// Footsteps of enemies only (teammates walk around all the time). Empires players run at most ~186
+// (canyon recorder), so the generic 250 threshold never fired; and unlike the generic rule a teammate
+// in sight does not deafen the bot. Short test 20261128-213004: two riflemen 130 apart, back to back,
+// 30 s without contact.
+bool CBotEmpires::hearsFootsteps(edict_t* pPlayer, const float fVelocity)
+{
+	const float minSpeed = rcbot_empires_footstep_speed.GetFloat();
+	if (minSpeed <= 0.0f)
+		return CBot::hearsFootsteps(pPlayer, fVelocity);
+	return pPlayer != nullptr && fVelocity > minSpeed && CClassInterface::getTeam(pPlayer) != getTeam() &&
+		!isVisible(pPlayer);
+}
+
 bool CBotEmpires::isEnemy(edict_t* pEdict, const bool bCheckWeapons)
 {
 	// Empires has two playable teams. The old donor also rejected self and
 	// non-player/dead entities before its team comparison. Keep that behavior,
 	// but obtain all state from current SDK2013 IPlayerInfo instead of old
 	// class-name, offset, signature or GameRules assumptions.
-	(void)bCheckWeapons;
 	if (classifyEmpiresPlayer(pEdict) != static_cast<int>(EmpiresPlayerObservation::ENEMY))
 		return false;
+	// Target choice and firing (bCheckWeapons, CBot::findEnemy/handleWeapons): a bot on foot takes no
+	// enemy beyond its weapons' reach. On emp_canyon (fog at 12240) bots held targets 6000-18000 away
+	// 23 % of their lives, dropped their task, looked at that target and missed enemies beside them
+	// (human test 20261128-211331). Other checks (team intel, approach orders) pass false.
+	if (bCheckWeapons && pEdict != m_pEdict)
+	{
+		const float maxDist = rcbot_empires_enemy_max_dist.GetFloat();
+		if (maxDist > 0.0f)
+		{
+			const bool current = pEdict == m_pEnemy.get() || pEdict == m_pOldEnemy.get();
+			const float limit = current ? maxDist * 1.2f : maxDist;
+			if ((CBotGlobals::entityOrigin(pEdict) - getOrigin()).LengthSqr() > limit * limit &&
+				EmpiresVehiclePlayerVehicle(this, m_pEdict) < 0)
+				return false;
+		}
+	}
 	// A seated commander's player position is the top-down camera: enemy bots aimed into the sky
 	// at it (human test 15.11.). The CV itself stays a target.
 	int commander = 0;
@@ -2915,6 +2943,7 @@ void CBotEmpires::sendEmpiresClassSwitch()
 	if (!m_bEmpiresClassSwitchPending || helpers == nullptr || engine == nullptr || m_pEdict == nullptr)
 		return;
 	m_bEmpiresClassSwitchPending = false;
+	m_bEmpiresClassSwitchRespawn = true;
 	if (m_iEmpiresPendingClass >= EMP_CLASS_SCOUT && m_iEmpiresPendingClass <= EMP_CLASS_ENGINEER)
 		m_iDesiredClass = m_iEmpiresPendingClass;
 	m_iEmpiresPendingClass = -1;
@@ -2948,6 +2977,7 @@ void CBotEmpires::sendEmpiresClassSwitch()
 
 void CBotEmpires::died(edict_t* pKiller, const char* pszWeapon)
 {
+	m_bEmpiresClassSwitchRespawn = false;
 	sendEmpiresClassSwitch();
 	// Cover outcome for the hurt-cover A/B (rcbot_empires_threat_map): died while still in cover.
 	if (m_bEmpiresCoverScheduleActive && engine != nullptr && m_pEdict != nullptr)
@@ -6175,43 +6205,55 @@ void CBotEmpires::getTasks(const unsigned iIgnore)
 				}
 			}
 
-			// A failed or completed approach schedule can leave the target state
-			// latched while the visible enemy is still well outside the existing
-			// CMoveToTask completion radius.  Re-arm only this Empires-specific
-			// approach route; do not alter the generic task or weapon systems.
+			// A failed, completed or preempted approach schedule (e.g. build-assign / deploy cleared
+			// m_pSchedules) must not return early with an empty schedule while the old enemy stays
+			// alive out of sight (canyon 20261128-211331: #12/#22/#11 stood idle for minutes after
+			// finishing a building; #9 in 214026 stood idle 199 s until the distant enemy died).
 			const float approachDistance = distanceFrom(pApproachTarget);
-			if (!pursuitDroppedForCapture && m_pSchedules != nullptr &&
-				m_pSchedules->isEmpty() &&
-				approachDistance > 64.0f && isVisible(pApproachTarget))
+			if (!pursuitDroppedForCapture && m_pSchedules != nullptr && m_pSchedules->isEmpty())
 			{
-				if (logger != nullptr)
+				const bool stillVisible = isVisible(pApproachTarget);
+				if (approachDistance > 64.0f && stillVisible)
 				{
-					const std::string correlation =
-						getEmpiresCombatCorrelation(pApproachTarget);
-					const std::string telemetryDetail =
-						RCBotEmpiresCombatTelemetry::FormatDecision(
-							"CONTINUE", "REARM", "schedule-empty",
-							"REISSUE_PENDING") + ";" + correlation;
-					EmpiresAnalysis::RecordBotEvent(this,
-						"APPROACH_ENEMY_REARMED", pApproachTarget,
-						telemetryDetail.c_str());
-					logger->Log(LogLevel::INFO,
-						"Empires gameplay task=APPROACH_ENEMY rearmed reason=schedule-empty decision_phase=CONTINUE decision=REARM caller_outcome=REISSUE_PENDING owner_userid=%d owner_team=%d target_index=%d target_userid=%d capture_point=%d capture_generation=%llu capture_attempt=%llu curtime=%.3f distance=%.1f",
-						engine != nullptr && m_pEdict != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
-						getTeam(),
-						engine != nullptr ? engine->IndexOfEdict(pApproachTarget) : -1,
-						engine != nullptr ? engine->GetPlayerUserId(pApproachTarget) : -1,
-						m_iEmpiresCaptureApproachPoint,
-						static_cast<unsigned long long>(m_iEmpiresCaptureObjectiveGeneration),
-						static_cast<unsigned long long>(m_iEmpiresCaptureRouteAttemptGeneration),
-						gpGlobals != nullptr ? gpGlobals->curtime : 0.0f,
-						approachDistance);
+					if (logger != nullptr)
+					{
+						const std::string correlation =
+							getEmpiresCombatCorrelation(pApproachTarget);
+						const std::string telemetryDetail =
+							RCBotEmpiresCombatTelemetry::FormatDecision(
+								"CONTINUE", "REARM", "schedule-empty",
+								"REISSUE_PENDING") + ";" + correlation;
+						EmpiresAnalysis::RecordBotEvent(this,
+							"APPROACH_ENEMY_REARMED", pApproachTarget,
+							telemetryDetail.c_str());
+						logger->Log(LogLevel::INFO,
+							"Empires gameplay task=APPROACH_ENEMY rearmed reason=schedule-empty decision_phase=CONTINUE decision=REARM caller_outcome=REISSUE_PENDING owner_userid=%d owner_team=%d target_index=%d target_userid=%d capture_point=%d capture_generation=%llu capture_attempt=%llu curtime=%.3f distance=%.1f",
+							engine != nullptr && m_pEdict != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
+							getTeam(),
+							engine != nullptr ? engine->IndexOfEdict(pApproachTarget) : -1,
+							engine != nullptr ? engine->GetPlayerUserId(pApproachTarget) : -1,
+							m_iEmpiresCaptureApproachPoint,
+							static_cast<unsigned long long>(m_iEmpiresCaptureObjectiveGeneration),
+							static_cast<unsigned long long>(m_iEmpiresCaptureRouteAttemptGeneration),
+							gpGlobals != nullptr ? gpGlobals->curtime : 0.0f,
+							approachDistance);
+					}
+					m_pEmpiresApproachTarget = nullptr;
+					m_bEmpiresApproachTaskIssued = false;
+					if (m_pNavigator != nullptr)
+						m_pNavigator->clear();
 				}
-
-				m_pEmpiresApproachTarget = nullptr;
-				m_bEmpiresApproachTaskIssued = false;
-				if (m_pNavigator != nullptr)
-					m_pNavigator->clear();
+				else if (!stillVisible)
+				{
+					m_pEmpiresApproachTarget = nullptr;
+					m_bEmpiresApproachTaskIssued = false;
+					if (m_pNavigator != nullptr)
+						m_pNavigator->clear();
+				}
+				else
+				{
+					return;
+				}
 			}
 			else if (!pursuitDroppedForCapture)
 			{
@@ -8223,6 +8265,8 @@ bool CBotEmpires::requestEmpiresBuildAssignment(edict_t* building, int tier)
 	m_iBuildAssignEscalations = 0;
 	m_bBuildAssignRequireSpot = false;
 	m_vBuildAssignBadSpots.clear();
+	m_pEmpiresApproachTarget = nullptr;
+	m_bEmpiresApproachTaskIssued = false;
 	cancelNavigationAttempt("build-assignment-replaced");
 	m_pSchedules->freeMemory();
 	queueEmpiresBuildAssignRoute();
@@ -8591,6 +8635,8 @@ void CBotEmpires::tickEmpiresBuildAssignment()
 		RCBOT_DIAG("[RCBOT2] build-assign result=%s userid=%d elapsed=%.1f attempts=%d health=%d max_health=%d distance=%.1f\n",
 			result, engine->GetPlayerUserId(m_pEdict), elapsed, m_iBuildAssignAttempts, health, maxHealth,
 			building != nullptr ? distanceFrom(building) : -1.0f);
+		if (isEmpiresEngineerRepairActionActive())
+			failEmpiresEngineerRepairAction("build-assign-ended");
 		m_iBuildAssignStage = 0;
 	};
 
@@ -16187,6 +16233,8 @@ bool CBotEmpires::suppressBotThink()
 		}
 	}
 
+	if (CBotGlobals::entityIsAlive(m_pEdict) && !m_bNormalDeathEventPending)
+		m_bEmpiresClassSwitchRespawn = false;
 	// A revive Engineer is on the way: stay dead (as a player waits in the spawn menu).
 	// Revived during the hold: alive again, so no respawn (selection would move the bot).
 	if (m_bNormalDeathEventPending && m_bReviveHoldActive && CBotGlobals::entityIsAlive(m_pEdict))
@@ -16843,6 +16891,9 @@ bool CBotEmpires::startGame()
 void CBotEmpires::freeMapMemory()
 {
 	// Entity indices are per map.
+	m_bEmpiresClassSwitchPending = false;
+	m_bEmpiresClassSwitchRespawn = false;
+	m_iEmpiresPendingClass = -1;
 	m_bEmpiresNavGoalActive = false;
 	m_flEmpiresNavGoalHoldUntil = 0.0f;
 	m_flEmpiresNavGoalNextPick = 0.0f;

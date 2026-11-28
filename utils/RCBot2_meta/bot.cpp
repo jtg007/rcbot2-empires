@@ -3376,16 +3376,11 @@ void CBot :: listenForPlayers ()
 				fFactor += 1000.0f;
 		}
 		
-		// can't see this player and I'm on my own
-		if ( wantToListenToPlayerFootsteps(pPlayer) && !isVisible(pPlayer) && ( m_bStatsCanUse && m_StatsCanUse.stats.m_iTeamMatesVisible==0/* && (m_fSeeTeamMateTime ...) */) )
-		{
-			CClassInterface::getVelocity(pPlayer,&vVelocity);
+		CClassInterface::getVelocity(pPlayer,&vVelocity);
+		const float fVelocity = vVelocity.Length();
 
-			const float fVelocity = vVelocity.Length();
-
-			if ( fVelocity > rcbot_footstep_speed.GetFloat() )
-				fFactor += vVelocity.Length();
-		}
+		if ( hearsFootsteps(pPlayer, fVelocity) )
+			fFactor += fVelocity;
 
 		if ( fFactor <= 0.0f )
 			continue;
@@ -3405,6 +3400,14 @@ void CBot :: listenForPlayers ()
 	{
 		listenToPlayer(pListenNearest,false,bIsNearestAttacking);
 	}
+}
+
+bool CBot :: hearsFootsteps ( edict_t *pPlayer, const float fVelocity )
+{
+	// can't see this player and I'm on my own
+	return wantToListenToPlayerFootsteps(pPlayer) && !isVisible(pPlayer) &&
+		m_bStatsCanUse && m_StatsCanUse.stats.m_iTeamMatesVisible == 0 &&
+		fVelocity > rcbot_footstep_speed.GetFloat();
 }
 
 void CBot :: hearPlayerAttack( edict_t *pAttacker, int iWeaponID )

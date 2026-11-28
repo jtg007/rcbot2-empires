@@ -643,6 +643,7 @@ public:
 	bool isControlledTestOnly() const override { return m_bBootstrapOnly; }
 	bool isEnemy(edict_t* pEdict, bool bCheckWeapons = true) override;
 	bool wantToListenToPlayerAttack(edict_t* pPlayer, int iWeaponID = -1) override;
+	bool hearsFootsteps(edict_t* pPlayer, float fVelocity) override;
 	float getEnemyFactor(edict_t* pEnemy) override;
 	void enemyFound(edict_t* pEnemy) override;
 	void receiveEmpiresSpottedEnemy(edict_t* pEnemy, int sourceIndex);
@@ -675,6 +676,9 @@ public:
 	void requestEmpiresClassSwitch(int classId, int field, int quota, int players);
 	void sendEmpiresClassSwitch();
 	bool m_bEmpiresClassSwitchPending = false;
+	// True after sendEmpiresClassSwitch() ran at death until the bot respawns: revivers skip it and it does not
+	// hold respawn, because a revive restores the old class's weapons (canyon 20261128-211331: #22 had no kit).
+	bool m_bEmpiresClassSwitchRespawn = false;
 	// Class of a requested switch until it is sent at death; m_iDesiredClass keeps the class the bot has, so the
 	// alive class-mismatch guard does not cancel the request (coast 20261128-164103: #3/#5 stayed riflemen).
 	int m_iEmpiresPendingClass = -1;
@@ -2053,6 +2057,7 @@ bool EmpiresReadTeamResearch(int team, bool done[EmpiresCommanderEconomy::kResea
 bool EmpiresFairIntelEnabled(int team);
 const EmpiresTeamIntel::Board* EmpiresTeamIntelBoard(int team);
 float EmpiresTeamDirectorVehicleGraceLeft(int team); // rcbot_empires_vehicle_vf_grace, bot_empires_team_director.cpp
+void EmpiresTeamDirectorNotifyFactoryReady(int team);
 bool EmpiresTeamIntelKnows(int team, edict_t* enemy);
 bool EmpiresTeamIntelKnownPos(int team, edict_t* enemy, Vector& at);
 class CBotEmpires;

@@ -690,6 +690,18 @@ void Footprint(int type, int team, Vector& mins, Vector& maxs)
 			maxs = Vector(250, 200, 0);
 		}
 		return;
+	case Radar:
+		if (team == 3)
+		{
+			mins = Vector(-392, -392, 0);
+			maxs = Vector(392, 459, 0);
+		}
+		else
+		{
+			mins = Vector(-288, -288, 0);
+			maxs = Vector(384, 288, 0);
+		}
+		return;
 	case MgTurret:
 	case MlTurret:
 		mins = Vector(-48, -48, 0);
@@ -715,20 +727,32 @@ void Footprint(int type, int team, Vector& mins, Vector& maxs)
 	maxs = Vector(h, h, 0);
 }
 
-// Smallest ground gap between a new building (type at spot/yaw) and the own buildings it must keep
-// rcbot_empires_factory_gap from: a new factory from every own building, any new building from own
-// factories. Footprints are rotated by each building's yaw. Returns 1e9 when no rule applies.
-float FactoryGap(int type, int team, const Vector& spot, float yaw, const std::vector<BuildingInfo>& buildings)
+// Smallest margin (actual gap minus required minimum, >= 0 means clear) between a new building and:
+// (1) own CV (180 HU so engineers do not wedge between CV and radar, canyon 20261128-211331 #9/#6);
+// (2) own buildings (rcbot_empires_factory_gap for factories, 96 HU between other buildings);
+// (3) perimeter static/dynamic props (e.g. trees beside BE radar 300, canyon 211331 #18).
+float BuildingGapMargin(int type, int team, const Vector& spot, float yaw, const Vector& cvOrigin,
+	const std::vector<BuildingInfo>& buildings)
 {
-	if (rcbot_empires_factory_gap.GetFloat() <= 0.0f)
+	const float factoryGap = rcbot_empires_factory_gap.GetFloat();
+	if (factoryGap <= 0.0f && type != Radar && type != Barracks && type != Armory && type != Repair)
 		return 1.0e9f;
 	Vector mins, maxs;
 	Footprint(type, team, mins, maxs);
 	const EmpiresCommanderEconomy::Box2D box{spot.x, spot.y, yaw, mins.x, mins.y, maxs.x, maxs.y};
-	float gap = 1.0e9f;
+	float margin = 1.0e9f;
+	if (type != MgTurret && type != MlTurret)
+	{
+		const EmpiresCommanderEconomy::Box2D cvBox{cvOrigin.x, cvOrigin.y, 0.0f, -190.0f, -190.0f, 190.0f, 190.0f};
+		const float cvMargin = EmpiresCommanderEconomy::BoxGap(box, cvBox) - 180.0f;
+		if (cvMargin < margin)
+			margin = cvMargin;
+	}
 	for (const BuildingInfo& info : buildings)
 	{
-		if (type != VehicleFactory && info.type != VehicleFactory)
+		const bool involvesFactory = type == VehicleFactory || info.type == VehicleFactory;
+		const float need = involvesFactory ? factoryGap : 96.0f;
+		if (need <= 0.0f)
 			continue;
 		edict_t* e = engine->PEntityOfEntIndex(info.entity);
 		ICollideable* c = e != nullptr && !e->IsFree() ? e->GetCollideable() : nullptr;
@@ -736,10 +760,65 @@ float FactoryGap(int type, int team, const Vector& spot, float yaw, const std::v
 			continue;
 		const Vector at = c->GetCollisionOrigin(), bmin = c->OBBMins(), bmax = c->OBBMaxs();
 		const EmpiresCommanderEconomy::Box2D other{at.x, at.y, c->GetCollisionAngles().y, bmin.x, bmin.y, bmax.x, bmax.y};
-		const float d = EmpiresCommanderEconomy::BoxGap(box, other);
-		gap = d < gap ? d : gap;
+		const float m = EmpiresCommanderEconomy::BoxGap(box, other) - need;
+		if (m < margin)
+			margin = m;
 	}
-	return gap;
+	// Check 4 side midpoints 52 HU outside the footprint for props/trees that would trap an engineer walking around.
+	if (enginetrace != nullptr && type != MgTurret && type != MlTurret)
+	{
+		const float rad = yaw * 0.017453293f;
+		const float cs = std::cos(rad), sn = std::sin(rad);
+		const float cx = 0.5f * (mins.x + maxs.x), cy = 0.5f * (mins.y + maxs.y);
+		const float sides[4][2] = {
+			{ mins.x - 52.0f, cy }, { maxs.x + 52.0f, cy },
+			{ cx, mins.y - 52.0f }, { cx, maxs.y + 52.0f }
+		};
+		class CPropOnlyFilter : public CTraceFilter
+		{
+		public:
+			bool ShouldHitEntity(IHandleEntity* entity, int) override
+			{
+				if (entity == nullptr)
+					return true;
+				IServerUnknown* unknown = static_cast<IServerUnknown*>(entity);
+				IServerNetworkable* net = unknown != nullptr ? unknown->GetNetworkable() : nullptr;
+				edict_t* e = net != nullptr ? net->GetEdict() : nullptr;
+				if (e == nullptr || e->IsFree())
+					return false;
+				const int idx = engine != nullptr ? engine->IndexOfEdict(e) : 0;
+				if (idx > 0 && idx <= gpGlobals->maxClients)
+					return false;
+				const char* cls = e->GetClassName();
+				if (cls != nullptr &&
+					(std::strncmp(cls, "emp_building_", 13) == 0 ||
+					 std::strncmp(cls, "emp_nf_", 7) == 0 ||
+					 std::strncmp(cls, "emp_imp_", 8) == 0 ||
+					 std::strcmp(cls, "emp_vehicle") == 0 ||
+					 std::strcmp(cls, "emp_resource_point") == 0))
+					return false;
+				return true;
+			}
+		} filter;
+		int blockedSides = 0;
+		for (const auto& s : sides)
+		{
+			const Vector p(spot.x + s[0] * cs - s[1] * sn, spot.y + s[0] * sn + s[1] * cs, spot.z + 24.0f);
+			Ray_t ray;
+			ray.Init(p, p + Vector(0.0f, 0.0f, 36.0f), Vector(-18.0f, -18.0f, 0.0f), Vector(18.0f, 18.0f, 24.0f));
+			trace_t hit;
+			enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &filter, &hit);
+			if (hit.startsolid || hit.fraction < 1.0f)
+				++blockedSides;
+		}
+		if (blockedSides > 0)
+		{
+			const float propMargin = -40.0f * static_cast<float>(blockedSides);
+			if (propMargin < margin)
+				margin = propMargin;
+		}
+	}
+	return margin;
 }
 
 // True if a lane runs through the building box (rotated by yaw, grown by the lane's half width).
@@ -2371,15 +2450,15 @@ void CBotEmpires::tickCommanderEconomy()
 				const float yaw = type == Repair ? RepairPadYaw(spot, team, true, &turn, &free) : yawAt(spot, true);
 				if (!lanes.empty() && BlocksLane(spot, yaw, boxMins, boxMaxs, lanes))
 					continue;
-				// Room between the factory and other buildings (engineers walk around it, vehicles leave it).
-				const float gap = FactoryGap(int(type), team, spot, yaw, buildings);
-				if (gap < rcbot_empires_factory_gap.GetFloat())
+				// Room between the building, the CV, other buildings, and props (engineers walk around it, vehicles leave it).
+				const float gapMargin = BuildingGapMargin(int(type), team, spot, yaw, vehicleOrigin, buildings);
+				if (gapMargin < 0.0f)
 				{
 					++gapSkipped;
-					if (!haveGapFallback || gap > gapFallbackGap)
+					if (!haveGapFallback || gapMargin > gapFallbackGap)
 					{
 						gapFallback = candidate.origin;
-						gapFallbackGap = gap;
+						gapFallbackGap = gapMargin;
 						gapFallbackRing = ring;
 						haveGapFallback = true;
 					}

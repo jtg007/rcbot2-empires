@@ -41,7 +41,26 @@ class CUseBuildTraceFilter : public CTraceFilter
 {
 public:
 	explicit CUseBuildTraceFilter(const IHandleEntity* skip) : m_skip(skip) {}
-	bool ShouldHitEntity(IHandleEntity* entity, int) override { return entity != m_skip; }
+	bool ShouldHitEntity(IHandleEntity* entity, int) override
+	{
+		if (entity == m_skip)
+			return false;
+		// FindUseEntity (server_srv.so 0x334a70) only activates useable entities; emp_resource_point sits inside
+		// a refinery and emp_building_vehicle_physbox is the building's own vehicle proxy, neither blocks +use
+		// (canyon 20261128-211331: 4x emp_resource_point, 3x emp_building_vehicle_physbox falsely strafed off).
+		if (entity != nullptr)
+		{
+			IServerUnknown* unknown = static_cast<IServerUnknown*>(entity);
+			IServerNetworkable* net = unknown != nullptr ? unknown->GetNetworkable() : nullptr;
+			edict_t* e = net != nullptr ? net->GetEdict() : nullptr;
+			const char* cls = e != nullptr && !e->IsFree() ? e->GetClassName() : nullptr;
+			if (cls != nullptr &&
+				(std::strcmp(cls, "emp_resource_point") == 0 ||
+				 std::strcmp(cls, "emp_building_vehicle_physbox") == 0))
+				return false;
+		}
+		return true;
+	}
 private:
 	const IHandleEntity* m_skip;
 };

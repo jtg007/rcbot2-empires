@@ -434,8 +434,18 @@ void CBotEmpires::tickEmpiresTacticalReload()
 	if (weapon == nullptr || weapon->getWeaponInfo() == nullptr)
 		return;
 
+	// Read m_iClip1 from the live active weapon edict via SendProp instead of CBotWeapon's raw pointer:
+	// across death/respawn or class switch the cached int* can read freed/reused memory (canyon 20261128-211331:
+	// clip=5/33554432 on nf_scout_rifle, 14/1073741824 on nf_smg3; 213528: stale 17/30 reload loop).
+	edict_t* activeEdict = CClassInterface::getCurrentWeapon(m_pEdict);
+	if (activeEdict == nullptr || activeEdict->IsFree() || activeEdict->GetClassName() == nullptr ||
+		std::strcmp(activeEdict->GetClassName(), weapon->getWeaponInfo()->getWeaponName()) != 0)
+		return;
+	int clip1 = -1;
+	if (!readEmpiresEntityIntProperty(activeEdict, "m_iClip1", clip1) || clip1 < 0 || clip1 > 250)
+		return;
+
 	const int wid = weapon->getID();
-	const int clip1 = weapon->getClip1(this);
 	if (wid >= 0 && wid < kEmpiresMaxTrackedWeapons && clip1 > m_iMaxClipSeen[wid])
 		m_iMaxClipSeen[wid] = clip1;
 
@@ -451,7 +461,8 @@ void CBotEmpires::tickEmpiresTacticalReload()
 		m_bHealAttacking || m_bWreckClearAttacking || isEmpiresMortarActionActive() ||
 		isEmpiresScoutBinocularActionActive() || isEmpiresEngineerBuildActionActive() ||
 		isEmpiresEngineerRepairActionActive() || isEmpiresMineActionActive() ||
-		m_iCommanderEntryStage != 0 || m_iCommanderBuildStage != 0;
+		m_iCommanderEntryStage != 0 || m_iCommanderBuildStage != 0 ||
+		isEmpiresCommanderMoveActive();
 	const bool meleeOrExplosive = weapon->isMelee() || weapon->isExplosive() || weapon->isSpecial();
 	const int maxClip = (wid >= 0 && wid < kEmpiresMaxTrackedWeapons) ? m_iMaxClipSeen[wid] : 0;
 	const int reserve = weapon->getAmmo(this);

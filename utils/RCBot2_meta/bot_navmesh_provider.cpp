@@ -413,7 +413,9 @@ void observeAreaTransition(Route& route, CBot* bot)
 		RCBotNavMesh::GetAreaIdAtPosition(bot->getOrigin());
 	if (currentArea < 0)
 	{
-		route.lastObservedArea = -1;
+		// Keep lastObservedArea during airborne jumps or when standing on a turret/prop
+		// above the mesh; flipping it to -1 and back toggled segmentFor() every jump and
+		// reset the NO_PROGRESS timer forever (emp_coast #16 on ML-turret, 20261128-164103).
 		return;
 	}
 	if (route.lastObservedArea < 0)
@@ -738,16 +740,34 @@ void Frame()
 		// A point just below the bot (the mesh area lies under a ledge crown) is never within 20
 		// in 3D when the bot stands on the crown; it counts once the bot is above it (streetsoffire
 		// (-4244 -6269 -15), bot 21 higher: stood still for 127 s).
+		const auto isLadderPoint = [&](const Vector& pt) {
+			for (const Vector& ladderPoint : route.path.ladderPoints)
+				if ((ladderPoint - pt).LengthSqr() < 1.0f)
+					return true;
+			return false;
+		};
 		const auto pointReached = [&]() {
 			const Vector& pt = route.path.points[route.point];
 			const Vector bo = bot->getOrigin();
-			if (pt.z - bo.z > kStepHeight)
+			const bool climbingLadder = isLadderPoint(pt) && route.point > 0 &&
+				pt.z > route.path.points[route.point - 1].z + 24.0f;
+			// On a climb-up ladder top, finish reaching the top edge (<= 6 HU below) before
+			// turning sideways onto top_left/top_right areas (18 HU was still on the rungs).
+			const float maxBelow = climbingLadder ? 6.0f : kStepHeight;
+			if (pt.z - bo.z > maxBelow)
 				return false;
 			if (route.point + 1 == route.path.points.size())
 				return bot->distanceFrom(pt) <= kGoalTolerance;
 			if (bot->distanceFrom(pt) <= 20.0f)
 				return true;
-			return bo.z - pt.z <= kBelowPointReach && Vector(pt.x - bo.x, pt.y - bo.y, 0.0f).Length() <= 20.0f;
+			const float dist2d = Vector(pt.x - bo.x, pt.y - bo.y, 0.0f).Length();
+			if (bo.z - pt.z <= kBelowPointReach && dist2d <= 20.0f)
+				return true;
+			// Intermediate waypoint buried under a freshly placed low building (e.g. ML-turret
+			// built on an active route while the bot jumped onto it, coast 20261128-164103 #16):
+			// advance past it so the bot walks off the building toward the next point.
+			return !climbingLadder && dist2d <= 24.0f && bo.z > pt.z && bo.z - pt.z <= 96.0f &&
+				RCBotNavMesh::PointNearBuilding(pt, 16.0f);
 		};
 		while (route.point < route.path.points.size() && pointReached())
 		{
@@ -947,26 +967,58 @@ void Frame()
 						}
 					}
 				}
-				// Target straight below through a floor: the mesh dropped from an
-				// upper level through solid ground (as_escort (4488 2612): bot at -16,
-				// point at -206, side traces free). A world hit on the way down blocks it.
-				if (!worldBlocked && enginetrace != nullptr && here.z - target.z > 64.0f &&
+				// Target straight below through a floor or building: the mesh dropped from an
+				// upper level through solid ground (as_escort (4488 2612), coast bunker rim
+				// 20261128-172232 where a 0-width line ray slipped past the lip while the player
+				// hull could not fall) or the bot stands on top of a building above the point.
+				if (!worldBlocked && enginetrace != nullptr && here.z - target.z > 48.0f &&
 					(target - here).Length2D() < 64.0f)
 				{
 					Ray_t ray;
-					ray.Init(here + Vector(0, 0, 2), target + Vector(0, 0, 2));
-					CTraceFilterWorldOnly worldOnly;
+					ray.Init(here + Vector(0, 0, 2), Vector(target.x, target.y, target.z + 2),
+						Vector(-16, -16, 0), Vector(16, 16, 72));
+					SkipSelfAndPlayers skipPlayers(bot->getEdict() != nullptr ? bot->getEdict()->GetIServerEntity() : nullptr);
 					trace_t down;
-					enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &worldOnly, &down);
-					RCBOT_DIAG("[RCBOT2] navmesh-stuck-floor drop=%.0f frac=%.2f\n", here.z - target.z, down.fraction);
+					enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &skipPlayers, &down);
+					edict_t* downEdict = down.m_pEnt != nullptr && servergameents != nullptr ?
+						servergameents->BaseEntityToEdict(down.m_pEnt) : nullptr;
+					const char* downName = downEdict != nullptr ? downEdict->GetClassName() : "-";
+					RCBOT_DIAG("[RCBOT2] navmesh-stuck-floor drop=%.0f frac=%.2f hit=%s\n",
+						here.z - target.z, down.fraction, downName != nullptr ? downName : "-");
 					if (!down.startsolid && down.fraction < 1.0f)
 					{
-						worldBlocked = true;
-						// The roof edge carries several such links side by side (as_escort
-						// (4488 2612) then (4500 2575)): block them all at once.
-						const int blockedLinks = RCBotNavMesh::BlockDropsUnderFloor(here, 128.0f);
-						RCBOT_DIAG("[RCBOT2] navmesh-drop-under-floor links=%d\n", blockedLinks);
+						if (downName != nullptr && std::strncmp(downName, "emp_building", 12) == 0)
+						{
+							buildingBlocked = true;
+							blockingBuilding = downEdict;
+						}
+						else
+						{
+							worldBlocked = true;
+							// The roof edge carries several such links side by side (as_escort
+							// (4488 2612) then (4500 2575)): block them all at once.
+							const int blockedLinks = RCBotNavMesh::BlockDropsUnderFloor(here, 128.0f);
+							RCBOT_DIAG("[RCBOT2] navmesh-drop-under-floor links=%d\n", blockedLinks);
+						}
 					}
+				}
+				// Symmetric case: target straight above through a ceiling or unreachable ledge
+				// (emp_coast bunker ceiling (725 1798 824) while bot stands below at z=664).
+				if (!worldBlocked && enginetrace != nullptr && target.z - here.z > 64.0f &&
+					(target - here).Length2D() < 64.0f)
+				{
+					const bool climbLadder = isLadderPoint(target) && route.point > 0 &&
+						target.z > route.path.points[route.point - 1].z + 24.0f;
+					Ray_t ray;
+					ray.Init(here + Vector(0, 0, 2), Vector(target.x, target.y, target.z + 2),
+						Vector(-16, -16, 0), Vector(16, 16, 72));
+					SkipSelfAndPlayers skipPlayers(bot->getEdict() != nullptr ? bot->getEdict()->GetIServerEntity() : nullptr);
+					trace_t upTrace;
+					enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &skipPlayers, &upTrace);
+					RCBOT_DIAG("[RCBOT2] navmesh-stuck-ceiling rise=%.0f frac=%.2f ladder=%d\n",
+						target.z - here.z, upTrace.fraction, climbLadder ? 1 : 0);
+					if (!climbLadder || upTrace.startsolid || upTrace.fraction < 1.0f)
+						worldBlocked = true;
 				}
 				// The mesh links this step through geometry: forbid the link so the
 				// retry plans around it (crossroads (3054 -6393), (-217 -9552)).

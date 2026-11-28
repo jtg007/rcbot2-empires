@@ -155,6 +155,14 @@ bool CBotEmpires::handleEmpiresRevive()
 				continue;
 			if (now < s_reviveClaim[i].until)
 				continue;
+			// Do not revive a teammate who suicided for a class switch: reviving restores the old class's weapons
+			// without the new class kit (canyon 20261128-211331: #22 became engineer without a kit).
+			if (CBot* targetBot = CBots::getBotPointer(player))
+			{
+				const CBotEmpires* targetEmp = static_cast<const CBotEmpires*>(targetBot);
+				if (targetEmp->m_bEmpiresClassSwitchRespawn || targetEmp->m_bEmpiresClassSwitchPending)
+					continue;
+			}
 			const int targetUserId = engine->GetPlayerUserId(player);
 			if (std::any_of(m_reviveRetries.begin(), m_reviveRetries.end(),
 				[targetUserId](const ReviveRetry& retry) { return retry.targetUserId == targetUserId; }))
@@ -275,7 +283,8 @@ bool CBotEmpires::handleEmpiresRevive()
 // (up to 10 s), and 3 s after death so a nearby one can pick us.
 bool CBotEmpires::holdRespawnForRevive()
 {
-	if (gpGlobals == nullptr || engine == nullptr || m_pEdict == nullptr)
+	if (gpGlobals == nullptr || engine == nullptr || m_pEdict == nullptr ||
+		m_bEmpiresClassSwitchRespawn || m_bEmpiresClassSwitchPending)
 		return false;
 	const float now = gpGlobals->curtime;
 	const float dead = now - m_flReviveDeathTime;

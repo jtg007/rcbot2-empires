@@ -303,6 +303,25 @@ float EmpiresTeamDirectorVehicleGraceLeft(int team)
 	return s_team[team].vfGrace.remaining(gpGlobals->curtime, rcbot_empires_vehicle_vf_grace.GetFloat());
 }
 
+void EmpiresTeamDirectorNotifyFactoryReady(int team)
+{
+	if (team < 0 || team >= 4 || gpGlobals == nullptr)
+		return;
+	TeamState& state = s_team[team];
+	if (state.vfGrace.factoryAt >= 0.0f)
+		return;
+	const float now = gpGlobals->curtime;
+	const float grace = rcbot_empires_vehicle_vf_grace.GetFloat();
+	state.vfGrace.update(now, true, false);
+	RCBOT_DIAG("[RCBOT2] vf-grace team=%d start t=%.0f seconds=%.0f\n", team, now, grace);
+	if (!state.vfGrace.loggedEnd && !state.vfGrace.blocks(now, grace))
+	{
+		state.vfGrace.loggedEnd = true;
+		RCBOT_DIAG("[RCBOT2] vf-grace team=%d end reason=%s t=%.0f after=0\n", team,
+			grace <= 0.0f ? "off" : "elapsed", now);
+	}
+}
+
 void EmpiresTeamDirectorLevelReset()
 {
 	for (TeamState& state : s_team)
@@ -701,11 +720,12 @@ void CBotEmpires::tickEmpiresEngineerQuota(int team, float now)
 	Vector spawnAt;
 	const float spawnDist = bot->findNearestEmpiresSpawn(team, bot->getOrigin(), spawnId, spawnAt) ?
 		(bot->getOrigin() - spawnAt).Length2D() : 1.0e9f;
-	if (perSquad > 0 && !best->dead && squadShort(best->squad) && (sinceSpawn < 20.0f || spawnDist < 1200.0f) &&
+	const bool needNow = (perSquad > 0 && squadShort(best->squad)) || field < quota;
+	if (!best->dead && needNow && (sinceSpawn < 20.0f || spawnDist < 1200.0f) &&
 		!bot->hasEnemy() && bot->m_iUseBuildTarget == 0 && helpers != nullptr)
 	{
-		RCBOT_DIAG("[RCBOT2] class-switch kill userid=%d team=%d squad=%d squad_engineers=%d since_spawn=%.1f spawn_dist=%.0f\n",
-			engine->GetPlayerUserId(bot->getEdict()), team, best->squad, squadEngineers[best->squad], sinceSpawn, spawnDist);
+		RCBOT_DIAG("[RCBOT2] class-switch kill userid=%d team=%d squad=%d squad_engineers=%d field=%d quota=%d since_spawn=%.1f spawn_dist=%.0f\n",
+			engine->GetPlayerUserId(bot->getEdict()), team, best->squad, squadEngineers[best->squad], field, quota, sinceSpawn, spawnDist);
 		helpers->ClientCommand(bot->getEdict(), "kill\n");
 	}
 }

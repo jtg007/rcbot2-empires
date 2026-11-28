@@ -921,6 +921,9 @@ public:
 	void listenToPlayer (edict_t *pPlayer, bool bIsEnemy = false, bool bIsAttacking = false );
 	virtual bool wantToListenToPlayerAttack ( edict_t *pPlayer, int iWeaponID = -1 ) { return true; }
 	virtual bool wantToListenToPlayerFootsteps ( edict_t *pPlayer ) { return true; }
+	// Whether this player's footsteps (speed fVelocity) are heard; the generic rule needs a
+	// speed above rcbot_footstep_speed, the player out of sight and no teammate in sight.
+	virtual bool hearsFootsteps ( edict_t *pPlayer, float fVelocity );
 
 	virtual bool wantToInvestigateSound ();
     void wantToInvestigateSound (const bool bSet) { m_bWantToInvestigateSound = bSet; }
