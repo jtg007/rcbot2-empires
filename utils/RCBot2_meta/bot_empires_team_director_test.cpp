@@ -277,32 +277,46 @@ int main()
 		const float left[3] = { 5000, 2000, 0 }, right[3] = { 5000, -1500, 0 }, axis[3] = { 5000, 600, 0 };
 		Check(FlankSideOf(home, enemy, left) == FLANK_A, "left of the axis is A");
 		Check(FlankSideOf(home, enemy, right) == FLANK_B, "right of the axis is B");
-		Check(FlankSideOf(home, enemy, axis) == FLANK_NONE, "near the axis is no side");
+		Check(FlankSideOf(home, enemy, axis) == FLANK_C, "near the axis is center C");
 		Check(FlankSideOf(home, home, left) == FLANK_NONE, "no axis without two bases");
 		const float enemyRev[3] = { -10000, 0, 0 };
-		Check(FlankSideOf(home, enemyRev, left) == FLANK_B, "side follows the view towards the enemy");
-		Check(SquadFlank(1, false) == FLANK_A && SquadFlank(3, false) == FLANK_A, "odd squads A");
-		Check(SquadFlank(2, false) == FLANK_B && SquadFlank(4, false) == FLANK_B, "even squads B");
+		Check(FlankSideOf(home, enemyRev, left) == FLANK_A, "canonical axis gives both teams the same geographic side");
+		Check(FlankSideOf(enemy, home, left) == FlankSideOf(home, enemy, left), "NF and BE share side A");
+		Check(FlankSideOf(enemy, home, right) == FlankSideOf(home, enemy, right), "NF and BE share side B");
+		Check(SquadFlank(1, false) == FLANK_A && SquadFlank(3, false) == FLANK_A, "2-lane: odd squads A");
+		Check(SquadFlank(2, false) == FLANK_B && SquadFlank(4, false) == FLANK_B, "2-lane: even squads B");
+		Check(SquadFlank(1, false, true) == FLANK_A && SquadFlank(2, false, true) == FLANK_B &&
+			SquadFlank(3, false, true) == FLANK_C && SquadFlank(4, false, true) == FLANK_A,
+			"3-lane: A left, B right, C center");
 		Check(SquadFlank(0, false) == FLANK_NONE && SquadFlank(-1, false) == FLANK_NONE, "no squad no side");
 		Check(SquadFlank(1, true) == FLANK_NONE, "human-led squad no side");
-		Check(!FlanksActive(true, 2) && FlanksActive(true, 3) && !FlanksActive(false, 8), "flanks from 3 free bots");
+		Check(!FlanksActive(true, 2) && FlanksActive(true, 3) && !FlanksActive(true, 5, 1) && !FlanksActive(false, 8),
+			"flanks from 3 free bots and 2 bot squads");
+		Check(!ThreeLanesActive(true, 5) && ThreeLanesActive(true, 6) && !ThreeLanesActive(true, 8, 2) && !ThreeLanesActive(false, 8),
+			"3 lanes from 6 free bots and 3 bot squads");
 
 		int pick[kMaxGoals];
-		const int sides1[4] = { FLANK_A, FLANK_A, FLANK_NONE, FLANK_B };
-		Check(PickFlankGoals(sides1, 4, true, pick) == 2 && pick[0] == 0 && pick[1] == 3, "best A and best B");
+		const int sides1[4] = { FLANK_A, FLANK_A, FLANK_C, FLANK_B };
+		Check(PickFlankGoals(sides1, 4, true, pick) == 2 && pick[0] == 0 && pick[1] == 3, "2-lane: best A and best B");
+		Check(PickFlankGoals(sides1, 4, true, pick, true) == 3 && pick[0] == 0 && pick[1] == 2 && pick[2] == 3,
+			"3-lane: best A, C, B in rank order");
 		Check(PickFlankGoals(sides1, 4, false, pick) == 2 && pick[0] == 0 && pick[1] == 1, "flanks off: rank order");
-		const int linear[3] = { FLANK_NONE, FLANK_NONE, FLANK_A };
-		Check(PickFlankGoals(linear, 3, true, pick) == 2 && pick[0] == 0 && pick[1] == 1, "linear map keeps rank order");
+		const int linear[3] = { FLANK_C, FLANK_C, FLANK_C };
+		Check(PickFlankGoals(linear, 3, true, pick, true) == 2 && pick[0] == 0 && pick[1] == 1, "linear map keeps rank order");
+		const int coast[4] = { FLANK_C, FLANK_A, FLANK_A, FLANK_B };
+		Check(PickFlankGoals(coast, 4, true, pick, true) == 3 && pick[0] == 0 && pick[1] == 1 && pick[2] == 3,
+			"coast: center flag plus A and B flanks");
 		const int one[1] = { FLANK_B };
 		Check(PickFlankGoals(one, 1, true, pick) == 1 && pick[0] == 0, "single candidate");
 		Check(PickFlankGoals(one, 0, true, pick) == 0, "no candidate");
-		const int sides2[3] = { FLANK_B, FLANK_NONE, FLANK_A };
+		const int sides2[3] = { FLANK_B, FLANK_C, FLANK_A };
 		Check(PickFlankGoals(sides2, 3, true, pick) == 2 && pick[0] == 0 && pick[1] == 2, "rank order kept");
 
-		const int goals[2] = { FLANK_B, FLANK_A };
-		Check(FlankGoal(goals, 2, FLANK_A) == 1 && FlankGoal(goals, 2, FLANK_B) == 0, "squad finds its side");
-		Check(FlankGoal(goals, 2, FLANK_NONE) == -1, "no squad: spread");
-		const int onlyA[2] = { FLANK_A, FLANK_NONE };
+		const int goals[3] = { FLANK_C, FLANK_B, FLANK_A };
+		Check(FlankGoal(goals, 3, FLANK_A) == 2 && FlankGoal(goals, 3, FLANK_B) == 1 && FlankGoal(goals, 3, FLANK_C) == 0,
+			"squad finds its lane");
+		Check(FlankGoal(goals, 3, FLANK_NONE) == -1, "no squad: spread");
+		const int onlyA[2] = { FLANK_A, FLANK_C };
 		Check(FlankGoal(onlyA, 2, FLANK_B) == -1, "empty side: spread");
 		Check(FlankGoal(goals, 0, FLANK_A) == -1, "no goals");
 	}

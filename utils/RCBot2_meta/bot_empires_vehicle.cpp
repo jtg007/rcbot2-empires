@@ -87,6 +87,9 @@ ConVar rcbot_empires_vehicle_shell_trace("rcbot_empires_vehicle_shell_trace", "0
 	"Diagnosis: log where cannon shells/missiles end while a driver bot has a target");
 ConVar rcbot_empires_vehicle_curve_speed("rcbot_empires_vehicle_curve_speed", "1", 0,
 	"Anticipatory curve speed along the route for all chassis (arc-length Menger curvature); 0 = off");
+ConVar rcbot_empires_vehicle_path_precision("rcbot_empires_vehicle_path_precision", "1", 0,
+	"Two-stage coast/proportional curve braking, chassis-graded brake decel and heading-error speed cap, "
+	"tighter coast band at passages/precise points, and context-steer reset on reverse (1 = enabled, 0 = legacy)");
 ConVar rcbot_empires_vehicle_maneuvers("rcbot_empires_vehicle_maneuvers", "0", 0,
 	"Experimental local maneuver selection for NF Light and BE AFV on ordinary routes");
 ConVar rcbot_empires_vehicle_context_steer("rcbot_empires_vehicle_context_steer", "1", 0,
@@ -788,7 +791,8 @@ float TurnRadius(int chassis, float speed)
 	return EmpiresContextSteer::TurnRadiusFor(chassis, speed);
 }
 
-float RouteCurveSpeed(const Vector& origin, const std::vector<Vector>& route, std::size_t first, int chassis)
+float RouteCurveSpeed(const Vector& origin, const std::vector<Vector>& route, std::size_t first, int chassis,
+	bool chassisBrakeDecel = false)
 {
 	if (first >= route.size())
 		return 0.0f;
@@ -805,8 +809,9 @@ float RouteCurveSpeed(const Vector& origin, const std::vector<Vector>& route, st
 		if (dist > 1900.0f)
 			break;
 	}
-	return EmpiresContextSteer::PolylineCurveSpeed({origin.x, origin.y}, pts, count, 0,
-		EmpiresContextSteer::ProfileForChassis(chassis));
+	const EmpiresContextSteer::TurnProfile profile = EmpiresContextSteer::ProfileForChassis(chassis);
+	return EmpiresContextSteer::PolylineCurveSpeed({origin.x, origin.y}, pts, count, 0, profile,
+		chassisBrakeDecel ? profile.brakeDecel : EmpiresContextSteer::kBrakeDecel);
 }
 
 // A damaged vehicle's call for engineers (emp_menu_command 30), one per team.
@@ -6365,8 +6370,10 @@ void CBotEmpires::tickEmpiresVehicle()
 	Vector maneuverFrom = origin; // start of the route line the local planner scores against
 	Vector maneuverNext = origin; // route point after the lookahead point
 	float curveSpeed = 0.0f;
+	bool routeTight = false;
 	const bool regulateCurveSpeed = target == nullptr && !v.padInside &&
 		!v.billNye && rcbot_empires_vehicle_curve_speed.GetBool();
+	const bool precisionBraking = rcbot_empires_vehicle_path_precision.GetBool();
 	// The stand itself, before a route point replaces it (arrive is 0 while a route is followed).
 	const Vector holdGoal = driveTo;
 	const float holdArrive = arrive;
@@ -6586,6 +6593,8 @@ void CBotEmpires::tickEmpiresVehicle()
 			maneuverFrom = pick > 0 ? v.route[pick - 1] : origin;
 			maneuverNext = pick + 1 < v.route.size() ? v.route[pick + 1] : v.route[pick];
 			onRoute = true;
+			routeTight = (v.ctxNarrow && Dist2D(origin, v.ctxGatePoint) < 1200.0f) ||
+				(!v.routePrecise.empty() && precisePoint(v.routeIndex));
 			// The pad is not on the navmesh: a route to it ends at the mesh edge in front of the
 			// ramp. Braking there (arrive) left a tank 322 from the centre, just outside the
 			// direct-drive range (dev_check 20261124-112956). Past that end drive at the pad.
@@ -6596,8 +6605,8 @@ void CBotEmpires::tickEmpiresVehicle()
 				arrive = 0.0f;
 			// Preview curvature along the actual upcoming route (arc-length resampled, all chassis).
 			if (regulateCurveSpeed)
-				curveSpeed = RouteCurveSpeed(origin, v.route, v.routeIndex, chassis);
-			// Slow down before a sharp corner.
+				curveSpeed = RouteCurveSpeed(origin, v.route, v.routeIndex, chassis, precisionBraking);
+			// Slow down before a sharp corner (legacy fallback when curve_speed is off).
 			else if (pick + 1 < v.route.size())
 			{
 				const float turn = std::fabs(NormalizeYaw(YawTo(v.route[pick], v.route[pick + 1]) -
@@ -6768,8 +6777,9 @@ void CBotEmpires::tickEmpiresVehicle()
 			// the line onto the passage axis is unobstructed (avoid cutting through blind corners).
 			if (v.ctxGateRouteIndex == v.routeIndex || (toGate < 900.0f && dangerAt(entryYaw) < CS::kDesiredSafe))
 				want = entryYaw;
+			const CS::TurnProfile passProfile = CS::ProfileForChassis(chassis);
 			const float passCap = CS::PassageApproachSpeed(origin.x, origin.y, heading, gate.x, gate.y, v.ctxAxis,
-				v.ctxGateFree, CS::ProfileForChassis(chassis));
+				v.ctxGateFree, passProfile, precisionBraking ? passProfile.brakeDecel : CS::kBrakeDecel);
 			if (passCap > 0.0f)
 				curveSpeed = curveSpeed > 0.0f ? (std::min)(curveSpeed, passCap) : passCap;
 			// Fallback throttle moderation if already close and misaligned.
@@ -7027,18 +7037,37 @@ void CBotEmpires::tickEmpiresVehicle()
 		}
 	}
 	const bool applyManeuver = localManeuvers && v.maneuverValid && now >= v.reverseUntil;
-	if (std::fabs(err) > 70.0f)
-		forward = kMaxMove * 0.4f;
-	// Too fast for the turn: brake first (run 213421 swung through ±140° at 800 u/s).
-	if (onRoute && std::fabs(err) > 40.0f && forwardSpeed > 380.0f)
-		forward = -kMaxMove * 0.6f;
-	if (curveSpeed > 0.0f && forward >= 0.0f)
+	if (!precisionBraking)
 	{
-		// Reverse input brakes while rolling forward. Leave a dead band before applying it.
-		if (forwardSpeed > curveSpeed + 35.0f)
+		if (std::fabs(err) > 70.0f)
+			forward = kMaxMove * 0.4f;
+		// Too fast for the turn: brake first (run 213421 swung through ±140° at 800 u/s).
+		if (onRoute && std::fabs(err) > 40.0f && forwardSpeed > 380.0f)
 			forward = -kMaxMove * 0.6f;
-		else
-			forward = (std::min)(forward, kMaxMove * (std::max)(0.0f, (curveSpeed - forwardSpeed) / 120.0f));
+		if (curveSpeed > 0.0f && forward >= 0.0f)
+		{
+			// Reverse input brakes while rolling forward. Leave a dead band before applying it.
+			if (forwardSpeed > curveSpeed + 35.0f)
+				forward = -kMaxMove * 0.6f;
+			else
+				forward = (std::min)(forward, kMaxMove * (std::max)(0.0f, (curveSpeed - forwardSpeed) / 120.0f));
+		}
+	}
+	else
+	{
+		if (std::fabs(err) > 70.0f && forward > kMaxMove * 0.4f)
+			forward = kMaxMove * 0.4f;
+		float effectiveCap = curveSpeed;
+		if (onRoute)
+		{
+			const float errCap = EmpiresContextSteer::HeadingErrorSpeedCap(std::fabs(err),
+				EmpiresContextSteer::ProfileForChassis(chassis));
+			if (errCap > 0.0f)
+				effectiveCap = effectiveCap > 0.0f ? (std::min)(effectiveCap, errCap) : errCap;
+		}
+		if (effectiveCap > 0.0f && forward >= 0.0f)
+			forward = kMaxMove * EmpiresContextSteer::RegulateCurveThrottle(forward / kMaxMove, forwardSpeed,
+				effectiveCap, routeTight);
 	}
 	// Tanks turn on the spot (user): for a sharp turn stop and pivot instead
 	// of swinging wide with throttle; slow down first when fast. Only chassis
@@ -7072,6 +7101,8 @@ void CBotEmpires::tickEmpiresVehicle()
 		{
 			v.cvBackUntil = now + 3.0f;
 			v.cvBackStart = origin;
+			if (precisionBraking)
+				v.ctxHasPrev = false;
 			RCBOT_DIAG("[RCBOT2] vehicle back-turn start userid=%d err=%.0f speed=%.0f ahead_safe=%d\n", userId, err,
 				forwardSpeed, headingSafe ? 1 : 0);
 		}
@@ -7087,12 +7118,16 @@ void CBotEmpires::tickEmpiresVehicle()
 					aligned ? "aligned" : !rearSafe ? "rear" : backTurnStalled ? "stalled" : "time");
 				v.cvBackUntil = 0.0f;
 				v.cvBackNext = now + 2.0f;
+				if (precisionBraking)
+					v.ctxHasPrev = false;
 			}
 			else
 			{
 				// Cap the reverse speed: the rear check looks only 220-360 behind the tail.
 				forward = forwardSpeed < -250.0f ? 0.0f : -kMaxMove;
 				side = err > 0.0f ? kMaxMove : -kMaxMove;
+				if (precisionBraking)
+					v.ctxHasPrev = false;
 			}
 		}
 	}
@@ -7329,6 +7364,8 @@ void CBotEmpires::tickEmpiresVehicle()
 	// Stuck while throttling: back off with the wheels turned the other way.
 	if (!applyManeuver && now < v.reverseUntil)
 	{
+		if (precisionBraking)
+			v.ctxHasPrev = false;
 		if (rearSafe)
 		{
 			forward = -kMaxMove;
@@ -7390,6 +7427,8 @@ void CBotEmpires::tickEmpiresVehicle()
 						v.reverseSide = side >= 0.0f ? -kMaxMove : kMaxMove;
 						forward = -kMaxMove;
 						side = v.reverseSide;
+						if (precisionBraking)
+							v.ctxHasPrev = false;
 					}
 					RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle userid=%d stage=1 reason=clear-before-exit veh=%d pos=(%.0f %.0f %.0f) in_bay=%d rear_safe=%d\n",
 						userId, v.vehicleIndex, origin.x, origin.y, origin.z, inBay ? 1 : 0, rearSafe ? 1 : 0);
@@ -7470,6 +7509,8 @@ void CBotEmpires::tickEmpiresVehicle()
 				{
 					v.reverseUntil = now + 1.5f;
 					v.reverseSide = side >= 0.0f ? -kMaxMove : kMaxMove;
+					if (precisionBraking)
+						v.ctxHasPrev = false;
 					if (v.fightMove)
 						v.fightSwitch = now; // blocked while circling: other way round
 					RCBOT_DIAG("[RCBOT2] vehicle stuck-reverse userid=%d pos=(%.0f %.0f %.0f) n=%d tick=%d\n", userId,

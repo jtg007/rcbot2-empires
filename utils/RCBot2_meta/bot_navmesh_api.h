@@ -82,6 +82,11 @@ void BlockEdge(unsigned fromAreaId, unsigned toAreaId, float seconds = 0.0f, boo
 // Blocks the link leaving the path area closest to position (within 64).
 bool BlockEdgeNearestOnPath(const Vector &position, const std::vector<unsigned int> &areaIds,
 	unsigned &fromAreaId, unsigned &toAreaId, float seconds = 0.0f);
+// The link leaving the path area closest to position (within 64), without blocking it.
+bool NearestEdgeOnPath(const Vector &position, const std::vector<unsigned int> &areaIds,
+	unsigned &fromAreaId, unsigned &toAreaId);
+// Links out of the area that are open now (not blocked, timed block expired), not counting exceptTo.
+int OpenExitCount(unsigned areaId, unsigned exceptToAreaId);
 // Soft infantry-only penalty for a link temporarily blocked by a vehicle:
 // discourages infantry from re-entering the link without causing no-path or
 // affecting vehicle routing.

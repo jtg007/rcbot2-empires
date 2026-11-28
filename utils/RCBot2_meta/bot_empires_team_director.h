@@ -14,7 +14,7 @@
 namespace EmpiresTeamDirector
 {
 constexpr int kMaxClients = 65; // client indices 1..64
-constexpr int kMaxGoals = 2;
+constexpr int kMaxGoals = 3;
 
 enum Phase
 {
@@ -530,67 +530,114 @@ inline int CountNearDeaths(const NearDeathRing& r, const float me[3], float now,
 	return count;
 }
 
-// Squad flanks (rcbot_empires_squad_flanks): seen from the own base towards the enemy base, odd squads
-// (Alpha 1, Charlie 3) take the push/hold goal left of that axis, even squads (Bravo 2, Delta 4) the one
-// right of it. Bots without a squad or in a human-led squad are spread as before. Only goals at least
-// kFlankMinOffset off the axis count as a side, so a linear map (emp_rainbowroad) keeps its rank order;
-// small teams (fewer than kFlankMinFree free infantry bots) stay together.
+// Squad flanks (rcbot_empires_squad_flanks): seen from the own base towards the enemy base,
+// with 3..5 free infantry (2 lanes) odd squads (Alpha 1, Charlie 3) take the left flank (A) and
+// even squads (Bravo 2, Delta 4) take the right flank (B). From kFlankThreeLaneMinFree free
+// infantry (3 lanes, e.g. 11v11) squads split A = left, B = right, C = center ((squad-1)%3).
+// Bots without a squad or in a human-led squad are spread as before. Goals within kFlankMinOffset
+// of the base axis count as center (FLANK_C), so a linear map (emp_rainbowroad) keeps its rank
+// order; small teams (fewer than kFlankMinFree free infantry bots) stay together.
 enum FlankSide
 {
 	FLANK_NONE = 0,
-	FLANK_A,  // left of the base axis
-	FLANK_B   // right of the base axis
+	FLANK_A,  // left of the base axis (e.g. north for NF on coast)
+	FLANK_B,  // right of the base axis (e.g. south for NF on coast)
+	FLANK_C   // center along the base axis
 };
 constexpr float kFlankMinOffset = 1000.0f;
 constexpr int kFlankMinFree = 3;
+constexpr int kFlankThreeLaneMinFree = 6;
 
 inline const char* FlankName(int side)
 {
-	return side == FLANK_A ? "A" : (side == FLANK_B ? "B" : "-");
+	return side == FLANK_A ? "A" : (side == FLANK_B ? "B" : (side == FLANK_C ? "C" : "-"));
 }
 
-// Side of p relative to the 2D axis home -> enemy; FLANK_NONE within minOffset of the axis.
+// Side of p relative to the canonical 2D axis between both bases (oriented from the
+// lexicographically smaller base to the larger one so FLANK_A and FLANK_B map to the SAME
+// geographic sides for both NF and BE — e.g. A = north, B = south on emp_coast, so Squad A
+// of NF meets Squad A of BE instead of walking past each other). FLANK_C within minOffset
+// of the axis; FLANK_NONE without two distinct bases.
 inline int FlankSideOf(const float home[3], const float enemy[3], const float p[3], float minOffset = kFlankMinOffset)
 {
-	const float ax = enemy[0] - home[0];
-	const float ay = enemy[1] - home[1];
+	const bool flip = (enemy[0] < home[0]) || (enemy[0] == home[0] && enemy[1] < home[1]);
+	const float* const base0 = flip ? enemy : home;
+	const float* const base1 = flip ? home : enemy;
+	const float ax = base1[0] - base0[0];
+	const float ay = base1[1] - base0[1];
 	const float length = std::sqrt(ax * ax + ay * ay);
 	if (length < 1.0f)
 		return FLANK_NONE;
-	const float lateral = (ax * (p[1] - home[1]) - ay * (p[0] - home[0])) / length;
+	const float lateral = (ax * (p[1] - base0[1]) - ay * (p[0] - base0[0])) / length;
 	if (lateral >= minOffset)
 		return FLANK_A;
 	if (lateral <= -minOffset)
 		return FLANK_B;
-	return FLANK_NONE;
+	return FLANK_C;
 }
 
-inline int SquadFlank(int squad, bool humanLed)
+inline int SquadFlank(int squad, bool humanLed, bool threeLanes = false)
 {
 	if (squad <= 0 || humanLed)
 		return FLANK_NONE;
+	if (threeLanes)
+	{
+		const int lane = (squad - 1) % 3;
+		return lane == 0 ? FLANK_A : (lane == 1 ? FLANK_B : FLANK_C);
+	}
 	return (squad % 2) != 0 ? FLANK_A : FLANK_B;
 }
 
-inline bool FlanksActive(bool enabled, int freeInfantry)
+inline bool FlanksActive(bool enabled, int freeInfantry, int distinctBotSquads = 2)
 {
-	return enabled && freeInfantry >= kFlankMinFree;
+	return enabled && freeInfantry >= kFlankMinFree && distinctBotSquads >= 2;
 }
 
-// From count candidates in rank order (side[] per candidate) pick up to kMaxGoals: with flanks the best
-// A and the best B candidate (kept in rank order) when both exist, else the first kMaxGoals as before.
-// pick[] gets candidate indices; returns how many.
-inline int PickFlankGoals(const int* side, int count, bool flanks, int* pick)
+inline bool ThreeLanesActive(bool enabled, int freeInfantry, int distinctBotSquads = 3)
+{
+	return enabled && freeInfantry >= kFlankThreeLaneMinFree && distinctBotSquads >= 3;
+}
+
+// From count candidates in rank order (side[] per candidate) pick up to kMaxGoals:
+// with flanks + threeLanes, pick the best A, best B, and best C (kept in rank order) whenever
+// at least two distinct lanes exist; with 2-lane flanks, pick the best A and best B when both
+// exist; else keep the first 2 (rank order) as before. pick[] gets candidate indices; returns count.
+inline int PickFlankGoals(const int* side, int count, bool flanks, int* pick, bool threeLanes = false)
 {
 	if (flanks)
 	{
-		int a = -1, b = -1;
+		int a = -1, b = -1, c = -1;
 		for (int i = 0; i < count; ++i)
 		{
 			if (side[i] == FLANK_A && a < 0)
 				a = i;
 			else if (side[i] == FLANK_B && b < 0)
 				b = i;
+			else if (side[i] == FLANK_C && c < 0)
+				c = i;
+		}
+		if (threeLanes)
+		{
+			int lanes[3];
+			int n = 0;
+			if (a >= 0) lanes[n++] = a;
+			if (b >= 0) lanes[n++] = b;
+			if (c >= 0) lanes[n++] = c;
+			if (n >= 2)
+			{
+				// Keep rank order (ascending candidate index).
+				for (int i = 0; i < n; ++i)
+					for (int j = i + 1; j < n; ++j)
+						if (lanes[j] < lanes[i])
+						{
+							const int tmp = lanes[i];
+							lanes[i] = lanes[j];
+							lanes[j] = tmp;
+						}
+				for (int i = 0; i < n; ++i)
+					pick[i] = lanes[i];
+				return n;
+			}
 		}
 		if (a >= 0 && b >= 0)
 		{
@@ -600,7 +647,8 @@ inline int PickFlankGoals(const int* side, int count, bool flanks, int* pick)
 		}
 	}
 	int n = 0;
-	for (int i = 0; i < count && n < kMaxGoals; ++i)
+	const int fallbackLimit = 2;
+	for (int i = 0; i < count && n < fallbackLimit; ++i)
 		pick[n++] = i;
 	return n;
 }

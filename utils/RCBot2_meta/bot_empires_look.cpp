@@ -139,6 +139,11 @@ void CBotEmpires::resetEmpiresLookState()
 	m_flTacticalReloadNextCheck = 0.0f;
 	for (int& maxClip : m_iMaxClipSeen)
 		maxClip = 0;
+	m_cornerCache = EmpiresCombatAim::CornerCache();
+	m_iAimErrTarget = -1;
+	m_flAimErrSince = 0.0f;
+	m_flAimErrNext = 0.0f;
+	m_vAimBaseErr = Vector(0.0f, 0.0f, 0.0f);
 }
 
 bool CBotEmpires::empiresInfantryLookContext() const
@@ -271,7 +276,7 @@ bool CBotEmpires::resolveEmpiresRealisticLookVector()
 			{
 				Vector target = m_vLastSeeEnemy + Vector(0.0f, 0.0f, EmpiresLookLogic::kLastEnemyChestLift);
 				Vector corner;
-				if (BendLineOfSightToCorner(m_pEdict, eye, target, corner))
+				if (bendEmpiresLosToCorner(eye, target, corner))
 					target = corner;
 				setLookAt(target);
 				return true;
@@ -288,7 +293,7 @@ bool CBotEmpires::resolveEmpiresRealisticLookVector()
 			{
 				Vector target = m_vLastSeeEnemy + Vector(0.0f, 0.0f, EmpiresLookLogic::kLastEnemyChestLift);
 				Vector corner;
-				if (BendLineOfSightToCorner(m_pEdict, eye, target, corner))
+				if (bendEmpiresLosToCorner(eye, target, corner))
 					target = corner;
 				setLookAt(target);
 				return true;
@@ -535,4 +540,123 @@ bool CBotEmpires::empiresCombatFireReady(edict_t* pEnemy, CBotWeapon* pWeapon)
 		return false;
 
 	return true;
+}
+
+// combat_v2 1/3: BendLineOfSightToCorner costs up to ~129 traces a call and runs every frame while a
+// lost corner is held. Reuse the answer for 0.2 s while bot and spot stay put (bot_empires_combat_aim.h).
+bool CBotEmpires::bendEmpiresLosToCorner(const Vector& eye, const Vector& target, Vector& out)
+{
+	if (!EmpiresCombatAim::CornerCacheEnabled(rcbot_empires_combat_v2.GetInt()) || engine == nullptr)
+		return BendLineOfSightToCorner(m_pEdict, eye, target, out);
+	const float now = engine->Time();
+	const EmpiresCombatAim::Vec3 e{ eye.x, eye.y, eye.z };
+	const EmpiresCombatAim::Vec3 t{ target.x, target.y, target.z };
+	bool found = false;
+	EmpiresCombatAim::Vec3 r;
+	if (!EmpiresCombatAim::CornerCacheLookup(m_cornerCache, now, e, t, found, r))
+	{
+		Vector corner = target;
+		found = BendLineOfSightToCorner(m_pEdict, eye, target, corner);
+		r = EmpiresCombatAim::Vec3{ corner.x, corner.y, corner.z };
+		EmpiresCombatAim::CornerCacheStore(m_cornerCache, now, e, t, found, r);
+	}
+	if (found)
+		out = Vector(r.x, r.y, r.z);
+	if (gpGlobals != nullptr && gpGlobals->curtime >= m_flCornerCacheLogAt)
+	{
+		m_flCornerCacheLogAt = gpGlobals->curtime + 30.0f;
+		RCBOT_DIAG("[RCBOT2] corner-cache userid=%d hits=%d misses=%d\n", engine->GetPlayerUserId(m_pEdict),
+			m_cornerCache.hits, m_cornerCache.misses);
+		m_cornerCache.hits = m_cornerCache.misses = 0;
+	}
+	return found;
+}
+
+// combat_v2 2/3: CBot::modAim with bell-shaped noise instead of a flat box, a small base error that
+// settles in 0.8 s on a new target (no 0-error laser at standing targets; scoped snipers nearly exact)
+// and a steady aim for the player-guided RPG. Movement error and the height aim stay as in CBot::modAim.
+void CBotEmpires::modAim(edict_t* pEntity, Vector& v_origin, Vector* v_desired_offset, Vector& v_size,
+	const float fDist, const float fDist2D)
+{
+	if (!EmpiresCombatAim::AimErrorEnabled(rcbot_empires_combat_v2.GetInt()) || rcbot_supermode.GetBool() ||
+		pEntity == nullptr || v_desired_offset == nullptr || engine == nullptr || gpGlobals == nullptr ||
+		m_pProfile == nullptr || !empiresInfantryLookContext())
+	{
+		CBot::modAim(pEntity, v_origin, v_desired_offset, v_size, fDist, fDist2D);
+		return;
+	}
+
+	const float now = engine->Time();
+	const CBotWeapon* weapon = getCurrentWeapon();
+	const bool melee = weapon != nullptr && weapon->isMelee();
+	const bool guidedRocket = weapon != nullptr && (weapon->getID() == 13 || weapon->getID() == 27);
+	const float skill = m_pProfile->m_fAimSkill;
+	const float errorScale = EmpiresCombatAim::AimErrorScale(guidedRocket);
+
+	float velFactor = 0.003125f;
+	float distFactor = 0.0f;
+	if (melee)
+		velFactor = 0.0f;
+	else
+	{
+		if (fDist < 160.0f)
+			velFactor = 0.001f;
+		distFactor = 1.0f - skill + fDist * 0.000125f * (m_fFov / 90.0f);
+	}
+
+	float headOffset = v_size.z - 1.0f;
+	const int index = engine->IndexOfEdict(pEntity);
+	if (index > 0 && index <= gpGlobals->maxClients && !(CClassInterface::getPlayerFlags(pEntity) & FL_DUCKING) &&
+		hasSomeConditions(CONDITION_SEE_ENEMY_HEAD) && m_fFov < BOT_DEFAULT_FOV)
+		headOffset += v_size.z - 1.0f;
+
+	Vector rel(0.5f, 0.5f, 0.5f);
+	Vector enemyVel, myVel;
+	if (CClassInterface::getVelocity(pEntity, &enemyVel) && CClassInterface::getVelocity(m_pEdict, &myVel))
+		rel = (enemyVel - myVel) * velFactor;
+
+	const auto bell = []()
+	{
+		return EmpiresCombatAim::BellNoise(randomFloat(-1.0f, 1.0f), randomFloat(-1.0f, 1.0f), randomFloat(-1.0f, 1.0f));
+	};
+
+	// Base error: resampled every 0.3 s (slow drift), smaller the longer the bot holds this target.
+	if (index != m_iAimErrTarget)
+	{
+		m_iAimErrTarget = index;
+		m_flAimErrSince = now;
+		m_flAimErrNext = 0.0f;
+	}
+	if (now >= m_flAimErrNext || now < m_flAimErrSince)
+	{
+		bool scopedSteady = false;
+		if (weapon != nullptr && weapon->getWeaponInfo() != nullptr && weapon->getWeaponInfo()->isScoped() &&
+			weapon->getWeaponEntity() != nullptr)
+		{
+			bool scoped = false;
+			scopedSteady = readEmpiresEntityBoolProperty(weapon->getWeaponEntity(), "m_bInIronSights", scoped) && scoped;
+		}
+		const float degrees = EmpiresCombatAim::BaseErrorDegrees(skill,
+			EmpiresCombatAim::SettleFactor(now - m_flAimErrSince), scopedSteady);
+		const float radius = EmpiresCombatAim::BaseErrorLinear(degrees, fDist) * EmpiresCombatAim::kBellScale;
+		m_vAimBaseErr = Vector(bell() * radius, bell() * radius, bell() * radius);
+		m_flAimErrNext = now + EmpiresCombatAim::kBaseErrorResampleSeconds;
+	}
+	const Vector baseErr = melee ? Vector(0.0f, 0.0f, 0.0f) : m_vAimBaseErr * errorScale;
+
+	v_desired_offset->x = EmpiresCombatAim::MovementError(bell(), rel.x, distFactor, v_size.x) * errorScale + baseErr.x;
+	v_desired_offset->y = EmpiresCombatAim::MovementError(bell(), rel.y, distFactor, v_size.y) * errorScale + baseErr.y;
+	v_desired_offset->z = EmpiresCombatAim::MovementError(bell(), rel.z, distFactor, v_size.z) * errorScale + baseErr.z;
+	v_desired_offset->z += headOffset * skill + randomFloat(0.0f, 1.0f - skill) * headOffset * errorScale;
+
+	if (guidedRocket)
+		++m_iAimSteadyRocket;
+	if (gpGlobals->curtime >= m_flAimLogAt)
+	{
+		m_flAimLogAt = gpGlobals->curtime + 30.0f;
+		RCBOT_DIAG("[RCBOT2] aim-v2 userid=%d target=%d dist=%.0f base=%.1f settle=%.2f steady_rpg=%d\n",
+			engine->GetPlayerUserId(m_pEdict), index, fDist, m_vAimBaseErr.Length(), now - m_flAimErrSince,
+			m_iAimSteadyRocket);
+		m_iAimSteadyRocket = 0;
+	}
 }

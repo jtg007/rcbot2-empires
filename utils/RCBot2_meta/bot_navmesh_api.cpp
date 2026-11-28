@@ -213,6 +213,40 @@ void BlockEdge(unsigned fromAreaId, unsigned toAreaId, const float seconds, cons
 bool BlockEdgeNearestOnPath(const Vector &position, const std::vector<unsigned int> &areaIds,
 	unsigned &fromAreaId, unsigned &toAreaId, const float seconds)
 {
+	if (!NearestEdgeOnPath(position, areaIds, fromAreaId, toAreaId))
+		return false;
+	BlockEdge(fromAreaId, toAreaId, seconds);
+	return true;
+}
+
+int OpenExitCount(const unsigned areaId, const unsigned exceptToAreaId)
+{
+	if (!IsLoaded())
+		return 0;
+	CNavArea *area = TheNavMesh->GetNavAreaByID(areaId);
+	if (area == nullptr)
+		return 0;
+	int open = 0;
+	for (int dir = 0; dir < NUM_DIRECTIONS; ++dir)
+		for (int k = 0; k < area->GetAdjacentCount(static_cast<NavDirType>(dir)); ++k)
+		{
+			CNavArea *other = area->GetAdjacentArea(static_cast<NavDirType>(dir), k);
+			if (other == nullptr || other->GetID() == exceptToAreaId)
+				continue;
+			const std::pair<unsigned, unsigned> key{areaId, other->GetID()};
+			if (s_blockedEdges.count(key) != 0)
+				continue;
+			const auto timed = s_timedBlockedEdges.find(key);
+			if (timed != s_timedBlockedEdges.end() && gpGlobals != nullptr && gpGlobals->curtime < timed->second)
+				continue;
+			++open;
+		}
+	return open;
+}
+
+bool NearestEdgeOnPath(const Vector &position, const std::vector<unsigned int> &areaIds,
+	unsigned &fromAreaId, unsigned &toAreaId)
+{
 	if (!IsLoaded())
 		return false;
 	float best = (std::numeric_limits<float>::max)();
@@ -236,7 +270,6 @@ bool BlockEdgeNearestOnPath(const Vector &position, const std::vector<unsigned i
 		return false;
 	fromAreaId = areaIds[bestIndex];
 	toAreaId = areaIds[bestIndex + 1];
-	BlockEdge(fromAreaId, toAreaId, seconds);
 	return true;
 }
 

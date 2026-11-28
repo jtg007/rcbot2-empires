@@ -1767,6 +1767,8 @@ void CBotEmpires::handleEmpiresEngineerBuildAction()
 			if (m_pButtons != nullptr)
 				m_pButtons->letGo(IN_ATTACK);
 			m_iButtons &= ~IN_ATTACK;
+			if (now >= m_flEmpiresEngineerBuildActionDeadline)
+				failEmpiresEngineerBuildAction("aim-convergence-timeout");
 			return;
 		}
 		if (logger != nullptr)

@@ -874,9 +874,8 @@ CBotEmpires* CBotEmpires::commanderSeatCandidate(int team)
 // (15 failed) and NF never got a commander (4 seat attempts lost to turret restarts).
 bool CBotEmpires::commanderDutyBlocksSideTasks()
 {
-	// Stage 5 is the commander's own turret trip (out of the seat): the turret job must run.
-	if (m_iCommanderBuildStage == 5 && m_bCommanderBuildTurret && m_iCommanderEntryStage == 0)
-		return false;
+	// Stage 5 is the commander's own turret trip: block all OTHER side tasks (revive/heal/squad/
+	// follow-last-enemy); handleEmpiresRefineryTurret explicitly allows stage 5 itself.
 	if (m_iCommanderEntryStage != 0 || m_iCommanderBuildStage != 0)
 		return true;
 	if (!rcbot_empires_auto_commander.GetBool() || gpGlobals == nullptr || engine == nullptr ||
@@ -1783,7 +1782,12 @@ void CBotEmpires::tickCommanderEconomy()
 	}
 
 	// --- Commander Engineer: MG turret at an own refinery in the base zone (user 2026-11-12). ---
-	if (commanderEngineer && rcbot_empires_engineer_turrets.GetBool() && unfinished == 0 && now >= state.nextTurretCheck)
+	// Only when no field engineer is available to do it, and on real economy only after a radar
+	// is placed so the commander does not abandon the CV and stall research at match start
+	// (coast 20261128-154057: NF commander left CV at t=20s for a turret, never placed a radar).
+	if (commanderEngineer && rcbot_empires_engineer_turrets.GetBool() && unfinished == 0 &&
+		freeEngineers.empty() && (researchUnlocked || inventory.count[Radar] > 0) &&
+		now >= state.nextTurretCheck)
 	{
 		state.nextTurretCheck = now + 5.0f;
 		int built = -1, allotted = -1;

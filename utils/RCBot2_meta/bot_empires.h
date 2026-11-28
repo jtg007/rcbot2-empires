@@ -3,6 +3,7 @@
 
 #include "bot.h"
 #include "bot_empires_look_logic.h"
+#include "bot_empires_combat_aim.h"
 #include "bot_empires_skirmish_logic.h"
 #include "bot_empires_team_intel.h"
 #include "bot_empires_capture_retry.h"
@@ -668,6 +669,12 @@ public:
 	void tickEmpiresVoidSuicide();
 	// Team director (bot_empires_team_director.cpp, TODO 5.4/5.8/5.28): team blackboard and kill-spawn.
 	void tickTeamDirector();
+	// Engineer quota (rcbot_empires_engineer_quota, bot_empires_team_director.cpp): one bot of the team
+	// switches class at its next death when the team has too few field engineers.
+	void tickEmpiresEngineerQuota(int team, float now);
+	void requestEmpiresClassSwitch(int classId, int field, int quota, int players);
+	void sendEmpiresClassSwitch();
+	bool m_bEmpiresClassSwitchPending = false;
 	void tickEmpiresMatchFlow(); // bot_empires_match_flow.cpp, MATCH_FLOW.md
 	void tickEmpiresKillSpawn();
 	bool findNearestEmpiresSpawn(int team, const Vector& to, int& spawnId, Vector& at) const;
@@ -981,6 +988,18 @@ private:
 	float m_flCombatPolishLogAt = 0.0f;
 	float m_flTacticalReloadNextCheck = 0.0f;
 	int m_iMaxClipSeen[kEmpiresMaxTrackedWeapons] = {};
+	// combat_v2 wave 1 (bot_empires_combat_aim.h): corner-trace cache, aim error, steady RPG aim.
+	int m_iAimSteadyRocket = 0;
+	bool bendEmpiresLosToCorner(const Vector& eye, const Vector& target, Vector& out);
+	void modAim(edict_t* pEntity, Vector& v_origin, Vector* v_desired_offset, Vector& v_size, float fDist,
+		float fDist2D) override;
+	EmpiresCombatAim::CornerCache m_cornerCache;
+	float m_flCornerCacheLogAt = 0.0f;
+	int m_iAimErrTarget = -1;
+	float m_flAimErrSince = 0.0f;
+	float m_flAimErrNext = 0.0f;
+	Vector m_vAimBaseErr = Vector(0.0f, 0.0f, 0.0f);
+	float m_flAimLogAt = 0.0f;
 	bool handleEmpiresScoutBinoculars();
 	float m_flNextBinocularSpot = 0.0f;
 	void countEmpiresFightOdds(const Vector& origin, int& allies, int& enemies);
@@ -1873,6 +1892,7 @@ private:
 	float m_flEmpiresDefendMineAimUntil = 0.0f;
 	bool m_bEmpiresDefendMineFullLogged = false;
 	float m_flEmpiresNavGoalNextPick = 0.0f;
+	int m_iEmpiresNavGoalQuickDrops = 0; // consecutive goals dropped right after the pick (bot_empires_goal_roam.h)
 	int m_iEmpiresNavGoalRetries = 0;
 	int m_iEmpiresNavGoalAttempts = 0;          // all retries, learned ones included
 	int m_iEmpiresLastHealth = 0;               // modThink: notice damage without a player_hurt event

@@ -581,6 +581,92 @@ bool EmpiresThreatBuildingBlocked(int team, edict_t* building)
 		gpGlobals->curtime, block);
 }
 
+namespace
+{
+float s_engineerQuotaNext[4] = {};
+} // namespace
+
+// Engineer quota (user 28.11.: at least one engineer per squad plus the commander, at 11 players rather 4 in
+// all). 10-bot DMZ 20261128-112725: the only engineer per team became commander, a refinery 10,500 HU from the
+// CV was never built, NF bought 1 vehicle and BE none. Counts field engineers (class or pending switch, not the
+// seated commander); below the quota one bot is chosen and switches at its next death.
+void CBotEmpires::tickEmpiresEngineerQuota(int team, float now)
+{
+	const int setting = rcbot_empires_engineer_quota.GetInt();
+	if (setting == 0 || team < 0 || team >= 4 || now < s_engineerQuotaNext[team])
+		return;
+	s_engineerQuotaNext[team] = now + 5.0f;
+	struct Candidate
+	{
+		CBotEmpires* bot;
+		int classId;
+		bool dead;
+		int squad;
+	};
+	std::vector<Candidate> candidates;
+	bool squadHasEngineer[kMaxClients] = {};
+	int players = 0, field = 0, grenadiers = 0;
+	for (int i = 1; i <= gpGlobals->maxClients && i < kMaxClients; ++i)
+	{
+		edict_t* e = engine->PEntityOfEntIndex(i);
+		IPlayerInfo* info = e != nullptr && !e->IsFree() ? playerinfomanager->GetPlayerInfo(e) : nullptr;
+		if (info == nullptr || !info->IsConnected() || info->IsHLTV() || info->GetTeamIndex() != team || EmpiresIsEngibot(e))
+			continue;
+		++players;
+		int commander = 0;
+		if (readEmpiresEntityIntProperty(e, "m_bCommander", commander) && commander != 0)
+			continue;
+		int classId = -1;
+		bool desired = false, desiredKnown = false;
+		const char* classProperty = nullptr;
+		readEmpiresClass(e, classId, desired, desiredKnown, classProperty);
+		CBot* bot = info->IsFakeClient() ? CBots::getBotPointer(e) : nullptr;
+		CBotEmpires* emp = bot != nullptr ? static_cast<CBotEmpires*>(bot) : nullptr;
+		if (emp != nullptr && emp->m_iDesiredClass >= EMP_CLASS_SCOUT && emp->m_iDesiredClass <= EMP_CLASS_ENGINEER)
+			classId = emp->m_iDesiredClass; // a pending switch counts as done
+		int squad = 0;
+		readEmpiresIntProperty(e, "m_iSquad", squad);
+		if (classId == EMP_CLASS_ENGINEER)
+		{
+			// The engineer on his way into the CV is the commander-to-be.
+			if (emp != nullptr && emp->m_iCommanderEntryStage != 0)
+				continue;
+			++field;
+			if (squad > 0 && squad < kMaxClients)
+				squadHasEngineer[squad] = true;
+			continue;
+		}
+		if (classId == EMP_CLASS_GRENADIER)
+			++grenadiers;
+		if (emp == nullptr || emp->m_bEmpiresClassSwitchPending || emp->m_iCommanderEntryStage != 0 ||
+			emp->m_iCommanderBuildStage != 0 || emp->m_vehicle.stage != EmpiresVehicleStage::NONE ||
+			EmpiresLawlietIsCrew(team, i))
+			continue;
+		candidates.push_back({ emp, classId, info->IsDead() || info->GetHealth() <= 0, squad });
+	}
+	const int quota = setting > 0 ? setting : (std::max)(1, (players + 2) / 4);
+	if (field >= quota || candidates.empty())
+		return;
+	Candidate* best = nullptr;
+	int bestScore = -1;
+	for (Candidate& c : candidates)
+	{
+		if (c.classId == EMP_CLASS_GRENADIER && grenadiers <= 1)
+			continue; // keep the only anti-vehicle infantry
+		int score = c.dead ? 100 : 0;
+		if (c.squad > 0 && c.squad < kMaxClients && !squadHasEngineer[c.squad])
+			score += 50;
+		score += c.classId == EMP_CLASS_RIFLEMAN ? 20 : c.classId == EMP_CLASS_SCOUT ? 10 : 0;
+		if (score > bestScore)
+		{
+			bestScore = score;
+			best = &c;
+		}
+	}
+	if (best != nullptr)
+		best->bot->requestEmpiresClassSwitch(EMP_CLASS_ENGINEER, field, quota, players);
+}
+
 void CBotEmpires::tickTeamDirector()
 {
 	if (gpGlobals == nullptr || engine == nullptr || playerinfomanager == nullptr || m_pEdict == nullptr)
@@ -593,6 +679,7 @@ void CBotEmpires::tickTeamDirector()
 	if (now < state.nextUpdate)
 		return;
 	state.nextUpdate = now + kUpdateSeconds;
+	tickEmpiresEngineerQuota(team, now);
 	ExpireHotZones(team, now);
 	const CEmpiresMod* mod = static_cast<const CEmpiresMod*>(CBotGlobals::getCurrentMod());
 	if (mod == nullptr)
@@ -1146,7 +1233,19 @@ void CBotEmpires::tickTeamDirector()
 		if ((leaderKnown && leader) || (!leaderKnown && readEmpiresIntProperty(e, "m_iSquadPosition", position) && position == 0))
 			humanLed[squad] = true;
 	}
-	board.flanks = FlanksActive(rcbot_empires_squad_flanks.GetBool(), count) && homeKnown && enemyCvKnown;
+	int distinctBotSquads = 0;
+	bool seenBotSquad[kMaxClients] = {};
+	for (int k = 0; k < count; ++k)
+	{
+		const int sq = squads[k];
+		if (sq > 0 && sq < kMaxClients && !humanLed[sq] && !seenBotSquad[sq])
+		{
+			seenBotSquad[sq] = true;
+			++distinctBotSquads;
+		}
+	}
+	board.flanks = FlanksActive(rcbot_empires_squad_flanks.GetBool(), count, distinctBotSquads) && homeKnown && enemyCvKnown;
+	const bool threeLanes = ThreeLanesActive(rcbot_empires_squad_flanks.GetBool(), count, distinctBotSquads) && homeKnown && enemyCvKnown;
 	auto flankOf = [&](const Vector& spot)
 	{
 		if (!homeKnown || !enemyCvKnown)
@@ -1196,11 +1295,19 @@ void CBotEmpires::tickTeamDirector()
 			continue;
 		push.push_back({ point.entityIndex, spot, "flag", homeKnown ? Dist2D(spot, home) : 0.0f });
 	}
-	if (push.empty())
+	bool pushHasA = false, pushHasB = false;
+	for (const Candidate& c : push)
 	{
-		// Without flags: the nearest enemy refinery / forward barracks and the free resource point nearest
-		// the middle of the map, alternating (enemy first). Resource points on the own half are no push
-		// goals (ResourcePushScore); without both CVs known the nearest ones as before.
+		const int s = flankOf(c.spot);
+		pushHasA = pushHasA || s == FLANK_A;
+		pushHasB = pushHasB || s == FLANK_B;
+	}
+	if (push.empty() || (board.flanks && (!pushHasA || !pushHasB)))
+	{
+		// Without flags (or when flags only sit in the center, e.g. emp_coast's single center bunker):
+		// add the nearest enemy refinery / forward barracks and free mid-map resource points after
+		// flags in rank order so side squads can push left/right flanks while center takes the flag.
+		const float rankBase = push.empty() ? 0.0f : 100000.0f;
 		const bool front = homeKnown && enemyCvKnown;
 		std::vector<Candidate> enemy, free;
 		for (const Candidate& c : enemyTargets)
@@ -1227,9 +1334,9 @@ void CBotEmpires::tickTeamDirector()
 		for (size_t k = 0; k < enemy.size() || k < free.size(); ++k)
 		{
 			if (k < enemy.size())
-				push.push_back({ enemy[k].entity, enemy[k].spot, enemy[k].kind, static_cast<float>(push.size()) });
+				push.push_back({ enemy[k].entity, enemy[k].spot, enemy[k].kind, rankBase + static_cast<float>(push.size()) });
 			if (k < free.size())
-				push.push_back({ free[k].entity, free[k].spot, free[k].kind, static_cast<float>(push.size()) });
+				push.push_back({ free[k].entity, free[k].spot, free[k].kind, rankBase + static_cast<float>(push.size()) });
 		}
 	}
 	if (push.empty() && enemyCvKnown)
@@ -1244,7 +1351,7 @@ void CBotEmpires::tickTeamDirector()
 		for (const Candidate& c : push)
 			sides.push_back(flankOf(c.spot));
 		int pick[kMaxGoals];
-		board.pushCount = PickFlankGoals(sides.data(), static_cast<int>(push.size()), board.flanks, pick);
+		board.pushCount = PickFlankGoals(sides.data(), static_cast<int>(push.size()), board.flanks, pick, threeLanes);
 		for (int g = 0; g < board.pushCount; ++g)
 		{
 			const Candidate& c = push[pick[g]];
@@ -1283,7 +1390,7 @@ void CBotEmpires::tickTeamDirector()
 		for (const Candidate& c : holdEligible)
 			sides.push_back(flankOf(c.spot));
 		int pick[kMaxGoals];
-		board.holdCount = PickFlankGoals(sides.data(), static_cast<int>(holdEligible.size()), board.flanks, pick);
+		board.holdCount = PickFlankGoals(sides.data(), static_cast<int>(holdEligible.size()), board.flanks, pick, threeLanes);
 		for (int g = 0; g < board.holdCount; ++g)
 		{
 			const Candidate& c = holdEligible[pick[g]];
@@ -1325,7 +1432,7 @@ void CBotEmpires::tickTeamDirector()
 		const int i = clients[k];
 		board.role[i] = roles[k];
 		const int squad = squads[k];
-		board.flank[i] = board.flanks ? SquadFlank(squad, squad > 0 && squad < kMaxClients && humanLed[squad]) : FLANK_NONE;
+		board.flank[i] = board.flanks ? SquadFlank(squad, squad > 0 && squad < kMaxClients && humanLed[squad], threeLanes) : FLANK_NONE;
 		if (roles[k] == ROLE_PUSH)
 		{
 			const int side = FlankGoal(board.pushSide, board.pushCount, board.flank[i]);
@@ -1411,9 +1518,13 @@ void CBotEmpires::tickTeamDirector()
 	goalText(board.push, board.pushCount, pushText, sizeof(pushText));
 	goalText(board.hold, board.holdCount, holdText, sizeof(holdText));
 	char sideText[16];
-	snprintf(sideText, sizeof(sideText), "%s%s/%s%s", board.pushCount > 0 ? FlankName(board.pushSide[0]) : "",
-		board.pushCount > 1 ? FlankName(board.pushSide[1]) : "", board.holdCount > 0 ? FlankName(board.holdSide[0]) : "",
-		board.holdCount > 1 ? FlankName(board.holdSide[1]) : "");
+	snprintf(sideText, sizeof(sideText), "%s%s%s/%s%s%s",
+		board.pushCount > 0 ? FlankName(board.pushSide[0]) : "",
+		board.pushCount > 1 ? FlankName(board.pushSide[1]) : "",
+		board.pushCount > 2 ? FlankName(board.pushSide[2]) : "",
+		board.holdCount > 0 ? FlankName(board.holdSide[0]) : "",
+		board.holdCount > 1 ? FlankName(board.holdSide[1]) : "",
+		board.holdCount > 2 ? FlankName(board.holdSide[2]) : "");
 	snprintf(sig, sizeof(sig), "%s|%s|%s|%d|%d/%d/%d|%d|%s", PhaseName(board.phase), pushText, holdText, board.alert.entity,
 		board.split.push, board.split.hold, board.split.defense, board.flanks ? 1 : 0, sideText);
 	if (state.lastSignature != sig || now >= state.nextLog)

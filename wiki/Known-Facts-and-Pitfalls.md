@@ -21,7 +21,7 @@ statically verified**; do not re-derive them, but re-check after a game update (
 - Revive: dead same-team player with ragdoll, target within 512 HU of the reviver, active kit with clip >= 50 (spent). The command itself does not check the Revive
 - A revived player lies on the ground: the collision box is still 72 at the revive and drops to 16 right after it; pressing duck stands up (0.6 s in `dev_revive`), jump does not.
   skill byte; the bot only revives with the skill active.
-- Skill slots by rank points: slot 1 at >= 0, slot 2 > 9, slot 3 > 29, slot 4 > 59. `changeskill` only stores the wanted skill; it becomes active at spawn.
+- Skill slots by rank points: slot 1 at >= 0, slot 2 > 9, slot 3 > 29, slot 4 > 59. `changeskill` only stores the wanted skill; it becomes active at spawn. `CEmpPlayer::ValidateLoadout(true)` (`0x65a5f0`) validates both weapons and wanted skills (`+0x1200..+0x120c`) against the desired class — switching classes must clear incompatible skills (`changeskill 1..4 0`) before `changeequipment`, or the game silently reverts `m_iDesiredClass`.
 - Commander building rules: `emp_build` needs commander status; refinery is `emp_build 0 <resIndex> <yaw>`; placement allowed only if a living non-commander teammate or the own
 - `emp_build <type> x y z` uses the given position as is; requested at the ground, commander buildings land 10 (turrets 14) units sunk in, while a human commander's turret stands on the ground. A turret is folded (`deploy` sequence) until full health, then switches to `idle`. Scoped rifles toggle iron sights on secondary attack (`m_bInIronSights`).
   CV is within 4000 (with CV distance > 1000, also no enemy within 1000 / enemy building). Costs: Refinery 100, Armory 100, Repair 150, Barracks 300, Radar 400, VF 500, Turrets 75,
@@ -70,7 +70,7 @@ statically verified**; do not re-derive them, but re-check after a game update (
 - `server.log` has thousands of lines; filter, never read it whole. Log `engine->Time()` is real time even with timescale.
 - A single refinery turret placement failure is silent in the game (`TextMsg` rejections use another interface); the bot cannot see the reason (1.5a).
 - After a rejected placement `m_iEngineerBuildItem` stays non-zero and the kit's primary attack keeps placing instead of repairing; send `engSelect 0` before any repair or construction.
-- Coast refineries (5.8e): historically only the entity number of the blocking trace was logged; the effect of the physbox filter is unmeasured.
+- Coast refineries (5.8e): the work-spot ground trace hit the non-solid `emp_resource_point` placement volume (`start_solid=1`); `CBuildStandTraceFilter` now ignores both `emp_building_vehicle_physbox` and `emp_resource_point` (fixed and verified).
 - Verify straight factory departure after a regular purchase at normal game speed; check both sides of the vehicle's path when diagnosing a blocked exit.
 - Do not call a resupply "working" without verified ammo gain; the sticky-grenade reserve showed the same value (2) before and after crate placement in `021732`.
 

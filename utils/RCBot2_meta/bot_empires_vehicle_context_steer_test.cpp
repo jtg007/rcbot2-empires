@@ -154,6 +154,48 @@ void TestPassageApproachSpeed()
 	// Very tight gap (< 120 free) caps modestly even when aligned.
 	const float tightCap = PassageApproachSpeed(0.0f, -250.0f, 90.0f, 0.0f, 0.0f, 90.0f, 40.0f, apc);
 	Expect(tightCap > 250.0f && tightCap < 420.0f, "very tight passage moderates speed");
+
+	// Chassis brake decel grading: heavy brakes earlier than light at the same approach distance.
+	const TurnProfile light = ProfileForChassis(2);
+	const TurnProfile heavy = ProfileForChassis(5);
+	const float lightPass = PassageApproachSpeed(-300.0f, -500.0f, 20.0f, 0.0f, 0.0f, 90.0f, 200.0f, light, light.brakeDecel);
+	const float heavyPass = PassageApproachSpeed(-300.0f, -500.0f, 20.0f, 0.0f, 0.0f, 90.0f, 200.0f, heavy, heavy.brakeDecel);
+	Expect(heavyPass < lightPass - 30.0f, "heavy chassis gets lower passage approach cap than light");
+}
+
+void TestTwoStageBrakingAndHeadingCap()
+{
+	const TurnProfile jeep = ProfileForChassis(0);
+	const TurnProfile heavy = ProfileForChassis(5);
+
+	// Heading-error cap: small error = no cap; heavy is capped lower than jeep at 45 deg.
+	Expect(HeadingErrorSpeedCap(30.0f, heavy) == 0.0f, "small heading error has no cap");
+	const float jeep45 = HeadingErrorSpeedCap(45.0f, jeep);
+	const float heavy45 = HeadingErrorSpeedCap(45.0f, heavy);
+	Expect(jeep45 > 450.0f && heavy45 < 320.0f && heavy45 < jeep45, "heading-error cap scales by chassis agility");
+
+	// Two-stage braking on open road around curveSpeed = 400 (coastBand = 50):
+	// Below cap (300): throttles smoothly (> 0).
+	const float accel = RegulateCurveThrottle(1.0f, 300.0f, 400.0f, false);
+	Expect(accel > 0.7f && accel <= 1.0f, "accelerates smoothly well below curve cap");
+	// Stage 1: slightly over cap (+40 <= 50): coasts (exact 0.0), no brake stab!
+	Expect(RegulateCurveThrottle(1.0f, 440.0f, 400.0f, false) == 0.0f, "stage 1 coasts smoothly within open coast band");
+	// Stage 2: moderately over cap (+80 > 50): gentle proportional brake (lighter than old -0.6).
+	const float gentleBrake = RegulateCurveThrottle(1.0f, 480.0f, 400.0f, false);
+	Expect(gentleBrake < -0.29f && gentleBrake > -0.50f, "stage 2 starts with gentle proportional brake");
+	// Stage 2: far over cap (+300): strong braking up to -0.85.
+	const float hardBrake = RegulateCurveThrottle(1.0f, 700.0f, 400.0f, false);
+	Expect(hardBrake <= -0.80f && hardBrake >= -0.86f, "stage 2 ramps up to strong braking on large overspeed");
+
+	// Tight passage / precise gate approach (coastBand = 18): coasts only very near cap, brakes early!
+	Expect(RegulateCurveThrottle(1.0f, 415.0f, 400.0f, true) == 0.0f, "tight passage coasts within 18 HU/s");
+	const float tightBrake = RegulateCurveThrottle(1.0f, 425.0f, 400.0f, true);
+	Expect(tightBrake < -0.29f && tightBrake > -0.40f, "tight passage actively brakes at +25 HU/s where open road coasts");
+
+	// Safety check for stuck detection (slowSince): near-standstill (< 80 u/s) NEVER coasts or brakes!
+	Expect(RegulateCurveThrottle(1.0f, 0.0f, 160.0f, false) == 1.0f, "standstill keeps full throttle for slowSince");
+	Expect(RegulateCurveThrottle(0.5f, 35.0f, 160.0f, true) == 0.5f, "stuck speed (< 40) never drops throttle to 0 even at tight passage");
+	Expect(RegulateCurveThrottle(1.0f, 79.0f, 160.0f, true) == 1.0f, "below 80 u/s never coasts");
 }
 } // namespace
 
@@ -168,6 +210,7 @@ int main()
 	TestEntryAim();
 	TestPolylineCurveSpeed();
 	TestPassageApproachSpeed();
+	TestTwoStageBrakingAndHeadingCap();
 	if (g_failures != 0)
 		return 1;
 	std::printf("context steer tests passed\n");

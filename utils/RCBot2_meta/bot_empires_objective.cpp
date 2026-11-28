@@ -1,4 +1,5 @@
 #include "bot_empires.h"
+#include "bot_empires_goal_roam.h"
 #include "bot_empires_capture_route_terminal.h"
 #include "bot_empires_telemetry.h"
 #include "bot_empires_team_director.h"
@@ -2820,7 +2821,7 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 			{
 				if (point.entityIndex != m_iEmpiresNavGoalEntity)
 					continue;
-				if (point.teamOwnerKnown && point.teamOwner != team)
+				if (EmpiresGoalRoam::DefendPointLost(point.teamOwnerKnown, point.teamOwner, team))
 					dropReason = "point-lost";
 				else if (empiresPointUnderAttack(point, team) &&
 					empiresNavGoalDistance2D(m_vEmpiresNavGoalOrigin,
@@ -2853,9 +2854,19 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 
 		if (dropReason != nullptr)
 		{
+			// Dropped right after the pick: the target was never valid; wait before the next pick so no
+			// drop reason can loop every think (palmbay 20261128-145417, bot_empires_goal_roam.h).
+			const float sincePick = now - m_flEmpiresNavGoalStart;
+			const float wait = EmpiresGoalRoam::QuickDropDelay(sincePick, m_iEmpiresNavGoalQuickDrops);
 			endEmpiresNavmeshGoal("drop", dropReason, 0.0f);
 			cancelNavigationAttempt("goal-roam-drop");
 			m_pSchedules->freeMemory();
+			if (wait > 0.0f)
+			{
+				m_flEmpiresNavGoalNextPick = now + wait;
+				RCBOT_DIAG("[RCBOT2] goal-roam quick-drop userid=%d reason=%s since_pick=%.1f wait=%.0f streak=%d\n",
+					engine->GetPlayerUserId(m_pEdict), dropReason, sincePick, wait, m_iEmpiresNavGoalQuickDrops);
+			}
 			return true;
 		}
 
@@ -3274,6 +3285,23 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 				EmpiresTeamDirector::RoleGoal(*board, engine->IndexOfEdict(m_pEdict)) : nullptr;
 			edict_t* goalEdict = goal != nullptr && goal->entity > 0 ? INDEXENT(goal->entity) : nullptr;
 			const char* goalClass = goalEdict != nullptr && !goalEdict->IsFree() ? goalEdict->GetClassName() : nullptr;
+			// As a DEFEND goal a flag the enemy (or nobody) holds is dropped at once (point-lost): no fallback
+			// on it (palmbay 20261128-145417: flag 131, ~650 plans a minute).
+			if (goalClass != nullptr && std::strcmp(goalClass, "emp_cap_point") == 0)
+			{
+				for (const CEmpiresMod::CapturePointObservation& point : pMod->getCapturePoints())
+				{
+					if (point.entityIndex != goal->entity)
+						continue;
+					if (!EmpiresGoalRoam::SectorHoldEntityUsable(true, point.teamOwnerKnown, point.teamOwner, team))
+					{
+						RCBOT_DIAG("[RCBOT2] goal-roam sector-hold skip userid=%d entity=%d reason=flag-not-ours owner=%d\n",
+							userId, goal->entity, point.teamOwner);
+						goalClass = nullptr;
+					}
+					break;
+				}
+			}
 			Vector spot;
 			if (goalClass != nullptr && pickEmpiresDefendSpot(sector, (m_iEmpiresNavGoalPicks % 2) == 0, spot, 120.0f, 420.0f))
 			{

@@ -248,7 +248,8 @@ WeaponsData_t EMPWeaps[] = {
 	// slot, id, classname, flags, minimum, maximum, ammo, preference, projectile speed
 	// Ranges tuned to Empires infantry roles (TODO 3.25): pistols <= 1400, shotguns <= 700,
 	// SMGs <= 1600-1800, rifles/HMGs <= 2800-3000, sniper rifles 350..4500, RPG 300..3200,
-	// grenades <= 550-800.
+	// grenades <= 550-800. RPG rocket 2000 u/s and player-guided along the view ray (weapon script
+	// "Velocity", reverse-engineering/notes/rpg-rocket.md); the speed is informational, no Empires code leads.
 	{1, 0,  g_szEMPWeapons[0],  WEAP_FL_PRIM_ATTACK | WEAP_FL_MELEE_SEC_ATT, 0, 1400, -1, 2, 0},
 	{1, 1,  g_szEMPWeapons[1],  WEAP_FL_PRIM_ATTACK | WEAP_FL_MELEE_SEC_ATT, 0, 900, -1, 2, 0},
 	{3, 2,  g_szEMPWeapons[2],  WEAP_FL_PRIM_ATTACK | WEAP_FL_PROJECTILE | WEAP_FL_EXPLOSIVE | WEAP_FL_GRENADE, 0, 550, -1, 1, 0},
@@ -262,7 +263,7 @@ WeaponsData_t EMPWeaps[] = {
 	{2, 10, g_szEMPWeapons[10], WEAP_FL_PRIM_ATTACK, 0, 2800, -1, 3, 0},
 	{2, 11, g_szEMPWeapons[11], WEAP_FL_PRIM_ATTACK, 0, 3000, -1, 3, 0},
 	{2, 12, g_szEMPWeapons[12], WEAP_FL_PRIM_ATTACK, 0, 2800, -1, 3, 0},
-	{2, 13, g_szEMPWeapons[13], WEAP_FL_PROJECTILE | WEAP_FL_EXPLOSIVE | WEAP_FL_PRIM_ATTACK, 300, 3200, -1, 3, 1000.0f},
+	{2, 13, g_szEMPWeapons[13], WEAP_FL_PROJECTILE | WEAP_FL_EXPLOSIVE | WEAP_FL_PRIM_ATTACK, 300, 3200, -1, 3, 2000.0f},
 	{1, 14, g_szEMPWeapons[14], WEAP_FL_PRIM_ATTACK | WEAP_FL_MELEE_SEC_ATT, 0, 1400, -1, 2, 0},
 	{1, 15, g_szEMPWeapons[15], WEAP_FL_PRIM_ATTACK | WEAP_FL_MELEE_SEC_ATT, 0, 1100, -1, 2, 0},
 	{1, 16, g_szEMPWeapons[16], WEAP_FL_PRIM_ATTACK | WEAP_FL_MELEE_SEC_ATT, 0, 1400, -1, 2, 0},
@@ -276,7 +277,7 @@ WeaponsData_t EMPWeaps[] = {
 	{2, 24, g_szEMPWeapons[24], WEAP_FL_PRIM_ATTACK, 0, 2800, -1, 3, 0},
 	{2, 25, g_szEMPWeapons[25], WEAP_FL_PRIM_ATTACK, 0, 2800, -1, 3, 0},
 	{2, 26, g_szEMPWeapons[26], WEAP_FL_PRIM_ATTACK, 0, 2800, -1, 3, 0},
-	{2, 27, g_szEMPWeapons[27], WEAP_FL_PROJECTILE | WEAP_FL_EXPLOSIVE | WEAP_FL_PRIM_ATTACK, 300, 3200, -1, 3, 1000.0f},
+	{2, 27, g_szEMPWeapons[27], WEAP_FL_PROJECTILE | WEAP_FL_EXPLOSIVE | WEAP_FL_PRIM_ATTACK, 300, 3200, -1, 3, 2000.0f},
 	// Mortars are recognized so the normal inventory/active-weapon path can
 	// identify them.  Their tactical range is deliberately disabled until a
 	// ballistic policy exists; no guessed range or preference is supplied.

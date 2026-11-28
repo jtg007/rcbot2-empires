@@ -26,7 +26,7 @@ import time
 SERVER_PORT = os.environ.get("DEV_PORT", "49925")  # parallel runs: own port each
 CLASSES = (1, 0, 2, 3)  # rifleman, scout, grenadier, engineer
 TEAMS = ((2, "NF"), (3, "BE"))
-ADD_BOT_GAP_S = 6.0
+ADD_BOT_GAP_S = float(os.environ.get("DEV_ADD_BOT_GAP", "6.0"))  # seconds between addbot (min 2)
 HANG_MIN_S = 20.0
 HANG_RADIUS = 100.0
 CRASH_RE = re.compile(
@@ -35,7 +35,7 @@ CRASH_RE = re.compile(
 NO_RECORDER = bool(os.environ.get("DEV_NO_RECORDER"))
 # Fast iteration (all optional):
 #   DEV_TIMESCALE=4      host_timescale; minutes and waits count game time
-#   DEV_ROSTER="2:1 2:3" team:class per bot instead of the alternating default
+#   DEV_ROSTER="2:1 2:3" team:class per bot instead of the alternating default (sets rcbot_empires_engineer_quota 0)
 #   DEV_SRCDS_ARGS="-nowatchdog"   extra srcds_run arguments (navmesh generation on big maps)
 #   DEV_CMDS="cmd;wait 5;waitfor 120 some regex;cmd"   waitfor = up to 120 game seconds
 #   "mark" in DEV_CMDS: later waitfor only match lines logged after it (repeated results)
@@ -460,6 +460,9 @@ def run_match(args):
         # Mark before DEV_PRE/bots: waitfor in DEV_CMDS also sees lines logged
         # while the bots join (e.g. a Commander placing its first building).
         mark = server.mark()
+        # A fixed DEV_ROSTER is the scenario: no engineer-quota class switches (DEV_PRE may turn it back on).
+        if ROSTER:
+            server.send("rcbot_empires_engineer_quota 0")
         # DEV_PRE: console commands before the bots join (e.g. "rcbot_empires_auto_commander 0").
         for command in filter(None, (c.strip() for c in os.environ.get("DEV_PRE", "").split(";"))):
             server.send(command)

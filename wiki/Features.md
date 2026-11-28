@@ -16,7 +16,7 @@ Numbers like `3.25` are stable item IDs used in commits, logs and [docs/OPEN_WOR
 | Feature | Status | Notes |
 |---|---|---|
 | Waypoint-free navmesh routing | Verified | Generated `.nav` per map; routes detour around buildings built during the match (`ApplyBuildingDetours`); goals inside solid building walls end at the nearest free cell outside. |
-| Stuck recovery | Verified | Detects stalls (also flush building contacts), backs off, replans. A 15 s cooldown (`kFailureCooldown`) blocks the same goal+segment; vehicles get a soft infantry-only edge penalty (3.16) instead of a 60 s full block. |
+| Stuck recovery | Verified | Detects stalls (also flush building contacts), backs off, replans. A 15 s cooldown (`kFailureCooldown`) blocks the same goal+segment; vehicles get a soft infantry-only edge penalty (3.16) instead of a 60 s full block. `rcbot_empires_nav_keep_last_exit` (1) keeps the last open exit of the bot's current area blocked for only 60 s instead of the whole map, and bots embedded inside a vehicle/CV hull walk out or respawn cleanly (`vehicle-embedded-escape/-respawn`). |
 | Move orders | Verified | Finish within the game's 100-unit tolerance; stop at the nearest reachable point for off-mesh targets (3.18). |
 | Water | Verified | Surface for air, avoid deep water, swim to ladders ending in water, climb boat decks on `emp_palmbay`, jump back into water (5.15). |
 | Doors and gates | Verified | Blocks closed `func_door*`, `prop_door*`, and `func_movelinear` gates; reserves door buttons only when a front-side line-of-sight stand is reachable within 72 HU, releases claims on death, disambiguates duplicate names by position (`emp_mvalley`), and skips timed auto-closing buttons (Crossroads 15 s gates); live built-state detection for `emp_eng_map_model` walls and `emp_eng_map_brush` ramps (`as_escort` 3/3 `20261124-181431`, Crossroads built ramp `20261124-180923`, gate drive `20261124-181243`). |
@@ -26,7 +26,7 @@ Numbers like `3.25` are stable item IDs used in commits, logs and [docs/OPEN_WOR
 
 | Feature | Status | Notes |
 |---|---|---|
-| Auto-command | Verified | Takes the CV when no human commands; yields the seat when a human enters/uses it (handover not tested with a real player). |
+| Auto-command | Verified | Takes the CV when no human commands; yields the seat when a human enters/uses it (confirmed in 11v11 human test). Stays in the CV until Radar/research is placed and only leaves for a refinery turret when no free field engineer exists (1 attempt per sortie, immune to distant spotted-enemy hijacks). |
 | Base building | Verified | Refineries, barracks, vehicle factory (VF), armory, repair pad via `emp_build`; the pad comes right after the VF is placed, and a second (forward) pad beside a finished barracks or VF well ahead of every own pad. A damaged finished building does not block new placements; resource points nearer the enemy CV rank lower. Commander leaves the CV as an engineer to help build (`rcbot_empires_commander_engineer`). Policy in `bot_empires_commander_economy.h`. |
 | Engineer dispatch | Verified | Free engineers go to unfinished/damaged buildings; stalled engineers try another side, then release the job. |
 | VF placement | Verified | Reserves a clear spot near the CV with the exit facing the enemy, or drives to a remote site; exit lane checked (`factory-yaw`). On `emp_palmbay` NF finds no near spot and builds remotely. |
@@ -43,7 +43,7 @@ Numbers like `3.25` are stable item IDs used in commits, logs and [docs/OPEN_WOR
 
 | Feature | Status | Notes |
 |---|---|---|
-| Build and repair | Verified | Buildings and damaged vehicle armor (targets the damaged side). Kit trace is only 100 units from the eye. |
+| Build and repair | Verified | Buildings and damaged vehicle armor (targets the damaged side). Kit trace is only 100 units from the eye. Stand-spot trace ignores both `emp_building_vehicle_physbox` and `emp_resource_point` (`emp_coast` refineries fixed). `rcbot_empires_engineer_quota` (-1 auto) promotes a bot to engineer at death when field engineers are below quota (clearing old class skills before `changeequipment`). |
 | Skill distribution | Verified | Repair and revive skills split across the team's engineers (`updateEmpiresEngineerSkills`). |
 | Revive | Built | Individual `emp_revive` (route must end within 120 HU of the body; 6 s replan/release; wounded bot waits up to 3 s). Timing changes await match verification (3.4d). A "vacancy" Mass Revive path exists behind `rcbot_empires_vacancy_revive`. |
 | Heal teammates (5.31.1) | Verified | Out of combat, heals a visible hurt teammate (<85 %, within 700 HU) with the kit; hurt bot waits up to 8 s. `dev_heal.sh`: 42 to 100 HP in about 5 s; natural heals in match `20261123-020726`. |
@@ -70,7 +70,7 @@ order, build/repair a guarded building, and never capture, roam, drive, command 
 |---|---|---|
 | Four classes, loadouts, personal skills (5.25) | Verified | `changeskill` for all classes; loadout variants in `kEmpiresNormalLoadouts` (`bot_empires.cpp`), incl. rifleman sticky, scout sniper/shotgun. Scout hide and sniper positions, grenadier anti-tank positions and road mines open. |
 | Flag capture | Verified | `bot_empires_objective.cpp`; bounded retries, combat-aware resume, start-anchor recovery. |
-| Combat target and range | Verified | Engages at weapon range (pistol about 1000 up to snipers 4500); weapon ranges in `bot_weapons.cpp`. |
+| Combat target and range | Verified | Engages at weapon range (pistol about 1000 up to snipers 4500); weapon ranges in `bot_weapons.cpp`. `rcbot_empires_combat_v2` (default 3) ensures hidden targets no longer block closer visible enemies, caches corner look traces for 0.2 s, adds bell-shaped settling aim error, and aims guided RPGs steadily without lead. |
 | Turret avoidance | Verified | Retreats out of enemy turret firing range (danger circle; very expensive instead of forbidden since the DMZ fix). |
 | Smart spawning / tactical respawn (5.28) | Verified / Built | Spawns near threatened buildings on base alert, at the VF for drivers, at friendly APCs/forward barracks. Kill-spawn proven for VF buyers; a redeployed defender not yet observed. |
 | Anti-structure (3.23) | Verified | Grenadier RPG and mortar (mortar kill of a turret seen), rifleman sticky grenades, scout sabotage (`IN_USE`). |
@@ -95,7 +95,7 @@ no new stalls and no crashes; kills 28 vs. 24. Each switch can be set to 0 on a 
 |---|---|---|
 | Purchase | Verified | At built or map-placed VFs; buyer must stand under the VF roof; adopts empty blocking vehicles after 5 s (`bay-occupied`) and retries abandoned field vehicles once after 10 s; a human teammate within 250 HU keeps priority (3.8 awaits a human check). |
 | Tech-scaled loadouts (5.2) | Verified | `bot_empires_vehicle_loadout.h`: chassis/weapons/armor/engine by research and budget; keeps one APC at the front when APC spawn is researched. |
-| Driving | Verified | Three-point turns, detours around buildings, physboxes and solid props for all vehicle classes (5.x audit 22.11.), avoids drop-offs and too-deep water. Local maneuver/curve-speed experiments are parked (default 0). |
+| Driving | Verified | Three-point turns, detours around buildings, physboxes and solid props for all vehicle classes (5.x audit 22.11.), avoids drop-offs and too-deep water. Arc-length Menger curve speed (`rcbot_empires_vehicle_curve_speed`, 1), two-stage curve braking (`rcbot_empires_vehicle_path_precision`, 1), and tight-passage context steering (`rcbot_empires_vehicle_context_steer`, 1) are enabled by default; local maneuver selection (`rcbot_empires_vehicle_maneuvers`) stays parked (default 0). |
 | Retreat and repair (3.12) | Verified | Returns to the repair pad when damaged; without a pad parks near the CV (needs a full vehicle route). Crossroads pad entrance timeouts parked. |
 | Roadkills | Verified | Runs over enemy infantry. |
 | Vehicle combat (3.21) | Verified | Turret aims in hull frame; cannon leads targets; hitscan MG up to 1200 vs. infantry; shells buildings from 550-1500 HU; strongest armor side toward threats. |
@@ -110,9 +110,9 @@ no new stalls and no crashes; kills 28 vs. 24. Each switch can be set to 0 on a 
 
 The team director (`bot_empires_team_director.*`, 5.4/5.8/5.28) rebuilds one picture per team every about 1.5 s: own CV and buildings,
 capture points, enemies near own buildings, tickets. It names push/hold/defense goals, raises base alerts (an alert lasts 40 s after its
-last trigger), splits free infantry (no engineers, EngiBots, drivers or bots with a human order) about 50/30/20 and lets the seated
+last trigger), splits free infantry (no engineers, EngiBots, drivers or bots with a human order) about 50/30/20 (with `rcbot_empires_squad_flanks` 1 splitting bot squads into 2 lanes A/B from 3 free infantry / 2 squads and 3 lanes A/B/C from 6 free infantry / 3 squads along the canonical base-to-base axis) and lets the seated
 commander issue *attack location* orders (`bot_empires_commander_orders.cpp`). Without reachable flags push goals are the nearest enemy
-refinery/forward barracks. Bots stalled at a building forbid that mesh link for 60 s. Match numbers: Palmbay `171039` to `174745`
+refinery/forward barracks. Sector-hold `DEFEND` never targets an unheld flag (preventing `point-lost` loops). Bots stalled at a building forbid that mesh link for 60 s. Match numbers: Palmbay `171039` to `174745`
 push/defense swaps 11 to 8, longest barracks stall about 4 min to 68 s.
 
 ## Analysis recorder

@@ -109,15 +109,20 @@ bool GroundBelow(const Vector& p, Vector& ground)
 
 bool CBotEmpires::handleEmpiresRefineryTurret()
 {
+	const bool commanderTurret = m_iCommanderBuildStage == 5 && m_bCommanderBuildTurret && m_iCommanderEntryStage == 0;
 	if (gpGlobals == nullptr || engine == nullptr || !rcbot_empires_engineer_turrets.GetBool() ||
 		!isEmpiresEngineerClass() || !m_bEmpiresRepairRole || m_iReviveTarget != 0 ||
-		(m_iTurretRefinery == 0 && m_iTurretBuilding == 0 && commanderDutyBlocksSideTasks()))
+		(m_iTurretRefinery == 0 && m_iTurretBuilding == 0 && !commanderTurret && commanderDutyBlocksSideTasks()))
 	{
 		m_iTurretRefinery = 0;
 		m_iTurretBuilding = 0;
 		m_bTurretBuildArmed = false;
 		return false;
 	}
+	// Commander turret trip does one attempt and then hands control back to tickCommanderEconomy()
+	// so the commander re-enters the CV instead of looping attempts out of the seat (coast 154057).
+	if (commanderTurret && m_bCommanderTurretStarted && m_iTurretRefinery == 0 && m_iTurretBuilding == 0)
+		return false;
 	const float now = gpGlobals->curtime;
 	const int team = getTeam();
 	const int userId = engine->GetPlayerUserId(m_pEdict);
@@ -275,8 +280,11 @@ bool CBotEmpires::handleEmpiresRefineryTurret()
 			EmpiresTurretPlan::TargetForMap(gpGlobals != nullptr ? STRING(gpGlobals->mapname) : nullptr);
 		float best = kSearchRange * 8.0f; // distance + 20000 per standing turret
 		int nOurs = 0, nClaimed = 0, nNoYaw = 0, nCovered = 0, nNoMesh = 0, nNoPath = 0;
+		edict_t* const commanderTarget = commanderTurret ? m_hCommanderBuildTarget.get() : nullptr;
 		for (edict_t* e : refineries)
 		{
+			if (commanderTurret && commanderTarget != nullptr && e != commanderTarget)
+				continue;
 			const int index = engine->IndexOfEdict(e);
 			const Vector at = CBotGlobals::entityOrigin(e);
 			const int refTeam = CClassInterface::getTeam(e);
@@ -385,6 +393,8 @@ bool CBotEmpires::handleEmpiresRefineryTurret()
 			}
 			return false;
 		}
+		if (commanderTurret)
+			m_bCommanderTurretStarted = true;
 		m_flTurretUntil = now + 60.0f;
 		m_flTurretNextNav = 0.0f;
 		RCBOT_DIAG("[RCBOT2] refinery-turret start userid=%d type=%s refinery=%d spot=(%.0f %.0f %.0f) yaw=%.0f dist=%.0f attempt=%d\n",

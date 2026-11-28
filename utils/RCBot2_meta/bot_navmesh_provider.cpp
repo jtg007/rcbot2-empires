@@ -18,6 +18,7 @@
 #include "bot_getprop.h"
 #include "bot_globals.h"
 #include "bot_navmesh_api.h"
+#include "bot_navmesh_stuck_block.h"
 #include "bot_cvars.h"
 #include "iplayerinfo.h"
 
@@ -64,6 +65,12 @@ struct LipEscape
 	int wedgedCount = 0;
 	float wedgedLastAt = -100.0f;
 	float lastRespawnAt = -100.0f;
+	Vector lastExitOrigin = vec3_origin; // last-exit trap episode (bot_navmesh_stuck_block.h)
+	int lastExitCount = 0;
+	float lastExitAt = -1000.0f;
+	int embeddedVehicle = -1; // inside a vehicle hull (bot_navmesh_stuck_block.h)
+	int embeddedCount = 0;
+	float embeddedAt = -1000.0f;
 };
 LipEscape s_lipEscape[RCBOT_MAXPLAYERS];
 
@@ -790,6 +797,10 @@ void Frame()
 				bool lowBuildingHit = false;
 				bool highFree = false;
 				Vector lowNormal(0, 0, 0);
+				// Hull starts inside a CV/vehicle at both heights: embedded (palmbay 20261128-145417).
+				bool embeddedLow = false;
+				bool embeddedHigh = false;
+				edict_t* embeddingVehicle = nullptr;
 				// What blocks the bot: sweep its hull toward the target at two heights.
 				if (enginetrace != nullptr && bot->getEdict() != nullptr)
 				{
@@ -876,6 +887,16 @@ void Frame()
 						}
 						if (lift == 20.0f)
 							highFree = !hit.startsolid && hit.fraction >= 1.0f;
+						if (hit.startsolid && RCBotNavStuckBlock::IsEmbeddingVehicleClass(hitName))
+						{
+							if (lift == 2.0f)
+							{
+								embeddedLow = true;
+								embeddingVehicle = e;
+							}
+							else if (e == embeddingVehicle)
+								embeddedHigh = true;
+						}
 						// A parked or abandoned vehicle is transient: apply a soft infantry-only
 						// single-edge penalty rather than a 60 s box block (which trapped the tank
 						// itself and caused 2127 no-path failures in crossroads 20261122-131813).
@@ -1048,13 +1069,33 @@ void Frame()
 				{
 					const int exactArea = RCBotNavMesh::GetAreaIdAtPosition(here);
 					const int nearArea = RCBotNavMesh::GetNearestAreaId(here);
+					// Never block the last open exit of the bot's own area for the whole map
+					// (bot_navmesh_stuck_block.h): it isolated a wedged engineer for 5 minutes.
+					bool lastExitHit = false;
+					unsigned lastExitArea = 0;
+					const auto stuckBlockSeconds = [&](unsigned fromId, unsigned toId)
+					{
+						const float seconds = RCBotNavStuckBlock::StuckBlockSeconds(edgeSeconds,
+							RCBotNavMesh::OpenExitCount(fromId, toId), rcbot_empires_nav_keep_last_exit.GetBool());
+						if (seconds != edgeSeconds)
+						{
+							lastExitHit = true;
+							lastExitArea = fromId;
+						}
+						if (seconds != edgeSeconds)
+							RCBOT_DIAG("[RCBOT2] stall-escalate who=navmesh stage=1 reason=last-exit userid=%d area=%u to=%u block_seconds=%.0f at=(%.0f %.0f %.0f)\n",
+								engine != nullptr ? engine->GetPlayerUserId(bot->getEdict()) : -1, fromId, toId, seconds,
+								here.x, here.y, here.z);
+						return seconds;
+					};
 					bool blocked = false;
 					for (std::size_t i = 0; !blocked && i + 1 < route.path.areaIds.size(); ++i)
 					{
 						const int id = static_cast<int>(route.path.areaIds[i]);
 						if (id != exactArea && id != nearArea)
 							continue;
-						RCBotNavMesh::BlockEdge(route.path.areaIds[i], route.path.areaIds[i + 1], edgeSeconds);
+						RCBotNavMesh::BlockEdge(route.path.areaIds[i], route.path.areaIds[i + 1],
+							stuckBlockSeconds(route.path.areaIds[i], route.path.areaIds[i + 1]));
 						RCBOT_DIAG("[RCBOT2] navmesh-edge-blocked from=%u to=%u\n",
 							route.path.areaIds[i], route.path.areaIds[i + 1]);
 						blocked = true;
@@ -1062,11 +1103,86 @@ void Frame()
 					if (!blocked)
 					{
 						unsigned fromId = 0, toId = 0;
-						if (RCBotNavMesh::BlockEdgeNearestOnPath(here, route.path.areaIds, fromId, toId, edgeSeconds))
+						if (RCBotNavMesh::NearestEdgeOnPath(here, route.path.areaIds, fromId, toId))
+						{
+							RCBotNavMesh::BlockEdge(fromId, toId, stuckBlockSeconds(fromId, toId));
 							RCBOT_DIAG("[RCBOT2] navmesh-edge-blocked from=%u to=%u (nearest)\n", fromId, toId);
+						}
 						else
 							RCBOT_DIAG("[RCBOT2] navmesh-edge-block-miss exact=%d near=%d areas=%zu\n",
 								exactArea, nearArea, route.path.areaIds.size());
+					}
+					// Last-exit trap: stage 2 walk straight to another area with open exits, stage 3 respawn.
+					if (lastExitHit && engine != nullptr && enginetrace != nullptr)
+					{
+						LipEscape& esc = s_lipEscape[slot];
+						const float now = engine->Time();
+						if (now >= esc.lastExitAt && now - esc.lastExitAt < RCBotNavStuckBlock::kLastExitSpotWindow &&
+							(here - esc.lastExitOrigin).Length2D() < RCBotNavStuckBlock::kLastExitSpotRadius)
+							++esc.lastExitCount;
+						else
+						{
+							esc.lastExitOrigin = here;
+							esc.lastExitCount = 1;
+						}
+						esc.lastExitAt = now;
+						SkipSelfAndPlayers filter(bot->getEdict()->GetIServerEntity());
+						float best = 1.0e9f;
+						Vector bestTo(0, 0, 0);
+						for (const float range : {96.0f, 160.0f, 240.0f})
+						{
+							for (int i = 0; i < 16; ++i)
+							{
+								const float angle = static_cast<float>(i) * (6.28318530718f / 16.0f);
+								Vector spot;
+								if (!RCBotNavMesh::ClosestPointOnMesh(here + Vector(std::cos(angle), std::sin(angle), 0.0f) * range,
+									48.0f, spot) || std::fabs(spot.z - here.z) > 40.0f)
+									continue;
+								const int area = RCBotNavMesh::GetNearestAreaId(spot);
+								if (area <= 0 || static_cast<unsigned>(area) == lastExitArea ||
+									RCBotNavMesh::OpenExitCount(static_cast<unsigned>(area), 0) == 0)
+									continue;
+								const float len = (spot - here).Length2D();
+								if (len < 32.0f || len >= best)
+									continue;
+								Ray_t ray;
+								ray.Init(here + Vector(0, 0, 20), Vector(spot.x, spot.y, here.z + 20),
+									Vector(-16, -16, 0), Vector(16, 16, 52));
+								trace_t tr;
+								enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &filter, &tr);
+								if (tr.startsolid || tr.fraction < 1.0f)
+									continue;
+								best = len;
+								bestTo = spot;
+							}
+							if (best < 1.0e8f)
+								break;
+						}
+						IPlayerInfo* pinfo = playerinfomanager != nullptr ? playerinfomanager->GetPlayerInfo(bot->getEdict()) : nullptr;
+						const bool onFoot = pinfo == nullptr || (!pinfo->IsDead() && !pinfo->IsInAVehicle());
+						const RCBotNavStuckBlock::LastExitAction action = RCBotNavStuckBlock::DecideLastExit(esc.lastExitCount,
+							best < 1.0e8f, onFoot && helpers != nullptr && now - esc.lastRespawnAt > 60.0f);
+						const int uid = engine->GetPlayerUserId(bot->getEdict());
+						if (action == RCBotNavStuckBlock::LastExitAction::ESCAPE)
+						{
+							esc.to = bestTo;
+							esc.duck = false;
+							esc.until = now + (std::min)(4.0f, 0.5f + best / 150.0f);
+							RCBOT_DIAG("[RCBOT2] stall-escalate who=navmesh stage=2 reason=last-exit-escape userid=%d area=%u bot=(%.0f %.0f %.0f) to=(%.0f %.0f) dist=%.0f count=%d\n",
+								uid, lastExitArea, here.x, here.y, here.z, bestTo.x, bestTo.y, best, esc.lastExitCount);
+						}
+						else if (action == RCBotNavStuckBlock::LastExitAction::RESPAWN)
+						{
+							RCBOT_DIAG("[RCBOT2] stall-escalate who=navmesh stage=3 reason=last-exit-respawn userid=%d area=%u pos=(%.0f %.0f %.0f) count=%d escape=%d\n",
+								uid, lastExitArea, here.x, here.y, here.z, esc.lastExitCount, best < 1.0e8f ? 1 : 0);
+							esc.lastExitCount = 0;
+							esc.until = 0.0f;
+							esc.lastRespawnAt = now;
+							helpers->ClientCommand(bot->getEdict(), "kill\n");
+						}
+						else
+							RCBOT_DIAG("[RCBOT2] stall-escalate who=navmesh stage=3 reason=last-exit-wait userid=%d area=%u count=%d\n",
+								uid, lastExitArea, esc.lastExitCount);
 					}
 				}
 				// Inside the building's oriented box (NF repair pad apron: a trough between the pad lip and
@@ -1140,6 +1256,107 @@ void Frame()
 					RCBOT_DIAG("[RCBOT2] navmesh-lip-escape userid=%d bot=(%.0f %.0f %.0f) to=(%.0f %.0f) normal=(%.2f %.2f) duck=%d\n",
 						engine->GetPlayerUserId(bot->getEdict()), here.x, here.y, here.z, esc.to.x, esc.to.y,
 						lowNormal.x, lowNormal.y, esc.duck ? 1 : 0);
+				}
+				// Embedded in a vehicle hull (the CV drove onto the bot or parked on it): stage 2 walk out
+				// along the vehicle axis to the nearest clear side, stage 3 respawn after the third stuck there
+				// (also on the ground). Strictly this case: start solid in the same vehicle at both heights, on foot.
+				{
+					IPlayerInfo* pinfo = playerinfomanager != nullptr ? playerinfomanager->GetPlayerInfo(bot->getEdict()) : nullptr;
+					const bool onFoot = pinfo == nullptr || (!pinfo->IsDead() && !pinfo->IsInAVehicle());
+					if (RCBotNavStuckBlock::IsVehicleEmbedded(embeddedLow, embeddedHigh, onFoot) && embeddingVehicle != nullptr &&
+						embeddingVehicle->GetCollideable() != nullptr && enginetrace != nullptr && engine != nullptr)
+					{
+						LipEscape& esc = s_lipEscape[slot];
+						const float now = engine->Time();
+						// One episode per vehicle: inside the hull the bot creeps 20-30 units per stuck (palmbay
+						// setpos test 20261128-152813), so a spot radius kept restarting the count.
+						const int embeddedIndex = engine->IndexOfEdict(embeddingVehicle);
+						if (now >= esc.embeddedAt && now - esc.embeddedAt < RCBotNavStuckBlock::kVehicleEmbeddedEpisodeWindow &&
+							esc.embeddedVehicle == embeddedIndex)
+							++esc.embeddedCount;
+						else
+						{
+							esc.embeddedVehicle = embeddedIndex;
+							esc.embeddedCount = 1;
+						}
+						esc.embeddedAt = now;
+						// Exits 40 past each side of the vehicle box along its axes, snapped to the mesh; the walk
+						// there must be clear of everything but the vehicle we stand in.
+						class SkipSelfPlayersVehicle : public CTraceFilter
+						{
+						public:
+							SkipSelfPlayersVehicle(const IHandleEntity* self, const IHandleEntity* vehicle) : m_self(self), m_vehicle(vehicle) {}
+							bool ShouldHitEntity(IHandleEntity* entity, int) override
+							{
+								if (entity == m_self || entity == m_vehicle)
+									return false;
+								IServerUnknown* unknown = static_cast<IServerUnknown*>(entity);
+								CBaseEntity* base = unknown != nullptr ? unknown->GetBaseEntity() : nullptr;
+								edict_t* hitEdict = base != nullptr && servergameents != nullptr ? servergameents->BaseEntityToEdict(base) : nullptr;
+								const char* name = hitEdict != nullptr ? hitEdict->GetClassName() : nullptr;
+								return name == nullptr || strcmp(name, "player") != 0;
+							}
+						private:
+							const IHandleEntity* m_self;
+							const IHandleEntity* m_vehicle;
+						} filter(bot->getEdict()->GetIServerEntity(), embeddingVehicle->GetIServerEntity());
+						ICollideable* collide = embeddingVehicle->GetCollideable();
+						const matrix3x4_t& toWorld = collide->CollisionToWorldTransform();
+						Vector local;
+						VectorITransform(here, toWorld, local);
+						const Vector mins = collide->OBBMins(), maxs = collide->OBBMaxs();
+						const Vector exits[4] = {Vector(mins.x - 40.0f, local.y, local.z), Vector(maxs.x + 40.0f, local.y, local.z),
+							Vector(local.x, mins.y - 40.0f, local.z), Vector(local.x, maxs.y + 40.0f, local.z)};
+						float best = 1.0e9f;
+						Vector bestTo(0, 0, 0);
+						for (const Vector& exitLocal : exits)
+						{
+							Vector exitWorld;
+							VectorTransform(exitLocal, toWorld, exitWorld);
+							Vector spot;
+							if (!RCBotNavMesh::ClosestPointOnMesh(Vector(exitWorld.x, exitWorld.y, here.z), 64.0f, spot) ||
+								std::fabs(spot.z - here.z) > 40.0f)
+								continue;
+							const float len = (spot - here).Length2D();
+							if (len >= best)
+								continue;
+							Ray_t ray;
+							ray.Init(here + Vector(0, 0, 20), Vector(spot.x, spot.y, here.z + 20), Vector(-16, -16, 0), Vector(16, 16, 52));
+							trace_t tr;
+							enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &filter, &tr);
+							if (tr.startsolid || tr.fraction < 1.0f)
+								continue;
+							best = len;
+							bestTo = spot;
+						}
+						const RCBotNavStuckBlock::VehicleEmbeddedAction action = RCBotNavStuckBlock::DecideVehicleEmbedded(
+							esc.embeddedCount, best < 1.0e8f, helpers != nullptr && now - esc.lastRespawnAt > 60.0f);
+						const int uid = engine->GetPlayerUserId(bot->getEdict());
+						const int vehicleIndex = engine->IndexOfEdict(embeddingVehicle);
+						if (action == RCBotNavStuckBlock::VehicleEmbeddedAction::ESCAPE)
+						{
+							esc.to = bestTo;
+							esc.duck = false;
+							esc.until = now + (std::min)(6.0f, 0.5f + best / 150.0f);
+							RCBOT_DIAG("[RCBOT2] stall-escalate who=navmesh stage=2 reason=vehicle-embedded-escape userid=%d vehicle=%d class=%s bot=(%.0f %.0f %.0f) to=(%.0f %.0f) dist=%.0f count=%d\n",
+								uid, vehicleIndex, embeddingVehicle->GetClassName(), here.x, here.y, here.z, bestTo.x, bestTo.y, best, esc.embeddedCount);
+						}
+						else if (action == RCBotNavStuckBlock::VehicleEmbeddedAction::RESPAWN)
+						{
+							RCBOT_DIAG("[RCBOT2] stall-escalate who=navmesh stage=3 reason=vehicle-embedded-respawn userid=%d vehicle=%d class=%s pos=(%.0f %.0f %.0f) on_ground=%d count=%d escape=%d\n",
+								uid, vehicleIndex, embeddingVehicle->GetClassName(), here.x, here.y, here.z, onGround ? 1 : 0,
+								esc.embeddedCount, best < 1.0e8f ? 1 : 0);
+							esc.embeddedCount = 0;
+							esc.until = 0.0f;
+							esc.lastRespawnAt = now;
+							helpers->ClientCommand(bot->getEdict(), "kill\n");
+						}
+						else
+							RCBOT_DIAG("[RCBOT2] stall-escalate who=navmesh stage=%d reason=vehicle-embedded-%s userid=%d vehicle=%d count=%d\n",
+								action == RCBotNavStuckBlock::VehicleEmbeddedAction::WAIT ? 3 : 2,
+								action == RCBotNavStuckBlock::VehicleEmbeddedAction::WAIT ? "wait" : "no-exit",
+								uid, vehicleIndex, esc.embeddedCount);
+					}
 				}
 				// Stage-3 escalation (like a human typing kill when physically wedged airborne on a
 				// building lip/trough): 5 consecutive stucks at the exact same millimeter with on_ground=0

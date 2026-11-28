@@ -22,8 +22,14 @@ Static analysis of `server_srv.so` (32 bit, symbols), 2026-11-15. Not yet confir
   (copy wanted loadout, `UpdateSkills` at 0x66b58a), jump back to 0x66a9a9, later
   `ReEquip(true)` at 0x66af8b -> `ImplementSkills` (clears all effect bytes, then `AddSkill`
   for each unlocked active slot). So a wish stored before a spawn is effective in that life.
-- `ChangeEquipment` 0x665370 (console `changeequipment`): if loadout valid and in barracks
-  (`IsInBarracks` 0x65f9f0, or vfunc 0x71c) -> `UpdateSkills` then tail-jump to `ReEquip(false)`.
+- `ChangeEquipment` 0x665370 (console `changeequipment`): calls `ValidateLoadout(true)` (0x65a5f0),
+  which validates both the 4 wanted weapons (`+0x11e0..+0x11ec`) and the 4 wanted skills
+  (`+0x1200..+0x120c`) against the desired class (`+0x11dc`). If any non-zero wanted skill does not
+  belong to the desired class's skill list or general skills, `ValidateLoadout(true)` returns false
+  and reverts `m_iDesiredClass` (`+0x11dc`) back to `m_iClass` (`+0x11c0`). Clear skills with
+  `changeskill 1..4 0` before switching classes mid-match. If valid and `IsInBarracks` (0x65f9f0)
+  or `IsBot` (vtable +0x71c), `ChangeEquipment` commits `m_iClass`, runs `UpdateSkills` and tail-jumps
+  to `ReEquip(false)`.
 - No other caller of `UpdateSkills`/`ReEquip`. A `changeskill` sent while alive therefore takes
   effect only at the next spawn.
 

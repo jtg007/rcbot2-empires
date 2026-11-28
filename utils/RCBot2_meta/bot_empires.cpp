@@ -78,7 +78,9 @@ namespace
 		const IHandleEntity* m_passEntity;
 	};
 
-	// A building's vehicle-only collision proxy may surround a valid infantry work spot.
+	// A building's vehicle-only collision proxy or a resource node's trigger/placement volume
+	// (emp_coast Res_Point_1/3: all 64 ground probes startsolid inside emp_resource_point, TODO 5.8e)
+	// may surround a valid infantry work spot.
 	class CBuildStandTraceFilter : public CCommanderEntryTraceFilter
 	{
 	public:
@@ -91,7 +93,8 @@ namespace
 			IServerNetworkable* net = unknown != nullptr ? unknown->GetNetworkable() : nullptr;
 			edict_t* edict = net != nullptr ? net->GetEdict() : nullptr;
 			const char* name = edict != nullptr && !edict->IsFree() ? edict->GetClassName() : nullptr;
-			return name == nullptr || std::strcmp(name, "emp_building_vehicle_physbox") != 0;
+			return name == nullptr || (std::strcmp(name, "emp_building_vehicle_physbox") != 0 &&
+				std::strcmp(name, "emp_resource_point") != 0);
 		}
 	};
 
@@ -1426,8 +1429,12 @@ float CBotEmpires::getEnemyFactor(edict_t* pEnemy)
 
 	// Keep the current target unless another is clearly better: enemies firing in bursts flipped
 	// the -512 "pressing attack" bonus every few frames, and each switch restarted the reaction delay.
-	if (pEnemy == m_pOldEnemy.get())
-		factor -= (std::max)(0.0f, rcbot_empires_target_keep.GetFloat());
+	// combat_v2 1/3: the keep bonus counts only while the current target is visible (a hidden one competes
+	// with its plain factor). CBot::findEnemy
+	// seeds the choice with the current target even when hidden, so a hidden target 1000 away
+	// (factor 400) kept the bot off a visible, quiet enemy at 500 (bot_empires_combat_aim.h).
+	factor += EmpiresCombatAim::CurrentTargetAdjust(pEnemy == m_pOldEnemy.get(), isVisible(pEnemy),
+		rcbot_empires_target_keep.GetFloat(), EmpiresCombatAim::TargetFixEnabled(rcbot_empires_combat_v2.GetInt()));
 
 	const bool enemyPressingAttack =
 		(pInfo->GetLastUserCommand().buttons & IN_ATTACK) != 0;
@@ -1477,6 +1484,16 @@ void CBotEmpires::enemyFound(edict_t* pEnemy)
 			randomFloat(0.05f, 0.15f) : randomFloat(0.20f, 0.55f)) : 0.0f;
 	EmpiresTeamIntelReportSight(this, pEnemy); // 3.20: a bot's own sight is fair team knowledge
 
+	// combat_v2 A/B: count switches away from a hidden, living current target (both modes log it).
+	edict_t* previous = m_pOldEnemy.get();
+	if (engine != nullptr && pEnemy != nullptr && previous != nullptr && previous != pEnemy &&
+		CBotGlobals::entityIsValid(previous) && CBotGlobals::entityIsAlive(previous) && !isVisible(previous))
+	{
+		RCBOT_DIAG("[RCBOT2] target-switch from=hidden userid=%d old=%d new=%d new_dist=%.0f old_dist=%.0f combat_v2=%d\n",
+			engine->GetPlayerUserId(m_pEdict), engine->GetPlayerUserId(previous), engine->GetPlayerUserId(pEnemy),
+			distanceFrom(pEnemy), distanceFrom(previous), rcbot_empires_combat_v2.GetInt());
+	}
+
 	if (logger == nullptr || pEnemy == nullptr || playerinfomanager == nullptr)
 		return;
 
@@ -1522,10 +1539,19 @@ void CBotEmpires::receiveEmpiresSpottedEnemy(edict_t* pEnemy, const int sourceIn
 	if (pEnemy == nullptr || pEnemy == m_pEdict || m_pPlayerInfo == nullptr ||
 		isControlledTestOnly() || m_bEmpiresCoverScheduleActive ||
 		m_bEmpiresLastEnemySearchActive ||
+		commanderDutyBlocksSideTasks() || m_iBuildAssignStage > 0 ||
+		m_iTurretRefinery != 0 || m_iTurretBuilding != 0 ||
+		m_deploy.stage > 0 || m_iAmmoCrateStage > 0 ||
+		m_iReviveTarget != 0 || m_iHealTarget != 0 ||
 		(m_pEnemy != nullptr && hasSomeConditions(CONDITION_SEE_CUR_ENEMY)))
 		return;
 
 	if (!CBotGlobals::entityIsAlive(pEnemy) || !isEnemy(pEnemy, false))
+		return;
+
+	// Only follow teammate spots that are actually nearby; a spot 9000 HU across the map
+	// would pull engineers/defenders off their job (coast 20261128-154057: NF commander #10).
+	if ((CBotGlobals::entityOrigin(pEnemy) - getOrigin()).Length2D() > 2000.0f)
 		return;
 
 	setLastEnemy(pEnemy);
@@ -2865,8 +2891,61 @@ void CBotEmpires::killed(edict_t* pVictim, char* weapon)
 		EmpiresAnalysis::RecordBotEvent(this, "KILL", pVictim, weapon);
 }
 
+void CBotEmpires::requestEmpiresClassSwitch(int classId, int field, int quota, int players)
+{
+	if (engine == nullptr || m_pEdict == nullptr)
+		return;
+	const int from = m_iDesiredClass;
+	m_iDesiredClass = classId;
+	m_bEmpiresClassSwitchPending = true;
+	const bool dead = m_pPlayerInfo != nullptr && (m_pPlayerInfo->IsDead() || m_pPlayerInfo->GetHealth() <= 0);
+	RCBOT_DIAG("[RCBOT2] class-switch request userid=%d team=%d from=%d to=%d field=%d quota=%d players=%d dead=%d\n",
+		engine->GetPlayerUserId(m_pEdict), getTeam(), from, classId, field, quota, players, dead ? 1 : 0);
+	if (dead)
+		sendEmpiresClassSwitch();
+}
+
+// The join path's verified command order (changeclass, clear old class skills, then the four loadout
+// commands); sent while dead so the class applies at the next spawn. CEmpPlayer::ChangeEquipment
+// calls ValidateLoadout(true) (0x65a5f0), which rejects the whole class switch and reverts
+// m_iDesiredClass when wanted skills (+0x1200..+0x120c) still hold skills of the previous class
+// (coast 20261128-154057: 4 bots rejected, trapped alive in normal spawn).
+void CBotEmpires::sendEmpiresClassSwitch()
+{
+	if (!m_bEmpiresClassSwitchPending || helpers == nullptr || engine == nullptr || m_pEdict == nullptr)
+		return;
+	m_bEmpiresClassSwitchPending = false;
+	const int team = getTeam();
+	char command[40];
+	snprintf(command, sizeof(command), "changeclass %d\n", m_iDesiredClass);
+	helpers->ClientCommand(m_pEdict, command);
+	for (int slot = 1; slot <= 4; ++slot)
+	{
+		snprintf(command, sizeof(command), "changeskill %d 0\n", slot);
+		helpers->ClientCommand(m_pEdict, command);
+		m_iEmpiresSkillsSent[slot - 1] = 0;
+	}
+	m_flEmpiresSkillsCheck = 0.0f;
+	const EmpiresLoadoutSpec* loadout =
+		findEmpiresNormalLoadout(team, m_iDesiredClass, (std::max)(0, engine->IndexOfEdict(m_pEdict) - 1));
+	if (loadout != nullptr)
+	{
+		snprintf(command, sizeof(command), "changesidearm %d\n", loadout->sidearm);
+		helpers->ClientCommand(m_pEdict, command);
+		snprintf(command, sizeof(command), "changeprimary %d\n", loadout->primary);
+		helpers->ClientCommand(m_pEdict, command);
+		snprintf(command, sizeof(command), "changegrenade %d\n", loadout->grenade);
+		helpers->ClientCommand(m_pEdict, command);
+		snprintf(command, sizeof(command), "changeequipment %d\n", loadout->equipment);
+		helpers->ClientCommand(m_pEdict, command);
+	}
+	RCBOT_DIAG("[RCBOT2] class-switch sent userid=%d team=%d class=%d loadout=%d\n", engine->GetPlayerUserId(m_pEdict),
+		team, m_iDesiredClass, loadout != nullptr ? 1 : 0);
+}
+
 void CBotEmpires::died(edict_t* pKiller, const char* pszWeapon)
 {
+	sendEmpiresClassSwitch();
 	// Cover outcome for the hurt-cover A/B (rcbot_empires_threat_map): died while still in cover.
 	if (m_bEmpiresCoverScheduleActive && engine != nullptr && m_pEdict != nullptr)
 		RCBOT_DIAG("[RCBOT2] cover end userid=%d result=died\n", engine->GetPlayerUserId(m_pEdict));
@@ -5924,12 +6003,17 @@ void CBotEmpires::getTasks(const unsigned iIgnore)
 		return;
 	}
 
+	const bool busyJob = commanderDutyBlocksSideTasks() || m_iBuildAssignStage > 0 ||
+		m_iTurretRefinery != 0 || m_iTurretBuilding != 0 || m_deploy.stage > 0 ||
+		m_iAmmoCrateStage > 0 || m_iReviveTarget != 0 || m_iHealTarget != 0;
 	const bool validLastEnemy =
+		!busyJob &&
 		!hasSomeConditions(CONDITION_SEE_CUR_ENEMY) &&
 		!m_bLookedForEnemyLast &&
 		m_pLastEnemy != nullptr &&
 		m_fLastSeeEnemy > 0.0f &&
 		m_fLastSeeEnemy + 10.0f > engine->Time() &&
+		(m_vLastSeeEnemy - getOrigin()).Length2D() <= 2000.0f &&
 		CBotGlobals::entityIsValid(m_pLastEnemy) &&
 		CBotGlobals::entityIsAlive(m_pLastEnemy) &&
 		isEnemy(m_pLastEnemy, false) &&
@@ -8232,6 +8316,8 @@ bool CBotEmpires::findEmpiresBuildStandSpot(edict_t* building, Vector& spot) con
 	ITraceFilter* const traceFilter = isMapBrush ? static_cast<ITraceFilter*>(&worldOnly) : &filter;
 	float spotCost = (std::numeric_limits<float>::max)();
 	int noSurface = 0, noGround = 0, blocked = 0, noAim = 0, inside = 0;
+	int ngSolid = 0, ngMiss = 0, ngSelf = 0;
+	const char* ngHitClass = "-";
 	// Player hull (16) beside the building's oriented box, between its bottom and top.
 	const auto insideFootprint = [&](const Vector& p) {
 		if (isMapObject || collide == nullptr)
@@ -8274,7 +8360,21 @@ bool CBotEmpires::findEmpiresBuildStandSpot(edict_t* building, Vector& spot) con
 					if (ground.startsolid || ground.fraction >= 1.0f || ground.m_pEnt == buildingEntity)
 					{
 						if (countStats)
+						{
 							++noGround;
+							if (ground.startsolid)
+								++ngSolid;
+							else if (ground.fraction >= 1.0f)
+								++ngMiss;
+							else
+								++ngSelf;
+							if (ngHitClass[0] == '-' && ground.m_pEnt != nullptr && servergameents != nullptr)
+							{
+								edict_t* he = servergameents->BaseEntityToEdict(ground.m_pEnt);
+								if (he != nullptr && !he->IsFree() && he->GetClassName() != nullptr)
+									ngHitClass = he->GetClassName();
+							}
+						}
 						continue;
 					}
 					// Never inside the building's footprint: an unfinished base (NF repair pad apron) lets the
@@ -8346,8 +8446,8 @@ bool CBotEmpires::findEmpiresBuildStandSpot(edict_t* building, Vector& spot) con
 	}
 	if (spotCost == (std::numeric_limits<float>::max)())
 	{
-		RCBOT_DIAG("[RCBOT2] build-assign result=REJECT reason=no-standing-spot building=%d no_surface=%d no_ground=%d blocked=%d no_aim=%d inside=%d\n",
-			engine->IndexOfEdict(building), noSurface, noGround, blocked, noAim, inside);
+		RCBOT_DIAG("[RCBOT2] build-assign result=REJECT reason=no-standing-spot building=%d no_surface=%d no_ground=%d(solid=%d,miss=%d,self=%d,hit=%s) blocked=%d no_aim=%d inside=%d\n",
+			engine->IndexOfEdict(building), noSurface, noGround, ngSolid, ngMiss, ngSelf, ngHitClass, blocked, noAim, inside);
 		return false;
 	}
 	return true;
@@ -15204,9 +15304,20 @@ void CBotEmpires::observeNormalSpawn()
 	const char* classPropertyName = nullptr;
 	const bool classKnown = readEmpiresClass(m_pEdict, classId, classDesired,
 		classDesiredKnown, classPropertyName);
+	const bool validPlayableClass = classKnown && classId >= EMP_CLASS_SCOUT && classId <= EMP_CLASS_ENGINEER;
 	const bool classMatches = classKnown && classId == m_iDesiredClass;
-	const bool alive = lifeStateKnown && lifeState == LIFE_ALIVE && health > 0 &&
-		classMatches && !playerinfomanager->GetPlayerInfo(m_pEdict)->IsDead();
+	const bool aliveBase = lifeStateKnown && lifeState == LIFE_ALIVE && health > 0 &&
+		!playerinfomanager->GetPlayerInfo(m_pEdict)->IsDead();
+	// Never trap a bot that is already alive on the map in WAITING_FOR_RESPAWNABLE (coast
+	// 20261128-154057: a rejected mid-match class switch left 4 living bots frozen in barracks).
+	if (aliveBase && validPlayableClass && !classMatches)
+	{
+		RCBOT_DIAG("[RCBOT2] normal-spawn class-mismatch-alive userid=%d actual=%d desired=%d\n",
+			userId, classId, m_iDesiredClass);
+		m_iDesiredClass = classId;
+		m_bEmpiresClassSwitchPending = false;
+	}
+	const bool alive = aliveBase && (classMatches || validPlayableClass);
 
 	++m_iNormalSpawnFrames;
 
@@ -16435,9 +16546,17 @@ bool CBotEmpires::startGame()
 		const char* classPropertyName = nullptr;
 		const bool classKnown = readEmpiresClass(m_pEdict, classId, classDesired,
 			classDesiredKnown, classPropertyName);
+		const bool validPlayableClass = classKnown && classId >= EMP_CLASS_SCOUT && classId <= EMP_CLASS_ENGINEER;
 		if (info != nullptr && !info->IsDead() && info->GetHealth() > 0 &&
-			classKnown && classId == m_iDesiredClass)
+			(classKnown && (classId == m_iDesiredClass || validPlayableClass)))
 		{
+			if (classId != m_iDesiredClass)
+			{
+				RCBOT_DIAG("[RCBOT2] normal-spawn class-mismatch-alive userid=%d actual=%d desired=%d\n",
+					engine->GetPlayerUserId(m_pEdict), classId, m_iDesiredClass);
+				m_iDesiredClass = classId;
+				m_bEmpiresClassSwitchPending = false;
+			}
 			m_eNormalSpawnState = EmpiresNormalSpawnState::COMPLETE;
 			m_iNormalSpawnExcludeId = -1;
 			m_iNormalSpawnRetryCount = 0;
@@ -16720,6 +16839,7 @@ void CBotEmpires::freeMapMemory()
 	m_bEmpiresNavGoalActive = false;
 	m_flEmpiresNavGoalHoldUntil = 0.0f;
 	m_flEmpiresNavGoalNextPick = 0.0f;
+	m_iEmpiresNavGoalQuickDrops = 0;
 	m_flVoidNextCheck = 0.0f;
 	m_flVoidSince = -1.0f;
 	m_bVoidKilled = false;
