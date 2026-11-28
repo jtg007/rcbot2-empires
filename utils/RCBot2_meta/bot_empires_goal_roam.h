@@ -47,6 +47,70 @@ inline float QuickDropDelay(float secondsSincePick, int& quickDrops)
 	return delay < kQuickDropMaxDelay ? delay : kQuickDropMaxDelay;
 }
 
+// Capture hold progress escalation (coast 20261128-230321: BE #11 stood 2x30 s at dist 125-148
+// outside the flag trigger without capturing). After kCaptureHoldNudgeSec with no progress and
+// > kCaptureHoldCloseDist from the anchor, step directly onto the flag; after kCaptureHoldGiveUpSec
+// more with still no progress, end the hold early instead of standing idle for 30 s.
+constexpr float kCaptureHoldNudgeSec = 5.0f;
+constexpr float kCaptureHoldGiveUpSec = 6.0f;
+constexpr float kCaptureHoldCloseDist = 40.0f;
+
+enum CaptureHoldAction
+{
+	CAPTURE_HOLD_WAIT = 0,
+	CAPTURE_HOLD_NUDGE_CLOSER,
+	CAPTURE_HOLD_END_STALLED
+};
+
+struct CaptureHoldTracker
+{
+	float lastProgressAt = 0.0f;
+	int lastProgress = -1;
+	bool nudged = false;
+
+	void Start(float now, int progress)
+	{
+		lastProgressAt = now;
+		lastProgress = progress;
+		nudged = false;
+	}
+};
+
+inline CaptureHoldAction TickCaptureHoldProgress(CaptureHoldTracker& tr, float now,
+	bool progressKnown, int progress, float dist2D)
+{
+	if (!progressKnown)
+		return CAPTURE_HOLD_WAIT;
+	if (tr.lastProgress < 0)
+	{
+		tr.lastProgress = progress;
+		tr.lastProgressAt = now;
+		return CAPTURE_HOLD_WAIT;
+	}
+	if (progress != tr.lastProgress)
+	{
+		tr.lastProgress = progress;
+		tr.lastProgressAt = now;
+		return CAPTURE_HOLD_WAIT;
+	}
+	const float stalled = now - tr.lastProgressAt;
+	if (!tr.nudged)
+	{
+		if (stalled >= kCaptureHoldNudgeSec && dist2D > kCaptureHoldCloseDist)
+		{
+			tr.nudged = true;
+			tr.lastProgressAt = now;
+			return CAPTURE_HOLD_NUDGE_CLOSER;
+		}
+		if (stalled >= kCaptureHoldNudgeSec + kCaptureHoldGiveUpSec)
+			return CAPTURE_HOLD_END_STALLED;
+		return CAPTURE_HOLD_WAIT;
+	}
+	if (stalled >= kCaptureHoldGiveUpSec)
+		return CAPTURE_HOLD_END_STALLED;
+	return CAPTURE_HOLD_WAIT;
+}
+
 } // namespace EmpiresGoalRoam
 
 #endif

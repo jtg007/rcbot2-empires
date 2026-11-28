@@ -103,3 +103,8 @@ Measurements (emp_streetsoffire, NF CV at (-7548 -14179 -192), probe `empires_co
   The amount passed is not settled from the listing (100.0 constant at 0x94fbc8 is also the clamp); the cvar text suggests
   2.5 HP/s per player. Measure it in game (`use-build tick` hp in the bot log).
 - Bots: `bot_empires_use_build.cpp` (`rcbot_empires_use_build`) holds IN_USE with a new press edge every 0.45 s.
+
+## Scout sabotage via +use (2026-11-29, static)
+
+- `CEmpBuilding::Use` (`0x61e438`, `!InSameTeam` branch): requires activator class `+0x11c0 == 0` (Scout) and calls vfunc `+0x3c4` (`CEmpBuilding::CanBeSabotaged`).
+- `CEmpBuilding::CanBeSabotaged` (`0x613360`): returns `false` if `m_bFullyBuilt` (`+0x492`, set in `CEmpBuilding::SetHealth` at `0x61b2d5`) is 0; otherwise returns `!m_bSabotaged` (`+0x5c0`). Unbuilt enemy buildings ignore sabotage completely.

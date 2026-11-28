@@ -54,22 +54,57 @@ float Dist2D(const Vector& a, const Vector& b)
 	return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y));
 }
 
+class CSeismicLaneTraceFilter : public CTraceFilter
+{
+public:
+	CSeismicLaneTraceFilter(const IHandleEntity* self, const IHandleEntity* target)
+		: m_self(self), m_target(target) {}
+	bool ShouldHitEntity(IHandleEntity* entity, int) override
+	{
+		if (entity == m_self || entity == m_target)
+			return false;
+		IServerUnknown* unknown = static_cast<IServerUnknown*>(entity);
+		CBaseEntity* base = unknown != nullptr ? unknown->GetBaseEntity() : nullptr;
+		edict_t* e = base != nullptr && servergameents != nullptr ? servergameents->BaseEntityToEdict(base) : nullptr;
+		const char* name = e != nullptr ? e->GetClassName() : nullptr;
+		if (name == nullptr)
+			return true;
+		// Non-blocking volumes around refineries/buildings (canyon 20261128-222418: 7x
+		// seismic none why=not-visible hit=emp_resource_point).
+		if (std::strcmp(name, "emp_resource_point") == 0 ||
+			std::strcmp(name, "emp_eng_restrict") == 0 ||
+			std::strcmp(name, "emp_comm_restrict") == 0 ||
+			std::strcmp(name, "emp_building_vehicle_physbox") == 0)
+			return false;
+		return true;
+	}
+private:
+	const IHandleEntity* m_self;
+	const IHandleEntity* m_target;
+};
+
 // Clear lob path: line from the eye to the floor point in front of the target (where the
 // grenade lands and rolls in). Accepts a hit on the target or on any eligible building/deployable part.
 bool SeismicLaneClear(edict_t* self, edict_t* target, const Vector& eye, const Vector& land, const char*& hitClass)
 {
 	hitClass = "-";
-	CBotGlobals::isVisibleHitAllExceptPlayer(self, eye, land, target);
-	const trace_t* tr = CBotGlobals::getTraceResult();
-	if (tr == nullptr || tr->fraction >= 0.95f)
+	if (enginetrace == nullptr)
+		return false;
+	CSeismicLaneTraceFilter filter(self != nullptr ? self->GetIServerEntity() : nullptr,
+		target != nullptr ? target->GetIServerEntity() : nullptr);
+	Ray_t ray;
+	ray.Init(eye, land);
+	trace_t tr;
+	enginetrace->TraceRay(ray, MASK_SHOT, &filter, &tr);
+	if (tr.fraction >= 0.95f)
 		return true;
-	if (tr->m_pEnt != nullptr)
+	if (tr.m_pEnt != nullptr)
 	{
-		edict_t* hit = servergameents != nullptr ? servergameents->BaseEntityToEdict(tr->m_pEnt) : nullptr;
+		edict_t* hit = servergameents != nullptr ? servergameents->BaseEntityToEdict(tr.m_pEnt) : nullptr;
 		if (hit != nullptr && hit->GetClassName() != nullptr)
 		{
 			hitClass = hit->GetClassName();
-			if ((hit == target || EmpiresSeismic::IsSeismicTargetClass(hitClass)) && (tr->endpos - land).Length() < 64.0f)
+			if ((hit == target || EmpiresSeismic::IsSeismicTargetClass(hitClass)) && (tr.endpos - land).Length() < 64.0f)
 				return true;
 		}
 	}

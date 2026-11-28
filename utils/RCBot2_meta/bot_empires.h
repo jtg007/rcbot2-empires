@@ -995,6 +995,7 @@ private:
 	float m_flCombatBurstStart = -1.0f;
 	float m_flCombatPolishLogAt = 0.0f;
 	float m_flTacticalReloadNextCheck = 0.0f;
+	EmpiresLookLogic::TacticalReloadGuard m_tacticalReloadGuard;
 	int m_iMaxClipSeen[kEmpiresMaxTrackedWeapons] = {};
 	// combat_v2 wave 1 (bot_empires_combat_aim.h): corner-trace cache, aim error, steady RPG aim.
 	int m_iAimSteadyRocket = 0;
@@ -1914,6 +1915,9 @@ private:
 	float m_flEmpiresNavGoalDeadline = 0.0f;
 	float m_flEmpiresNavGoalHoldUntil = 0.0f;
 	bool m_bEmpiresNavGoalArrivedAtCapture = false;
+	float m_flCaptureHoldProgressAt = 0.0f;
+	int m_iCaptureHoldProgress = -1;
+	bool m_bCaptureHoldNudged = false;
 	// Grenadier mines around a defended point (max 8 live per player: a 9th
 	// blows up the oldest).
 	int m_iEmpiresDefendHoldEntity = -1;
@@ -1959,6 +1963,8 @@ private:
 	float m_flEmpiresBuildingActionReadyAt = 0.0f;
 	float m_flEmpiresBuildingActionPressUntil = 0.0f;
 	bool m_bEmpiresBuildingActionThrown = false;
+	int m_iSabotageSkipEntity = 0;
+	float m_flSabotageSkipUntil = 0.0f;
 	// Engineer seismic throw (5.31.2): mode 1 with a ballistic pitch, plus a flight/damage trace.
 	bool m_bEmpiresBuildingActionSeismic = false;
 	bool m_bEmpiresBuildingActionSeismicRunning = false;

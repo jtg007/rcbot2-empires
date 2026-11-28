@@ -166,6 +166,19 @@ inline bool AddHurtDamage(HurtWindow& w, float now, float damage, float maxHealt
 constexpr int kPolledHurtMinDamage = 3;                 // scrapes and tiny fall damage
 constexpr float kPolledHurtAttackerSeenSeconds = 1.5f;  // current enemy counts as attacker only if seen this recently
 constexpr float kPolledHurtEngineerInterruptShare = 0.2f; // unseen hit must cost 20 % to stop engineer work
+constexpr float kBuildAssignCoverProtectDist = 450.0f;  // suppress hurt cover only once near/at the build site
+
+// An engineer actively building or already at the site keeps working through fire; on a long open walk
+// across the map (canyon 20261128-222418: #8 took 66 dmg on an 18500-HU walk and died without cover),
+// taking brief hurt cover keeps the engineer alive to reach the site.
+inline bool BuildAssignBlocksHurtCover(int buildStage, bool repairActive, float distToSpot)
+{
+	if (buildStage <= 0 && !repairActive)
+		return false;
+	if (buildStage >= 2 || repairActive)
+		return true;
+	return distToSpot <= kBuildAssignCoverProtectDist;
+}
 
 struct PolledHurtInput
 {

@@ -89,6 +89,36 @@ int main()
 	Expect(both == 0, "both: no picks");
 	Expect(SimulateSectorHold(true, true, kNF, 180.0f) == 1, "own flag: one pick, kept");
 
+	// Capture hold progress watchdog: nudge closer after 5 s with no progress, end after +6 s.
+	{
+		CaptureHoldTracker tr;
+		tr.Start(10.0f, 0);
+		Expect(TickCaptureHoldProgress(tr, 14.0f, true, 0, 125.0f) == CAPTURE_HOLD_WAIT,
+			"capture hold waits before 5 s");
+		Expect(TickCaptureHoldProgress(tr, 15.1f, true, 0, 125.0f) == CAPTURE_HOLD_NUDGE_CLOSER,
+			"capture hold nudges closer at 5 s when far from pole");
+		Expect(TickCaptureHoldProgress(tr, 18.0f, true, 0, 20.0f) == CAPTURE_HOLD_WAIT,
+			"capture hold waits after nudge");
+		Expect(TickCaptureHoldProgress(tr, 21.2f, true, 0, 20.0f) == CAPTURE_HOLD_END_STALLED,
+			"capture hold ends after +6 s still stalled");
+
+		CaptureHoldTracker moving;
+		moving.Start(10.0f, 0);
+		Expect(TickCaptureHoldProgress(moving, 14.0f, true, 25, 100.0f) == CAPTURE_HOLD_WAIT,
+			"progress resets stall timer");
+		Expect(TickCaptureHoldProgress(moving, 18.5f, true, 25, 100.0f) == CAPTURE_HOLD_WAIT,
+			"no nudge within 5 s of last progress");
+		Expect(TickCaptureHoldProgress(moving, 22.0f, false, -1, 100.0f) == CAPTURE_HOLD_WAIT,
+			"unknown progress never ends hold early");
+
+		CaptureHoldTracker closeStuck;
+		closeStuck.Start(10.0f, 50);
+		Expect(TickCaptureHoldProgress(closeStuck, 15.5f, true, 50, 20.0f) == CAPTURE_HOLD_WAIT,
+			"already close to pole: no pointless nudge");
+		Expect(TickCaptureHoldProgress(closeStuck, 21.1f, true, 50, 20.0f) == CAPTURE_HOLD_END_STALLED,
+			"already close and stalled 11 s: end hold");
+	}
+
 	if (g_failures == 0)
 		std::printf("goal roam tests: PASS\n");
 	return g_failures == 0 ? 0 : 1;

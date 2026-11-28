@@ -412,10 +412,62 @@ inline bool PickSmartIdleYaw(const IdleRaySample* samples, std::size_t count,
 
 constexpr float kTacticalReloadQuietSec = 2.5f;
 constexpr float kTacticalReloadThreshold = 0.60f; // user 27.11.: 40 % fired almost never
+constexpr int kTacticalReloadMaxStalls = 2;
+constexpr float kTacticalReloadStallCooldown = 30.0f;
 constexpr float kCombatFireFallbackSec = 0.35f;
 constexpr float kLongRangeBurstDist = 750.0f;
 constexpr float kBurstFireSec = 0.55f;
 constexpr float kBurstPauseSec = 0.18f;
+
+// Guards against repeating tactical-reload forever when a weapon ignores IN_RELOAD (canyon 20261128-222418:
+// nf_smg3 clip=4/14 repeated 13x in 39 s). Two attempts leaving clip1 unchanged pause this (weapon, clip1)
+// pair for 30 s; any clip or weapon change clears the pause immediately.
+struct TacticalReloadGuard
+{
+	int lastWeaponId = -1;
+	int lastClip = -1;
+	int stallCount = 0;
+	float blockedUntil = 0.0f;
+
+	void Reset()
+	{
+		lastWeaponId = -1;
+		lastClip = -1;
+		stallCount = 0;
+		blockedUntil = 0.0f;
+	}
+
+	bool IsBlocked(int weaponId, int clip1, float now)
+	{
+		if (weaponId != lastWeaponId || clip1 != lastClip)
+		{
+			stallCount = 0;
+			blockedUntil = 0.0f;
+			return false;
+		}
+		return now < blockedUntil;
+	}
+
+	// Returns true on the attempt that triggers the stall pause (so the caller logs stall-escalate).
+	bool NoteAttempt(int weaponId, int clip1, float now)
+	{
+		if (weaponId == lastWeaponId && clip1 == lastClip)
+		{
+			++stallCount;
+			if (stallCount >= kTacticalReloadMaxStalls)
+			{
+				blockedUntil = now + kTacticalReloadStallCooldown;
+				return true;
+			}
+			return false;
+		}
+		lastWeaponId = weaponId;
+		lastClip = clip1;
+		stallCount = 0;
+		blockedUntil = 0.0f;
+		return false;
+	}
+};
 
 inline bool ShouldTacticalReload(bool hasVisibleEnemy, float timeSinceEnemySeen,
 	int clip1, int maxClip1, int reserveAmmo, bool busyAction, bool meleeOrExplosive)

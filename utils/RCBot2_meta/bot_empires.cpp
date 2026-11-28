@@ -1860,7 +1860,9 @@ void CBotEmpires::pollEmpiresHurt(int health, bool worldDamage, const Vector* da
 	edict_t* enemy = m_pEnemy.get();
 	if (enemy != nullptr && engine != nullptr && m_fLastSeeEnemy > 0.0f && CBotGlobals::entityIsAlive(enemy))
 		in.enemySeenAgo = (std::max)(0.0f, static_cast<float>(engine->Time()) - m_fLastSeeEnemy);
-	in.buildAssigned = m_iBuildAssignStage != 0;
+	in.buildAssigned = EmpiresSkirmishLogic::BuildAssignBlocksHurtCover(
+		m_iBuildAssignStage, isEmpiresEngineerRepairActionActive(),
+		(m_vBuildAssignSpot - getOrigin()).Length2D());
 	const EmpiresSkirmishLogic::PolledHurtDecision d = EmpiresSkirmishLogic::DecidePolledHurt(in);
 	if (!d.fire)
 		return;
@@ -1939,8 +1941,11 @@ bool CBotEmpires::hurt(edict_t* pAttacker, const int iHealthNow,
 	if (!sectorOrderCover && !m_bPolledHurt)
 		noteEmpiresTurretThreat(pAttacker);
 	// In a skirmish the bot takes cover itself and keeps shooting (bot_empires_skirmish.cpp); the
-	// generic hide schedule walked away with the fire held.
-	if (m_bSkirmishActive && rcbot_empires_fight_cover.GetBool() && gpGlobals != nullptr &&
+	// generic hide schedule walked away with the fire held. Exception: if skirmish is pinned in place
+	// without any valid step or cover (coast 20261128-230321: no-step + cover skip at 36 HP), allow
+	// navmesh hurt cover to pull the bot out of fire.
+	const bool skirmishPinned = m_iSkirmishPhase == 2 && m_iSkirmishSteps == 0 && m_iSkirmishCovers == 0;
+	if (m_bSkirmishActive && !skirmishPinned && rcbot_empires_fight_cover.GetBool() && gpGlobals != nullptr &&
 		gpGlobals->curtime - m_flSkirmishTick < 0.5f)
 	{
 		logEmpiresHurtCoverSkip("skirmish", iHealthNow);
@@ -2126,6 +2131,8 @@ bool CBotEmpires::hurt(edict_t* pAttacker, const int iHealthNow,
 					RCBOT_DIAG("[RCBOT2] cover sector-pause userid=%d resume_in=%.0f\n", engine->GetPlayerUserId(m_pEdict),
 						coverSeconds);
 				}
+				if (m_bSkirmishActive)
+					endEmpiresSkirmish("hurt-cover");
 				m_pSchedules->removeSchedule(SCHED_GOOD_HIDE_SPOT);
 				m_flMeshCoverUntil = gpGlobals->curtime +
 					(navmeshHurtCover ? EmpiresSkirmishLogic::kHurtCoverMaxDuration : 12.0f);
@@ -5947,10 +5954,13 @@ void CBotEmpires::getTasks(const unsigned iIgnore)
 		m_pEdict == g_empireScoutPriorityFixture.scoutEdict)
 		return;
 
-	// 3.25: a build order (priority tier 1/2) ends the hurt cover at once.
+	// 3.25: active on-site build work (tier 1/2) ends hurt cover at once; a long open walk stays protected.
+	const bool buildWorkPreemptsCover = EmpiresSkirmishLogic::BuildAssignBlocksHurtCover(
+		m_iBuildAssignStage, isEmpiresEngineerRepairActionActive(),
+		(m_vBuildAssignSpot - getOrigin()).Length2D());
 	if (m_flMeshCoverUntil > 0 && m_pSchedules && m_pSchedules->isCurrentSchedule(SCHED_GOOD_HIDE_SPOT) &&
 		rcbot_empires_navmesh_hurt_cover.GetBool() &&
-		EmpiresSkirmishLogic::ShouldEndHurtCover(0.0f, false, 0.0f, 1.0f, m_iBuildAssignStage != 0))
+		EmpiresSkirmishLogic::ShouldEndHurtCover(0.0f, false, 0.0f, 1.0f, buildWorkPreemptsCover))
 		m_flMeshCoverUntil = gpGlobals->curtime;
 	if (m_flMeshCoverUntil > 0 && gpGlobals->curtime >= m_flMeshCoverUntil && m_pSchedules &&
 		m_pSchedules->isCurrentSchedule(SCHED_GOOD_HIDE_SPOT))
@@ -8648,6 +8658,11 @@ void CBotEmpires::tickEmpiresBuildAssignment()
 	if (!isAlive())
 	{
 		m_fBuildAssignProgressAt = now; // dead time is no stall
+		return;
+	}
+	if (m_pSchedules != nullptr && m_pSchedules->isCurrentSchedule(SCHED_GOOD_HIDE_SPOT))
+	{
+		m_fBuildAssignProgressAt = now; // brief hurt cover on the long walk is no stall
 		return;
 	}
 	if (health >= maxHealth)

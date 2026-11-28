@@ -8,6 +8,7 @@
 #include "bot_empires.h"
 #include "bot_empires_binary.h"
 #include "bot_empires_lawliet.h"
+#include "bot_empires_native_placement.h"
 #include "bot_globals.h"
 #include "bot_cvars.h"
 #include "bot_getprop.h"
@@ -28,6 +29,21 @@ constexpr float kHealReach = 88.0f;      // eye to chest centre; the kit traces 
 constexpr float kHealCloseIn = 220.0f;   // from here walk straight at the chest like the repair action
 constexpr float kHealNoHealWindow = 4.0f; // in reach, no HP gained
 constexpr float kHealApproachWindow = 8.0f;
+
+// Seated commanders in Empires detach m_hVehicle (-1), report IsInAVehicle()==false and move their
+// player entity to (0, 0, 0) (coast 20261128-230321 / 20261129-001717). Never walk to them for healing.
+bool PlayerInCommanderMode(edict_t* player)
+{
+	if (engine == nullptr || player == nullptr || player->IsFree())
+		return false;
+	bool commander = false;
+	EmpiresNativePlacement::ContextIdentity identity;
+	if (EmpiresNativePlacement::CaptureContext(engine->IndexOfEdict(player), identity) &&
+		EmpiresNativePlacement::ReadCommanderMode(identity, commander) && commander)
+		return true;
+	const Vector o = CBotGlobals::entityOrigin(player);
+	return o.x == 0.0f && o.y == 0.0f && o.z == 0.0f;
+}
 constexpr float kHealTimeout = 25.0f;
 constexpr float kHealSkip = 30.0f;
 constexpr int kReviveReserve = 50; // Command_emp_revive needs 50 clip
@@ -565,6 +581,10 @@ void CBotEmpires::tickEmpiresSeekMedic()
 			if (info == nullptr || !info->IsConnected() || info->IsDead() || info->IsInAVehicle() ||
 				info->GetTeamIndex() != team || info->GetHealth() <= 0)
 				continue;
+			// Commanders in the CV often report IsInAVehicle()==false and m_hVehicle==-1 in Empires
+			// (coast 20261128-230321: scout #5 ran twice to commander #3 in the CV and stalled 21 s).
+			if (EmpiresVehiclePlayerVehicle(this, player) >= 0 || PlayerInCommanderMode(player))
+				continue;
 			int cls = -1;
 			bool desired = false, known = false;
 			const char* prop = nullptr;
@@ -601,6 +621,13 @@ void CBotEmpires::tickEmpiresSeekMedic()
 	if (engineer == nullptr || !CBotGlobals::entityIsAlive(engineer))
 	{
 		endEmpiresSeekMedic("engineer-gone", 2.0f);
+		return;
+	}
+	IPlayerInfo* engInfo = playerinfomanager->GetPlayerInfo(engineer);
+	if ((engInfo != nullptr && engInfo->IsInAVehicle()) || EmpiresVehiclePlayerVehicle(this, engineer) >= 0 ||
+		PlayerInCommanderMode(engineer))
+	{
+		endEmpiresSeekMedic("engineer-in-vehicle", 2.0f);
 		return;
 	}
 	const Vector goal = CBotGlobals::entityOrigin(engineer);

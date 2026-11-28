@@ -211,6 +211,12 @@ int main()
 		d = DecidePolledHurt(in);
 		Expect(d.fire && d.passAttacker && !d.allowCover && !d.interruptEngineer,
 			"build assignment: hurt bookkeeping only, no cover, no engineer stop");
+
+		Expect(!BuildAssignBlocksHurtCover(0, false, 100.0f), "no build assign -> cover allowed");
+		Expect(BuildAssignBlocksHurtCover(2, false, 2000.0f), "stage 2 building -> suppresses cover");
+		Expect(BuildAssignBlocksHurtCover(1, true, 2000.0f), "active repair -> suppresses cover");
+		Expect(BuildAssignBlocksHurtCover(1, false, 300.0f), "stage 1 close to site -> suppresses cover");
+		Expect(!BuildAssignBlocksHurtCover(1, false, 1800.0f), "stage 1 long open walk -> cover allowed");
 	}
 
 	if (g_failures != 0)

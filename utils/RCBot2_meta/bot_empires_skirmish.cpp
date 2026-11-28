@@ -54,25 +54,41 @@ EmpiresTeamDirector::NearDeathRing s_nearDeaths[4];
 class CSkirmishTraceFilter : public CTraceFilter
 {
 public:
-	CSkirmishTraceFilter(const IHandleEntity* self, const IHandleEntity* enemy) : m_self(self), m_enemy(enemy) {}
+	CSkirmishTraceFilter(const IHandleEntity* self, const IHandleEntity* enemy,
+		const Vector& selfOrigin, int selfTeam)
+		: m_self(self), m_enemy(enemy), m_selfOrigin(selfOrigin), m_selfTeam(selfTeam) {}
 	bool ShouldHitEntity(IHandleEntity* entity, int) override
 	{
 		if (entity == m_self || entity == m_enemy)
 			return false;
 		// Volumes a player walks through. Bots fight on resource points, and the start-solid hit on
 		// emp_resource_point rejected every step there (match 20261123-133220: 8 of 11 no-step
-		// fights); same list as the navmesh stuck trace.
+		// fights); same list as the navmesh stuck trace. Ammo crates are step-over props, and a
+		// teammate pressed right next to our start (< 44 HU) caused startsolid on every direction
+		// (coast 20261128-230321: 20/34 no-step fights).
 		IServerUnknown* unknown = static_cast<IServerUnknown*>(entity);
 		CBaseEntity* base = unknown != nullptr ? unknown->GetBaseEntity() : nullptr;
 		edict_t* e = base != nullptr && servergameents != nullptr ? servergameents->BaseEntityToEdict(base) : nullptr;
 		const char* name = e != nullptr ? e->GetClassName() : nullptr;
-		return name == nullptr || (std::strcmp(name, "emp_resource_point") != 0 &&
-			std::strcmp(name, "emp_eng_restrict") != 0 && std::strcmp(name, "emp_comm_restrict") != 0 &&
-			std::strcmp(name, "emp_building_vehicle_physbox") != 0);
+		if (name == nullptr)
+			return true;
+		if (std::strcmp(name, "emp_resource_point") == 0 ||
+			std::strcmp(name, "emp_eng_restrict") == 0 ||
+			std::strcmp(name, "emp_comm_restrict") == 0 ||
+			std::strcmp(name, "emp_building_vehicle_physbox") == 0 ||
+			std::strcmp(name, "emp_nf_ammo_crate") == 0 ||
+			std::strcmp(name, "emp_imp_ammo_crate") == 0)
+			return false;
+		if (std::strcmp(name, "player") == 0 && CClassInterface::getTeam(e) == m_selfTeam &&
+			(CBotGlobals::entityOrigin(e) - m_selfOrigin).Length2D() < 44.0f)
+			return false;
+		return true;
 	}
 private:
 	const IHandleEntity* m_self;
 	const IHandleEntity* m_enemy;
+	Vector m_selfOrigin;
+	int m_selfTeam;
 };
 
 // Preferred distance band from class and weapon (3.25, bot_empires_skirmish_logic.h): a shotgun
@@ -118,7 +134,8 @@ bool CBotEmpires::empiresSkirmishSpotSafe(const Vector& origin, const Vector& wa
 		return false;
 
 	CSkirmishTraceFilter filter(m_pEdict != nullptr ? m_pEdict->GetIServerEntity() : nullptr,
-		enemy != nullptr ? enemy->GetIServerEntity() : nullptr);
+		enemy != nullptr ? enemy->GetIServerEntity() : nullptr,
+		origin, m_pEdict != nullptr ? CClassInterface::getTeam(m_pEdict) : -1);
 	trace_t hit;
 	Ray_t ray;
 	// Player hull lifted over steps; anything solid in between (wall, prop, building, teammate) blocks.

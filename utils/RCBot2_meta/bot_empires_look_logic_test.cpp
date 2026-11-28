@@ -176,6 +176,21 @@ void TestCombatPolish()
 	Expect(!ShouldTacticalReload(false, 3.0f, 8, 30, 0, false, false),
 		"must not tactical-reload with 0 reserve");
 
+	// Tactical reload stall guard: 2 unchanged attempts pause (weapon, clip) for 30 s; clip/weapon change resets.
+	{
+		TacticalReloadGuard g;
+		Expect(!g.IsBlocked(4, 4, 10.0f), "initial attempt not blocked");
+		Expect(!g.NoteAttempt(4, 4, 10.0f), "first attempt does not stall");
+		Expect(!g.IsBlocked(4, 4, 13.0f), "still allowed on retry 1");
+		Expect(!g.NoteAttempt(4, 4, 13.0f), "first unchanged retry counts stall 1");
+		Expect(!g.IsBlocked(4, 4, 16.0f), "still allowed on retry 2");
+		Expect(g.NoteAttempt(4, 4, 16.0f), "second unchanged retry triggers stall pause");
+		Expect(g.IsBlocked(4, 4, 20.0f), "blocked during 30 s cooldown");
+		Expect(!g.IsBlocked(4, 3, 20.0f), "clip change clears cooldown immediately");
+		Expect(!g.IsBlocked(5, 4, 20.0f), "weapon change clears cooldown immediately");
+		Expect(!g.IsBlocked(4, 4, 47.0f), "unblocked after 30 s cooldown");
+	}
+
 	// Fire discipline:
 	// 1. Point blank -> always allowed.
 	Expect(ShouldAllowCombatFire(80.0f, 0.2f, 0.0f, 0.0f, false, false),

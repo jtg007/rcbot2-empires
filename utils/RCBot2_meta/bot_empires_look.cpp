@@ -11,6 +11,7 @@
 #include "bot_empires.h"
 #include "bot_empires_look_logic.h"
 #include "bot_buttons.h"
+#include "in_buttons.h"
 #include "bot_cvars.h"
 #include "bot_getprop.h"
 #include "bot_globals.h"
@@ -137,6 +138,7 @@ void CBotEmpires::resetEmpiresLookState()
 	m_flCombatBurstStart = -1.0f;
 	m_flCombatPolishLogAt = 0.0f;
 	m_flTacticalReloadNextCheck = 0.0f;
+	m_tacticalReloadGuard.Reset();
 	for (int& maxClip : m_iMaxClipSeen)
 		maxClip = 0;
 	m_cornerCache = EmpiresCombatAim::CornerCache();
@@ -465,12 +467,28 @@ void CBotEmpires::tickEmpiresTacticalReload()
 		isEmpiresCommanderMoveActive();
 	const bool meleeOrExplosive = weapon->isMelee() || weapon->isExplosive() || weapon->isSpecial();
 	const int maxClip = (wid >= 0 && wid < kEmpiresMaxTrackedWeapons) ? m_iMaxClipSeen[wid] : 0;
-	const int reserve = weapon->getAmmo(this);
+	int primaryAmmoType = -1, secondaryAmmoType = -1;
+	CClassInterface::getAmmoTypes(activeEdict, &primaryAmmoType, &secondaryAmmoType);
+	const int reserve = primaryAmmoType >= 0 ? getAmmo(primaryAmmoType) : weapon->getAmmo(this);
+
+	if (m_tacticalReloadGuard.IsBlocked(wid, clip1, now))
+		return;
 
 	if (EmpiresLookLogic::ShouldTacticalReload(hasVisibleEnemy, sinceEnemy, clip1, maxClip,
 		reserve, busyAction, meleeOrExplosive))
 	{
-		reload();
+		if (m_tacticalReloadGuard.NoteAttempt(wid, clip1, now))
+		{
+			RCBOT_DIAG("[RCBOT2] stall-escalate who=tactical-reload stage=1 reason=clip-unchanged userid=%d weapon=%s clip=%d/%d reserve=%d\n",
+				engine->GetPlayerUserId(m_pEdict), weapon->getWeaponInfo()->getWeaponName(),
+				clip1, maxClip, reserve);
+			m_flTacticalReloadNextCheck = now + 3.0f;
+			return;
+		}
+		if (m_pButtons != nullptr && m_pButtons->canPressButton(IN_RELOAD))
+			m_pButtons->holdButton(IN_RELOAD, 0.0f, 0.2f);
+		else
+			reload();
 		m_flTacticalReloadNextCheck = now + 3.0f;
 		RCBOT_DIAG("[RCBOT2] tactical-reload userid=%d weapon=%s clip=%d/%d reserve=%d quiet=%.1f\n",
 			engine->GetPlayerUserId(m_pEdict), weapon->getWeaponInfo()->getWeaponName(),

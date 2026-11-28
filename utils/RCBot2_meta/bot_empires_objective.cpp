@@ -881,7 +881,7 @@ namespace
 		switch (type)
 		{
 		case NAVGOAL_REPAIR: return 40.0f;   // stand point next to the building
-		case NAVGOAL_CAPTURE: return 150.0f;
+		case NAVGOAL_CAPTURE: return 90.0f;  // coast 20261128-230321: 150 left bots outside the cap trigger
 		case NAVGOAL_DEFEND: return 250.0f;
 		case NAVGOAL_RESOURCE: return 200.0f;
 		default: return 300.0f; // building/commander origins sit inside solids
@@ -1976,6 +1976,16 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 		{
 			if (m_iEmpiresBuildingActionMode == 3)
 				RCBOT_DIAG("[RCBOT2] scout-stun end userid=%d reason=%s\n", userId, alive ? "timeout" : "target-gone");
+			else if (m_iEmpiresBuildingActionMode == 2 && alive && target != nullptr)
+			{
+				// Sabotage timed out (unreachable +use, wall/prop or non-sabotageable): back off
+				// for 30 s instead of freezing in an 8 s loop (canyon 20261128-222418: 13/14 timeouts).
+				m_iSabotageSkipEntity = engine->IndexOfEdict(target);
+				m_flSabotageSkipUntil = now + 30.0f;
+				RCBOT_DIAG("[RCBOT2] stall-escalate who=sabotage stage=1 reason=timeout userid=%d target=%d class=%s dist=%.0f\n",
+					userId, m_iSabotageSkipEntity, targetClass != nullptr ? targetClass : "?",
+					empiresNavGoalDistance2D(getOrigin(), CBotGlobals::entityOrigin(target)));
+			}
 			abortEmpiresBuildingAction(alive ? "timeout" : "target-gone");
 			return false;
 		}
@@ -2497,11 +2507,18 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 			int health = 0;
 			if (!readEmpiresEntityIntProperty(e, "m_iHealth", health) || health <= 0)
 				continue;
+			// CEmpBuilding::CanBeSabotaged (server_srv.so 0x613360) checks m_bFullyBuilt (+0x492) and
+			// !m_bSabotaged (+0x5c0); unbuilt buildings ignore +use sabotage completely (canyon 20261128-222418).
+			bool fullyBuilt = true;
+			if (readEmpiresEntityBoolProperty(e, "m_bFullyBuilt", fullyBuilt) && !fullyBuilt)
+				continue;
 			bool sabotaged = false;
 			if (readEmpiresEntityBoolProperty(e, "m_bSabotaged", sabotaged) && sabotaged)
 				continue;
 			bool canSabotage = true;
 			if (readEmpiresEntityBoolProperty(e, "m_bCanBeSabotaged", canSabotage) && !canSabotage)
+				continue;
+			if (index == m_iSabotageSkipEntity && now < m_flSabotageSkipUntil)
 				continue;
 			const Vector at = CBotGlobals::entityOrigin(e);
 			const float dist = empiresNavGoalDistance2D(origin, at);
@@ -2789,15 +2806,44 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 				if (point.teamOwnerKnown && point.teamOwner == team)
 				{
 					m_bEmpiresNavGoalArrivedAtCapture = false;
+					m_flEmpiresNavGoalHoldUntil = 0.0f;
 					const std::string detail = "point=" +
 						std::to_string(point.pointIndex) + ";navmesh-goal";
 					EmpiresAnalysis::RecordBotEvent(this, "CAPTURE_COMPLETED",
 						nullptr, detail.c_str());
+					break;
+				}
+				const Vector anchor = point.groundApproachKnown ? point.groundApproachOrigin : point.origin;
+				const float dist2D = empiresNavGoalDistance2D(getOrigin(), anchor);
+				EmpiresGoalRoam::CaptureHoldTracker tr;
+				tr.lastProgressAt = m_flCaptureHoldProgressAt;
+				tr.lastProgress = m_iCaptureHoldProgress;
+				tr.nudged = m_bCaptureHoldNudged;
+				const EmpiresGoalRoam::CaptureHoldAction action = EmpiresGoalRoam::TickCaptureHoldProgress(
+					tr, now, point.progressKnown, point.progress, dist2D);
+				m_flCaptureHoldProgressAt = tr.lastProgressAt;
+				m_iCaptureHoldProgress = tr.lastProgress;
+				m_bCaptureHoldNudged = tr.nudged;
+				if (action == EmpiresGoalRoam::CAPTURE_HOLD_NUDGE_CLOSER)
+				{
+					RCBOT_DIAG("[RCBOT2] stall-escalate who=capture-hold stage=1 reason=no-progress userid=%d entity=%d dist=%.0f progress=%d\n",
+						engine->GetPlayerUserId(m_pEdict), point.entityIndex, dist2D, point.progress);
+					if (!requestNavigation(anchor, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, point.entityIndex))
+						setMoveTo(anchor);
+					m_flEmpiresNavGoalHoldUntil = (std::max)(m_flEmpiresNavGoalHoldUntil, now + 10.0f);
+				}
+				else if (action == EmpiresGoalRoam::CAPTURE_HOLD_END_STALLED)
+				{
+					RCBOT_DIAG("[RCBOT2] stall-escalate who=capture-hold stage=2 reason=no-progress userid=%d entity=%d dist=%.0f progress=%d\n",
+						engine->GetPlayerUserId(m_pEdict), point.entityIndex, dist2D, point.progress);
+					m_bEmpiresNavGoalArrivedAtCapture = false;
+					m_flEmpiresNavGoalHoldUntil = 0.0f;
 				}
 				break;
 			}
 		}
-		return true;
+		if (m_flEmpiresNavGoalHoldUntil > now)
+			return true;
 	}
 	m_flEmpiresNavGoalHoldUntil = 0.0f;
 	m_bEmpiresNavGoalArrivedAtCapture = false;
@@ -2946,6 +2992,18 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 			{
 				m_flEmpiresNavGoalHoldUntil = now + kNavGoalCaptureHold;
 				m_bEmpiresNavGoalArrivedAtCapture = true;
+				m_flCaptureHoldProgressAt = now;
+				m_iCaptureHoldProgress = -1;
+				m_bCaptureHoldNudged = false;
+				const CEmpiresMod* pCapMod = static_cast<const CEmpiresMod*>(CBotGlobals::getCurrentMod());
+				for (const CEmpiresMod::CapturePointObservation& point : pCapMod->getCapturePoints())
+				{
+					if (point.entityIndex == m_iEmpiresNavGoalEntity && point.progressKnown)
+					{
+						m_iCaptureHoldProgress = point.progress;
+						break;
+					}
+				}
 				const std::string startDetail = "entity=" +
 					std::to_string(m_iEmpiresNavGoalEntity) + ";navmesh-goal";
 				EmpiresAnalysis::RecordBotEvent(this, "CAPTURE_STARTED",
