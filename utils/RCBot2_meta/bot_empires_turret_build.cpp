@@ -401,6 +401,19 @@ bool CBotEmpires::handleEmpiresRefineryTurret()
 			userId, EmpiresTurretPlan::TurretLabelForItem(m_iTurretBuildItem), m_iTurretRefinery,
 			m_vTurretSpot.x, m_vTurretSpot.y, m_vTurretSpot.z, m_flTurretYaw, best, m_iTurretAttempt);
 	}
+	// Resumed after an interruption (build-assign, radar): the claim lapsed meanwhile and another
+	// Engineer took the same spot (Canyon 20261129-003123: #3 and #11 both placed at refinery 75 and
+	// both failed). Only the current holder goes on.
+	if (s_claim[m_iTurretRefinery].engineerUserId != userId && s_claim[m_iTurretRefinery].engineerUserId >= 0 &&
+		now < s_claim[m_iTurretRefinery].until)
+	{
+		RCBOT_DIAG("[RCBOT2] refinery-turret end userid=%d refinery=%d reason=claimed holder=%d\n", userId,
+			m_iTurretRefinery, s_claim[m_iTurretRefinery].engineerUserId);
+		m_iTurretRefinery = 0;
+		m_flTurretNextSearch = now + 3.0f;
+		cancelNavigationAttempt("refinery-turret-claimed");
+		return false;
+	}
 	s_claim[m_iTurretRefinery] = {userId, now + 3.0f};
 
 	edict_t* refinery = engine->PEntityOfEntIndex(m_iTurretRefinery);

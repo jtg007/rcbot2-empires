@@ -100,6 +100,19 @@ void TestEntryAim()
 	Expect(std::fabs(Normalize(past + 90.0f)) < 45.0f, "past the passage still along the axis");
 }
 
+void TestPassageAimHandoff()
+{
+	const float first = BlendPassageAim(-79.0f, -103.0f, 977.0f);
+	const float second = BlendPassageAim(-80.0f, -104.0f, 819.0f);
+	Expect(first < -79.0f && second > -104.0f && std::fabs(second - first) < 10.0f,
+		"Coast approach begins alignment early and avoids the 25-degree target jump");
+	Expect(Near(BlendPassageAim(170.0f, -170.0f, 850.0f), 180.0f),
+		"blend takes the short turn across the yaw boundary");
+	Expect(Near(BlendPassageAim(20.0f, 55.0f, 0.0f), 20.0f) &&
+		Near(BlendPassageAim(20.0f, 55.0f, 250.0f), 55.0f),
+		"alignment reaches full weight on approach and blends back to the route at the anchor");
+}
+
 void TestPolylineCurveSpeed()
 {
 	const TurnProfile apc = ProfileForChassis(1);
@@ -208,6 +221,7 @@ int main()
 	TestAllForwardBlocked();
 	TestSmoothing();
 	TestEntryAim();
+	TestPassageAimHandoff();
 	TestPolylineCurveSpeed();
 	TestPassageApproachSpeed();
 	TestTwoStageBrakingAndHeadingCap();

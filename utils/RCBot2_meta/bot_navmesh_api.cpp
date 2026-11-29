@@ -375,6 +375,24 @@ int BlockEdgesBehindBox(const Vector &from, const Vector &mins, const Vector &ma
 	return count;
 }
 
+// Finished engineer wall: an unfinished one is still the build target (dev_deploy 20261129-014756/-014920:
+// detouring it kept the engineer off the third piece, build-up-timeout at 27/100).
+bool IsFinishedEngineerWall(edict_t *edict)
+{
+	CBaseEntity *base = edict != nullptr && edict->GetUnknown() != nullptr ? edict->GetUnknown()->GetBaseEntity() : nullptr;
+	const datamap_t *map = base != nullptr ? CBaseEntity_GetDataDescMap(base) : nullptr;
+	if (map == nullptr)
+		return false;
+	const unsigned healthOffset = UTIL_FindInDataMap(map, "m_iHealth");
+	const unsigned maxOffset = UTIL_FindInDataMap(map, "m_iMaxHealth");
+	if (healthOffset == 0 || maxOffset == 0)
+		return false;
+	const char *raw = reinterpret_cast<const char *>(base);
+	const int health = *reinterpret_cast<const int *>(raw + healthOffset);
+	const int maxHealth = *reinterpret_cast<const int *>(raw + maxOffset);
+	return maxHealth > 0 && health >= maxHealth;
+}
+
 bool IsBuiltEmpiresMapObject(edict_t *edict)
 {
 	if (edict == nullptr || edict->IsFree())
@@ -1125,7 +1143,11 @@ std::vector<BuildingBox> CollectSolidBuildings(const edict_t* drivenVehicle = nu
 		const bool builtMapWall = name != nullptr && std::strcmp(name, "emp_eng_map_model") == 0 &&
 			IsBuiltEmpiresMapObject(edict);
 		const bool isPhysbox = name != nullptr && std::strstr(name, "physbox") != nullptr;
-		if (name == nullptr || (!commanderVehicle && !vehicleProp && !builtMapWall &&
+		// Engineer walls are unknown to the mesh too (Canyon 20261129-003123: 28 of 56 infantry
+		// navmesh-stuck hits were emp_eng_walls; #11 walked into his own wall #275 six times).
+		const bool engineerWall = rcbot_empires_nav_wall_detour.GetBool() && name != nullptr &&
+			std::strcmp(name, "emp_eng_walls") == 0 && IsFinishedEngineerWall(edict);
+		if (name == nullptr || (!commanderVehicle && !vehicleProp && !builtMapWall && !engineerWall &&
 			(std::strncmp(name, "emp_building_", 13) != 0 || (drivenVehicle == nullptr && isPhysbox))))
 			continue;
 		ICollideable* collideable = edict->GetCollideable();

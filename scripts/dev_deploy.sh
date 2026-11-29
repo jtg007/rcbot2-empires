@@ -18,8 +18,8 @@ if [[ "${DEPLOY_RANK:-0}" == 1 ]]; then
   exec scripts/dev.sh "${1:-emp_crossroads}" 2 15
 fi
 DEV_NO_RECORDER="${DEV_NO_RECORDER-1}" DEV_TIMESCALE="${2:-4}" DEV_ROSTER="${DEV_ROSTER:-2:1 2:3}" \
-DEV_PRE="emp_sv_resource_multiplier_be 10;emp_sv_resource_multiplier_nf 10;emp_sv_refinery_multiplier 30;emp_sv_research_complete 1;rcbot_empires_vehicles 0;rcbot_empires_engineer_deployables ${DEPLOY_MODE:-3}" \
-DEV_CMDS="" \
+DEV_PRE="emp_sv_resource_multiplier_be 10;emp_sv_resource_multiplier_nf 10;emp_sv_refinery_multiplier 30;emp_sv_research_complete 1;rcbot_empires_vehicles 0;rcbot_empires_auto_commander 0;rcbot_empires_engineer_deployables ${DEPLOY_MODE:-3}${DEPLOY_PRE:+;$DEPLOY_PRE}" \
+DEV_CMDS="${DEPLOY_CMDS:-}" \
 DEV_UNTIL="${DEV_UNTIL:-deploy done .*item=(radar|camera)|stall-escalate who=deploy}" \
 DEV_EXPECT='^\[RCBOT2\] deploy done .*item=(radar|camera)' \
 DEV_FAIL='stall-escalate who=deploy' \

@@ -19,6 +19,7 @@ constexpr float kForwardLimit = 100.0f; // slots further off the hull axis are l
 constexpr float kDesiredSafe = 0.35f;   // route direction kept as is below this danger
 constexpr float kSmoothWeight = 0.15f;  // pull toward the last chosen yaw (no steering flutter)
 constexpr float kBrakeDecel = 300.0f;   // HU/s^2 conservative braking decel for speed caps
+constexpr float kPassagePreview = 1200.0f;
 
 struct Point2D
 {
@@ -111,6 +112,18 @@ inline float EntryAim(float x, float y, float gateX, float gateY, float axisYaw,
 	const float back = along - lead;                         // aim point = passage - axis * back
 	const float tx = gateX - ax * back, ty = gateY - ay * back;
 	return std::atan2(ty - y, tx - x) * 180.0f / 3.14159265f;
+}
+
+// Lead the driver onto the passage axis over several steering updates. Fade back to the
+// route near the anchor so moving past it does not suddenly reverse the steering command.
+inline float BlendPassageAim(float routeYaw, float entryYaw, float distance)
+{
+	constexpr float kFullAlignmentDistance = 500.0f;
+	constexpr float kReleaseDistance = 150.0f;
+	const float approach = (kPassagePreview - distance) / (kPassagePreview - kFullAlignmentDistance);
+	const float weight = (std::max)(0.0f, (std::min)({1.0f, approach, distance / kReleaseDistance}));
+	const float blend = weight * weight * (3.0f - 2.0f * weight);
+	return Normalize(routeYaw + blend * Normalize(entryYaw - routeYaw));
 }
 
 struct Result
@@ -259,7 +272,7 @@ inline float PassageApproachSpeed(float x, float y, float heading, float gateX, 
 	const float dx = gateX - x;
 	const float dy = gateY - y;
 	const float toGate = std::hypot(dx, dy);
-	if (toGate > 1200.0f)
+	if (toGate > kPassagePreview)
 		return 0.0f;
 	const float along = dx * ax + dy * ay;
 	if (along <= -50.0f)

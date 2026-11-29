@@ -135,6 +135,8 @@ extern ConVar rcbot_empires_humans_first;
 extern ConVar rcbot_empires_use_build;
 extern ConVar rcbot_empires_squad_engineers;
 extern ConVar rcbot_empires_commander_far_core;
+extern ConVar rcbot_empires_escort_standoff;
+extern ConVar rcbot_empires_nav_wall_detour;
 extern ConVar rcbot_empires_factory_builders;
 extern ConVar rcbot_empires_engineer_quota;
 extern ConVar rcbot_empires_factory_gap;

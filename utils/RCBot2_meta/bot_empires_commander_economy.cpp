@@ -2057,12 +2057,40 @@ void CBotEmpires::tickCommanderEconomy()
 					escort = engineer;
 				}
 			}
-		if (best != nullptr && escort != nullptr && escort->requestEmpiresCommanderMoveTest(best->origin))
+		// Stop short of the point: the site check wants every friend >= kHullClearance from it, and the
+		// point's prop sits at its centre (Canyon 20261129-003123: #10 jumped 35 s against prop #65 at
+		// res_6 and blocked its own refinery).
+		Vector escortGoal = best != nullptr ? best->origin : Vector(0, 0, 0);
+		if (best != nullptr && escort != nullptr && rcbot_empires_escort_standoff.GetFloat() > 0.0f)
+		{
+			const float standoff = (std::max)(rcbot_empires_escort_standoff.GetFloat(), kHullClearance + 100.0f);
+			Vector toward = CBotGlobals::entityOrigin(escort->getEdict()) - best->origin;
+			toward.z = 0.0f;
+			const float baseYaw = toward.Length2D() > 1.0f ? std::atan2(toward.y, toward.x) : 0.0f;
+			for (int step = 0; step < 8; ++step)
+			{
+				// 0, +45, -45, +90, -90 ... degrees from the engineer's side
+				const float yaw = baseYaw + static_cast<float>((step + 1) / 2) * (step % 2 == 1 ? 1.0f : -1.0f) * 0.785398f;
+				const Vector probe(best->origin.x + std::cos(yaw) * standoff, best->origin.y + std::sin(yaw) * standoff,
+					best->origin.z);
+				Vector onMesh;
+				if (!RCBotNavMesh::ClosestPointOnMesh(probe, 300.0f, onMesh))
+					continue;
+				const float fromPoint = (onMesh - best->origin).Length2D();
+				if (fromPoint < kHullClearance + 50.0f || fromPoint > kNearVehicleRange - 400.0f ||
+					std::fabs(onMesh.z - best->origin.z) > 200.0f)
+					continue;
+				escortGoal = onMesh;
+				break;
+			}
+		}
+		if (best != nullptr && escort != nullptr && escort->requestEmpiresCommanderMoveTest(escortGoal))
 		{
 			state.escortUntil = now + kEscortSeconds;
-			RCBOT_DIAG("[RCBOT2] commander-econ escort engineer_userid=%d res_index=%d point=(%.0f %.0f %.0f) distance=%.0f cv_distance=%.0f candidates=%zu\n",
+			RCBOT_DIAG("[RCBOT2] commander-econ escort engineer_userid=%d res_index=%d point=(%.0f %.0f %.0f) goal=(%.0f %.0f %.0f) standoff=%.0f distance=%.0f cv_distance=%.0f candidates=%zu\n",
 				engine->GetPlayerUserId(escort->getEdict()), best->resIndex, best->origin.x, best->origin.y,
-				best->origin.z, escort->distanceFrom(best->origin), best->distance, escortSites.size());
+				best->origin.z, escortGoal.x, escortGoal.y, escortGoal.z, (escortGoal - best->origin).Length2D(),
+				escort->distanceFrom(best->origin), best->distance, escortSites.size());
 		}
 	}
 

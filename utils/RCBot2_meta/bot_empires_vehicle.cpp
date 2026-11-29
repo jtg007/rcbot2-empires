@@ -6597,7 +6597,7 @@ void CBotEmpires::tickEmpiresVehicle()
 			maneuverFrom = pick > 0 ? v.route[pick - 1] : origin;
 			maneuverNext = pick + 1 < v.route.size() ? v.route[pick + 1] : v.route[pick];
 			onRoute = true;
-			routeTight = (v.ctxNarrow && Dist2D(origin, v.ctxGatePoint) < 1200.0f) ||
+			routeTight = (v.ctxNarrow && Dist2D(origin, v.ctxGatePoint) < EmpiresContextSteer::kPassagePreview) ||
 				(!v.routePrecise.empty() && precisePoint(v.routeIndex));
 			// The pad is not on the navmesh: a route to it ends at the mesh edge in front of the
 			// ramp. Braking there (arrive) left a tank 322 from the centre, just outside the
@@ -6774,13 +6774,14 @@ void CBotEmpires::tickEmpiresVehicle()
 		float want = chosen;
 		const Vector& gate = v.ctxNarrow ? v.ctxGatePoint : v.route[v.routeIndex];
 		const float toGate = Dist2D(origin, gate);
-		if (v.ctxNarrow && toGate > 150.0f && toGate < 1200.0f)
+		const bool atPassage = v.ctxNarrow && toGate < CS::kPassagePreview;
+		if (atPassage)
 		{
 			const float entryYaw = CS::EntryAim(origin.x, origin.y, gate.x, gate.y, v.ctxAxis, TurnRadius(chassis, speed));
-			// Follow EntryAim immediately when on the final segment before the passage, or earlier when
-			// the line onto the passage axis is unobstructed (avoid cutting through blind corners).
-			if (v.ctxGateRouteIndex == v.routeIndex || (toGate < 900.0f && dangerAt(entryYaw) < CS::kDesiredSafe))
-				want = entryYaw;
+			// The corner traces still guard the blended heading. Keep following the route on
+			// earlier segments if the line onto the passage axis cuts through a blind corner.
+			if (v.ctxGateRouteIndex == v.routeIndex || dangerAt(entryYaw) < CS::kDesiredSafe)
+				want = CS::BlendPassageAim(chosen, entryYaw, toGate);
 			const CS::TurnProfile passProfile = CS::ProfileForChassis(chassis);
 			const float passCap = CS::PassageApproachSpeed(origin.x, origin.y, heading, gate.x, gate.y, v.ctxAxis,
 				v.ctxGateFree, passProfile, precisionBraking ? passProfile.brakeDecel : CS::kBrakeDecel);
@@ -6793,7 +6794,6 @@ void CBotEmpires::tickEmpiresVehicle()
 		}
 		// Only at tight passages: in open ground the route already bends around buildings, and slot
 		// scoring against them pushed drivers off it (crossroads A/B 20261127-105737: 55 reversals vs 25).
-		const bool atPassage = v.ctxNarrow && toGate < 1200.0f;
 		if (!atPassage)
 		{
 			v.ctxSlot = -2;
@@ -7084,6 +7084,12 @@ void CBotEmpires::tickEmpiresVehicle()
 		side = err > 0.0f ? -kMaxMove : kMaxMove;
 		forward = forwardSpeed > 150.0f ? -kMaxMove * 0.6f : forwardSpeed < -150.0f ? kMaxMove * 0.6f : 0.0f;
 	}
+	const bool approachingHold = rcbot_empires_vehicle_hold_brake.GetBool() && holdArrive > 0.0f &&
+		target == nullptr && !v.commanderCV && !v.retreating && !v.padInside && !lawlietHold &&
+		!v.billNye && !applyManeuver;
+	const float toHold = approachingHold ? Dist2D(origin, holdGoal) : 0.0f;
+	const bool holdBrake = approachingHold && toHold < holdArrive;
+
 	// Vehicles that cannot pivot: from a slow start facing away they crept forward at 0.4
 	// throttle (CV: stuck-reverse every hunt start, run 155839), or toward an edge while
 	// turning (rainbowroad run 20261112-170711: 18 of 20 falls were vehicles, e.g. 120 u/s
@@ -7092,7 +7098,7 @@ void CBotEmpires::tickEmpiresVehicle()
 	const bool mayBack = !applyManeuver && !pivots && !v.billNye && !facing && !v.padInside &&
 		!(arrive > 0.0f && goalDistance < arrive);
 	bool backTurnStalled = false;
-	if (mayBack || v.cvBackUntil > 0.0f)
+	if (!holdBrake && (mayBack || v.cvBackUntil > 0.0f))
 	{
 		// A CV route can start with a detour point behind the vehicle. Swinging
 		// forward toward it takes more room than backing up while there is room behind.
@@ -7165,16 +7171,12 @@ void CBotEmpires::tickEmpiresVehicle()
 	// (1200 13275) rolled down the north slope with the throttle released, or arrived at 290-390 u/s and
 	// overshot, then bailed out over the drop; 0-6 tanks lost per 8-minute run). Like the CV: slow down
 	// on the way in, stop dead, handbrake.
-	bool holdBrake = false;
-	if (rcbot_empires_vehicle_hold_brake.GetBool() && holdArrive > 0.0f && target == nullptr && !v.commanderCV &&
-		!v.retreating && !v.padInside && !lawlietHold && !v.billNye && !applyManeuver)
+	if (approachingHold)
 	{
-		const float toHold = Dist2D(origin, holdGoal);
 		if (toHold < holdArrive + 500.0f && forwardSpeed > 250.0f)
 			forward = -kMaxMove * 0.6f;
-		if (toHold < holdArrive)
+		if (holdBrake)
 		{
-			holdBrake = true;
 			side = 0.0f;
 			forward = forwardSpeed > 60.0f ? -kMaxMove * 0.6f : forwardSpeed < -60.0f ? kMaxMove * 0.6f : 0.0f;
 		}
@@ -7318,7 +7320,7 @@ void CBotEmpires::tickEmpiresVehicle()
 	// own base turned between three replanned first points, or rocked against the building at 50-80 u/s, for
 	// 8 minutes; the speed < 40 check never fired). Progress = shorter remaining route or straight distance.
 	bool routeStalled = false;
-	const bool routeWatch = rcbot_empires_vehicle_route_stall.GetBool() && onRoute && target == nullptr &&
+	const bool routeWatch = rcbot_empires_vehicle_route_stall.GetBool() && onRoute && target == nullptr && !holdBrake &&
 		!v.commanderCV && !drivingToPad && !lawlietHold && !v.billNye && v.routeIndex < v.route.size();
 	if (!routeWatch)
 		v.routeProgressAt = -1.0f;
@@ -7366,7 +7368,14 @@ void CBotEmpires::tickEmpiresVehicle()
 	}
 
 	// Stuck while throttling: back off with the wheels turned the other way.
-	if (!applyManeuver && now < v.reverseUntil)
+	if (holdBrake)
+	{
+		// The stand may be reached while a route is still active. Cancel any pending recovery.
+		v.reverseUntil = 0.0f;
+		v.cvBackUntil = 0.0f;
+		v.slowSince = 0.0f;
+	}
+	else if (!applyManeuver && now < v.reverseUntil)
 	{
 		if (precisionBraking)
 			v.ctxHasPrev = false;
