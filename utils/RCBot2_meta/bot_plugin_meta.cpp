@@ -84,6 +84,8 @@
 #include <sourcehook.h>
 
 void EmpiresRecordInfantryAmmoCall(edict_t* player);
+void EmpiresRecordHumanMedicCall(edict_t* player);
+void EmpiresRecordHumanRepairCall(edict_t* player);
 void EmpiresEngibotFrame(); // bot_empires_engibot.cpp
 bool EmpiresIsEngibot(const edict_t* player);
 void EmpiresHandleEngibotChat(edict_t* speaker, const char* text); // bot_empires_engibot.cpp
@@ -1025,9 +1027,20 @@ void RCBotPluginMeta::Hook_ClientCommand(edict_t *pEntity)
 	}
 
 	if (pcmd && std::strcmp(pcmd, "emp_menu_command") == 0 && args.ArgC() >= 2 &&
-		std::strcmp(args.Arg(1), "29") == 0 && CBotGlobals::getCurrentMod() &&
+		CBotGlobals::getCurrentMod() &&
 		CBotGlobals::getCurrentMod()->getBotType() == BOTTYPE_EMPIRES)
-		EmpiresRecordInfantryAmmoCall(pEntity);
+	{
+		const char* menuId = args.Arg(1);
+		if (std::strcmp(menuId, "29") == 0)
+			EmpiresRecordInfantryAmmoCall(pEntity);
+		else if (std::strcmp(menuId, "31") == 0)
+			EmpiresRecordHumanMedicCall(pEntity);
+		else if (std::strcmp(menuId, "30") == 0 || std::strcmp(menuId, "32") == 0)
+		{
+			EmpiresRecordHumanRepairCall(pEntity);
+			EmpiresRecordHumanMedicCall(pEntity);
+		}
+	}
 
 	CClient *pClient = CClients::get(pEntity);
 

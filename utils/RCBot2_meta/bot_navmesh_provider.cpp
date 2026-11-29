@@ -127,6 +127,32 @@ void ExtendPathToGoal(CBot* bot, const Vector& goal, RCBotNavMesh::Path& path)
 	RCBOT_DIAG("[RCBOT2] navmesh-path-extended gap=%.0f end=(%.0f %.0f %.0f)\n", gap, end.x, end.y, end.z);
 }
 
+// A lip just under step height can still block: the next point 16 higher, but the hull hits a wall
+// 20 above the feet (emp_streetsoffire long-move (-4336 -6473), dev_check 29.11.). Only the generic
+// stuck hop (jump + duck) got the bot over it, and that hop also made idle bots bob up and down.
+// Ledge = a steep surface just above step height toward the point.
+bool LedgeAhead(CBot* bot, const Vector& point)
+{
+	if (enginetrace == nullptr || bot == nullptr || bot->getEdict() == nullptr)
+		return false;
+	const Vector origin = bot->getOrigin();
+	Vector dir(point.x - origin.x, point.y - origin.y, 0.0f);
+	const float len = dir.Length2D();
+	if (len < 1.0f)
+		return false;
+	dir /= len;
+	const float reach = (std::min)(len, 40.0f);
+	SkipSelfAndPlayers skip(bot->getEdict()->GetIServerEntity());
+	Ray_t ray;
+	ray.Init(origin + Vector(0, 0, kStepHeight + 2.0f), origin + dir * reach + Vector(0, 0, kStepHeight + 2.0f),
+		Vector(-16, -16, 0), Vector(16, 16, 24));
+	trace_t hit;
+	enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &skip, &hit);
+	if (hit.startsolid || hit.allsolid)
+		return false;
+	return hit.fraction < 1.0f && hit.plane.normal.z < 0.7f;
+}
+
 bool DoorDatamapInt(edict_t* door, const char* name, int& value)
 {
 	CBaseEntity* base = door != nullptr && !door->IsFree() && door->GetUnknown() != nullptr ?
@@ -1478,7 +1504,9 @@ void Frame()
 			for (const Vector& ladderPoint : route.path.ladderPoints)
 				ladderTarget = ladderTarget || (ladderPoint - route.path.points[route.point]).LengthSqr() < 1.0f;
 			// A jump at a ladder throws the bot off it again.
-			if (!ladderTarget && toPoint.z > kStepHeight && toPoint.Length2D() < 96.0f &&
+			const bool lipAhead = toPoint.z > 4.0f && toPoint.z <= kStepHeight && toPoint.Length2D() < 96.0f &&
+				rcbot_empires_nav_lip_jump.GetBool() && LedgeAhead(bot, route.path.points[route.point]);
+			if (!ladderTarget && (toPoint.z > kStepHeight || lipAhead) && toPoint.Length2D() < 96.0f &&
 				engine->Time() - route.lastJump > 0.6f &&
 				(CClassInterface::getPlayerFlags(bot->getEdict()) & FL_ONGROUND) != 0)
 			{

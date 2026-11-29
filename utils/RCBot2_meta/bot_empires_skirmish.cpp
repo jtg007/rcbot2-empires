@@ -34,6 +34,7 @@ extern IServerGameEnts* servergameents;
 namespace
 {
 constexpr float kStepLength = 150.0f;      // side step target distance
+constexpr float kShortStepLength = 80.0f; // tight corners and narrow flag approaches
 constexpr float kMaxStepRise = 40.0f;      // navmesh climb limit
 constexpr float kMaxStepDrop = 40.0f;      // keep away from ledges entirely
 constexpr float kProgressCheck = 0.35f;    // seconds into a step before judging progress
@@ -191,30 +192,50 @@ void CBotEmpires::takeEmpiresMovement(const char* why)
 
 void CBotEmpires::endEmpiresSkirmish(const char* reason)
 {
-	if (!m_bSkirmishActive)
-		return;
-	const float now = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
-	RCBOT_DIAG("[RCBOT2] skirmish end userid=%d reason=%s secs=%.1f steps=%d blocked=%d pauses=%d covers=%d odds_back=%d flanks=%d rear=%d class_mode=%d\n",
-		engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1, reason, now - m_flSkirmishStarted,
-		m_iSkirmishSteps, m_iSkirmishBlocks, m_iSkirmishPauses, m_iSkirmishCovers, m_iSkirmishOddsBack,
-		m_iSkirmishFlanks, m_iSkirmishRearHolds, m_iSkirmishClassMode);
-	if (reason != nullptr && std::strcmp(reason, "enemy-lost") == 0 && rcbot_empires_nav_lookahead.GetBool())
+	const bool keepPaused = reason != nullptr && std::strcmp(reason, "new-enemy") == 0;
+	const bool died = reason != nullptr && std::strcmp(reason, "died") == 0;
+	const bool resumeOrder = m_bSkirmishPausedOrder && !keepPaused;
+	if (!keepPaused)
+		m_bSkirmishPausedOrder = false;
+	if (m_bSkirmishActive)
 	{
-		edict_t* lost = m_pSkirmishEnemy.get();
-		if (lost != nullptr && CBotGlobals::entityIsValid(lost) && CBotGlobals::entityIsAlive(lost) &&
-			isEnemy(lost, false))
+		const float now = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
+		RCBOT_DIAG("[RCBOT2] skirmish end userid=%d reason=%s secs=%.1f steps=%d blocked=%d pauses=%d covers=%d odds_back=%d flanks=%d rear=%d class_mode=%d\n",
+			engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1, reason, now - m_flSkirmishStarted,
+			m_iSkirmishSteps, m_iSkirmishBlocks, m_iSkirmishPauses, m_iSkirmishCovers, m_iSkirmishOddsBack,
+			m_iSkirmishFlanks, m_iSkirmishRearHolds, m_iSkirmishClassMode);
+		if (reason != nullptr && std::strcmp(reason, "enemy-lost") == 0 && rcbot_empires_nav_lookahead.GetBool())
 		{
-			setLastEnemy(lost);
-			m_bEmpiresLastEnemyReported = false;
+			edict_t* lost = m_pSkirmishEnemy.get();
+			if (lost != nullptr && CBotGlobals::entityIsValid(lost) && CBotGlobals::entityIsAlive(lost) &&
+				isEnemy(lost, false))
+			{
+				setLastEnemy(lost);
+				m_bEmpiresLastEnemyReported = false;
+			}
 		}
+		m_bSkirmishActive = false;
+		m_pSkirmishEnemy = nullptr;
+		m_iSkirmishPhase = 0;
+		const int saved = m_iMoveLookPriority;
+		setMoveLookPriority(MOVELOOK_OVERRIDE);
+		stopMoving();
+		setMoveLookPriority(saved);
 	}
-	m_bSkirmishActive = false;
-	m_pSkirmishEnemy = nullptr;
-	m_iSkirmishPhase = 0;
-	const int saved = m_iMoveLookPriority;
-	setMoveLookPriority(MOVELOOK_OVERRIDE);
-	stopMoving();
-	setMoveLookPriority(saved);
+	if (resumeOrder && !died && m_bEmpiresCommanderMoveRouteIssued && !m_bEmpiresCommanderMoveFinished &&
+		!m_bEmpiresCommanderMoveFailed && isAlive())
+	{
+		clearNavigationAttemptCooldownForStartAnchorRetry();
+		m_bEmpiresCommanderMoveRouteIssued = false;
+		m_bEmpiresCommanderMoveRetrying = true;
+		if (m_bEmpiresCommanderMoveSynthetic)
+		{
+			m_bEmpiresCommanderMoveTestActive = true;
+			m_vEmpiresCommanderMoveTestTarget = m_vEmpiresCommanderMoveTarget;
+		}
+		RCBOT_DIAG("[RCBOT2] skirmish resume-order userid=%d reason=%s\n",
+			engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1, reason != nullptr ? reason : "?");
+	}
 }
 
 bool CBotEmpires::handleEmpiresSkirmish()
@@ -239,9 +260,10 @@ bool CBotEmpires::handleEmpiresSkirmish()
 		CBotGlobals::entityIsAlive(enemy) && isEnemy(enemy, false) && isVisible(enemy);
 	// Sight flickers for a moment during every side-step (run 20261123-130203: fights ended after
 	// 0.4-1.5 s with enemy-lost). Keep the fight movement for a short grace while he is alive.
+	const float sightGrace = m_bSkirmishPausedOrder ? 2.5f : kSightGrace;
 	if (seen)
 		m_flSkirmishLastSeen = now;
-	else if (m_bSkirmishActive && (now - m_flSkirmishLastSeen < kSightGrace ||
+	else if (m_bSkirmishActive && (now - m_flSkirmishLastSeen < sightGrace ||
 		(m_iSkirmishPhase >= 4 && now < m_flSkirmishPhaseUntil)))
 	{
 		edict_t* held = m_pSkirmishEnemy.get();
@@ -300,26 +322,60 @@ bool CBotEmpires::handleEmpiresSkirmish()
 	// rocket standoff against a vehicle 550..1300.
 	const EmpiresSkirmishLogic::SkirmishBandResult band = SkirmishBand(getCurrentWeapon(), classId, rocketStandoff,
 		classId == EMP_CLASS_GRENADIER && empiresHasRocket());
-	const float nearDist = band.nearDist;
-	const float farDist = band.farDist;
-	// Step 6: scouts circle to the other side of an enemy a teammate fights; engineers stay
-	// behind that teammate. Both need a teammate closer to the enemy who can see him.
+	const EmpiresHumanFeel::PersonalityWeights pw = getEmpiresPersonalityWeights();
+	const float nearDist = band.nearDist * pw.skirmishBandScale;
+	const float farDist = band.farDist * pw.skirmishBandScale;
+	// Step 6: scouts (and flanker-personality riflemen at closer range) circle to the other side
+	// of an enemy a teammate fights; engineers stay behind that teammate.
 	const Vector enemyPos = CBotGlobals::entityOrigin(enemy);
 	Vector allyPos;
 	float allyDist = 0.0f;
-	const bool scoutFlank = !rocketStandoff && classId == EMP_CLASS_SCOUT &&
+	const bool flankerRifleman = rcbot_empires_personalities.GetBool() &&
+		getEmpiresPersonality() == EmpiresHumanFeel::Personality::FLANKER &&
+		classId == EMP_CLASS_RIFLEMAN && dist <= 900.0f;
+	const bool scoutFlank = !rocketStandoff && (classId == EMP_CLASS_SCOUT || flankerRifleman) &&
 		rcbot_empires_scout_flank.GetBool() && findEmpiresFrontAlly(enemy, enemyPos, allyPos, allyDist);
 	const bool engineerRear = !rocketStandoff && classId == EMP_CLASS_ENGINEER &&
 		rcbot_empires_engineer_rear.GetBool() && findEmpiresFrontAlly(enemy, enemyPos, allyPos, allyDist) &&
 		allyDist < dist + 300.0f;
 	// Hysteresis: once skirmishing, the approach takes over only well outside the band.
 	const float leaveDist = EmpiresSkirmishLogic::ComputeLeaveDist(farDist, m_bSkirmishActive, scoutFlank, engineerRear);
+	const bool orderActive = m_bEmpiresCommanderMoveRouteIssued && !m_bEmpiresCommanderMoveFinished &&
+		!m_bEmpiresCommanderMoveFailed;
+	if (orderActive && !m_bSkirmishPausedOrder)
+	{
+		EmpiresSkirmishLogic::OrderPauseInput pauseIn;
+		pauseIn.enabled = rcbot_empires_skirmish_pause_order.GetBool();
+		pauseIn.orderActive = true;
+		pauseIn.busyAction = commanderDutyBlocksSideTasks() || empiresVehicleOwnsBot() ||
+			EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0 || m_iCommanderEntryStage != 0 ||
+			m_iCommanderBuildStage != 0 || m_iBuildAssignStage >= 2 || isEmpiresEngineerRepairActionActive() ||
+			isEmpiresEngineerBuildSelectionActive() || isEmpiresEngineerBuildActionActive() ||
+			isEmpiresMortarActionActive() || m_flEmpiresTurretRocketUntil > 0.0f || m_deploy.stage > 0 ||
+			isEmpiresMineActionActive() || isEmpiresEngineerResupplyActionActive() ||
+			empiresHealPatientWaiting() || empiresSeekMedicActive();
+		pauseIn.enemyVisible = seen;
+		pauseIn.enemyInVehicle = inVehicle;
+		pauseIn.rocketStandoff = rocketStandoff;
+		pauseIn.enemyDist = dist;
+		pauseIn.leaveDist = leaveDist;
+		pauseIn.classId = classId;
+		pauseIn.recentlyHurt = (now - m_flLastPolledHurtAt) < 3.0f;
+		if (!EmpiresSkirmishLogic::ShouldSkirmishPauseOrder(pauseIn))
+			return false;
+		m_bSkirmishPausedOrder = true;
+		RCBOT_DIAG("[RCBOT2] skirmish pause-order userid=%d enemy_userid=%d dist=%.0f class=%d hurt=%d\n",
+			engine->GetPlayerUserId(m_pEdict), engine->GetPlayerUserId(enemy), dist, classId,
+			pauseIn.recentlyHurt ? 1 : 0);
+	}
 	if (dist > leaveDist)
 	{
 		endEmpiresSkirmish("enemy-far");
 		return false;
 	}
 
+	IPlayerInfo* enemyInfoProgress = playerinfomanager != nullptr ? playerinfomanager->GetPlayerInfo(enemy) : nullptr;
+	const int enemyHpNow = enemyInfoProgress != nullptr ? enemyInfoProgress->GetHealth() : -1;
 	if (!m_bSkirmishActive || m_pSkirmishEnemy.get() != enemy)
 	{
 		if (m_bSkirmishActive)
@@ -327,6 +383,8 @@ bool CBotEmpires::handleEmpiresSkirmish()
 		m_bSkirmishActive = true;
 		m_pSkirmishEnemy = enemy;
 		m_flSkirmishStarted = now;
+		m_flSkirmishProgressAt = now;
+		m_iSkirmishLastEnemyHp = enemyHpNow;
 		m_flSkirmishPhaseUntil = 0.0f;
 		m_iSkirmishPhase = 0;
 		m_iSkirmishSteps = m_iSkirmishBlocks = m_iSkirmishPauses = 0;
@@ -341,6 +399,22 @@ bool CBotEmpires::handleEmpiresSkirmish()
 			engine->GetPlayerUserId(m_pEdict), engine->GetPlayerUserId(enemy), dist, nearDist, farDist,
 			classId, inVehicle ? 1 : 0, scoutFlank ? 1 : 0, engineerRear ? 1 : 0);
 		calloutEmpiresEnemy(enemy);
+	}
+	else
+	{
+		if (enemyHpNow > 0 && (m_iSkirmishLastEnemyHp < 0 || enemyHpNow < m_iSkirmishLastEnemyHp))
+		{
+			m_flSkirmishProgressAt = now;
+			m_iSkirmishLastEnemyHp = enemyHpNow;
+		}
+		else if (EmpiresSkirmishLogic::ShouldEscalateSkirmishNoProgress(now - m_flSkirmishProgressAt))
+		{
+			RCBOT_DIAG("[RCBOT2] stall-escalate who=skirmish stage=2 reason=no-progress userid=%d secs=%.1f\n",
+				engine->GetPlayerUserId(m_pEdict), now - m_flSkirmishProgressAt);
+			m_flSkirmishDisabledUntil = now + 12.0f;
+			endEmpiresSkirmish("no-progress");
+			return false;
+		}
 	}
 	// Helpers with rifles are no use against a vehicle.
 	if (seen && !inVehicle)
@@ -427,7 +501,7 @@ bool CBotEmpires::handleEmpiresSkirmish()
 			const float onRight = (origin - enemyPos).Dot(right);
 			m_iSkirmishSide = side.Dot(right) * onRight >= 0.0f ? 1 : -1;
 		}
-		if (randomFloat(0.0f, 1.0f) < 0.3f)
+		if (randomFloat(0.0f, 1.0f) < pw.sideSwapChance)
 			m_iSkirmishSide = -m_iSkirmishSide;
 
 		// Step 6 class roles.
@@ -467,28 +541,21 @@ bool CBotEmpires::handleEmpiresSkirmish()
 
 		Vector target;
 		bool found = false;
-		bool coverChosen = false;
+		const char* coverReason = nullptr;
 		m_iSkirmishRejectMask = 0;
 		m_szSkirmishRejectHit[0] = 0;
 		// Step 3: reloading, badly hurt or outnumbered -> break the line of sight if a safe spot
 		// is close, crouch there until reloaded (max 3.5 s), then the fight resumes or the
 		// last-known search peeks out.
-		if (!pause && mode[0] == 'b' && (reloading || hurtBadly || outnumbered) &&
-			rcbot_empires_fight_cover.GetBool() && findEmpiresSkirmishCover(origin, enemy, toEnemy, target))
-		{
-			m_iSkirmishPhase = 4;
-			m_vSkirmishGoal = target;
-			++m_iSkirmishCovers;
-			m_flSkirmishPhaseStarted = now;
-			m_flSkirmishPhaseUntil = now + 3.5f;
-			RCBOT_DIAG("[RCBOT2] skirmish cover userid=%d reason=%s at=(%.0f %.0f %.0f) spot=(%.0f %.0f %.0f) allies=%d enemies=%d\n",
-				userId, reloading ? "reload" : hurtBadly ? "hurt" : shaken ? "shaken" : "outnumbered", origin.x, origin.y, origin.z,
-				target.x, target.y, target.z, allies, enemies);
-			found = true;
-			coverChosen = true;
-			pause = true; // skip the step search below
-		}
-		for (int attempt = 0; attempt < 3 && !pause && !found; ++attempt)
+		const bool tacticalCover = !pause && mode[0] == 'b' && (reloading || hurtBadly || outnumbered) &&
+			rcbot_empires_fight_cover.GetBool();
+		const bool initialCover = !pause && !tacticalCover && rcbot_empires_fight_cover.GetBool() &&
+			EmpiresSkirmishLogic::ShouldTryInitialContactCover(rcbot_empires_skirmish_contact_cover.GetBool(),
+				m_iSkirmishSteps, m_iSkirmishCovers, dist, nearDist, rocketStandoff);
+		if ((tacticalCover || initialCover) && findEmpiresSkirmishCover(origin, enemy, toEnemy, target))
+			coverReason = tacticalCover ? (reloading ? "reload" : hurtBadly ? "hurt" : shaken ? "shaken" : "outnumbered") : "contact";
+		Vector stepDirections[3];
+		for (int attempt = 0; attempt < 3 && !pause && coverReason == nullptr; ++attempt)
 		{
 			const float s = static_cast<float>(attempt == 1 ? -m_iSkirmishSide : m_iSkirmishSide);
 			Vector dir;
@@ -501,16 +568,43 @@ bool CBotEmpires::handleEmpiresSkirmish()
 			else
 				dir = attempt < 2 ? side * s : (dist < (nearDist + farDist) * 0.5f ? -toEnemy : toEnemy);
 			dir.NormalizeInPlace();
+			stepDirections[attempt] = dir;
 			if (empiresSkirmishSpotSafe(origin, origin + dir * kStepLength, enemy, target))
 			{
 				found = true;
 				if (attempt == 1)
 					m_iSkirmishSide = -m_iSkirmishSide;
+				break;
 			}
 		}
-		if (coverChosen)
+		if (!pause && !found && coverReason == nullptr)
 		{
-			// cover phase set above
+			for (const Vector& dir : stepDirections)
+				if (empiresSkirmishSpotSafe(origin, origin + dir * kShortStepLength, enemy, target) &&
+					(target - origin).Length2D() >= 48.0f)
+				{
+					found = true;
+					RCBOT_DIAG("[RCBOT2] stall-escalate who=skirmish stage=1 reason=short-step userid=%d at=(%.0f %.0f %.0f) to=(%.0f %.0f %.0f)\n",
+						userId, origin.x, origin.y, origin.z, target.x, target.y, target.z);
+					break;
+				}
+			if (!found && !m_bSkirmishNoStepLogged && seen && !tacticalCover && rcbot_empires_fight_cover.GetBool() &&
+				findEmpiresSkirmishCover(origin, enemy, toEnemy, target))
+			{
+				coverReason = "blocked-steps";
+				m_bSkirmishNoStepLogged = true;
+				RCBOT_DIAG("[RCBOT2] stall-escalate who=skirmish stage=2 reason=blocked-steps-cover userid=%d\n", userId);
+			}
+		}
+		if (coverReason != nullptr)
+		{
+			m_iSkirmishPhase = 4;
+			m_vSkirmishGoal = target;
+			++m_iSkirmishCovers;
+			m_flSkirmishPhaseStarted = now;
+			m_flSkirmishPhaseUntil = now + 3.5f;
+			RCBOT_DIAG("[RCBOT2] skirmish cover userid=%d reason=%s at=(%.0f %.0f %.0f) spot=(%.0f %.0f %.0f) allies=%d enemies=%d\n",
+				userId, coverReason, origin.x, origin.y, origin.z, target.x, target.y, target.z, allies, enemies);
 		}
 		else if (found)
 		{
@@ -586,7 +680,7 @@ void CBotEmpires::countEmpiresFightOdds(const Vector& origin, int& allies, int& 
 			continue;
 		IPlayerInfo* info = playerinfomanager->GetPlayerInfo(player);
 		if (info == nullptr || !info->IsConnected() || info->IsDead() || info->GetHealth() <= 0 ||
-			info->IsObserver())
+			info->IsObserver() || EmpiresPlayerLifeStateDead(player))
 			continue;
 		const float d = (CBotGlobals::entityOrigin(player) - origin).Length2D();
 		if (info->GetTeamIndex() == team)
@@ -653,6 +747,17 @@ namespace
 {
 float s_nextTeamCallout[4] = {};
 float s_nextTeamBinocular[4] = {};
+EmpiresHumanFeel::TacticalCalloutGate s_tacticalGate[4];
+}
+
+bool EmpiresTryTacticalCallout(int team, EmpiresHumanFeel::CalloutKind kind, float now)
+{
+	if (!rcbot_empires_tactical_callouts.GetBool() || team < 0 || team >= 4)
+		return false;
+	// Map change resets curtime to 0: clear stale deadlines automatically.
+	if (now < s_tacticalGate[team].teamNextAt - 180.0f)
+		s_tacticalGate[team].reset();
+	return s_tacticalGate[team].tryConsume(now, kind, 45.0f, 90.0f);
 }
 
 void CBotEmpires::calloutEmpiresEnemy(edict_t* enemy)
@@ -661,10 +766,24 @@ void CBotEmpires::calloutEmpiresEnemy(edict_t* enemy)
 		return;
 	const int team = getTeam();
 	const float now = gpGlobals->curtime;
-	if (team < 0 || team >= 4 || now < s_nextTeamCallout[team] || now < m_flNextCallout)
+	if (team < 0 || team >= 4)
 		return;
 	bool alreadySpotted = false;
 	if (readEmpiresEntityBoolProperty(enemy, "m_bSpotted", alreadySpotted) && alreadySpotted)
+		return;
+	// TODO 8.6: call out an unspotted enemy tank/APC within 2500 HU via the throttled tactical gate.
+	const int enemyVeh = EmpiresVehiclePlayerVehicle(this, enemy);
+	if (enemyVeh > 0 && distanceFrom(enemy) <= 2500.0f &&
+		EmpiresTryTacticalCallout(team, EmpiresHumanFeel::CalloutKind::HEAVY_ARMOR, now))
+	{
+		s_nextTeamCallout[team] = (std::max)(s_nextTeamCallout[team], now + 45.0f);
+		m_flNextCallout = now + 120.0f;
+		helpers->ClientCommand(m_pEdict, "emp_menu_quickcmd 2 0\n");
+		RCBOT_DIAG("[RCBOT2] callout userid=%d kind=heavy-armor enemy_userid=%d veh=%d dist=%.0f\n",
+			engine->GetPlayerUserId(m_pEdict), engine->GetPlayerUserId(enemy), enemyVeh, distanceFrom(enemy));
+		return;
+	}
+	if (now < s_nextTeamCallout[team] || now < m_flNextCallout)
 		return;
 	// Only calls that matter (user 23.11.: constant callouts get annoying): a group of enemies,
 	// or one that is close to us; otherwise stay quiet.
@@ -725,6 +844,39 @@ void CBotEmpires::postEmpiresContact(const Vector& enemyPos)
 	oldest->updated = now;
 	oldest->helpers = 0;
 	oldest->id = s_nextContactId++;
+}
+
+// TODO 18: ordered infantry without a visible enemy glances toward a teammate's fresh fight contact
+// within 1500 HU so nearby squadmates turn toward the enemy squad and enter skirmish together.
+bool CBotEmpires::alertEmpiresNearbyContact()
+{
+	if (!rcbot_empires_skirmish_squad_alert.GetBool() || gpGlobals == nullptr || engine == nullptr ||
+		m_bSkirmishActive || hasSomeConditions(CONDITION_SEE_CUR_ENEMY) ||
+		EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0)
+		return false;
+	const int team = getTeam();
+	if (team < 0 || team >= 4)
+		return false;
+	const float now = gpGlobals->curtime;
+	const Vector origin = getOrigin();
+	const FightContact* best = nullptr;
+	float bestDist = 1500.0f;
+	for (const FightContact& c : s_contacts[team])
+	{
+		if (c.id == 0 || now - c.updated > 3.0f)
+			continue;
+		const float d = (c.pos - origin).Length2D();
+		if (d >= 150.0f && d < bestDist)
+		{
+			best = &c;
+			bestDist = d;
+		}
+	}
+	if (best == nullptr)
+		return false;
+	setLookVector(best->pos + Vector(0.0f, 0.0f, 48.0f));
+	setLookAtTask(LOOK_VECTOR);
+	return true;
 }
 
 void CBotEmpires::endEmpiresJoinFight(const char* reason)
@@ -876,6 +1028,10 @@ void CBotEmpires::resetEmpiresSkirmishState(bool mapChange)
 	m_flShakenNext = 0.0f;
 	m_flShakenAfter = -1.0e9f;
 	m_bSkirmishActive = false;
+	m_bSkirmishPausedOrder = false;
+	m_flSkirmishProgressAt = 0.0f;
+	m_iSkirmishLastEnemyHp = -1;
+	m_flLastPolledHurtAt = -100.0f;
 	m_pSkirmishEnemy = nullptr;
 	m_iSkirmishPhase = 0;
 	m_flSkirmishDisabledUntil = 0.0f;
@@ -909,7 +1065,7 @@ bool CBotEmpires::findEmpiresFrontAlly(edict_t* enemy, const Vector& enemyPos, V
 			continue;
 		IPlayerInfo* info = playerinfomanager->GetPlayerInfo(player);
 		if (info == nullptr || !info->IsConnected() || info->IsDead() || info->GetHealth() <= 0 ||
-			info->IsObserver() || info->GetTeamIndex() != team)
+			info->IsObserver() || info->GetTeamIndex() != team || EmpiresPlayerLifeStateDead(player))
 			continue;
 		const Vector pos = CBotGlobals::entityOrigin(player);
 		const float d = (pos - enemyPos).Length2D();

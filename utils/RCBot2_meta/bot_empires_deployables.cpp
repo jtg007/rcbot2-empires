@@ -236,7 +236,9 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 	const char* blocked = gpGlobals == nullptr || engine == nullptr || !rcbot_empires_engineer_deployables.GetBool() ||
 		!isEmpiresEngineerClass() || EmpiresIsEngibot(m_pEdict) ? "off" : m_iReviveTarget != 0 ? "revive" :
 		m_iBuildAssignStage > 0 ? "build-assign" : m_iTurretRefinery != 0 || m_iTurretBuilding != 0 ||
-		m_bTurretBuildArmed || m_iTurretUpgrade != 0 ? "turret" : m_iAmmoCrateStage != 0 ? "ammo-crate" : commanderDutyBlocksSideTasks() ? "commander" : nullptr;
+		m_bTurretBuildArmed || m_iTurretUpgrade != 0 ? "turret" : m_iAmmoCrateStage != 0 ? "ammo-crate" :
+		(rcbot_empires_commander_refinery_wait_engineer.GetBool() && m_bEmpiresCommanderMoveTestActive) ? "commander-move" :
+		commanderDutyBlocksSideTasks() ? "commander" : nullptr;
 	if (blocked != nullptr)
 	{
 		if (job.stage != 0)
@@ -307,7 +309,15 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 			if (std::strcmp(cls, "emp_building_refinery") == 0 ||
 				(std::strncmp(cls, team == 2 ? "emp_building_nf_" : "emp_building_imp_", team == 2 ? 16 : 17) == 0 &&
 					std::strstr(cls, "refinery") != nullptr))
-				refineries.push_back(e);
+			{
+				// Walls and cameras only at a finished refinery: an engineer beside a fresh one builds the
+				// refinery first (Canyon 20261129-120448: #17 walled refinery 515 at 50/150 HP while the
+				// commander sent an engineer 9584 HU away to build it).
+				bool fullyBuilt = true;
+				if (!rcbot_empires_deploy_finished_refinery.GetBool() ||
+					!readEmpiresEntityBoolProperty(e, "m_bFullyBuilt", fullyBuilt) || fullyBuilt)
+					refineries.push_back(e);
+			}
 			else if ((std::strcmp(cls, "emp_eng_camera") == 0 || std::strcmp(cls, "emp_eng_radar") == 0) && t == team)
 			{
 				detectors.push_back({CBotGlobals::entityOrigin(e), std::strcmp(cls, "emp_eng_radar") == 0});
@@ -333,6 +343,40 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 
 		// Per refinery (nearest first, another engineer takes the next one): the three-part wall first,
 		// then a radar and a camera behind it (user rule 2026-11-24).
+		// Keep nearby active objectives and let much closer free team engineers fortify far refineries
+		// (canyon 20261129-003123: #9 abandoned a 1614-HU objective for a 7679-HU camera).
+		const float activeGoalDist = m_bEmpiresNavGoalActive ? Dist2D(getOrigin(), m_vEmpiresNavGoalOrigin) : -1.0f;
+		auto closerFreeEngineer = [&](const Vector& refPos, float myDist, bool needDetect) -> bool
+		{
+			for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
+			{
+				CBot* bot = CBots::getBot(slot);
+				if (bot == nullptr || bot == this || !bot->inUse() || bot->getEdict() == nullptr ||
+					!CBotGlobals::entityIsAlive(bot->getEdict()) ||
+					CClassInterface::getTeam(bot->getEdict()) != team)
+					continue;
+				CBotEmpires* other = static_cast<CBotEmpires*>(bot);
+				if (!other->isEmpiresEngineerClass() || EmpiresIsEngibot(bot->getEdict()) ||
+					other->m_iReviveTarget != 0 || other->m_iBuildAssignStage > 0 ||
+					other->m_iTurretRefinery != 0 || other->m_iTurretBuilding != 0 ||
+					other->m_bTurretBuildArmed || other->m_iTurretUpgrade != 0 ||
+					other->m_iAmmoCrateStage != 0 || other->m_deploy.stage != 0 ||
+					other->commanderDutyBlocksSideTasks())
+					continue;
+				if (Dist2D(refPos, other->getOrigin()) + 1500.0f >= myDist)
+					continue;
+				if (needDetect)
+				{
+					int ob = -1, oa = -1;
+					if (!readEmpiresDebugIntProperty(bot->getEdict(), "m_iEngineerDetectionBuilt", ob) ||
+						!readEmpiresDebugIntProperty(bot->getEdict(), "m_iEngineerDetectionAllotted", oa) ||
+						oa <= 0 || ob >= oa)
+						continue;
+				}
+				return true;
+			}
+			return false;
+		};
 		float best = kSearchRange;
 		int pickItem = 0, nOurs = 0, nClaimed = 0, nDone = 0, nNoSpot = 0;
 		int pickRefinery = 0;
@@ -356,6 +400,8 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 			const float d = Dist2D(at, getOrigin());
 			if (d >= best)
 				continue;
+			if (activeGoalDist >= 0.0f && d > 2400.0f && d > activeGoalDist + 1500.0f)
+				continue;
 			if (Marked(s_claim, index, now))
 			{
 				++nClaimed;
@@ -373,6 +419,8 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 			const bool walled = wallAlong > 0.0f || Marked(s_walled, index, now);
 			if (!walled && wallsOn)
 			{
+				if (d > 2400.0f && closerFreeEngineer(at, d, false))
+					continue;
 				// First radius whose three segments have ground under every endpoint and keep 110 off buildings.
 				float radius = 0.0f;
 				for (float r : kWallRadius)
@@ -415,6 +463,8 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 				++nDone;
 				continue;
 			}
+			if (d > 2400.0f && closerFreeEngineer(at, d, true))
+				continue;
 			bool haveRadar = false, haveCamera = false;
 			for (const Detector& det : detectors)
 				if (Dist2D(det.at, at) < kDetectCover)
@@ -711,7 +761,9 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 			Vector mid = (seg2[0] + seg2[1]) * 0.5f, g;
 			if (GroundBelow(mid, g))
 				mid = g;
-			// No health gain for 4 s: switch between the segment middle and the piece's box center.
+			// No health gain for 4 s: alternate aim point, then flip to the other side of the wall
+			// (20261129-015556: the kit trace hit emp_resource_point between the refinery-side stand
+			// and the third wall piece, leaving it unfinished until build-up-timeout).
 			if (health > job.lastHealth)
 			{
 				job.lastHealth = health;
@@ -719,11 +771,40 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 			}
 			else if (now - job.healthAt > 4.0f)
 			{
-				job.aimAlt = !job.aimAlt;
+				if (job.aimAlt)
+				{
+					job.sideFlip = !job.sideFlip;
+					job.aimAlt = false;
+					RCBOT_DIAG("[RCBOT2] deploy build-up-flip userid=%d entity=%d reason=no-health flip=%d\n",
+						userId, job.built, job.sideFlip ? 1 : 0);
+				}
+				else
+				{
+					job.aimAlt = true;
+				}
 				job.healthAt = now;
 			}
 			if (!job.aimAlt)
 				c = mid + Vector(0, 0, 40.0f);
+			// Also flip immediately when the build ray from our current eye hits emp_resource_point.
+			if (!job.sideFlip && (c - eyeNow).Length() <= 130.0f)
+			{
+				CTraceFilterSimpleLocal self(m_pEdict->GetIServerEntity());
+				CBotGlobals::traceLine(eyeNow, c, MASK_SHOT, &self);
+				const trace_t* tr = CBotGlobals::getTraceResult();
+				edict_t* hit = tr != nullptr && tr->m_pEnt != nullptr && servergameents != nullptr ?
+					servergameents->BaseEntityToEdict(tr->m_pEnt) : nullptr;
+				if (hit != nullptr && hit->GetClassName() != nullptr &&
+					std::strcmp(hit->GetClassName(), "emp_resource_point") == 0)
+				{
+					job.sideFlip = true;
+					job.aimAlt = false;
+					job.healthAt = now;
+					workAt = (seg2[0] + seg2[1]) * 0.5f * 2.0f - SegmentStand(seg2, job.aim[0]);
+					RCBOT_DIAG("[RCBOT2] deploy build-up-flip userid=%d entity=%d reason=resource-block flip=1\n",
+						userId, job.built);
+				}
+			}
 		}
 		if (Dist2D(getOrigin(), workAt) > 30.0f && (c - eyeNow).Length() > 80.0f)
 			setMoveTo(workAt);

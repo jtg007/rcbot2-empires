@@ -56,6 +56,13 @@ int main()
 	Expect(BetterCandidate(wall, 100.0f, wall, 200.0f), "same tier: nearer first");
 	Expect(!BetterCandidate(wall, 300.0f, wall, 200.0f), "same tier: farther later");
 
+	// Near-first order (Canyon 120448: refinery to an idle engineer 9584 HU away, wall builder beside it).
+	Expect(BetterCandidateNear(wall, 500.0f, idle, 9584.0f, 2500.0f), "wall builder beside the building before a far idle one");
+	Expect(BetterCandidateNear(idle, 2000.0f, wall, 500.0f, 2500.0f), "idle engineer wins when only a little farther");
+	Expect(BetterCandidateNear(wall, 500.0f, forward, 400.0f, 2500.0f), "lower job still preferred at similar distance");
+	Expect(BetterCandidateNear(idle, 5000.0f, wall, 100.0f, 0.0f), "slack 0 keeps the old order");
+	Expect(!BetterCandidateNear(idle, 1000.0f, idle, 1000.0f, 2500.0f), "equal candidates: irreflexive");
+
 	// Escalation: tier 1/2 never given up.
 	Expect(NeverGiveUp(TIER_CORE) && NeverGiveUp(TIER_FRONT), "core and front are retried");
 	Expect(!NeverGiveUp(TIER_COMFORT) && !NeverGiveUp(TIER_MAP), "lower tiers may be given up");

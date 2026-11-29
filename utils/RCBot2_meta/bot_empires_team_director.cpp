@@ -74,7 +74,8 @@ struct TeamState
 	int coreCounts[4] = { -1, -1, -1, -1 }; // barracks, factory, refinery, radar
 	std::unordered_map<int, HealthSample> health;
 	std::unordered_map<int, FlagPushProgress> flagProgress;
-	std::unordered_map<int, float> pushAvoid;   // flag entity -> avoided until
+	std::unordered_map<int, ResourcePushScout> resourceProgress;
+	std::unordered_map<int, float> pushAvoid;   // flag/resource entity -> avoided until
 	int lastRole[kMaxClients] = {};
 	VehicleGrace vfGrace;      // rcbot_empires_vehicle_vf_grace, once per map
 	int lastGoalEntity[kMaxClients] = {};      // flank diagnostic: last logged goal entity (-2 = none)
@@ -721,7 +722,8 @@ void CBotEmpires::tickEmpiresEngineerQuota(int team, float now)
 	const float spawnDist = bot->findNearestEmpiresSpawn(team, bot->getOrigin(), spawnId, spawnAt) ?
 		(bot->getOrigin() - spawnAt).Length2D() : 1.0e9f;
 	const bool needNow = (perSquad > 0 && squadShort(best->squad)) || field < quota;
-	if (!best->dead && needNow && (sinceSpawn < 20.0f || spawnDist < 1200.0f) &&
+	if (!best->dead && needNow &&
+		AllowClassSwitchSuicide(rcbot_empires_class_switch_kill_spawn_only.GetBool(), sinceSpawn, spawnDist) &&
 		!bot->hasEnemy() && bot->m_iUseBuildTarget == 0 && helpers != nullptr)
 	{
 		RCBOT_DIAG("[RCBOT2] class-switch kill userid=%d team=%d squad=%d squad_engineers=%d field=%d quota=%d since_spawn=%.1f spawn_dist=%.0f\n",
@@ -1381,6 +1383,9 @@ void CBotEmpires::tickTeamDirector()
 		}
 		for (const Candidate& r : resources)
 		{
+			auto avoid = state.pushAvoid.find(r.entity);
+			if (avoid != state.pushAvoid.end() && now < avoid->second)
+				continue;
 			bool taken = false;
 			for (const Vector& ref : refineries)
 				if (Dist2D(ref, r.spot) < 300.0f)
@@ -1561,6 +1566,77 @@ void CBotEmpires::tickTeamDirector()
 			RCBOT_DIAG("[RCBOT2] team-director team=%d push-avoid entity=%d seconds=%.0f reason=no-progress\n",
 				team, point.entityIndex, kFlagAvoid);
 		}
+	}
+	// Release scouted empty resource push goals after kResourceScoutClearSeconds without enemy
+	// contacts or an own engineer nearby so push infantry rotates instead of patrolling empty nodes.
+	for (int g = 0; g < board.pushCount; ++g)
+	{
+		const Goal& goal = board.push[g];
+		if (goal.entity <= 0 || std::strcmp(goal.kind, "resource") != 0)
+			continue;
+		const Vector goalPos = GoalVector(goal);
+		bool arrived = false;
+		for (int k = 0; k < count; ++k)
+		{
+			const int client = clients[k];
+			const Goal* assigned = RoleGoal(board, client);
+			if (roles[k] != ROLE_PUSH || assigned == nullptr || assigned->entity != goal.entity)
+				continue;
+			edict_t* player = engine->PEntityOfEntIndex(client);
+			if (player != nullptr && CBotGlobals::entityIsAlive(player) &&
+				Dist2D(CBotGlobals::entityOrigin(player), goalPos) <= kResourceScoutArriveDist)
+			{
+				arrived = true;
+				break;
+			}
+		}
+		bool contestedOrEng = false;
+		if (arrived)
+		{
+			for (const EmpiresTeamIntel::Contact& c : state.intel.contacts)
+			{
+				if (!c.active(now))
+					continue;
+				const float dx = c.pos[0] - goalPos.x;
+				const float dy = c.pos[1] - goalPos.y;
+				if (dx * dx + dy * dy <= 1200.0f * 1200.0f)
+				{
+					contestedOrEng = true;
+					break;
+				}
+			}
+			for (int i = 1; !contestedOrEng && i <= gpGlobals->maxClients; ++i)
+			{
+				edict_t* p = engine->PEntityOfEntIndex(i);
+				if (p == nullptr || p->IsFree() || !CBotGlobals::entityIsAlive(p) ||
+					CClassInterface::getTeam(p) != team)
+					continue;
+				if (Dist2D(CBotGlobals::entityOrigin(p), goalPos) > 900.0f)
+					continue;
+				if (CBot* b = CBots::getBotPointer(p))
+				{
+					if (static_cast<CBotEmpires*>(b)->isEmpiresEngineerClass())
+						contestedOrEng = true;
+				}
+			}
+		}
+		if (state.resourceProgress[goal.entity].update(now, arrived, contestedOrEng))
+		{
+			state.pushAvoid[goal.entity] = now + kFlagAvoid;
+			state.resourceProgress.erase(goal.entity);
+			RCBOT_DIAG("[RCBOT2] stall-escalate who=director-push stage=1 reason=resource-clear team=%d entity=%d seconds=%.0f\n",
+				team, goal.entity, kResourceScoutClearSeconds);
+			RCBOT_DIAG("[RCBOT2] team-director team=%d push-avoid entity=%d seconds=%.0f reason=resource-clear\n",
+				team, goal.entity, kFlagAvoid);
+		}
+	}
+	for (auto it = state.resourceProgress.begin(); it != state.resourceProgress.end(); )
+	{
+		bool stillPush = false;
+		for (int g = 0; g < board.pushCount; ++g)
+			if (board.push[g].entity == it->first && std::strcmp(board.push[g].kind, "resource") == 0)
+				stillPush = true;
+		it = stillPush ? std::next(it) : state.resourceProgress.erase(it);
 	}
 	for (int i = 1; i < kMaxClients; ++i)
 		state.lastRole[i] = board.role[i];

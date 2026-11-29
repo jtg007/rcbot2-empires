@@ -1331,6 +1331,33 @@ void CBotEmpires::setup()
 	m_vEmpiresMortarAimLastShellOrigin = Vector(0.0f, 0.0f, 0.0f);
 }
 
+// Fast cached read of CBaseEntity::m_lifeState (char, 0 = LIFE_ALIVE). A player killed inside a
+// vehicle can briefly report !IsDead() and GetHealth() > 0 while life_state != 0 (TODO 6, playtest 160813).
+bool EmpiresPlayerLifeStateDead(const edict_t* pEdict)
+{
+	edict_t* e = const_cast<edict_t*>(pEdict);
+	if (e == nullptr || e->IsFree() || e->GetUnknown() == nullptr || e->GetNetworkable() == nullptr)
+		return false;
+	CBaseEntity* base = e->GetUnknown()->GetBaseEntity();
+	ServerClass* cls = e->GetNetworkable()->GetServerClass();
+	if (base == nullptr || cls == nullptr)
+		return false;
+	static const ServerClass* cachedClass = nullptr;
+	static unsigned cachedOffset = 0;
+	if (cls != cachedClass)
+	{
+		cachedOffset = 0;
+		if (!UTIL_FindSendPropInfo(cls, "m_lifeState", &cachedOffset))
+			cachedOffset = 0;
+		cachedClass = cls;
+	}
+	if (cachedOffset == 0)
+		return false;
+	const unsigned char lifeState = *reinterpret_cast<const unsigned char*>(
+		reinterpret_cast<const char*>(base) + cachedOffset);
+	return lifeState != LIFE_ALIVE;
+}
+
 int CBotEmpires::classifyEmpiresPlayer(edict_t* pEdict) const
 {
 	if (pEdict == nullptr || pEdict->IsFree())
@@ -1357,7 +1384,7 @@ int CBotEmpires::classifyEmpiresPlayer(edict_t* pEdict) const
 		return static_cast<int>(EmpiresPlayerObservation::SPECTATOR);
 	if (team == 0)
 		return static_cast<int>(EmpiresPlayerObservation::UNASSIGNED);
-	if (pInfo->IsDead() || pInfo->GetHealth() <= 0)
+	if (pInfo->IsDead() || pInfo->GetHealth() <= 0 || EmpiresPlayerLifeStateDead(pEdict))
 		return static_cast<int>(EmpiresPlayerObservation::DEAD);
 
 	const int ownTeam = m_pPlayerInfo != nullptr ?
@@ -1866,6 +1893,8 @@ void CBotEmpires::pollEmpiresHurt(int health, bool worldDamage, const Vector* da
 	const EmpiresSkirmishLogic::PolledHurtDecision d = EmpiresSkirmishLogic::DecidePolledHurt(in);
 	if (!d.fire)
 		return;
+	if (gpGlobals != nullptr)
+		m_flLastPolledHurtAt = gpGlobals->curtime;
 	++m_iPolledHurtHits;
 	m_iPolledHurtDamageSum += d.damage;
 	if (gpGlobals != nullptr && engine != nullptr && gpGlobals->curtime >= m_flPolledHurtLogAt)
@@ -1897,20 +1926,41 @@ bool CBotEmpires::hurt(edict_t* pAttacker, const int iHealthNow,
 {
 	// Human test 26.11.: bots did not react when shot from outside their view. A polled hit from an
 	// unseen shooter has no attacker, and CBot::hurt returns before its turn; use the damage origin.
-	if (pAttacker == nullptr && m_bPolledHurt && m_bPolledHurtOriginValid && rcbot_empires_hurt_look.GetBool() &&
-		engine != nullptr && !hasSomeConditions(CONDITION_SEE_CUR_ENEMY) && !empiresVehicleOwnsBot() &&
+	// TODO 18 (playtest 160813: BE #21 held target #9 at 2991 HU while NF #10 killed him from 612 HU):
+	// also break a far-target lock when hit from a much closer direction.
+	if (m_bPolledHurt && m_bPolledHurtOriginValid && rcbot_empires_hurt_look.GetBool() &&
+		engine != nullptr && !empiresVehicleOwnsBot() &&
 		m_iCommanderEntryStage == 0 && m_iCommanderBuildStage == 0)
 	{
-		m_vHurtOrigin = m_vPolledHurtOrigin + Vector(0, 0, 48);
-		m_fLookSetTime = 0.0f;
-		setLookAtTask(LOOK_HURT_ORIGIN);
-		m_fLookSetTime = engine->Time() + randomFloat(1.0f, 1.5f);
-		if (gpGlobals != nullptr && gpGlobals->curtime >= m_flHurtLookLogAt)
+		const bool seeCurEnemy = hasSomeConditions(CONDITION_SEE_CUR_ENEMY) && m_pEnemy.get() != nullptr;
+		const float curEnemyDist = seeCurEnemy ? distanceFrom(m_pEnemy.get()) : 0.0f;
+		const float dmgDist = m_vPolledHurtOrigin.DistTo(getOrigin());
+		const bool unseenLook = pAttacker == nullptr && !seeCurEnemy;
+		const bool switchFar = seeCurEnemy && EmpiresSkirmishLogic::ShouldHurtSwitchFarTarget(
+			rcbot_empires_hurt_switch_far.GetBool(), true, true, curEnemyDist, true, dmgDist);
+		if (unseenLook || switchFar)
 		{
-			m_flHurtLookLogAt = gpGlobals->curtime + 2.0f;
-			RCBOT_DIAG("[RCBOT2] hurt-look userid=%d origin=(%.0f %.0f %.0f) dist=%.0f\n",
-				engine->GetPlayerUserId(m_pEdict), m_vPolledHurtOrigin.x, m_vPolledHurtOrigin.y, m_vPolledHurtOrigin.z,
-				m_vPolledHurtOrigin.DistTo(getOrigin()));
+			if (switchFar)
+			{
+				m_pEnemy = nullptr;
+				m_pOldEnemy = nullptr;
+				removeCondition(CONDITION_SEE_CUR_ENEMY);
+				if (m_bSkirmishActive)
+					endEmpiresSkirmish("hurt-switch-far");
+				RCBOT_DIAG("[RCBOT2] hurt-switch-far userid=%d old_dist=%.0f dmg_dist=%.0f\n",
+					engine->GetPlayerUserId(m_pEdict), curEnemyDist, dmgDist);
+			}
+			m_vHurtOrigin = m_vPolledHurtOrigin + Vector(0, 0, 48);
+			m_fLookSetTime = 0.0f;
+			setLookAtTask(LOOK_HURT_ORIGIN);
+			m_fLookSetTime = engine->Time() + randomFloat(1.0f, 1.5f);
+			if (gpGlobals != nullptr && gpGlobals->curtime >= m_flHurtLookLogAt)
+			{
+				m_flHurtLookLogAt = gpGlobals->curtime + 2.0f;
+				RCBOT_DIAG("[RCBOT2] hurt-look userid=%d origin=(%.0f %.0f %.0f) dist=%.0f\n",
+					engine->GetPlayerUserId(m_pEdict), m_vPolledHurtOrigin.x, m_vPolledHurtOrigin.y, m_vPolledHurtOrigin.z,
+					dmgDist);
+			}
 		}
 	}
 	// A Commander MOVE is authoritative even when damage would normally make
@@ -1970,8 +2020,9 @@ bool CBotEmpires::hurt(edict_t* pAttacker, const int iHealthNow,
 		if (!m_bPolledHurt || m_bPolledHurtInterruptEngineer)
 			interruptEmpiresEngineerSupportForCombat("damage-interrupt");
 		const float maxHealth = m_pPlayerInfo != nullptr ? static_cast<float>(m_pPlayerInfo->GetMaxHealth()) : 100.0f;
+		const EmpiresHumanFeel::PersonalityWeights pw = getEmpiresPersonalityWeights();
 		if (bDontHide || m_pSchedules == nullptr || gpGlobals == nullptr ||
-			!EmpiresSkirmishLogic::AddHurtDamage(m_hurtWindow, gpGlobals->curtime, damage, maxHealth))
+			!EmpiresSkirmishLogic::AddHurtDamage(m_hurtWindow, gpGlobals->curtime, damage, maxHealth * pw.hurtCoverScale))
 		{
 			logEmpiresHurtCoverSkip(gpGlobals != nullptr && gpGlobals->curtime < m_hurtWindow.cooldownUntil ? "cooldown" : "window",
 				iHealthNow);
@@ -2175,6 +2226,11 @@ void CBotEmpires::handleWeapons()
 	if (isEmpiresCommanderMoveActive())
 	{
 		logEmpiresCommanderMoveDiagnostic("handleWeapons-commander", nullptr, false);
+		// On foot the order keeps the route, but a visible enemy is still shot while walking.
+		// Before, two bots under move orders walked into each other and never fired (human test
+		// Canyon 20261129-120448, walk-past test 20261129-125240: 25 s face to face, 0 shots).
+		if (rcbot_empires_order_move_fire.GetBool() && EmpiresVehiclePlayerVehicle(this, m_pEdict) < 0)
+			handleEmpiresFootCombat();
 		return;
 	}
 
@@ -2309,6 +2365,13 @@ void CBotEmpires::handleWeapons()
 		return;
 	}
 
+	handleEmpiresFootCombat();
+}
+
+// Aim and fire at the current visible enemy without touching movement: the active task keeps
+// walking (run and gun). Also used while a commander move order owns the route.
+void CBotEmpires::handleEmpiresFootCombat()
+{
 	edict_t* pEnemy = m_pEnemy.get();
 	const bool validTarget =
 		pEnemy != nullptr &&
@@ -2426,15 +2489,46 @@ bool CBotEmpires::empiresSniperReady(edict_t* pEnemy, CBotWeapon* pWeapon)
 		m_iSniperTarget = enemyIndex;
 		m_flSniperSettleUntil = now + randomFloat(0.6f, 1.1f);
 		m_iSniperShots = 0;
+		m_iSniperToggleFails = 0;
+		m_flSniperToggleAt = 0.0f;
 	}
+	edict_t* weaponEdict = pWeapon->getWeaponEntity();
 	bool scoped = false;
-	const bool stateKnown = pWeapon->getWeaponEntity() != nullptr &&
-		readEmpiresEntityBoolProperty(pWeapon->getWeaponEntity(), "m_bInIronSights", scoped);
+	const bool stateKnown = weaponEdict != nullptr &&
+		readEmpiresEntityBoolProperty(weaponEdict, "m_bInIronSights", scoped);
 	const bool wantScope = scoped ? dist >= 600.0f : dist >= 750.0f; // hysteresis around 700
+	if (stateKnown && wantScope == scoped)
+	{
+		m_iSniperToggleFails = 0;
+		m_flSniperToggleAt = 0.0f;
+	}
+	else if (m_iSniperToggleFails >= 3 && now >= m_flSniperToggleFailResetAt)
+	{
+		m_iSniperToggleFails = 0;
+		m_flSniperToggleAt = 0.0f;
+	}
 	if (stateKnown && wantScope != scoped && m_iSniperToggleFails < 3 && now >= m_flSniperToggleAt)
 	{
+		// CWeaponIMPRifle3::ItemPostFrame (0x3c31a0) and CWeaponNFScoutRifle::ItemPostFrame
+		// (0x3dd480) un-scope after each shot and set m_flNextSecondaryAttack = m_flNextPrimaryAttack
+		// for the bolt cycle (~1.28 s). Wait until secondary attack is ready before pressing
+		// IN_ATTACK2 so ignored presses during cycling do not burn the retry counter (TODO 19).
+		float nextSec = 0.0f, nextPri = 0.0f;
+		const float curTime = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
+		if (gpGlobals != nullptr &&
+			((readEmpiresWeaponFloatProperty(weaponEdict, "m_flNextSecondaryAttack", nextSec) && curTime < nextSec) ||
+			 (readEmpiresWeaponFloatProperty(weaponEdict, "m_flNextPrimaryAttack", nextPri) && curTime < nextPri)))
+		{
+			if (wantScope)
+				m_pButtons->duck(0.3f);
+			return false;
+		}
 		if (m_flSniperToggleAt > 0.0f && m_bSniperToggleExpect == wantScope)
+		{
 			++m_iSniperToggleFails; // the last press for this same state did not take
+			if (m_iSniperToggleFails >= 3)
+				m_flSniperToggleFailResetAt = now + 10.0f;
+		}
 		m_pButtons->tap(IN_ATTACK2);
 		m_bSniperToggleExpect = wantScope;
 		m_flSniperToggleAt = now + 0.6f;
@@ -2446,6 +2540,7 @@ bool CBotEmpires::empiresSniperReady(edict_t* pEnemy, CBotWeapon* pWeapon)
 	if (now < m_flSniperSettleUntil || now < m_flSniperNextShot)
 		return false;
 	m_flSniperNextShot = now + 1.28f + randomFloat(0.4f, 0.9f);
+	m_flSniperToggleAt = 0.0f; // firing un-scopes the bolt-action rifle; next scope-in is a fresh attempt
 	++m_iSniperShots;
 	if (gpGlobals != nullptr && gpGlobals->curtime >= m_flSniperLogAt)
 	{
@@ -2473,6 +2568,8 @@ void CBotEmpires::relaxEmpiresSniperScope()
 	}
 	m_flSniperLastAim = 0.0f;
 	m_iSniperTarget = -1;
+	m_iSniperToggleFails = 0;
+	m_flSniperToggleFailResetAt = 0.0f;
 }
 
 bool CBotEmpires::isEmpiresScoutBinocularActionActive() const
@@ -3771,6 +3868,49 @@ void processEmpiresScoutPriorityFixture(CBotEmpires* pCaller)
 
 void CBotEmpires::alterOutgoingUserCmd(CBotCmd& command)
 {
+	// Diagnostic: count jump presses that reach the game (user 29.11.: "bots jump around all the time").
+	struct JumpCount { int presses = 0; bool last = false; float logAt = 0.0f; bool duckLast = false; int duck[6] = {}; };
+	static JumpCount s_jumps[RCBOT_MAXPLAYERS];
+	if (m_pEdict != nullptr && engine != nullptr)
+	{
+		const int idx = engine->IndexOfEdict(m_pEdict);
+		if (idx > 0 && idx < RCBOT_MAXPLAYERS)
+		{
+			JumpCount& jc = s_jumps[idx];
+			const bool down = (command.buttons & IN_JUMP) != 0;
+			if (down && !jc.last)
+				++jc.presses;
+			jc.last = down;
+			const bool duckDown = (command.buttons & IN_DUCK) != 0;
+			if (duckDown && !jc.duckLast)
+			{
+				// 0 group-push wait, 1 scout hide/cover, 2 skirmish, 3 think-stuck, 4 enemy other, 5 other
+				int src = 5;
+				const bool inCover = m_iSkirmishPhase == 4 || (gpGlobals != nullptr && gpGlobals->curtime < m_flMeshCoverUntil);
+				if (m_groupPushWait.active) src = 0;
+				else if (inCover) src = 1;
+				else if (m_iSkirmishPhase != 0) src = 2;
+				else if (m_bThinkStuck) src = 3;
+				else if (m_pEnemy.get() != nullptr) src = 4;
+				++jc.duck[src];
+			}
+			jc.duckLast = duckDown;
+			if (engine->Time() >= jc.logAt)
+			{
+				if (jc.presses > 0)
+					RCBOT_DIAG("[RCBOT2] jump-count userid=%d presses=%d window=30\n", engine->GetPlayerUserId(m_pEdict), jc.presses);
+				int ducks = 0;
+				for (int k = 0; k < 6; ++k) ducks += jc.duck[k];
+				if (ducks > 0)
+					RCBOT_DIAG("[RCBOT2] duck-count userid=%d groupwait=%d cover=%d skirmish=%d stuck=%d enemy=%d other=%d window=30\n",
+						engine->GetPlayerUserId(m_pEdict), jc.duck[0], jc.duck[1], jc.duck[2], jc.duck[3], jc.duck[4], jc.duck[5]);
+				for (int k = 0; k < 6; ++k) jc.duck[k] = 0;
+				jc.presses = 0;
+				jc.logAt = engine->Time() + 30.0f;
+			}
+		}
+	}
+
 	// A bot inside (or entering/leaving) a vehicle owns the whole command.
 	if (applyEmpiresVehicleCommand(command))
 		return;
@@ -3784,8 +3924,16 @@ void CBotEmpires::alterOutgoingUserCmd(CBotCmd& command)
 	// (masking it left the bot pressed against a 32-unit ledge on emp_streetsoffire).
 	if (isEmpiresCommanderMoveActive())
 	{
-		command.buttons &= ~(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT |
-			IN_ATTACK | IN_ATTACK2 | IN_RELOAD | IN_SPEED | IN_WALK);
+		int keep = 0;
+		// Foot combat under the order (rcbot_empires_order_move_fire): fire and reload reach the game.
+		// Without this the fire fix e04b8ff aimed but every shot was masked here.
+		if (rcbot_empires_order_move_fire.GetBool() && m_bEmpiresCombatEngaged)
+			keep |= IN_ATTACK | IN_ATTACK2 | IN_RELOAD;
+		// A sprint chosen by tickEmpiresSprint (the long walk of an order is its main use).
+		if (m_bEmpiresSprinting)
+			keep |= IN_SPEED;
+		command.buttons &= ~((IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT |
+			IN_ATTACK | IN_ATTACK2 | IN_RELOAD | IN_SPEED | IN_WALK) & ~keep);
 		// On a ladder CGameMovement::LadderMove (0x3f2020) climbs from these buttons only, so
 		// rebuild them from the route's move vector (CBot::runPlayerMove does the same).
 		// Stripped, the bot hung motionless on the emp_palmbay boat ladder until the stuck
@@ -5020,6 +5168,8 @@ void CBotEmpires::onNavigationIntentTerminal(
 		m_iEmpiresSquadSpatialRequestToken = 0;
 		return;
 	}
+	if (m_bSkirmishPausedOrder && result == RCBotNavigation::Result::CANCELLED)
+		return;
 	if (!m_commanderMoveShadow.HasActiveOrder() ||
 		intent.id != m_iEmpiresCommanderMoveNavigationIntentId)
 		return;
@@ -5545,7 +5695,8 @@ bool CBotEmpires::isEmpiresCommanderMoveActive() const
 	// a changed target starts a fresh generation.
 	return m_bEmpiresCommanderMoveRouteIssued &&
 		!m_bEmpiresCommanderMoveFinished &&
-		!m_bEmpiresCommanderMoveFailed;
+		!m_bEmpiresCommanderMoveFailed &&
+		!m_bSkirmishPausedOrder;
 }
 
 void CBotEmpires::logEmpiresCommanderMoveDiagnostic(const char* phase,
@@ -5884,8 +6035,18 @@ void CBotEmpires::getTasks(const unsigned iIgnore)
 	// it, or reports a terminal failure. Normal bot navigation remains unchanged.
 	if (handleEmpiresRocketVehicle())
 		return;
+	// TODO 18: while walking under a move order, let skirmish pause the route when a visible enemy
+	// enters the engagement band so opposing squads stop and fight instead of walking past each other.
+	const bool orderActiveForSkirmish = m_bEmpiresCommanderMoveRouteIssued &&
+		!m_bEmpiresCommanderMoveFinished && !m_bEmpiresCommanderMoveFailed;
+	if ((m_bSkirmishPausedOrder || (orderActiveForSkirmish && rcbot_empires_skirmish_pause_order.GetBool())) &&
+		handleEmpiresSkirmish())
+		return;
 	if (handleEmpiresCommanderMoveProviderNeutral())
 	{
+		// Nearby teammate engaged within 1500 HU: turn view toward the fight so squadmates acquire
+		// the enemy squad together instead of walking past looking straight ahead.
+		alertEmpiresNearbyContact();
 		logEmpiresCommanderMoveDiagnostic("getTasks-commander-return", nullptr, false);
 		return;
 	}
@@ -7045,6 +7206,7 @@ void CBotEmpires::updateEmpiresEngineerSkills()
 	{
 		// SkillCode values from scripts_000.vpk SkillDescriptionData.
 		constexpr int kRadar = 64;
+		constexpr int kHide = 128;
 		constexpr int kDamageIncrease = 1024;
 		constexpr int kDefusal = 4096;
 		constexpr int kIncreasedArmor = 32768;
@@ -7056,8 +7218,10 @@ void CBotEmpires::updateEmpiresEngineerSkills()
 		int wanted[4] = {0, 0, 0, 0};
 		if (classId == EMP_CLASS_SCOUT)
 		{
-			wanted[0] = kRadar;
-			wanted[1] = kAccuracyUpgrade;
+			const bool hideFirst = rcbot_empires_scout_hide.GetBool() &&
+				(getEmpiresPersonality() == EmpiresHumanFeel::Personality::FLANKER || (myId % 2) == 0);
+			wanted[0] = hideFirst ? kHide : kRadar;
+			wanted[1] = hideFirst ? kAccuracyUpgrade : (rcbot_empires_scout_hide.GetBool() ? kHide : kAccuracyUpgrade);
 			wanted[2] = kSpeedUpgrade;
 			wanted[3] = kHealthRegen;
 		}
@@ -7098,9 +7262,16 @@ void CBotEmpires::updateEmpiresEngineerSkills()
 		return;
 	}
 	constexpr int kRepair = 131072, kRevive = 262144, kTurret = 524288, kHealing = 65536;
-	// Rank among this team's engineer bots by userid: even = repair first.
+	// Rank points (CEmpPlayer+0x12c0); slot 1 is free at 0 points, then >9, >29, >59 (expert 15.11.,
+	// UpdateSkills 0x65b234). Read our currently active slot-1 perk before assigning roles so an
+	// already-spawned engineer keeps its live perk and newly joining engineers fill the missing role.
+	CBaseEntity* base = m_pEdict->GetUnknown() != nullptr ? m_pEdict->GetUnknown()->GetBaseEntity() : nullptr;
+	if (!EmpiresBinaryOffsetsTrusted())
+		base = nullptr; // rank/skill/gate offsets unverified: read as unavailable
+	const int activeSlot1 = base != nullptr ?
+		*reinterpret_cast<const int*>(reinterpret_cast<const char*>(base) + 0x11f0) : 0;
 	const int team = getTeam();
-	int lower = 0;
+	int otherRepair = 0, otherRevive = 0;
 	for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
 	{
 		CBot* bot = CBots::getBot(slot);
@@ -7108,14 +7279,27 @@ void CBotEmpires::updateEmpiresEngineerSkills()
 			CClassInterface::getTeam(bot->getEdict()) != team)
 			continue;
 		const CBotEmpires* other = static_cast<const CBotEmpires*>(bot);
-		if (other->isEmpiresEngineerClass() && !EmpiresIsEngibot(bot->getEdict()) &&
-			engine->GetPlayerUserId(bot->getEdict()) < myId)
-			++lower;
+		if (!other->isEmpiresEngineerClass() || EmpiresIsEngibot(bot->getEdict()))
+			continue;
+		int otherActive = 0;
+		if (EmpiresBinaryOffsetsTrusted() && bot->getEdict()->GetUnknown() != nullptr)
+		{
+			if (const CBaseEntity* ob = bot->getEdict()->GetUnknown()->GetBaseEntity())
+				otherActive = *reinterpret_cast<const int*>(reinterpret_cast<const char*>(ob) + 0x11f0);
+		}
+		if (otherActive == kRevive)
+			++otherRevive;
+		else if (otherActive == kRepair)
+			++otherRepair;
+		else if (other->m_iEmpiresSkillsSent[0] == kRevive)
+			++otherRevive;
+		else if (other->m_iEmpiresSkillsSent[0] == kRepair || other->m_bEmpiresRepairRole)
+			++otherRepair;
 	}
 	// EngiBots repair the base: repair upgrade first always (user 15.11.), and they do not count in
 	// the repair/revive split of the other engineers.
-	const bool repairFirst = EmpiresIsEngibot(m_pEdict) || (lower % 2) == 0;
-	m_bEmpiresRepairRole = repairFirst;
+	const bool repairFirst = EmpiresTeamDirector::ChooseEngineerSlot1Repair(
+		EmpiresIsEngibot(m_pEdict), activeSlot1, kRepair, kRevive, otherRepair, otherRevive);
 	const int wanted[4] = {repairFirst ? kRepair : kRevive, repairFirst ? kRevive : kRepair, kTurret, kHealing};
 	bool changed = false;
 	for (int i = 0; i < 4; ++i)
@@ -7131,11 +7315,6 @@ void CBotEmpires::updateEmpiresEngineerSkills()
 	bool repair = false, revive = false, turret = false;
 	readEmpiresBoolProperty(m_pEdict, "m_bSkillRevive", revive);
 	readEmpiresBoolProperty(m_pEdict, "m_bSkillTurretUpgrade", turret);
-	// Rank points (CEmpPlayer+0x12c0); slot 1 is free at 0 points, then >9, >29, >59 (expert 15.11.,
-	// UpdateSkills 0x65b234).
-	CBaseEntity* base = m_pEdict->GetUnknown() != nullptr ? m_pEdict->GetUnknown()->GetBaseEntity() : nullptr;
-	if (!EmpiresBinaryOffsetsTrusted())
-		base = nullptr; // rank/skill/gate offsets unverified: read as unavailable
 	// A choice only becomes active at the next spawn and the bot sends it after its first spawn, so a
 	// new EngiBot repaired without the upgrade for a whole life. Set what the spawn would set: effect
 	// byte +0x121d (AddSkill 0x66312b, read by the kit 0x3cf5cd) and active slot 1 (+0x11f0)
@@ -7159,6 +7338,10 @@ void CBotEmpires::updateEmpiresEngineerSkills()
 	}
 	// m_bSkillIncreasedRepair is no SendProp (always read false): read the effect byte instead.
 	repair = base != nullptr && reinterpret_cast<const char*>(base)[0x121d] != 0;
+	const bool gateRevive = base != nullptr && reinterpret_cast<const char*>(base)[0x121f] != 0;
+	// Base the repair role on the perk actually active in this life (so an engineer with Repair
+	// active is never parked as a non-reviving Revive role).
+	m_bEmpiresRepairRole = EmpiresIsEngibot(m_pEdict) || (base != nullptr ? (repair || !gateRevive) : repairFirst);
 	const int flags = (repair ? 1 : 0) | (revive ? 2 : 0) | (turret ? 4 : 0);
 	const int rank = base != nullptr ? *reinterpret_cast<const int*>(reinterpret_cast<const char*>(base) + 0x12c0) : -1;
 	const int gates = base != nullptr ? (reinterpret_cast<const char*>(base)[0x121e] != 0 ? 8 : 0) |
@@ -7179,10 +7362,156 @@ void CBotEmpires::updateEmpiresEngineerSkills()
 	}
 }
 
+EmpiresHumanFeel::Personality CBotEmpires::getEmpiresPersonality()
+{
+	const char* name = m_pPlayerInfo != nullptr ? m_pPlayerInfo->GetName() : nullptr;
+	if (name != nullptr && name[0] != '\0')
+	{
+		m_empiresPersonality = EmpiresHumanFeel::PersonalityFromName(name);
+		if (!m_bEmpiresPersonalityLogged && rcbot_empires_personalities.GetBool() && engine != nullptr && m_pEdict != nullptr)
+		{
+			m_bEmpiresPersonalityLogged = true;
+			RCBOT_DIAG("[RCBOT2] personality userid=%d name=%s trait=%s\n",
+				engine->GetPlayerUserId(m_pEdict), name,
+				EmpiresHumanFeel::PersonalityName(m_empiresPersonality));
+		}
+	}
+	return m_empiresPersonality;
+}
+
+EmpiresHumanFeel::PersonalityWeights CBotEmpires::getEmpiresPersonalityWeights()
+{
+	return EmpiresHumanFeel::WeightsFor(getEmpiresPersonality(), rcbot_empires_personalities.GetBool());
+}
+
+// Like a human: sprint on long walks with nothing in sight and keep a stamina reserve for the fight;
+// a task may force a short sprint (scout stun closing on a moving vehicle, Canyon 20261129-120448:
+// #13 fell back 411 -> 533 HU and never threw). Sprinting lowers the weapon, so never with an enemy in view.
+void CBotEmpires::tickEmpiresSprint()
+{
+	if (!rcbot_empires_sprint.GetBool() || gpGlobals == nullptr || m_pEdict == nullptr || m_pButtons == nullptr ||
+		m_pPlayerInfo == nullptr || m_pPlayerInfo->IsDead() || m_pPlayerInfo->IsInAVehicle() ||
+		!EmpiresBinaryOffsetsTrusted() || m_pEdict->GetUnknown() == nullptr)
+	{
+		m_bEmpiresSprinting = false;
+		return;
+	}
+	const CBaseEntity* selfBase = m_pEdict->GetUnknown()->GetBaseEntity();
+	if (selfBase == nullptr)
+		return;
+	const float stamina = *reinterpret_cast<const float*>(reinterpret_cast<const char*>(selfBase) + 0x1148);
+	if (!std::isfinite(stamina) || stamina < 0.0f || stamina > 100.5f)
+		return;
+	int commander = 0;
+	if (readEmpiresEntityIntProperty(m_pEdict, "m_bCommander", commander) && commander != 0)
+		return;
+	const float now = gpGlobals->curtime;
+	const bool forced = now < m_flEmpiresSprintForceUntil;
+	const bool enemyInView = hasSomeConditions(CONDITION_SEE_CUR_ENEMY) && m_pEnemy.get() != nullptr;
+	const bool recentEnemy = m_fLastSeeEnemy > 0.0f && engine != nullptr && engine->Time() - m_fLastSeeEnemy < 2.0f;
+	// CClassInterface::getVelocity reads 0 for bots (sprint check: speed=0 while walking 186 HU/s);
+	// m_vVelocity is the origin change over the last second (CBot::think).
+	const Vector vel = m_vVelocity;
+	const bool moving = vel.Length2D() > 120.0f;
+	float goalDist = 0.0f;
+	if (isEmpiresCommanderMoveActive())
+		goalDist = (m_vEmpiresCommanderMoveTarget - getOrigin()).Length2D();
+	else if (m_bEmpiresNavGoalActive)
+		goalDist = (m_vEmpiresNavGoalOrigin - getOrigin()).Length2D();
+	const float longWalk = rcbot_empires_sprint_min_dist.GetFloat();
+	bool want = moving && !enemyInView && (forced || (!recentEnemy && goalDist > longWalk));
+	if (rcbot_empires_sprint.GetInt() == 2 && now >= m_flEmpiresSprintLogAt + 2.0f)
+	{
+		m_flEmpiresSprintLogAt = now;
+		const char* raw = reinterpret_cast<const char*>(selfBase);
+		RCBOT_DIAG("[RCBOT2] sprint check userid=%d stamina=%.1f speed=%.0f goal_dist=%.0f forced=%d enemy=%d recent=%d want=%d "
+			"sprint_flag=%d ae0=0x%x flags=0x%x b5c=%d fwd=%.0f side=%.0f btn=0x%x absvel=%.0f eflags=0x%x\n",
+			engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1, stamina, vel.Length2D(), goalDist, forced ? 1 : 0,
+			enemyInView ? 1 : 0, recentEnemy ? 1 : 0, want ? 1 : 0, raw[0x1acc], *reinterpret_cast<const unsigned*>(raw + 0xae0),
+			*reinterpret_cast<const unsigned*>(raw + 0x11c), raw[0x5c], m_fForwardSpeed, m_fSideSpeed, m_iButtons,
+			reinterpret_cast<const Vector*>(raw + 0x22c)->Length2D(), *reinterpret_cast<const unsigned*>(raw + 0x118));
+	}
+	if (want)
+	{
+		// Hysteresis: start only with a reserve, stop before empty (a forced sprint may use more).
+		const float startAt = forced ? 15.0f : 60.0f;
+		const float stopAt = forced ? 5.0f : 25.0f;
+		want = m_bEmpiresSprinting ? stamina > stopAt : stamina >= startAt;
+	}
+	if (want)
+	{
+		// A held key does not restart a sprint the game ended (teleport, stop, empty): stamina rose again
+		// at 100 while IN_SPEED stayed down (walk test 20261129). No drop within 1 s -> release briefly.
+		if (!m_bEmpiresSprinting || m_flEmpiresSprintCheckStamina < 0.0f)
+		{
+			m_flEmpiresSprintCheckAt = now + 1.0f;
+			m_flEmpiresSprintCheckStamina = stamina;
+		}
+		else if (now >= m_flEmpiresSprintCheckAt)
+		{
+			if (stamina >= m_flEmpiresSprintCheckStamina - 0.5f)
+			{
+				m_flEmpiresSprintReleaseUntil = now + 0.15f;
+				if (rcbot_empires_sprint.GetInt() == 2)
+					RCBOT_DIAG("[RCBOT2] sprint re-press userid=%d stamina=%.1f\n",
+						engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1, stamina);
+			}
+			m_flEmpiresSprintCheckAt = now + 1.0f;
+			m_flEmpiresSprintCheckStamina = stamina;
+		}
+		if (now < m_flEmpiresSprintReleaseUntil)
+			m_pButtons->letGo(IN_SPEED);
+		else
+			m_pButtons->holdButton(IN_SPEED, 0.0f, 0.15f);
+	}
+	else
+		m_flEmpiresSprintCheckStamina = -1.0f;
+	if (want != m_bEmpiresSprinting && now >= m_flEmpiresSprintLogAt)
+	{
+		m_flEmpiresSprintLogAt = now + 3.0f;
+		RCBOT_DIAG("[RCBOT2] sprint %s userid=%d stamina=%.0f goal_dist=%.0f forced=%d enemy=%d\n", want ? "start" : "stop",
+			engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1, stamina, goalDist, forced ? 1 : 0, enemyInView ? 1 : 0);
+	}
+	m_bEmpiresSprinting = want;
+}
+
+bool CBotEmpires::allowStuckHop() const
+{
+	return rcbot_empires_legacy_stuck_hop.GetBool();
+}
+
 void CBotEmpires::modThink()
 {
 
 	updateEmpiresEngineerSkills();
+	tickEmpiresSprint();
+	// TODO 5.31 / 5.25: Scout Hide (m_bSkillHide at CEmpPlayer+0x1210, CanStealth 0x660460):
+	// crouch still in cover or when hurt/observing without a close enemy so Empires stealth engages.
+	if (rcbot_empires_scout_hide.GetBool() && gpGlobals != nullptr && m_pEdict != nullptr &&
+		m_pPlayerInfo != nullptr && !m_pPlayerInfo->IsDead() && !m_pPlayerInfo->IsInAVehicle() &&
+		EmpiresBinaryOffsetsTrusted() && m_pEdict->GetUnknown() != nullptr)
+	{
+		const CBaseEntity* selfBase = m_pEdict->GetUnknown()->GetBaseEntity();
+		const bool hasHide = selfBase != nullptr && reinterpret_cast<const char*>(selfBase)[0x1210] != 0;
+		if (hasHide)
+		{
+			const float now = gpGlobals->curtime;
+			const bool inCover = m_iSkirmishPhase == 4 || now < m_flMeshCoverUntil;
+			const bool closeEnemy = hasSomeConditions(CONDITION_SEE_CUR_ENEMY) && m_pEnemy.get() != nullptr &&
+				distanceFrom(m_pEnemy.get()) < 450.0f;
+			if (inCover && !closeEnemy)
+			{
+				duck(true);
+				if (now >= m_flScoutHideCooldownUntil)
+				{
+					m_flScoutHideCooldownUntil = now + 15.0f;
+					RCBOT_DIAG("[RCBOT2] scout-hide crouch userid=%d hp=%d cover=%d\n",
+						engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
+						m_pPlayerInfo->GetHealth(), m_iSkirmishPhase == 4 ? 1 : 2);
+				}
+			}
+		}
+	}
 	if (isEmpiresEngineerClass())
 	{
 		// emp_eng_restrict brush the engineer stands in (caps turret levels, 5.6).

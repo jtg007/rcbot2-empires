@@ -283,6 +283,46 @@ struct FlagPushProgress
 	}
 };
 
+// Free resource-point push scout timer (canyon 20261129-003123: scout #5 patrolled resource #70
+// for 438 s with 0 enemy contacts because no refinery was placed there). Once a living pusher
+// arrives and sees neither enemies nor an own engineer building for kResourceScoutClearSeconds,
+// release the node via pushAvoid so the push rotates to the next objective.
+constexpr float kResourceScoutArriveDist = 650.0f;
+constexpr float kResourceScoutClearSeconds = 45.0f;
+
+struct ResourcePushScout
+{
+	float clearSince = -1.0f;
+
+	bool update(float now, bool arrived, bool contestedOrEngineerNear)
+	{
+		if (!arrived || contestedOrEngineerNear)
+		{
+			clearSince = -1.0f;
+			return false;
+		}
+		if (clearSince < 0.0f)
+			clearSince = now;
+		return now - clearSince >= kResourceScoutClearSeconds;
+	}
+};
+
+// Slot-1 perk split for field engineers (canyon/coast 20261129: an engineer spawned with Repair
+// active switched its desired skill to Revive mid-life when another engineer joined, leaving
+// active slot 1 on Repair while losing the repair role). Keep an already-active slot-1 perk for
+// the current life; for a fresh engineer balance against the team's active roles (Repair first).
+inline bool ChooseEngineerSlot1Repair(bool isEngibot, int activeSlot1, int repairSkillId,
+	int reviveSkillId, int otherRepair, int otherRevive)
+{
+	if (isEngibot)
+		return true;
+	if (activeSlot1 == repairSkillId)
+		return true;
+	if (activeSlot1 == reviveSkillId)
+		return false;
+	return otherRepair <= otherRevive;
+}
+
 struct Stabilization
 {
 	float until = -1.0f;
@@ -698,6 +738,19 @@ struct VehicleGrace
 		return blocks(now, graceSeconds) ? factoryAt + graceSeconds - now : 0.0f;
 	}
 };
+
+// TODO 16: Suicide to apply an engineer-quota class switch immediately only while the bot
+// is still right at a spawn/barracks after spawning (never out in the field 55-75 s later,
+// playtest 160813). Still allows switching right on the spawn pad (< 120 HU) during initial
+// commander freeze time (< 65 s).
+inline bool AllowClassSwitchSuicide(bool spawnOnly, float sinceSpawn, float spawnDist)
+{
+	if (!spawnOnly)
+		return sinceSpawn < 20.0f || spawnDist < 1200.0f;
+	if (sinceSpawn < 12.0f && spawnDist < 400.0f)
+		return true;
+	return sinceSpawn < 65.0f && spawnDist < 120.0f;
+}
 } // namespace EmpiresTeamDirector
 
 // Runtime (bot_empires_team_director.cpp). Board of team 2/3 or nullptr before the first update.

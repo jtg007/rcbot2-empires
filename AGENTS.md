@@ -74,6 +74,7 @@ scripts/dev_build.sh                       # incremental build (~5 s), prints th
 scripts/dev.sh <map> <bots> <minutes>      # build, deploy, run, summary
 scripts/dev_check.sh                       # regression checks in parallel, ~1 min, PASS/FAIL per test
 scripts/run_unit_tests.sh                  # all offline unit tests (~5 s, no SDK or server)
+scripts/dev_quality.sh --audit RUN_DIR      # quality/bug audit of a saved run (1 s); --compare OLD NEW, fast|match|full suites
 scripts/dev_run.py --summarize RUN_DIR SESSION_DIR  # evaluate an existing recording
 # Select one scripts/run_*_tests.sh for a single header
 ```

@@ -1,9 +1,9 @@
 # Cvars
 
 Sources: `utils/RCBot2_meta/bot_cvars.cpp` (authoritative: definitions, defaults, help text), `utils/RCBot2_meta/bot_empires_vehicle.cpp`
-(15 more cvars defined there), `bot_empires.cpp` and `bot_navmesh_api.cpp`, the readers found with `grep`, [README.md](../README.md) (Settings), [AGENTS.md](../AGENTS.md). Refresh: grep `ConVar rcbot_empires_`.
+(more cvars defined there), `bot_empires.cpp` and `bot_navmesh_api.cpp`, the readers found with `grep`, [README.md](../README.md) (Settings), [AGENTS.md](../AGENTS.md). Refresh: grep `ConVar rcbot_empires_`.
 
-104 `rcbot_empires_*` cvars exist: 77 in `bot_cvars.cpp`, 23 in `bot_empires_vehicle.cpp`, 3 in `bot_navmesh_api.cpp` and 1 in `bot_empires.cpp`. The README documents the player-facing ones;
+139 `rcbot_empires_*` cvars exist: 112 in `bot_cvars.cpp`, 23 in `bot_empires_vehicle.cpp`, 3 in `bot_navmesh_api.cpp` and 1 in `bot_empires.cpp`. The README documents the player-facing ones;
 this page lists all of them, including test and development switches. Set them on the server console, in `server.cfg`, or with `DEV_PRE="cvar value;..."` in the dev harness.
 
 ## Bot names
@@ -169,3 +169,39 @@ Added 2026-11-23 in `bot_empires_skirmish.cpp` (item 3.25). Measured in two pair
 
 Inherited RCBot2 cvars (many others in `bot_cvars.cpp`, e.g. `rcbot_speed_boost`, `rcbot_ffa`, `rcbot_notarget`) come from the
 upstream bot framework and are mostly irrelevant to Empires.
+
+## Added 28.–29.11.
+
+Not yet sorted into the sections above; text from the cvar help.
+
+| Cvar | Default | Meaning | Read in |
+|---|---:|---|---|
+| `rcbot_empires_buddy_wait` | 1 | TODO 8.3: bots hold briefly when a human engineer heals them on foot or repairs their damaged vehicle, and multi-seat vehicle drivers pause briefly for a nearby human approaching to board (0 = off) | `bot_empires_heal.cpp`, `bot_empires_vehicle.cpp` |
+| `rcbot_empires_build_assign_near` | 2500 | commander build orders: each job step above idle counts as this many HU of extra walk, so an engineer beside the building drops a lower job instead of an idle one walking across the map (0 = idle engineers always first, legacy) | `bot_empires_commander_economy.cpp` |
+| `rcbot_empires_class_switch_kill_spawn_only` | 1 | TODO 16: engineer-quota class switches only suicide right after spawning at a spawn/barracks (not out in the field 55-75 s later); field bots switch on next natural death (0 = legacy) | `bot_empires_team_director.cpp` |
+| `rcbot_empires_commander_build_under_fire` | 1 | TODO 20: under known enemy vehicle attack in the base, hold comfort/forward builds and place an anti-tank ML turret near the threat instead (0 = legacy) | `bot_empires_commander_economy.cpp` |
+| `rcbot_empires_commander_refinery_first` | 1 | while one of the first two refineries has no buildable site, the commander saves instead of building armory or turrets and re-sends an engineer escort to a resource point after 60 s instead of 120 s (0 = legacy) | `bot_empires_commander_economy.cpp` |
+| `rcbot_empires_commander_refinery_wait_engineer` | 1 | TODO 2: do not drop a distant refinery solely because a non-engineer walks within 3800 HU; escort an engineer and place once an own engineer is within 1800 HU (0 = legacy) | `bot_empires_commander_economy.cpp`, `bot_empires_deployables.cpp`, `bot_empires_turret_build.cpp` |
+| `rcbot_empires_cv_retreat_local` | 1 | TODO 22: keep commander CV survival retreats local (<= 3000 HU pad with valid route), prefer shelter behind own turrets/buildings, and remember the last retreat direction to avoid map-wide ping-pong (0 = legacy) | `bot_empires_commander_economy.cpp` |
+| `rcbot_empires_deploy_finished_refinery` | 1 | engineer walls and cameras only at fully built refineries, so an engineer beside a fresh refinery builds it first (0 = also unfinished ones, legacy) | `bot_empires_deployables.cpp` |
+| `rcbot_empires_goal_alert_respect_avoid` | 1 | a defender does not re-pick a base-alert building or own threatened capture point it just failed to reach (no-path/route-ended/timeout avoid window, 60 s); it takes another goal meanwhile (stall-escalate who=goal-roam reason=base-alert-unreachable, 0 = legacy re-pick every 0.1 s) | `bot_empires_objective.cpp` |
+| `rcbot_empires_group_push` | 1 | INFANTRY_PLAN step 1: a leading push infantry bot 900-2200 HU before its push goal pauses up to 4.5 s for a trailing push teammate on the same goal to close in (0 = off) | `bot_empires_objective.cpp` |
+| `rcbot_empires_hurt_switch_far` | 1 | TODO 18: when hit from a damage origin much closer than the locked far enemy (>= 1100 HU), drop the far lock and turn toward the close shooter | `bot_empires.cpp` |
+| `rcbot_empires_legacy_stuck_hop` | 0 | 1: the generic RCBot stuck check taps jump + duck when a bot with a move target barely moves (legacy; it fired on engineers standing still at work, bots bobbed up and down). The navmesh follower keeps its own unstick handling | `bot_empires.cpp` |
+| `rcbot_empires_nav_lip_jump` | 1 | navmesh routes also jump when the next point is 4-18 higher and a steep surface blocks just above step height (a lip the step-up does not take); replaces the generic stuck hop for this case (0 = off) | `bot_navmesh_provider.cpp` |
+| `rcbot_empires_nav_occupied_cache` | 1 | TODO 17: vehicle route planning caches per building which nav areas it blocks instead of tracing every area against every building on each plan (was up to 33 ms); 2 = also run the legacy scan and log vehicle-nav occupied-verify, 0 = legacy scan only | `bot_navmesh_api.cpp` |
+| `rcbot_empires_order_move_fire` | 1 | a bot on foot under a commander move order still aims and fires at a visible enemy while it keeps walking (0 = the order suppresses all weapon use, legacy) | `bot_empires.cpp` |
+| `rcbot_empires_personalities` | 1 | TODO 8.5: deterministic bot personalities derived from the fixed bot name (frontliner, flanker, hunter, builder) applying light weights to existing combat, vehicle, and objective decisions (0 = off) | `bot_empires.cpp`, `bot_empires_objective.cpp`, `bot_empires_skirmish.cpp` |
+| `rcbot_empires_repair_weld_passing` | 1 | an engineer walking to the damaged side of a vehicle welds the nearest hull point whenever it is in kit reach, also when side armor is readable (0 = only from the side centre, legacy) | `bot_empires_vehicle.cpp` |
+| `rcbot_empires_road_mines` | 1 | TODO 5.31/5.25: grenadiers on foot drop anti-tank road mines along contested front lanes, flags, resource nodes and known enemy vehicle routes, up to 8 live mines (0 = off) | `bot_empires_objective.cpp` |
+| `rcbot_empires_scout_hide` | 1 | TODO 5.31/5.25: scouts equip the Hide skill (128) and crouch still in cover or while scouting without close enemies so Empires stealth activates (0 = off) | `bot_empires.cpp` |
+| `rcbot_empires_skirmish_contact_cover` | 1 | TODO 18: on initial skirmish contact, step into nearby navmesh cover immediately when exposed instead of waiting to take 35% damage | `bot_empires_skirmish.cpp` |
+| `rcbot_empires_skirmish_pause_order` | 1 | TODO 18: infantry under a move order pauses its route to skirmish/cover when a visible enemy is in its engagement band and resumes the order afterwards (engineers only when hurt or enemy < 800 HU; 0 = keep walking) | `bot_empires.cpp`, `bot_empires_skirmish.cpp` |
+| `rcbot_empires_skirmish_squad_alert` | 1 | TODO 18: ordered infantry without a visible enemy turns its view toward a teammate's fresh fight contact within 1500 HU so nearby squadmates react together | `bot_empires_skirmish.cpp` |
+| `rcbot_empires_sprint` | 0 | 1: bots on foot sprint on long walks without an enemy in view (start at 60 stamina, stop at 25) and when a task forces it (scout stun closing on a vehicle); 2 = also log stamina and sprint state every 2 s; 0 = never sprint (default: no measurable gain yet) | `bot_empires.cpp` |
+| `rcbot_empires_sprint_min_dist` | 1200 | remaining distance to the navigation or order goal above which a walking bot sprints | `bot_empires.cpp` |
+| `rcbot_empires_tactical_callouts` | 1 | TODO 8.6: rare, throttled tactical team callouts (enemy heavy armor, hot zone, medic request) and engineer response to human medic voice calls (0 = off) | `bot_empires_heal.cpp`, `bot_empires_skirmish.cpp`, `bot_empires_vehicle.cpp` |
+| `rcbot_empires_tank_escort_wait` | 0 | 1: a tank with an escorting engineer stops while it is more than 1500 HU ahead (up to 15 s, legacy). 0: it drives on; the engineer follows and the tank holds only while being repaired | `bot_empires_vehicle.cpp` |
+| `rcbot_empires_vehicle_push_hold_escalate` | 1 | push hold point before an enemy building: pick it with the aim sight test (cannon height to building centre); a vehicle at the hold without a target for 8 s tries another spot, after two drops the building for 60 s (0 = legacy) | `bot_empires_vehicle.cpp` |
+| `rcbot_empires_vehicle_spread_push` | 1 | TODO 21: tanks pushing the same enemy building claim distinct hold spots spaced >= 420 HU across angular firing lanes and keep spacing on column drives instead of bunching up (0 = legacy) | `bot_empires_vehicle.cpp` |
+| `rcbot_empires_vehicle_weapon_target_filter` | 1 | TODO 23: vehicles without armour-damaging ammo (MG-only APC or empty cannon/missiles) do not target or push enemy vehicles/buildings, shooting infantry with MG or resupplying instead (0 = legacy) | `bot_empires_vehicle.cpp` |

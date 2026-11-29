@@ -2017,6 +2017,7 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 					RCBOT_DIAG("[RCBOT2] scout-stun closing userid=%d dist=%.0f\n", userId, dist);
 				}
 				setMoveTo(targetCenter);
+				m_flEmpiresSprintForceUntil = now + 0.3f; // catch a moving vehicle (tickEmpiresSprint)
 				return true;
 			}
 			stopMoving();
@@ -3025,7 +3026,127 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 
 		// Still on the way (or another task has the bot right now).
 		if (!drained)
+		{
+			if (!hasSomeConditions(CONDITION_SEE_CUR_ENEMY) && m_pEnemy.get() == nullptr &&
+				EmpiresVehiclePlayerVehicle(this, m_pEdict) < 0)
+			{
+				handleEmpiresRoadMines(now);
+				// INFANTRY_PLAN step 1: leading push bot pauses briefly for a trailing push buddy on the same goal.
+				const int selfClient = engine->IndexOfEdict(m_pEdict);
+				const EmpiresTeamDirector::Board* board = EmpiresTeamDirectorBoard(team);
+				const EmpiresTeamDirector::Goal* myGoal = board != nullptr && selfClient > 0 &&
+					selfClient < EmpiresTeamDirector::kMaxClients &&
+					board->role[selfClient] == EmpiresTeamDirector::ROLE_PUSH ?
+					EmpiresTeamDirector::RoleGoal(*board, selfClient) : nullptr;
+				EmpiresHumanFeel::GroupPushInput gin;
+				gin.enabled = rcbot_empires_group_push.GetBool();
+				gin.valid = myGoal != nullptr && myGoal->entity > 0 && !isEmpiresEngineerClass() &&
+					!commanderDutyBlocksSideTasks() && !EmpiresLawlietBlocksSideTasks(team, selfClient) &&
+					m_iEmpiresNavGoalType != NAVGOAL_REPAIR && m_iEmpiresNavGoalType != NAVGOAL_DEFEND;
+				gin.goalDist = dist;
+				if (gin.enabled && gin.valid)
+				{
+					const Vector goalPos(myGoal->pos[0], myGoal->pos[1], myGoal->pos[2]);
+					float bestGap = 1.0e9f;
+					for (int c = 1; c <= gpGlobals->maxClients && c < EmpiresTeamDirector::kMaxClients; ++c)
+					{
+						if (c == selfClient || board->role[c] != EmpiresTeamDirector::ROLE_PUSH)
+							continue;
+						const EmpiresTeamDirector::Goal* otherGoal = EmpiresTeamDirector::RoleGoal(*board, c);
+						if (otherGoal == nullptr || otherGoal->entity != myGoal->entity)
+							continue;
+						edict_t* buddy = engine->PEntityOfEntIndex(c);
+						if (buddy == nullptr || buddy->IsFree() || !CBotGlobals::entityIsAlive(buddy) ||
+							EmpiresVehiclePlayerVehicle(this, buddy) >= 0)
+							continue;
+						const Vector bPos = CBotGlobals::entityOrigin(buddy);
+						const float bGoalDist = empiresNavGoalDistance2D(bPos, goalPos);
+						if (bGoalDist <= dist + 150.0f)
+							continue; // only wait for teammates behind us
+						const float gap = empiresNavGoalDistance2D(origin, bPos);
+						if (gap < bestGap)
+						{
+							bestGap = gap;
+							gin.trailingBuddy = true;
+							gin.buddyUserId = engine->GetPlayerUserId(buddy);
+							gin.buddyDist = gap;
+						}
+					}
+				}
+				const int prevBuddy = m_groupPushWait.buddyUserId;
+				const EmpiresHumanFeel::BuddyWaitEvent gev = m_groupPushWait.update(now, gin);
+				if (gev == EmpiresHumanFeel::BuddyWaitEvent::STARTED)
+				{
+					cancelNavigationAttempt("group-push-wait");
+					m_pSchedules->freeMemory();
+					holdEmpiresHealPosition();
+					duck(true);
+					RCBOT_DIAG("[RCBOT2] group-push wait userid=%d buddy=%d goal=%d goal_dist=%.0f gap=%.0f\n",
+						engine->GetPlayerUserId(m_pEdict), m_groupPushWait.buddyUserId,
+						myGoal != nullptr ? myGoal->entity : -1, dist, gin.buddyDist);
+					return true;
+				}
+				else if (gev != EmpiresHumanFeel::BuddyWaitEvent::NONE)
+				{
+					const char* reason = gev == EmpiresHumanFeel::BuddyWaitEvent::ENDED_DONE ? "joined" :
+						gev == EmpiresHumanFeel::BuddyWaitEvent::ENDED_TIMEOUT ? "timeout" : "interrupted";
+					RCBOT_DIAG("[RCBOT2] group-push go userid=%d buddy=%d reason=%s\n",
+						engine->GetPlayerUserId(m_pEdict), prevBuddy, reason);
+					if (gev == EmpiresHumanFeel::BuddyWaitEvent::ENDED_TIMEOUT)
+					{
+						RCBOT_DIAG("[RCBOT2] stall-escalate who=group-push stage=1 reason=timeout userid=%d buddy=%d\n",
+							engine->GetPlayerUserId(m_pEdict), prevBuddy);
+					}
+				}
+			}
 			return false;
+		}
+		if (m_groupPushWait.active)
+		{
+			// Keep holding while waiting for the trailing push buddy to catch up.
+			const int selfClient = engine->IndexOfEdict(m_pEdict);
+			const EmpiresTeamDirector::Board* board = EmpiresTeamDirectorBoard(team);
+			const EmpiresTeamDirector::Goal* myGoal = board != nullptr && selfClient > 0 &&
+				selfClient < EmpiresTeamDirector::kMaxClients &&
+				board->role[selfClient] == EmpiresTeamDirector::ROLE_PUSH ?
+				EmpiresTeamDirector::RoleGoal(*board, selfClient) : nullptr;
+			EmpiresHumanFeel::GroupPushInput gin;
+			gin.enabled = rcbot_empires_group_push.GetBool();
+			gin.valid = myGoal != nullptr && !hasSomeConditions(CONDITION_SEE_CUR_ENEMY) && m_pEnemy.get() == nullptr &&
+				EmpiresVehiclePlayerVehicle(this, m_pEdict) < 0;
+			gin.goalDist = dist;
+			if (gin.valid && m_groupPushWait.buddyUserId > 0)
+			{
+				if (edict_t* buddy = CBotGlobals::playerByUserId(m_groupPushWait.buddyUserId);
+					buddy != nullptr && CBotGlobals::entityIsAlive(buddy))
+				{
+					gin.trailingBuddy = true;
+					gin.buddyUserId = m_groupPushWait.buddyUserId;
+					gin.buddyDist = empiresNavGoalDistance2D(origin, CBotGlobals::entityOrigin(buddy));
+				}
+			}
+			const int prevBuddy = m_groupPushWait.buddyUserId;
+			const EmpiresHumanFeel::BuddyWaitEvent gev = m_groupPushWait.update(now, gin);
+			if (m_groupPushWait.active)
+			{
+				holdEmpiresHealPosition();
+				duck(true);
+				return true;
+			}
+			const char* reason = gev == EmpiresHumanFeel::BuddyWaitEvent::ENDED_DONE ? "joined" :
+				gev == EmpiresHumanFeel::BuddyWaitEvent::ENDED_TIMEOUT ? "timeout" : "interrupted";
+			RCBOT_DIAG("[RCBOT2] group-push go userid=%d buddy=%d reason=%s\n",
+				engine->GetPlayerUserId(m_pEdict), prevBuddy, reason);
+			if (gev == EmpiresHumanFeel::BuddyWaitEvent::ENDED_TIMEOUT)
+			{
+				RCBOT_DIAG("[RCBOT2] stall-escalate who=group-push stage=1 reason=timeout userid=%d buddy=%d\n",
+					engine->GetPlayerUserId(m_pEdict), prevBuddy);
+			}
+			clearNavigationAttemptCooldownForStartAnchorRetry();
+			requestNavigation(m_vEmpiresNavGoalOrigin, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY,
+				m_iEmpiresNavGoalEntity);
+			return true;
+		}
 
 		// A stuck that taught the mesh a new block (door, crate, wall) makes the next
 		// route different: that retry is free. as_escort BE base: gate, crate and
@@ -3154,6 +3275,10 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 			const Vector goal = point.groundApproachKnown ? point.groundApproachOrigin : point.origin;
 			if (!EmpiresCapturePointOnMesh(point))
 				continue;
+			// Same avoid window as the other tiers: an own point without a path (no-path at
+			// elapsed=0.0, Palmbay 101319: 3987x in 30 min) is not re-picked every tick.
+			if (rcbot_empires_goal_alert_respect_avoid.GetBool() && avoided(point.entityIndex))
+				continue;
 			threatened.push_back({ point.entityIndex, goal,
 				empiresNavGoalDistance2D(origin, goal), "emp_cap_point" });
 			if (empiresPointUnderAttack(point, team))
@@ -3220,8 +3345,21 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 			// The goal tick drops a goal whose entity class differs from the stored one: real class name.
 			edict_t* alertEdict = board->alert.entity > 0 ? INDEXENT(board->alert.entity) : nullptr;
 			const char* alertClass = alertEdict != nullptr && !alertEdict->IsFree() ? alertEdict->GetClassName() : nullptr;
-			if (alertClass != nullptr && empiresNavGoalDistance2D(origin, spot) > 600.0f)
+			// A base alert the bot just failed to reach (no-path / route-ended / timeout set an avoid
+			// window) is not re-picked every 0.1 s: the bot takes another goal until the window ends.
+			if (alertClass != nullptr && rcbot_empires_goal_alert_respect_avoid.GetBool() &&
+				avoided(board->alert.entity))
 			{
+				if (m_iEmpiresNavGoalAlertSkipEntity != board->alert.entity)
+				{
+					m_iEmpiresNavGoalAlertSkipEntity = board->alert.entity;
+					RCBOT_DIAG("[RCBOT2] stall-escalate who=goal-roam stage=2 reason=base-alert-unreachable userid=%d entity=%d kind=%s dist=%.0f\n",
+						userId, board->alert.entity, board->alert.kind, empiresNavGoalDistance2D(origin, spot));
+				}
+			}
+			else if (alertClass != nullptr && empiresNavGoalDistance2D(origin, spot) > 600.0f)
+			{
+				m_iEmpiresNavGoalAlertSkipEntity = 0;
 				tiers[NAVGOAL_DEFEND].clear();
 				tiers[NAVGOAL_DEFEND].push_back({ board->alert.entity, spot, empiresNavGoalDistance2D(origin, spot),
 					alertClass });
@@ -3310,7 +3448,16 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 			if (!findEmpiresBuildingApproachPoint(pEdict, origin, extra, true, goal))
 				continue;
 		}
-		tiers[type].push_back({ index, goal, empiresNavGoalDistance2D(origin, goal), className });
+		float candDist = empiresNavGoalDistance2D(origin, goal);
+		if (rcbot_empires_personalities.GetBool())
+		{
+			const EmpiresHumanFeel::PersonalityWeights pw = getEmpiresPersonalityWeights();
+			if (type == NAVGOAL_REPAIR || type == NAVGOAL_DEFEND)
+				candDist *= pw.repairGoalBias;
+			else if (type == NAVGOAL_BUILDING || type == NAVGOAL_RESOURCE)
+				candDist *= pw.sabotageGoalBias;
+		}
+		tiers[type].push_back({ index, goal, candDist, className });
 	}
 
 	// A resource point counts as ours when one of our refineries stands on it.
@@ -3550,6 +3697,114 @@ void CBotEmpires::handleEmpiresDefendMines(const float now)
 		m_flEmpiresDefendMineNext = now + 15.0f;
 		RCBOT_DIAG("[RCBOT2] defend-mine unavailable userid=%d flag=%d own=%d\n",
 			userId, m_iEmpiresDefendHoldEntity, own);
+	}
+}
+
+// TODO 5.31 / 5.25: Grenadiers on foot lay anti-tank road mines along contested front lanes,
+// capture points, mid-map resource nodes and known enemy vehicle routes (up to 8 live mines).
+void CBotEmpires::handleEmpiresRoadMines(const float now)
+{
+	if (!rcbot_empires_road_mines.GetBool() || isEmpiresMineActionActive() || now < m_flEmpiresRoadMineNext ||
+		m_pEdict == nullptr || m_pEdict->IsFree() || engine == nullptr || gpGlobals == nullptr)
+		return;
+	if (commanderDutyBlocksSideTasks() || m_iEmpiresBuildingActionMode != 0 ||
+		m_flEmpiresTurretRocketUntil > 0.0f || isEmpiresMortarActionActive())
+		return;
+	int classId = -1;
+	bool classDesired = false, classDesiredKnown = false;
+	const char* classProperty = nullptr;
+	if (!readEmpiresClass(m_pEdict, classId, classDesired, classDesiredKnown, classProperty) ||
+		classId != EMP_CLASS_GRENADIER)
+	{
+		m_flEmpiresRoadMineNext = now + 30.0f;
+		return;
+	}
+	m_flEmpiresRoadMineNext = now + 6.0f;
+	const int team = getTeam();
+	const Vector origin = getOrigin();
+	std::vector<Vector> mines;
+	const int own = countOwnEmpiresMines(&mines);
+	float nearestMine = 1.0e9f;
+	for (const Vector& m : mines)
+		nearestMine = (std::min)(nearestMine, empiresNavGoalDistance2D(origin, m));
+
+	// Keep clear of own buildings/factory exits and detect whether we are on a meaningful front lane.
+	float nearestOwnBuilding = 1.0e9f;
+	bool onHotFrontLane = false;
+	for (int idx = gpGlobals->maxClients + 1; idx < gpGlobals->maxEntities; ++idx)
+	{
+		edict_t* e = INDEXENT(idx);
+		if (e == nullptr || e->IsFree() || e->GetClassName() == nullptr)
+			continue;
+		const char* cls = e->GetClassName();
+		if (std::strncmp(cls, "emp_building_", 13) == 0 && CClassInterface::getTeam(e) == team)
+		{
+			const float d = empiresNavGoalDistance2D(origin, CBotGlobals::entityOrigin(e));
+			nearestOwnBuilding = (std::min)(nearestOwnBuilding, d);
+		}
+		else if (!onHotFrontLane && std::strcmp(cls, "emp_resource_point") == 0 &&
+			empiresNavGoalDistance2D(origin, CBotGlobals::entityOrigin(e)) <= 800.0f)
+		{
+			onHotFrontLane = true;
+		}
+	}
+	if (!onHotFrontLane)
+	{
+		if (const CEmpiresMod* pMod = static_cast<const CEmpiresMod*>(CBotGlobals::getCurrentMod()))
+		{
+			for (const CEmpiresMod::CapturePointObservation& pt : pMod->getCapturePoints())
+			{
+				const Vector anchor = pt.groundApproachKnown ? pt.groundApproachOrigin : pt.origin;
+				if (empiresNavGoalDistance2D(origin, anchor) <= 900.0f)
+				{
+					onHotFrontLane = true;
+					break;
+				}
+			}
+		}
+	}
+	if (!onHotFrontLane)
+	{
+		if (const EmpiresTeamIntel::Board* intel = EmpiresTeamIntelBoard(team))
+		{
+			for (const EmpiresTeamIntel::Contact& c : intel->contacts)
+			{
+				if (!c.active(now))
+					continue;
+				if (c.kind != EmpiresTeamIntel::CONTACT_VEHICLE && c.kind != EmpiresTeamIntel::CONTACT_APC)
+					continue;
+				const float dx = c.pos[0] - origin.x;
+				const float dy = c.pos[1] - origin.y;
+				if (dx * dx + dy * dy <= 1400.0f * 1400.0f)
+				{
+					onHotFrontLane = true;
+					break;
+				}
+			}
+		}
+	}
+	if (!EmpiresHumanFeel::RoadMinePlacementAllowed(true, own, nearestMine, nearestOwnBuilding, onHotFrontLane))
+		return;
+
+	Vector fwd;
+	AngleVectors(m_vViewAngles, &fwd);
+	fwd.z = 0.0f;
+	if (fwd.Length2D() > 0.1f)
+		fwd.NormalizeInPlace();
+	else
+		fwd = Vector(1.0f, 0.0f, 0.0f);
+	const Vector aim = origin + fwd * 80.0f;
+	setLookVector(aim);
+	setLookAtTask(LOOK_VECTOR, 0.8f);
+	if (requestEmpiresMineFireOnce())
+	{
+		m_flEmpiresRoadMineNext = now + 14.0f;
+		RCBOT_DIAG("[RCBOT2] road-mine throw userid=%d own_before=%d pos=(%.0f %.0f %.0f)\n",
+			engine->GetPlayerUserId(m_pEdict), own, origin.x, origin.y, origin.z);
+	}
+	else
+	{
+		m_flEmpiresRoadMineNext = now + 20.0f;
 	}
 }
 

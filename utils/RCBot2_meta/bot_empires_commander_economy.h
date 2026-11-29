@@ -151,7 +151,11 @@ enum class Decision { Build, Saving, NoSite, Done };
 // being replaced by a cheaper one, otherwise the expensive buildings never get built.
 // firstType >= 0 (test cvar rcbot_empires_commander_first): build one of that
 // type before the normal order.
-inline Decision NextBuild(const Inventory& inventory, float resources, BuildType& type, int firstType = -1)
+// saveForRefinery: while one of the first two refineries has no site yet (no own unit within build range of
+// a free resource point, an engineer is on the way), do not spend on armory or turrets; that money is the
+// refinery once the engineer arrives (Canyon 20261129-120448: NF armory before its second refinery).
+inline Decision NextBuild(const Inventory& inventory, float resources, BuildType& type, int firstType = -1,
+	bool saveForRefinery = false)
 {
 	if (firstType >= 0 && firstType < TypeCount && inventory.count[firstType] < 1 &&
 		inventory.siteAvailable[firstType])
@@ -160,6 +164,7 @@ inline Decision NextBuild(const Inventory& inventory, float resources, BuildType
 		return resources >= kCost[firstType] ? Decision::Build : Decision::Saving;
 	}
 	bool skippedForSite = false;
+	bool refineryWaiting = false;
 	for (const Step& step : kBuildOrder)
 	{
 		if (inventory.count[step.type] >= step.targetCount)
@@ -171,8 +176,13 @@ inline Decision NextBuild(const Inventory& inventory, float resources, BuildType
 		if (!inventory.siteAvailable[step.type])
 		{
 			skippedForSite = true;
+			if (step.type == Refinery && step.targetCount <= 2)
+				refineryWaiting = true;
 			continue;
 		}
+		if (saveForRefinery && refineryWaiting &&
+			(step.type == Armory || step.type == MgTurret || step.type == MlTurret))
+			return Decision::NoSite;
 		type = step.type;
 		return resources >= kCost[step.type] ? Decision::Build : Decision::Saving;
 	}
@@ -316,6 +326,82 @@ inline float BoxGap(const Box2D& a, const Box2D& b)
 			best = d2 < best ? d2 : best;
 		}
 	return best;
+}
+
+// TODO 2: The game allows emp_build on a resource point whenever any friendly unit is within
+// kNearVehicleRange (3800 HU), so a passing rifleman/scout triggered placement while the nearest
+// engineer stood 7500-11600 HU away (80-100 s unbuilt). With waitEngineer enabled, a distant
+// resource point (outside CV reach) waits for an on-foot own engineer within engineerReadyDist
+// (1800 HU) unless no field engineers exist; until then it stays in escortSites so the commander
+// sends an engineer first and drops the refinery once he arrives.
+enum class RefinerySiteStatus { OutOfReach, BlockedByHull, NeedsEngineer, Ready };
+
+constexpr float kRefineryEngineerReadyDist = 1800.0f;
+
+inline RefinerySiteStatus ClassifyRefinerySite(bool waitEngineer, float cvDistance,
+	float nearestFriendDist, float nearestEngineerDist, int livingEngineers,
+	float nearRange = kNearVehicleRange, float hullClearance = 250.0f,
+	float engineerReadyDist = kRefineryEngineerReadyDist)
+{
+	const bool inReach = cvDistance < nearRange || nearestFriendDist < nearRange;
+	if (!inReach)
+		return RefinerySiteStatus::OutOfReach;
+	if (nearestFriendDist < hullClearance)
+		return RefinerySiteStatus::BlockedByHull;
+	if (waitEngineer && cvDistance >= nearRange && livingEngineers > 0 &&
+		nearestEngineerDist > engineerReadyDist)
+		return RefinerySiteStatus::NeedsEngineer;
+	return RefinerySiteStatus::Ready;
+}
+
+// TODO 22: Keep CV survival retreats local instead of sending the CV 14,000 HU to a forward
+// repair pad and back (playtest 160813).
+constexpr float kCvRetreatMaxPadDist = 3000.0f;
+constexpr float kCvRetreatAntiPingPongSeconds = 60.0f;
+
+inline bool CvRetreatPadEligible(float cvToPadDist, float threatToPadDist,
+	float nearestThreatDist, float maxPadDist = kCvRetreatMaxPadDist)
+{
+	if (cvToPadDist < 500.0f || cvToPadDist > maxPadDist)
+		return false;
+	if (nearestThreatDist < 1.0e8f && threatToPadDist < nearestThreatDist + 200.0f)
+		return false;
+	return true;
+}
+
+inline float ScoreCvRetreatCandidate(float threatAfter, bool behindFriendlyDefense,
+	bool hasRecentRetreat, float distToLastRetreatFrom, float moveDotPrevDir)
+{
+	float score = threatAfter;
+	if (behindFriendlyDefense)
+		score += 450.0f;
+	if (hasRecentRetreat)
+	{
+		if (moveDotPrevDir < -0.35f)
+			score -= 900.0f;
+		if (distToLastRetreatFrom < 1200.0f)
+			score -= 600.0f;
+	}
+	return score;
+}
+
+// TODO 20: Under known enemy vehicle attack in the base, hold comfort/forward builds and
+// place an anti-tank ML turret near the threat instead (still allow rebuilding last barracks).
+enum class UnderFireAction { Normal, BuildMlTurret, HoldFunds };
+
+inline UnderFireAction DecideBuildUnderFire(bool baseUnderVehicleAttack, BuildType plannedType,
+	bool isForwardExtra, int barracksCount, int mlTurretCount, bool mlSiteAvailable,
+	bool hasMlNearThreat, float resources)
+{
+	if (!baseUnderVehicleAttack)
+		return UnderFireAction::Normal;
+	if (plannedType == Barracks && !isForwardExtra && barracksCount < 1)
+		return UnderFireAction::Normal;
+	if (plannedType == MlTurret)
+		return UnderFireAction::Normal;
+	if (!hasMlNearThreat && mlSiteAvailable && mlTurretCount < 4 && resources >= kCost[MlTurret])
+		return UnderFireAction::BuildMlTurret;
+	return UnderFireAction::HoldFunds;
 }
 }
 

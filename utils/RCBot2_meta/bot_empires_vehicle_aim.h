@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace EmpiresVehicleAim
 {
@@ -126,6 +127,22 @@ inline float InfantryAimHeight(float boxHeight)
 	if (boxHeight >= 28.0f)
 		return boxHeight * 0.62f;
 	return (std::max)(8.0f, boxHeight * 0.5f);
+}
+
+// Vertical aim point for Empires buildings (TODO 24).
+// Repair pads (emp_building_repairstation) are flat drive-on platforms (~28-36 HU above ground)
+// with a tall thin crane arm on one edge: box-centre / halfway-to-roof sits ~150 HU in empty air
+// above the pad centre and tank shells sail over it (playtest 20261129-160813: pad #227 end z=182).
+// Other buildings keep the halfway-between-origin-and-roof floor so map refineries whose bounds
+// reach deep below ground do not pull shells into the lip in front (run 125847).
+inline float BuildingAimZ(const char* cls, float originZ, float minsZ, float maxsZ)
+{
+	const float boxMidZ = (minsZ + maxsZ) * 0.5f;
+	if (cls == nullptr || std::strncmp(cls, "emp_building_", 13) != 0 || !(maxsZ > originZ))
+		return boxMidZ;
+	if (std::strstr(cls, "repairstation") != nullptr)
+		return originZ + (std::min)(28.0f, (maxsZ - originZ) * 0.5f);
+	return (std::max)(boxMidZ, originZ + (maxsZ - originZ) * 0.5f);
 }
 
 // Front-to-rear cannon pitch limits matching CEmpTankCannon::SetTargetRotation (0x3e6d50):
@@ -420,6 +437,15 @@ inline TurretWeaponSummary SummarizeTurretWeapons(const std::int32_t weapons[8],
 inline bool ShouldRetreatForLoadoutOrAmmo(const TurretWeaponSummary& s)
 {
 	return s.valid && (s.mgMixed != 0 || (s.heavyPresent && !s.heavyLeft));
+}
+
+// TODO 23: True when the turret can damage armoured targets (vehicles/buildings) right now
+// or still carries heavy ammo in another weapon group. Unknown weapons fall back to true.
+inline bool CanDamageArmour(bool weaponsKnown, int activeArmourMask, bool heavyLeft)
+{
+	if (!weaponsKnown)
+		return true;
+	return activeArmourMask != 0 || heavyLeft;
 }
 } // namespace EmpiresVehicleAim
 

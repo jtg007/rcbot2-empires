@@ -56,6 +56,16 @@ struct HealClaim
 };
 HealClaim s_healClaim[MAX_PLAYERS + 1];
 
+// TODO 5.26 / 8.6: human medic voice call (emp_menu_command 31/32 on foot), one active caller per team.
+struct HumanMedicCall
+{
+	int callerUserId = -1;
+	int callerIndex = -1;
+	float until = 0.0f;
+};
+HumanMedicCall s_humanMedicCall[4];
+constexpr float kHumanMedicCallRange = 2200.0f;
+
 Vector Chest(edict_t* player)
 {
 	return CBotGlobals::entityOrigin(player) + Vector(0.0f, 0.0f, 40.0f);
@@ -117,6 +127,27 @@ bool EmpiresIsHuman(edict_t* player)
 bool EmpiresIsHumanUserId(int userId)
 {
 	return userId > 0 && EmpiresIsHuman(CBotGlobals::playerByUserId(userId));
+}
+
+void EmpiresRecordHumanMedicCall(edict_t* player)
+{
+	if (!rcbot_empires_tactical_callouts.GetBool() || player == nullptr || player->IsFree() ||
+		engine == nullptr || gpGlobals == nullptr || playerinfomanager == nullptr)
+		return;
+	if (!EmpiresIsHuman(player))
+		return;
+	IPlayerInfo* info = playerinfomanager->GetPlayerInfo(player);
+	if (info == nullptr || !info->IsConnected() || info->IsDead() || info->IsInAVehicle())
+		return;
+	const int team = info->GetTeamIndex();
+	if (team != EMP_TEAM_NF && team != EMP_TEAM_BE)
+		return;
+	const int hp = info->GetHealth(), maxHp = info->GetMaxHealth();
+	if (maxHp <= 0 || hp <= 0 || hp >= maxHp - 5)
+		return;
+	const int uid = engine->GetPlayerUserId(player);
+	s_humanMedicCall[team] = { uid, engine->IndexOfEdict(player), gpGlobals->curtime + 35.0f };
+	RCBOT_DIAG("[RCBOT2] heal medic-call-recorded team=%d human=%d hp=%d/%d\n", team, uid, hp, maxHp);
 }
 
 void CBotEmpires::endEmpiresHeal(const char* reason, const float skipFor)
@@ -200,9 +231,14 @@ bool CBotEmpires::handleEmpiresHeal()
 				info->GetTeamIndex() != team || info->GetHealth() <= 0)
 				continue;
 			const int health = info->GetHealth(), maxHealth = info->GetMaxHealth();
-			if (maxHealth <= 0 || health >= maxHealth - 15 || health * 100 >= maxHealth * 85)
-				continue;
 			const int targetUserId = engine->GetPlayerUserId(player);
+			const bool medicCaller = rcbot_empires_tactical_callouts.GetBool() &&
+				(team == EMP_TEAM_NF || team == EMP_TEAM_BE) &&
+				s_humanMedicCall[team].callerUserId == targetUserId &&
+				now < s_humanMedicCall[team].until && EmpiresIsHuman(player);
+			if (maxHealth <= 0 || (!medicCaller && (health >= maxHealth - 15 || health * 100 >= maxHealth * 85)) ||
+				(medicCaller && health >= maxHealth - 5))
+				continue;
 			if (targetUserId == m_iHealSkipUserId && now < m_flHealSkipUntil)
 				continue;
 			if (CBot* targetBot = CBots::getBotPointer(player); targetBot != nullptr)
@@ -218,10 +254,12 @@ bool CBotEmpires::handleEmpiresHeal()
 				continue;
 			const Vector chest = Chest(player);
 			const float distance = (chest - eye).Length();
-			if (distance > kHealSearchRange * 2.0f)
+			const float maxRange = medicCaller ? kHumanMedicCallRange : kHealSearchRange;
+			if (distance > (medicCaller ? kHumanMedicCallRange : kHealSearchRange * 2.0f))
 				continue;
-			const char* reject = distance > kHealSearchRange ? "far" : std::fabs(chest.z - eye.z) > 150.0f ? "height" :
-				!CBotGlobals::isVisible(m_pEdict, eye, chest) ? "not-visible" : nullptr;
+			const char* reject = distance > maxRange ? "far" :
+				(!medicCaller && std::fabs(chest.z - eye.z) > 150.0f) ? "height" :
+				(!medicCaller && !CBotGlobals::isVisible(m_pEdict, eye, chest)) ? "not-visible" : nullptr;
 			if (reject != nullptr)
 			{
 				if (now >= m_flHealNextLog)
@@ -233,8 +271,10 @@ bool CBotEmpires::handleEmpiresHeal()
 				continue;
 			}
 			float score = distance - static_cast<float>(maxHealth - health) * 4.0f;
-			// TODO 8.3: humans first (a human 700 away beats a bot next to us).
-			if (rcbot_empires_humans_first.GetBool() && EmpiresIsHuman(player))
+			// TODO 8.3 / 5.26: humans first, and an explicit human medic call outranks nearby idle heals.
+			if (medicCaller)
+				score -= 2000.0f;
+			else if (rcbot_empires_humans_first.GetBool() && EmpiresIsHuman(player))
 				score -= 1000.0f;
 			if (score < bestScore)
 			{
@@ -464,18 +504,76 @@ bool CBotEmpires::empiresHealPatientWaiting()
 	if (index <= 0 || index > MAX_PLAYERS)
 		return false;
 	const float now = gpGlobals->curtime;
-	const HealClaim& claim = s_healClaim[index];
-	if (claim.engineerUserId < 0 || claim.until <= now || now - claim.since > 8.0f)
-		return false;
-	if (hasSomeConditions(CONDITION_SEE_CUR_ENEMY) && m_pEnemy.get() != nullptr)
-		return false;
-	if (commanderDutyBlocksSideTasks() || EmpiresLawlietBlocksSideTasks(getTeam(), index) ||
+	const bool busyOrCombat = (hasSomeConditions(CONDITION_SEE_CUR_ENEMY) && m_pEnemy.get() != nullptr) ||
+		commanderDutyBlocksSideTasks() || EmpiresLawlietBlocksSideTasks(getTeam(), index) ||
 		m_iReviveTarget != 0 || m_iBuildAssignStage > 0 || m_iAmmoCrateStage != 0 ||
-		m_iEmpiresBuildingActionMode != 0)
-		return false;
-	edict_t* engineer = CBotGlobals::playerByUserId(claim.engineerUserId);
-	return engineer != nullptr && CBotGlobals::entityIsAlive(engineer) &&
-		(CBotGlobals::entityOrigin(engineer) - getOrigin()).Length() <= 450.0f;
+		m_iEmpiresBuildingActionMode != 0;
+	const HealClaim& claim = s_healClaim[index];
+	if (claim.engineerUserId >= 0 && claim.until > now && now - claim.since <= 8.0f && !busyOrCombat)
+	{
+		edict_t* engineer = CBotGlobals::playerByUserId(claim.engineerUserId);
+		if (engineer != nullptr && CBotGlobals::entityIsAlive(engineer) &&
+			(CBotGlobals::entityOrigin(engineer) - getOrigin()).Length() <= 450.0f)
+			return true;
+	}
+	// TODO 8.3: also wait briefly when a living human teammate with an engineer kit heals us on foot.
+	EmpiresHumanFeel::HumanHealWaitInput in;
+	in.enabled = rcbot_empires_buddy_wait.GetBool();
+	in.valid = !busyOrCombat && m_pPlayerInfo->GetHealth() > 0;
+	in.health = m_pPlayerInfo->GetHealth();
+	in.maxHealth = m_pPlayerInfo->GetMaxHealth();
+	if (in.enabled && in.valid && in.maxHealth > 0)
+	{
+		const int team = getTeam();
+		const Vector myPos = getOrigin();
+		const char* kitCls = KitName(team);
+		float bestDist = EmpiresHumanFeel::kHumanHealReleaseDist;
+		for (int i = 1; i <= gpGlobals->maxClients && i <= MAX_PLAYERS; ++i)
+		{
+			edict_t* p = engine->PEntityOfEntIndex(i);
+			if (p == nullptr || p->IsFree() || p == m_pEdict || !EmpiresIsHuman(p))
+				continue;
+			IPlayerInfo* info = playerinfomanager->GetPlayerInfo(p);
+			if (info == nullptr || !info->IsConnected() || info->IsDead() || info->IsInAVehicle() ||
+				info->GetTeamIndex() != team || info->GetHealth() <= 0)
+				continue;
+			const Vector hPos = CBotGlobals::entityOrigin(p);
+			const float d = (myPos - hPos).Length();
+			if (d > bestDist)
+				continue;
+			const edict_t* curWep = CClassInterface::getCurrentWeapon(p);
+			const bool holdingKit = curWep != nullptr && !curWep->IsFree() && curWep->GetClassName() != nullptr &&
+				std::strcmp(curWep->GetClassName(), kitCls) == 0;
+			Vector fwd;
+			AngleVectors(info->GetAbsAngles(), &fwd);
+			Vector toBot = (myPos + Vector(0, 0, 40.0f)) - (hPos + Vector(0, 0, 40.0f));
+			if (toBot.Length() > 1.0f)
+				toBot.NormalizeInPlace();
+			bestDist = d;
+			in.humanPresent = true;
+			in.humanUserId = engine->GetPlayerUserId(p);
+			in.humanDist = d;
+			in.humanHoldingKit = holdingKit;
+			in.humanLookDot = fwd.Dot(toBot);
+		}
+	}
+	const int prevHuman = m_humanHealWait.humanUserId;
+	const EmpiresHumanFeel::BuddyWaitEvent ev = m_humanHealWait.update(now, in);
+	if (ev == EmpiresHumanFeel::BuddyWaitEvent::STARTED)
+	{
+		RCBOT_DIAG("[RCBOT2] heal human-patient-wait userid=%d human=%d hp=%d/%d dist=%.0f kit=%d\n",
+			engine->GetPlayerUserId(m_pEdict), m_humanHealWait.humanUserId, in.health, in.maxHealth,
+			in.humanDist, in.humanHoldingKit ? 1 : 0);
+	}
+	else if (ev != EmpiresHumanFeel::BuddyWaitEvent::NONE)
+	{
+		const char* reason = ev == EmpiresHumanFeel::BuddyWaitEvent::ENDED_DONE ? "healed" :
+			ev == EmpiresHumanFeel::BuddyWaitEvent::ENDED_LEFT ? "human-left" :
+			ev == EmpiresHumanFeel::BuddyWaitEvent::ENDED_TIMEOUT ? "timeout" : "interrupted";
+		RCBOT_DIAG("[RCBOT2] heal human-patient-end userid=%d human=%d reason=%s hp=%d/%d\n",
+			engine->GetPlayerUserId(m_pEdict), prevHuman, reason, in.health, in.maxHealth);
+	}
+	return m_humanHealWait.active;
 }
 
 // Runs in modThink. The navmesh follower writes the move target every server frame
@@ -501,6 +599,11 @@ void CBotEmpires::tickEmpiresHealPatient()
 		RCBOT_DIAG("[RCBOT2] heal patient-wait userid=%d\n", engine->GetPlayerUserId(m_pEdict));
 	}
 	holdEmpiresHealPosition();
+	if (m_humanHealWait.active && m_humanHealWait.humanUserId > 0)
+	{
+		if (edict_t* human = CBotGlobals::playerByUserId(m_humanHealWait.humanUserId))
+			lookEmpiresHealTarget(Chest(human));
+	}
 }
 
 // TODO K5 (human test 26.11.: NF_03 at 17 %, NF_06 at 3 % stood in the open): a badly hurt bot
@@ -615,6 +718,11 @@ void CBotEmpires::tickEmpiresSeekMedic()
 		m_vSeekMedicNavGoal = Vector(0, 0, 0);
 		RCBOT_DIAG("[RCBOT2] seek-medic start userid=%d engineer=%d hp=%d/%d dist=%.0f\n", userId,
 			m_iSeekMedicUserId, health, maxHealth, bestDist);
+		if (helpers != nullptr && EmpiresTryTacticalCallout(team, EmpiresHumanFeel::CalloutKind::NEED_MEDIC, now))
+		{
+			helpers->ClientCommand(m_pEdict, "emp_menu_command 31 base\n");
+			RCBOT_DIAG("[RCBOT2] callout userid=%d kind=need-medic hp=%d/%d\n", userId, health, maxHealth);
+		}
 	}
 
 	edict_t* engineer = CBotGlobals::playerByUserId(m_iSeekMedicUserId);

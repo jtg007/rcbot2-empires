@@ -127,8 +127,9 @@ bool CBotEmpires::handleEmpiresRefineryTurret()
 	const int team = getTeam();
 	const int userId = engine->GetPlayerUserId(m_pEdict);
 
-	// Commander-assigned building work comes first; the turret waits.
-	if (m_iBuildAssignStage > 0)
+	// Commander-assigned building work and refinery escort move orders come first; the turret waits.
+	if (m_iBuildAssignStage > 0 ||
+		(!commanderTurret && rcbot_empires_commander_refinery_wait_engineer.GetBool() && m_bEmpiresCommanderMoveTestActive))
 		return false;
 
 	// Finishing: the placed turret is remembered until it is full (or gone);

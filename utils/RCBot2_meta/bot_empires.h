@@ -9,6 +9,7 @@
 #include "bot_empires_capture_retry.h"
 #include "bot_empires_commander_economy.h"
 #include "bot_empires_vehicle_loadout.h"
+#include "bot_empires_human_feel.h"
 #include "bot_empires_combat_relevance.h"
 #include "bot_empires_combat_telemetry.h"
 #include "bot_empires_start_anchor_recovery.h"
@@ -302,6 +303,9 @@ bool EmpiresCommanderOrderIsOurs(int team, int client); // bot_empires_commander
 // kEmpiresAmmoRequestSlots per team); an engineer walks over and places a supply crate
 // (bot_empires_ammo_crate.cpp).
 void EmpiresRecordInfantryAmmoCall(edict_t* player);
+void EmpiresRecordHumanMedicCall(edict_t* player);
+void EmpiresRecordHumanRepairCall(edict_t* player);
+bool EmpiresTryTacticalCallout(int team, EmpiresHumanFeel::CalloutKind kind, float now);
 struct EmpiresAmmoRequest
 {
 	bool infantry = false;
@@ -459,6 +463,8 @@ struct EmpiresVehicleBrain
 	// set by the commander economy; no retreat, no weapons.
 	bool commanderCV = false;
 	bool testHumanHoldLogged = false; // TODO K9 test hold logged once per vehicle brain
+	EmpiresHumanFeel::HumanVehicleRepairHoldState humanRepairHold; // TODO 8.3: pause while a human repairs us
+	EmpiresHumanFeel::HumanPickupWaitState humanPickupWait;        // TODO 8.3: pause for an approaching human passenger
 	Vector cvGoal = Vector(0, 0, 0);
 	float cvArrive = 300.0f;
 	bool cvArrived = false;
@@ -527,6 +533,14 @@ struct EmpiresVehicleBrain
 	Vector pushHold = Vector(0, 0, 0);
 	float pushHoldUntil = 0;
 	bool pushHoldKnown = false;
+	// Staged escalation at the hold (no target there): another hold spot, then drop the building for 60 s.
+	edict_t* pushHoldBuilding = nullptr;
+	float pushHoldIdleSince = 0.0f;
+	int pushHoldFails = 0;
+	Vector pushHoldBad[4] = {};
+	int pushHoldBadCount = 0;
+	Vector pushAvoidFor = Vector(0, 0, 0);
+	float pushAvoidUntil = 0.0f;
 	float escortWaitSince = 0.0f;       // TODO 8.4: holding for the escorting engineer
 	float escortWaitBlockedUntil = 0.0f;
 	float escortRepairHoldSince = 0.0f;
@@ -575,7 +589,15 @@ struct EmpiresVehicleBrain
 	float crateAmmoRise = 0.0f;      // last time it rose
 	float crateReadAt = 0.0f;
 	bool crateDone = false;          // refilled at the crate: end the trip
-	int crateSkip = -1;              // crate that gave nothing for 30 s or has no vehicle route: use the pad
+	// Crates that gave nothing for 30 s or have no vehicle route: use the pad. Four slots, not one: with
+	// two unreachable crates a single slot flipped between them (Palmbay 20261129-174947: 963x crate-unreachable).
+	// Entries expire after 90 s: engineer crates vanish and their entity index is reused by a new crate.
+	int crateSkip[4] = { -1, -1, -1, -1 };
+	float crateSkipUntil[4] = {};
+	int crateSkipNext = 0;
+	bool CrateSkipped(int crate, float now) const { for (int k = 0; k < 4; ++k) if (crateSkip[k] == crate && crateSkipUntil[k] > now) return true; return false; }
+	void SkipCrate(int crate, float now) { if (crate < 0) return; for (int k = 0; k < 4; ++k) if (crateSkip[k] == crate) { crateSkipUntil[k] = now + 90.0f; return; } crateSkip[crateSkipNext] = crate; crateSkipUntil[crateSkipNext] = now + 90.0f; crateSkipNext = (crateSkipNext + 1) % 4; }
+	void ClearCrateSkips() { for (int k = 0; k < 4; ++k) { crateSkip[k] = -1; crateSkipUntil[k] = 0.0f; } crateSkipNext = 0; }
 	float nextAmmoCall = 0.0f;       // 3.10b step 3: next "I need ammo" call
 	char weaponSummary[96] = {};
 	float nextFightLog = 0.0f;
@@ -656,6 +678,10 @@ public:
 	void died(edict_t* pKiller, const char* pszWeapon) override;
 	void killed(edict_t* pVictim, char* weapon) override;
 	void modThink() override;
+	// The generic stuck hop (jump + duck every check) fired on engineers standing still at work with a
+	// move target still set: bots bobbed up and down (user 29.11., Crossroads 10 bots 7 min: 56 of 63
+	// duck presses, 58 jumps, mostly at speed 0). The navmesh follower has its own staged unstick.
+	bool allowStuckHop() const override;
 	void getTasks(unsigned iIgnore = 0) override;
 	void handleWeapons() override;
 	void getLookAtVector() override;
@@ -789,6 +815,12 @@ public:
 		std::vector<AssignTry> assignTries;
 		int lastLogKey = -1;
 		float escortUntil = 0.0f; // an Engineer walks toward a resource point out of reach
+		int escortEngineerUserId = -1;
+		int escortResIndex = -1;
+		Vector lastRetreatFrom = Vector(0, 0, 0);
+		Vector lastRetreatDir = Vector(0, 0, 0);
+		float lastRetreatAt = -1000.0f;
+		float lastUnderFireLog = -1000.0f;
 		float nextResearch = 0.0f;
 		float nextResearchLog = 0.0f;
 		int lastResearchActive = -1;
@@ -932,8 +964,13 @@ private:
 	// Infantry side-steps, keeps its weapon band and backs off in a fight (bot_empires_skirmish.cpp).
 	bool handleEmpiresSkirmish();
 	void endEmpiresSkirmish(const char* reason);
+	bool alertEmpiresNearbyContact();
 	bool empiresSkirmishSpotSafe(const Vector& origin, const Vector& want, edict_t* enemy, Vector& out) const;
 	bool m_bSkirmishActive = false;
+	bool m_bSkirmishPausedOrder = false;
+	float m_flSkirmishProgressAt = 0.0f;
+	int m_iSkirmishLastEnemyHp = -1;
+	float m_flLastPolledHurtAt = -100.0f;
 	MyEHandle m_pSkirmishEnemy;
 	Vector m_vSkirmishGoal;
 	float m_flSkirmishStarted = 0.0f;
@@ -980,6 +1017,8 @@ private:
 	bool resolveEmpiresRealisticLookVector();
 	void tickEmpiresTacticalReload();
 	bool empiresCombatFireReady(edict_t* pEnemy, CBotWeapon* pWeapon);
+	void handleEmpiresFootCombat();
+	void tickEmpiresSprint();
 	EmpiresLookLogic::SpringAxis m_lookPitchSpring;
 	EmpiresLookLogic::SpringAxis m_lookYawSpring;
 	EmpiresLookLogic::HeadSteadyTracker m_lookHeadSteady;
@@ -1069,6 +1108,11 @@ private:
 	void tickEmpiresHealPatient();
 	bool empiresHealPatientWaiting();
 	bool m_bHealPatientHeld = false;
+	EmpiresHumanFeel::HumanHealWaitState m_humanHealWait; // TODO 8.3: pause while a human heals us on foot
+	EmpiresHumanFeel::Personality m_empiresPersonality = EmpiresHumanFeel::Personality::FRONTLINER;
+	bool m_bEmpiresPersonalityLogged = false;
+	EmpiresHumanFeel::Personality getEmpiresPersonality();
+	EmpiresHumanFeel::PersonalityWeights getEmpiresPersonalityWeights();
 	// Badly hurt, no fight: walk to the nearest team engineer and wait there (TODO K5).
 	void tickEmpiresSeekMedic();
 	bool empiresSeekMedicActive() const { return m_iSeekMedicUserId >= 0; }
@@ -1165,6 +1209,7 @@ private:
 	float m_flSniperToggleAt = 0.0f;
 	float m_flSniperLastAim = 0.0f;
 	float m_flSniperLogAt = 0.0f;
+	float m_flSniperToggleFailResetAt = 0.0f;
 	bool holdRespawnForRevive();
 	// Engineer builds an MG turret on the front side of own refineries (bot_empires_turret_build.cpp).
 	bool handleEmpiresRefineryTurret();
@@ -1264,6 +1309,11 @@ private:
 	bool isEmpiresTurretThreatOnLine(const Vector& a, const Vector& b);
 	bool pickEmpiresNavmeshGoal();
 	void handleEmpiresDefendMines(float now);
+	void handleEmpiresRoadMines(float now);
+	float m_flEmpiresRoadMineNext = 0.0f;
+	EmpiresHumanFeel::GroupPushWaitState m_groupPushWait;
+	float m_flScoutHideUntil = 0.0f;
+	float m_flScoutHideCooldownUntil = 0.0f;
 	int countOwnEmpiresMines(std::vector<Vector>* positions = nullptr);
 	void endEmpiresNavmeshGoal(const char* event, const char* reason,
 		float avoidSeconds);
@@ -1907,6 +1957,13 @@ private:
 	int m_iEmpiresSquadJoinAttempts = 0;
 	bool m_bEmpiresSquadGoalTaskIssued = false;
 	bool m_bEmpiresNavGoalActive = false;
+	// Sprint (IN_SPEED, CGameMovement::Sprint 0x3f1940; stamina float CEmpPlayer+0x1148, 0..100).
+	bool m_bEmpiresSprinting = false;
+	float m_flEmpiresSprintForceUntil = 0.0f; // a task wants a sprint now (scout stun closing)
+	float m_flEmpiresSprintLogAt = 0.0f;
+	float m_flEmpiresSprintCheckAt = 0.0f;  // stamina must fall while the key is held
+	float m_flEmpiresSprintCheckStamina = -1.0f;
+	float m_flEmpiresSprintReleaseUntil = 0.0f; // short release for a fresh press
 	int m_iEmpiresNavGoalType = -1;
 	int m_iEmpiresNavGoalEntity = -1;
 	char m_szEmpiresNavGoalClass[48] = {};
@@ -2013,6 +2070,7 @@ private:
 	struct EmpiresNavGoalAvoid { int entity = -1; float until = 0.0f; };
 	std::vector<EmpiresNavGoalAvoid> m_EmpiresNavGoalAvoid;
 	int m_iEmpiresNavGoalAvoidNext = 0;
+	int m_iEmpiresNavGoalAlertSkipEntity = 0; // base alert skipped while avoided (logged once)
 	bool m_bEmpiresSquadGoalReached = false;
 	int m_iEmpiresSquadGoalGeneration = -1;
 	int m_iEmpiresSquadGoalWaypoint = -1;
@@ -2055,6 +2113,7 @@ private:
 };
 
 edict_t* EmpiresCarriedWeapon(const CBaseHandle& handle);
+bool EmpiresPlayerLifeStateDead(const edict_t* pEdict);
 bool EmpiresVehicleExceedsSpeed(edict_t* vehicle, float limit);
 bool EmpiresReadTeamResearch(int team, bool done[EmpiresCommanderEconomy::kResearchItemCount]);
 

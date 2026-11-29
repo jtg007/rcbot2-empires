@@ -1,0 +1,161 @@
+#include "bot_empires_human_feel.h"
+#include <cstdio>
+#include <cstring>
+
+using namespace EmpiresHumanFeel;
+
+namespace
+{
+int g_failures = 0;
+
+void Check(bool ok, const char* name)
+{
+	if (!ok)
+	{
+		std::printf("FAIL %s\n", name);
+		++g_failures;
+	}
+}
+} // namespace
+
+int main()
+{
+	// 8.3a Human heal wait on foot.
+	{
+		HumanHealWaitState s;
+		HumanHealWaitInput in;
+		in.valid = true;
+		in.health = 50;
+		in.maxHealth = 100;
+		in.humanPresent = true;
+		in.humanUserId = 7;
+		in.humanDist = 150.0f;
+		in.humanHoldingKit = true;
+		in.humanLookDot = 0.85f;
+		Check(s.update(10.0f, in) == BuddyWaitEvent::STARTED && s.active, "heal wait starts when human aims kit");
+		in.health = 70;
+		Check(s.update(12.0f, in) == BuddyWaitEvent::NONE && s.active, "heal wait continues while hp rises");
+		in.health = 96;
+		Check(s.update(13.0f, in) == BuddyWaitEvent::ENDED_DONE && !s.active, "heal wait ends at >= 95% hp");
+
+		// Timeout without healing.
+		in.health = 40;
+		in.humanHoldingKit = false;
+		Check(s.update(20.0f, in) == BuddyWaitEvent::NONE && !s.active, "no kit and no hp rise: does not start");
+		in.health = 55;
+		Check(s.update(21.0f, in) == BuddyWaitEvent::STARTED && s.active, "starts on hp rise near human");
+		Check(s.update(23.6f, in) == BuddyWaitEvent::ENDED_TIMEOUT && !s.active, "ends after 2.5 s idle");
+		// Cooldown prevents instant re-trigger.
+		in.health = 65;
+		Check(s.update(25.0f, in) == BuddyWaitEvent::NONE && !s.active, "cooldown blocks immediate re-trigger");
+	}
+
+	// 8.3b Human vehicle repair hold.
+	{
+		HumanVehicleRepairHoldState s;
+		HumanVehicleRepairInput in;
+		in.valid = true;
+		in.hullFrac = 0.70f;
+		in.worstArmorFrac = 0.60f;
+		in.totalHealth = 200.0f;
+		in.humanPresent = true;
+		in.humanUserId = 9;
+		in.humanDist = 180.0f;
+		in.humanHoldingKit = true;
+		in.humanLookDot = 0.80f;
+		Check(s.update(10.0f, in) == BuddyWaitEvent::STARTED && s.active, "vehicle repair hold starts");
+		in.totalHealth = 240.0f;
+		Check(s.update(12.0f, in) == BuddyWaitEvent::NONE && s.active, "holds while repaired");
+		in.hullFrac = 1.0f;
+		in.worstArmorFrac = 1.0f;
+		Check(s.update(14.0f, in) == BuddyWaitEvent::ENDED_DONE && !s.active, "ends when full");
+	}
+
+	// 8.3c Human APC/vehicle pickup wait.
+	{
+		HumanPickupWaitState s;
+		HumanPickupInput in;
+		in.valid = true;
+		in.humanPresent = true;
+		in.humanUserId = 12;
+		in.humanDist = 260.0f;
+		in.humanApproachSpeed = 80.0f;
+		in.humanLookDot = 0.75f;
+		Check(s.update(10.0f, in) == BuddyWaitEvent::STARTED && s.active, "pickup wait starts for approaching human");
+		in.humanBoarded = true;
+		Check(s.update(12.0f, in) == BuddyWaitEvent::ENDED_DONE && !s.active, "pickup wait ends when human boards");
+
+		// Timeout + per-human cooldown.
+		in.humanBoarded = false;
+		in.humanUserId = 14;
+		Check(s.update(30.0f, in) == BuddyWaitEvent::STARTED && s.active, "pickup wait starts for second human");
+		Check(s.update(35.1f, in) == BuddyWaitEvent::ENDED_TIMEOUT && !s.active, "pickup wait times out after 5 s");
+		Check(s.update(40.0f, in) == BuddyWaitEvent::NONE && !s.active, "pickup cooldown holds for same human");
+		Check(s.update(56.0f, in) == BuddyWaitEvent::STARTED && s.active, "pickup allowed after 20 s cooldown");
+	}
+
+	// 8.5 Deterministic personalities from name (ignoring [AI] tag).
+	{
+		const Personality p1 = PersonalityFromName("[AI] M. Berg");
+		const Personality p2 = PersonalityFromName("M. Berg");
+		const Personality p3 = PersonalityFromName("[BOT] m. berg");
+		Check(p1 == p2 && p2 == p3, "personality ignores tag and case");
+		bool seen[4] = {};
+		const char* names[] = {
+			"[AI] M. Berg", "[AI] J. Morales", "[AI] K. Lind", "[AI] R. Novak",
+			"[AI] A. Weber", "[AI] T. Sato", "[AI] E. Rossi", "[AI] L. Vance",
+			"[AI] D. Chen", "[AI] S. Patel", "[AI] N. Holm", "[AI] P. Silva"
+		};
+		for (const char* n : names)
+			seen[static_cast<int>(PersonalityFromName(n))] = true;
+		Check(seen[0] && seen[1] && seen[2] && seen[3], "all 4 personalities represented across sample names");
+
+		const PersonalityWeights off = WeightsFor(Personality::BUILDER, false);
+		Check(off.skirmishBandScale == 1.0f && off.hurtCoverScale == 1.0f, "disabled personalities return neutral weights");
+		const PersonalityWeights b = WeightsFor(Personality::BUILDER, true);
+		const PersonalityWeights f = WeightsFor(Personality::FRONTLINER, true);
+		Check(b.hurtCoverScale < f.hurtCoverScale, "builder takes cover earlier than frontliner");
+		Check(WeightsFor(Personality::HUNTER, true).vehicleBuyDelayScale < 1.0f, "hunter buys vehicles faster");
+	}
+
+	// 8.6 Tactical callout gate.
+	{
+		TacticalCalloutGate gate;
+		Check(gate.tryConsume(100.0f, CalloutKind::HEAVY_ARMOR, 45.0f, 90.0f), "first callout passes");
+		Check(!gate.tryConsume(120.0f, CalloutKind::HOT_ZONE, 45.0f, 90.0f), "team cooldown blocks other kind");
+		Check(gate.tryConsume(146.0f, CalloutKind::HOT_ZONE, 45.0f, 90.0f), "other kind passes after team cooldown");
+		Check(!gate.tryConsume(180.0f, CalloutKind::HEAVY_ARMOR, 45.0f, 90.0f), "kind cooldown still active");
+		Check(gate.tryConsume(195.0f, CalloutKind::HEAVY_ARMOR, 45.0f, 90.0f), "same kind passes after 90 s");
+	}
+
+	// Group push gather wait.
+	{
+		GroupPushWaitState g;
+		GroupPushInput in;
+		in.valid = true;
+		in.goalDist = 1500.0f;
+		in.trailingBuddy = true;
+		in.buddyUserId = 5;
+		in.buddyDist = 600.0f;
+		Check(g.update(10.0f, in) == BuddyWaitEvent::STARTED && g.active, "group push waits for trailing buddy");
+		in.buddyDist = 240.0f;
+		Check(g.update(12.0f, in) == BuddyWaitEvent::ENDED_DONE && !g.active, "group push resumes once buddy closes in");
+		in.buddyDist = 700.0f;
+		Check(g.update(20.0f, in) == BuddyWaitEvent::NONE && !g.active, "group push cooldown active");
+		Check(g.update(40.0f, in) == BuddyWaitEvent::STARTED && g.active, "group push starts after cooldown");
+		Check(g.update(44.6f, in) == BuddyWaitEvent::ENDED_TIMEOUT && !g.active, "group push times out at 4.5 s");
+	}
+
+	// Road mine placement eligibility.
+	{
+		Check(RoadMinePlacementAllowed(true, 3, 400.0f, 500.0f, true), "road mine allowed on clear front lane");
+		Check(!RoadMinePlacementAllowed(true, 8, 400.0f, 500.0f, true), "blocked at 8 live mines");
+		Check(!RoadMinePlacementAllowed(true, 2, 200.0f, 500.0f, true), "blocked too close to own mine");
+		Check(!RoadMinePlacementAllowed(true, 2, 400.0f, 250.0f, true), "blocked too close to own building");
+		Check(!RoadMinePlacementAllowed(true, 2, 400.0f, 500.0f, false), "blocked off front lane");
+	}
+
+	if (g_failures == 0)
+		std::printf("human feel tests PASS\n");
+	return g_failures == 0 ? 0 : 1;
+}

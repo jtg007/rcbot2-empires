@@ -342,6 +342,40 @@ int main()
 		Check(!e.update(90, true, true), "ended only once");
 	}
 
+	// Resource push scout release (canyon 20261129: scout patrolled empty node 438 s).
+	{
+		ResourcePushScout s;
+		Check(!s.update(10, false, false), "not arrived: timer does not start");
+		Check(!s.update(20, true, false), "arrived: starts clear timer");
+		Check(!s.update(64, true, false), "under 45 s: still held");
+		Check(s.update(65, true, false), "45 s clear: release node");
+		Check(!s.update(70, true, true), "enemy or engineer resets timer");
+		Check(!s.update(75, true, false), "clear timer restarts at 75");
+		Check(!s.update(119, true, false), "44 s after restart: still held");
+		Check(s.update(120, true, false), "releases 45 s after clear resumes");
+	}
+
+	// Field engineer slot-1 perk split: keep live perk, balance newly joining engineers.
+	{
+		constexpr int kRepair = 131072, kRevive = 262144;
+		Check(ChooseEngineerSlot1Repair(true, kRevive, kRepair, kRevive, 5, 0), "engibot always repair");
+		Check(ChooseEngineerSlot1Repair(false, kRepair, kRepair, kRevive, 3, 0), "live repair perk stays repair");
+		Check(!ChooseEngineerSlot1Repair(false, kRevive, kRepair, kRevive, 0, 3), "live revive perk stays revive");
+		Check(ChooseEngineerSlot1Repair(false, 0, kRepair, kRevive, 0, 0), "first fresh engineer gets repair");
+		Check(!ChooseEngineerSlot1Repair(false, 0, kRepair, kRevive, 1, 0), "second fresh engineer gets revive");
+		Check(ChooseEngineerSlot1Repair(false, 0, kRepair, kRevive, 1, 1), "third fresh engineer gets repair");
+	}
+
+	// TODO 16: Engineer-quota class switch suicide allowed only right at spawn, never out in the field.
+	{
+		Check(AllowClassSwitchSuicide(true, 4.0f, 150.0f), "fresh spawn at barracks may suicide to switch");
+		Check(AllowClassSwitchSuicide(true, 58.6f, 0.0f), "standing right on spawn pad during freeze time may switch");
+		Check(!AllowClassSwitchSuicide(true, 57.6f, 812.0f), "57 s out in the field (812 HU) does not suicide");
+		Check(!AllowClassSwitchSuicide(true, 55.6f, 487.0f), "55 s at 487 HU does not suicide");
+		Check(!AllowClassSwitchSuicide(true, 18.9f, 1096.0f), "19 s and already 1096 HU away does not suicide");
+		Check(AllowClassSwitchSuicide(false, 57.6f, 812.0f), "legacy mode keeps old OR check");
+	}
+
 	if (g_failures == 0)
 		std::printf("team director tests PASS\n");
 	return g_failures == 0 ? 0 : 1;

@@ -219,6 +219,57 @@ int main()
 		Expect(!BuildAssignBlocksHurtCover(1, false, 1800.0f), "stage 1 long open walk -> cover allowed");
 	}
 
+	// TODO 18: cohesive skirmish order-pause, flank-hit far-target switch, initial contact cover & stall cap.
+	{
+		OrderPauseInput in;
+		in.orderActive = true;
+		in.enemyVisible = true;
+		in.enemyDist = 550.0f;
+		in.leaveDist = 1050.0f;
+		in.classId = kClassRifleman;
+		Expect(ShouldSkirmishPauseOrder(in), "rifleman on move order pauses for visible enemy in band");
+		in.enemyDist = 1400.0f;
+		Expect(!ShouldSkirmishPauseOrder(in), "enemy outside band does not pause order");
+		in.enemyDist = 900.0f;
+		in.classId = kClassEngineer;
+		Expect(!ShouldSkirmishPauseOrder(in), "engineer does not pause for unhurt enemy >= 800 HU");
+		in.recentlyHurt = true;
+		Expect(ShouldSkirmishPauseOrder(in), "hurt engineer pauses order to fight back");
+		in.recentlyHurt = false;
+		in.enemyDist = 600.0f;
+		Expect(ShouldSkirmishPauseOrder(in), "engineer pauses order for close enemy < 800 HU");
+		in.busyAction = true;
+		Expect(!ShouldSkirmishPauseOrder(in), "busy action (vehicle/build/revive) never pauses order");
+		in.busyAction = false;
+		in.enemyInVehicle = true;
+		Expect(!ShouldSkirmishPauseOrder(in), "non-RPG bot does not skirmish-pause for vehicle");
+		in.rocketStandoff = true;
+		in.classId = kClassGrenadier;
+		Expect(ShouldSkirmishPauseOrder(in), "grenadier RPG standoff pauses order for vehicle");
+
+		// Flank-hit switch (Petrov #21: target at 2991 HU, shot from 612 HU).
+		Expect(ShouldHurtSwitchFarTarget(true, true, true, 2991.0f, true, 612.0f),
+			"shot from 612 HU breaks lock on far target at 2991 HU");
+		Expect(!ShouldHurtSwitchFarTarget(true, true, true, 700.0f, true, 500.0f),
+			"close fight (< 1100 HU) does not break lock for marginally closer hit");
+		Expect(!ShouldHurtSwitchFarTarget(true, true, true, 1400.0f, true, 1200.0f),
+			"hit not significantly closer (< 450 margin) keeps current target");
+		Expect(ShouldHurtSwitchFarTarget(true, false, false, 0.0f, true, 900.0f),
+			"no current enemy always turns toward damage origin");
+		Expect(!ShouldHurtSwitchFarTarget(false, true, true, 2991.0f, true, 612.0f),
+			"cvar off keeps legacy behaviour");
+
+		// Initial contact cover & no-progress cap.
+		Expect(ShouldTryInitialContactCover(true, 0, 0, 600.0f, 300.0f, false),
+			"first skirmish decision tries cover at mid range");
+		Expect(!ShouldTryInitialContactCover(true, 1, 0, 600.0f, 300.0f, false),
+			"initial contact cover only on first step");
+		Expect(!ShouldTryInitialContactCover(true, 0, 0, 200.0f, 180.0f, false),
+			"close quarters skips initial contact cover");
+		Expect(!ShouldEscalateSkirmishNoProgress(21.9f), "under 22 s -> no progress escalation yet");
+		Expect(ShouldEscalateSkirmishNoProgress(22.0f), "22 s without progress -> escalate");
+	}
+
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "%d failure(s)\n", g_failures);

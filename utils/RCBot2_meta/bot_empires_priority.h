@@ -80,6 +80,26 @@ inline bool BetterCandidate(const Job& a, float distanceA, const Job& b, float d
 	return distanceA < distanceB;
 }
 
+// Like a human team: the engineer next to the building drops his lower job instead of an idle one
+// walking across the map (Canyon 20261129-120448: refinery 515 went to an idle engineer 9584 HU away
+// while another built walls beside it). Each job step above idle costs `slackPerTier` HU of walk.
+// slackPerTier <= 0 keeps BetterCandidate. Strict weak order (one score per candidate).
+inline float CandidateScore(const Job& job, float distance, float slackPerTier)
+{
+	return distance + static_cast<float>(TIER_IDLE - job.tier) * slackPerTier;
+}
+
+inline bool BetterCandidateNear(const Job& a, float distanceA, const Job& b, float distanceB, float slackPerTier)
+{
+	if (slackPerTier <= 0.0f)
+		return BetterCandidate(a, distanceA, b, distanceB);
+	const float sa = CandidateScore(a, distanceA, slackPerTier);
+	const float sb = CandidateScore(b, distanceB, slackPerTier);
+	if (sa != sb)
+		return sa < sb;
+	return a.tier > b.tier;
+}
+
 // Escalation of an order the commander could not get accepted (R1/R2 in MATCH_FLOW.md). Tier 1/2
 // orders are never given up: after kRetryTries refused tries the counter restarts after kRetryPause and
 // the order may also go to the commander himself. Lower tiers are given up after kRetryTries.

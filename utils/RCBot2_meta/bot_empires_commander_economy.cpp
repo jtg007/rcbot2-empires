@@ -21,6 +21,7 @@
 #include "dt_send.h"
 #include "server_class.h"
 #include "bot_empires_lawliet.h"
+#include "bot_empires_team_director.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -53,6 +54,8 @@ constexpr float kInvalidSkipRadius = 250.0f;
 constexpr float kForwardBarracksDistance = 3500.0f; // factory farther from every own barracks: barracks first
 constexpr float kForwardPadDistance = 3000.0f; // finished barracks/factory farther from every own pad: forward pad
 constexpr float kEscortSeconds = 120.0f; // one escort at a time, then pick again
+// With refinery_first: a refinery short of the first two re-sends after this (an engineer walks ~6000 HU in 30 s).
+constexpr float kEscortSecondsRefineryShort = 60.0f;
 constexpr int kMaxAssignTries = 6;
 // Commander Engineer leaves the CV only for buildings this close to it, with no enemy
 // near the building and no other Engineer within the helper range.
@@ -1497,7 +1500,18 @@ void CBotEmpires::tickCommanderEconomy()
 			}
 			Vector retreatGoal(0, 0, 0);
 			bool haveRetreat = false;
+			const bool localRetreat = rcbot_empires_cv_retreat_local.GetBool();
+			float cvWidth = 284.0f;
+			if (vehicle->GetCollideable() != nullptr)
+			{
+				const Vector size = vehicle->GetCollideable()->OBBMaxs() - vehicle->GetCollideable()->OBBMins();
+				if (size.x > 40.0f && size.x < 400.0f)
+					cvWidth = size.x;
+			}
 			// Priority 1: finished own repair station further from the threat.
+			// TODO 22: keep local (<= 3000 HU, nearest safe pad, verified vehicle path) so the CV
+			// does not ping-pong 14,000 HU between the base pad and a forward pad (playtest 160813).
+			std::vector<std::pair<float, Vector>> padCandidates;
 			for (const BuildingInfo& info : buildings)
 			{
 				if (info.type != Repair || info.health < info.maxHealth)
@@ -1506,28 +1520,74 @@ void CBotEmpires::tickCommanderEconomy()
 				if (pad == nullptr || pad->IsFree())
 					continue;
 				const Vector padAt = CBotGlobals::entityOrigin(pad);
-				if ((padAt - vehicleOrigin).Length2D() < 500.0f)
-					continue;
-				if (nearestThreatDist < 1.0e8f && (padAt - threatOrigin).Length2D() <= nearestThreatDist)
-					continue;
-				retreatGoal = padAt;
-				haveRetreat = true;
-				break;
+				const float padDist = (padAt - vehicleOrigin).Length2D();
+				const float padThreatDist = nearestThreatDist < 1.0e8f ? (padAt - threatOrigin).Length2D() : 1.0e9f;
+				if (localRetreat)
+				{
+					if (!CvRetreatPadEligible(padDist, padThreatDist, nearestThreatDist))
+						continue;
+					padCandidates.push_back({padDist, padAt});
+				}
+				else
+				{
+					if (padDist < 500.0f)
+						continue;
+					if (nearestThreatDist < 1.0e8f && padThreatDist <= nearestThreatDist)
+						continue;
+					retreatGoal = padAt;
+					haveRetreat = true;
+					break;
+				}
+			}
+			if (localRetreat && !padCandidates.empty())
+			{
+				std::sort(padCandidates.begin(), padCandidates.end(),
+					[](const std::pair<float, Vector>& a, const std::pair<float, Vector>& b) { return a.first < b.first; });
+				for (const auto& entry : padCandidates)
+				{
+					if (RCBotNavMesh::IsLoaded())
+					{
+						RCBotNavMesh::Path path;
+						const RCBotNavMesh::PathResult result =
+							RCBotNavMesh::BuildVehiclePath(vehicleOrigin, entry.second, path, cvWidth, false, 32.0f, vehicle,
+								rcbot_empires_cv_max_climb.GetFloat());
+						const float straight = entry.first;
+						if (result != RCBotNavMesh::PathResult::SUCCESS || path.points.size() < 2 ||
+							path.length > (std::max)(straight * 1.8f, straight + 600.0f) || path.length > 4200.0f)
+							continue;
+					}
+					retreatGoal = entry.second;
+					haveRetreat = true;
+					break;
+				}
 			}
 			// Priority 2: reachable navmesh spot away from the threat (or back toward base home).
 			// Pick the candidate that maximizes distance from the threat (CVs often spawn near
 			// a map edge where straight back is off-mesh and escaping sideways is the best option).
 			if (!haveRetreat && RCBotNavMesh::IsLoaded())
 			{
+				// Collect own finished turrets and core buildings to reward sheltering behind them.
+				std::vector<Vector> friendlyDefenses;
+				if (localRetreat)
+				{
+					for (const BuildingInfo& info : buildings)
+					{
+						if (info.underConstruction ||
+							(info.type != MgTurret && info.type != MlTurret && info.type != Barracks && info.type != VehicleFactory))
+							continue;
+						edict_t* b = engine->PEntityOfEntIndex(info.entity);
+						if (b != nullptr && !b->IsFree())
+							friendlyDefenses.push_back(CBotGlobals::entityOrigin(b));
+					}
+				}
+				const bool hasRecentRetreat = localRetreat && (now - state.lastRetreatAt) < kCvRetreatAntiPingPongSeconds &&
+					state.lastRetreatDir.Length2D() > 0.5f;
 				Vector away = nearestThreatDist < 1.0e8f ? (vehicleOrigin - threatOrigin) : (home - vehicleOrigin);
 				away.z = 0.0f;
 				const float awayLen = away.Length();
 				const float baseYaw = awayLen > 1.0f ? RAD2DEG(std::atan2(away.y, away.x)) : 0.0f;
 				static const float kOffsets[] = {0.0f, 30.0f, -30.0f, 60.0f, -60.0f, 90.0f, -90.0f, 120.0f, -120.0f};
-				// Candidates sorted by distance from the threat; only one with a real vehicle route
-				// counts. Player-mesh reachability alone picked spots past the Crossroads NF deck edge
-				// (y -13625, 80 below the deck): no-path or a 3.8k detour, CV stalled 25 s against
-				// the base pipes (runs 20261122-213339, 20261124-154855).
+				// Candidates sorted by score; only one with a real vehicle route counts.
 				struct RetreatCandidate { float score; Vector at; };
 				std::vector<RetreatCandidate> candidates;
 				for (float dist : {1800.0f, 1200.0f, 800.0f})
@@ -1549,18 +1609,35 @@ void CBotEmpires::tickCommanderEconomy()
 							(mesh - threatOrigin).Length2D() : (mesh - vehicleOrigin).Length2D();
 						if (nearestThreatDist < 1.0e8f && threatAfter < nearestThreatDist + 150.0f)
 							continue;
-						candidates.push_back({threatAfter, mesh});
+						float score = threatAfter;
+						if (localRetreat)
+						{
+							bool behindDefense = false;
+							if (nearestThreatDist < 1.0e8f)
+							{
+								for (const Vector& def : friendlyDefenses)
+								{
+									if ((def - mesh).Length2D() <= 1800.0f &&
+										(def - threatOrigin).Length2D() + 150.0f < threatAfter)
+									{
+										behindDefense = true;
+										break;
+									}
+								}
+							}
+							Vector moveDir = mesh - vehicleOrigin;
+							moveDir.z = 0.0f;
+							const float moveLen = moveDir.Length2D();
+							const float moveDot = moveLen > 1.0f ?
+								(moveDir.x * state.lastRetreatDir.x + moveDir.y * state.lastRetreatDir.y) / moveLen : 0.0f;
+							score = ScoreCvRetreatCandidate(threatAfter, behindDefense, hasRecentRetreat,
+								(mesh - state.lastRetreatFrom).Length2D(), moveDot);
+						}
+						candidates.push_back({score, mesh});
 					}
 				}
 				std::sort(candidates.begin(), candidates.end(),
 					[](const RetreatCandidate& a, const RetreatCandidate& b) { return a.score > b.score; });
-				float cvWidth = 284.0f;
-				if (vehicle->GetCollideable() != nullptr)
-				{
-					const Vector size = vehicle->GetCollideable()->OBBMaxs() - vehicle->GetCollideable()->OBBMins();
-					if (size.x > 40.0f && size.x < 400.0f)
-						cvWidth = size.x;
-				}
 				int routeChecks = 0;
 				for (const RetreatCandidate& c : candidates)
 				{
@@ -1595,13 +1672,20 @@ void CBotEmpires::tickCommanderEconomy()
 				m_vCommanderBuildDriveGoal = retreatGoal;
 				m_iCommanderBuildStage = 3;
 				m_fCommanderBuildDeadline = now + 10.0f;
-				state.nextRetreatCheck = now + 20.0f;
+				state.nextRetreatCheck = now + (localRetreat ? 25.0f : 20.0f);
+				state.lastRetreatFrom = vehicleOrigin;
+				Vector retreatDir = retreatGoal - vehicleOrigin;
+				retreatDir.z = 0.0f;
+				if (retreatDir.Length2D() > 1.0f)
+					retreatDir.NormalizeInPlace();
+				state.lastRetreatDir = retreatDir;
+				state.lastRetreatAt = now;
 				state.nextTick = now + 0.1f;
-				RCBOT_DIAG("[RCBOT2] commander-cv retreat userid=%d reason=%s hp=%.0f/%.0f threat_dist=%.0f from=(%.0f %.0f %.0f) to=(%.0f %.0f %.0f)\n",
+				RCBOT_DIAG("[RCBOT2] commander-cv retreat userid=%d reason=%s hp=%.0f/%.0f threat_dist=%.0f from=(%.0f %.0f %.0f) to=(%.0f %.0f %.0f) dist=%.0f\n",
 					engine->GetPlayerUserId(m_pEdict), hasEnemyVehicle ? "enemy-vehicle" : "heavy-fire",
 					cvHealth, state.cvMaxHealth, nearestThreatDist < 1.0e8f ? nearestThreatDist : -1.0f,
 					vehicleOrigin.x, vehicleOrigin.y, vehicleOrigin.z,
-					retreatGoal.x, retreatGoal.y, retreatGoal.z);
+					retreatGoal.x, retreatGoal.y, retreatGoal.z, (retreatGoal - vehicleOrigin).Length2D());
 				return;
 			}
 		}
@@ -1841,8 +1925,8 @@ void CBotEmpires::tickCommanderEconomy()
 				return bLast;
 			if (nearestFirst)
 				return a->distanceFrom(building) < b->distanceFrom(building);
-			return EmpiresPriority::BetterCandidate(a->empiresEngineerJob(), a->distanceFrom(building),
-				b->empiresEngineerJob(), b->distanceFrom(building));
+			return EmpiresPriority::BetterCandidateNear(a->empiresEngineerJob(), a->distanceFrom(building),
+				b->empiresEngineerJob(), b->distanceFrom(building), rcbot_empires_build_assign_near.GetFloat());
 		});
 		++tries->tries;
 		tries->next = now + 10.0f;
@@ -1996,14 +2080,42 @@ void CBotEmpires::tickCommanderEconomy()
 	std::vector<Site> escortSites;
 	std::vector<Site> refinerySites;
 	std::vector<Vector> friends;
+	std::vector<Vector> engineersOnFoot;
+	bool escortStillWalking = false;
 	for (int i = 1; i <= gpGlobals->maxClients; ++i)
 	{
 		edict_t* player = engine->PEntityOfEntIndex(i);
 		if (player == nullptr || player == m_pEdict || player->IsFree() || !CBotGlobals::entityIsAlive(player) ||
 			CClassInterface::getTeam(player) != team)
 			continue;
-		friends.push_back(CBotGlobals::entityOrigin(player));
+		const Vector at = CBotGlobals::entityOrigin(player);
+		friends.push_back(at);
+		if (EmpiresVehiclePlayerVehicle(this, player) < 0)
+		{
+			CBot* botPtr = CBots::getBotPointer(player);
+			CBotEmpires* empBot = botPtr != nullptr ? static_cast<CBotEmpires*>(botPtr) : nullptr;
+			int classId = -1;
+			bool classDes = false, classDesKnown = false;
+			const char* classProp = nullptr;
+			const bool isEng = empBot != nullptr ? empBot->isEmpiresEngineerClass() :
+				(readEmpiresClass(player, classId, classDes, classDesKnown, classProp) && classId == EMP_CLASS_ENGINEER);
+			if (isEng)
+			{
+				engineersOnFoot.push_back(at);
+				if (state.escortEngineerUserId > 0 && engine->GetPlayerUserId(player) == state.escortEngineerUserId &&
+					(empBot == nullptr || (empBot->m_iBuildAssignStage == 0 && empBot->m_bEmpiresCommanderMoveTestActive)))
+					escortStillWalking = true;
+			}
+		}
 	}
+	if (now < state.escortUntil && state.escortEngineerUserId > 0 && !escortStillWalking)
+	{
+		// Escort died or was pulled to another build assignment: free the cooldown early.
+		state.escortUntil = 0.0f;
+		state.escortEngineerUserId = -1;
+		state.escortResIndex = -1;
+	}
+	const bool waitEngineer = rcbot_empires_commander_refinery_wait_engineer.GetBool();
 	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 	{
 		edict_t* e = engine->PEntityOfEntIndex(i);
@@ -2021,16 +2133,20 @@ void CBotEmpires::tickCommanderEconomy()
 		float nearestFriend = 1.0e9f;
 		for (const Vector& friendOrigin : friends)
 			nearestFriend = (std::min)(nearestFriend, (origin - friendOrigin).Length());
-		const bool inReach = vehicleDistance < kNearVehicleRange || nearestFriend < kNearVehicleRange;
+		float nearestEngineer = 1.0e9f;
+		for (const Vector& engOrigin : engineersOnFoot)
+			nearestEngineer = (std::min)(nearestEngineer, (origin - engOrigin).Length());
 		// CRefinery::CalculateResourceOutput multiplies this point's ResourcesSecond.
 		const float income = *reinterpret_cast<const float*>(raw + 0x4ac);
 		if (!std::isfinite(income) || income <= 0.0f)
 			continue;
 		const bool enemySide = siteEnemyKnown && (origin - siteEnemyCv).Length2D() < vehicleDistance;
 		const Site site{resIndex, origin, vehicleDistance, income, enemySide};
-		if (!inReach)
+		const RefinerySiteStatus status = ClassifyRefinerySite(waitEngineer, vehicleDistance,
+			nearestFriend, nearestEngineer, livingEngineers, kNearVehicleRange, kHullClearance);
+		if (status == RefinerySiteStatus::OutOfReach || status == RefinerySiteStatus::NeedsEngineer)
 			escortSites.push_back(site);
-		else if (nearestFriend >= kHullClearance)
+		else if (status == RefinerySiteStatus::Ready)
 			refinerySites.push_back(site);
 	}
 	std::stable_sort(refinerySites.begin(), refinerySites.end(), [](const Site& a, const Site& b) {
@@ -2086,9 +2202,12 @@ void CBotEmpires::tickCommanderEconomy()
 		}
 		if (best != nullptr && escort != nullptr && escort->requestEmpiresCommanderMoveTest(escortGoal))
 		{
-			state.escortUntil = now + kEscortSeconds;
+			state.escortUntil = now + (rcbot_empires_commander_refinery_first.GetBool() && inventory.count[Refinery] < 2 ?
+				kEscortSecondsRefineryShort : kEscortSeconds);
+			state.escortEngineerUserId = engine->GetPlayerUserId(escort->getEdict());
+			state.escortResIndex = best->resIndex;
 			RCBOT_DIAG("[RCBOT2] commander-econ escort engineer_userid=%d res_index=%d point=(%.0f %.0f %.0f) goal=(%.0f %.0f %.0f) standoff=%.0f distance=%.0f cv_distance=%.0f candidates=%zu\n",
-				engine->GetPlayerUserId(escort->getEdict()), best->resIndex, best->origin.x, best->origin.y,
+				state.escortEngineerUserId, best->resIndex, best->origin.x, best->origin.y,
 				best->origin.z, escortGoal.x, escortGoal.y, escortGoal.z, (escortGoal - best->origin).Length2D(),
 				escort->distanceFrom(best->origin), best->distance, escortSites.size());
 		}
@@ -2103,7 +2222,8 @@ void CBotEmpires::tickCommanderEconomy()
 		inventory.siteAvailable[VehicleFactory] = false;
 
 	BuildType type = Refinery;
-	Decision decision = NextBuild(inventory, resources, type, rcbot_empires_commander_first.GetInt());
+	Decision decision = NextBuild(inventory, resources, type, rcbot_empires_commander_first.GetInt(),
+		rcbot_empires_commander_refinery_first.GetBool());
 	// Forward barracks after the factory (user 2026-11-20): when no spot beside the empty factory site was
 	// free (Palmbay NF plateau: both barracks spots lay in the factory box), build it next to the placed
 	// factory; the search then knows the factory box and keeps its exit lane free.
@@ -2292,6 +2412,103 @@ void CBotEmpires::tickCommanderEconomy()
 				anchorPad);
 		}
 	}
+	// TODO 20: Under known enemy vehicle attack in the base, hold comfort/forward builds and
+	// place an anti-tank ML turret near the threat instead (playtest 160813: BE placed armory #444
+	// while two NF Light Tanks were shooting inside the base).
+	bool defenseMlOverride = false;
+	Vector defenseMlCenter = vehicleOrigin;
+	if (rcbot_empires_commander_build_under_fire.GetBool() && rcbot_empires_commander_first.GetInt() < 0 &&
+		decision == Decision::Build)
+	{
+		const int enemyTeam = team == 2 ? 3 : 2;
+		bool baseUnderVehicleAttack = false;
+		float nearestVehDist = 1.0e9f;
+		Vector threatAt(0.0f, 0.0f, 0.0f);
+		for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+		{
+			edict_t* e = engine->PEntityOfEntIndex(i);
+			if (!IsClass(e, "emp_vehicle") || e == vehicle)
+				continue;
+			int eTeam = -1;
+			if (!readEmpiresIntProperty(e, "m_iTeamNum", eTeam) || eTeam != enemyTeam ||
+				!EmpiresVehicleAlive(this, e))
+				continue;
+			Vector at;
+			if (!EnemyKnownAt(team, e, at))
+				continue;
+			const float d = (std::min)((at - vehicleOrigin).Length2D(), (at - home).Length2D());
+			if (d <= 3200.0f && d < nearestVehDist)
+			{
+				nearestVehDist = d;
+				threatAt = at;
+				baseUnderVehicleAttack = true;
+			}
+		}
+		if (!baseUnderVehicleAttack)
+		{
+			const EmpiresTeamDirector::Board* board = EmpiresTeamDirectorBoard(team);
+			if (board != nullptr && board->phase == EmpiresTeamDirector::PHASE_BASE_ALERT &&
+				board->alert.valid() && board->alertReason != nullptr &&
+				std::strcmp(board->alertReason, "enemy-vehicle") == 0)
+			{
+				const Vector alertAt(board->alert.pos[0], board->alert.pos[1], board->alert.pos[2]);
+				const float d = (std::min)((alertAt - vehicleOrigin).Length2D(), (alertAt - home).Length2D());
+				if (d <= 3200.0f)
+				{
+					baseUnderVehicleAttack = true;
+					nearestVehDist = d;
+					threatAt = alertAt;
+				}
+			}
+		}
+		if (baseUnderVehicleAttack)
+		{
+			bool hasMlNearThreat = false;
+			for (const BuildingInfo& info : buildings)
+			{
+				if (info.type != MlTurret)
+					continue;
+				edict_t* t = engine->PEntityOfEntIndex(info.entity);
+				if (t != nullptr && !t->IsFree() && (CBotGlobals::entityOrigin(t) - threatAt).Length2D() <= 1500.0f)
+				{
+					hasMlNearThreat = true;
+					break;
+				}
+			}
+			const UnderFireAction uf = DecideBuildUnderFire(true, type, forwardBarracks || forwardPad,
+				inventory.count[Barracks], inventory.count[MlTurret], inventory.siteAvailable[MlTurret],
+				hasMlNearThreat, resources);
+			if (uf == UnderFireAction::HoldFunds)
+			{
+				EmpiresTeamEconomy::PublishReserve(EmpiresTeamEconomy::Team(team), 0.0f, gpGlobals->curtime);
+				if (now - state.lastUnderFireLog >= 10.0f)
+				{
+					state.lastUnderFireLog = now;
+					RCBOT_DIAG("[RCBOT2] commander-econ hold-under-fire team=%d skipped_type=%d threat_dist=%.0f resources=%.0f ml=%d\n",
+						team, int(type), nearestVehDist, resources, inventory.count[MlTurret]);
+				}
+				return;
+			}
+			if (uf == UnderFireAction::BuildMlTurret)
+			{
+				type = MlTurret;
+				decision = Decision::Build;
+				forwardBarracks = false;
+				forwardPad = false;
+				defenseMlOverride = true;
+				Vector toward = threatAt - vehicleOrigin;
+				toward.z = 0.0f;
+				const float len = toward.Length2D();
+				if (len > 1.0f)
+				{
+					const float shift = (std::min)(len * 0.45f, 1400.0f);
+					defenseMlCenter = vehicleOrigin + toward * (shift / len);
+				}
+				RCBOT_DIAG("[RCBOT2] commander-econ defense-ml-turret team=%d threat=(%.0f %.0f) dist=%.0f center=(%.0f %.0f)\n",
+					team, threatAt.x, threatAt.y, nearestVehDist, defenseMlCenter.x, defenseMlCenter.y);
+			}
+		}
+	}
 	{
 		// TODO 5.5a: money the Commander needs next; vehicle purchases from the pool leave it.
 		// Research for the factory drains Cost x Time = 240 (RE vehicle-driving.md). Game time,
@@ -2329,6 +2546,12 @@ void CBotEmpires::tickCommanderEconomy()
 	{
 		const Site& site = refinerySites.front();
 		state.verifyResIndex = site.resIndex;
+		if (state.escortResIndex == site.resIndex)
+		{
+			state.escortUntil = 0.0f;
+			state.escortEngineerUserId = -1;
+			state.escortResIndex = -1;
+		}
 		RCBOT_DIAG("[RCBOT2] commander-econ refinery-site team=%d res_index=%d income=%.2f cv_distance=%.0f enemy_side=%d candidates=%zu\n",
 			team, site.resIndex, site.income, site.distance, site.enemySide ? 1 : 0, refinerySites.size());
 		snprintf(command, sizeof(command), "emp_build 0 %d 0\n", state.verifyResIndex);
@@ -2432,7 +2655,7 @@ void CBotEmpires::tickCommanderEconomy()
 		for (int ring = 0; !laneFree && (ring < 5 || (ring == 5 && extendToTeammates()) ||
 			ring < 5 + int(teammateCenters.size())); ++ring)
 		{
-			Vector center = forwardBarracks || forwardPad ? forwardCenter : vehicleOrigin;
+			Vector center = defenseMlOverride ? defenseMlCenter : (forwardBarracks || forwardPad ? forwardCenter : vehicleOrigin);
 			if (ring >= 5)
 				center = teammateCenters[ring - 5];
 			else if (ring > 0)

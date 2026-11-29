@@ -266,6 +266,68 @@ inline bool ShouldHoldFireInCover(bool coverActive, bool navmeshHurtCoverCvar,
 		return true;
 	return !enemyVisible;
 }
+
+// TODO 18 (cohesive skirmish integration, no competing combat-mode layer):
+// 1. Let handleEmpiresSkirmish() pause our own sector move order instead of walking past enemies.
+//    Engineers keep building/walking unless directly hit recently or enemy is within 800 HU.
+constexpr float kEngineerCombatEngageDist = 800.0f;
+constexpr float kSkirmishNoProgressSeconds = 22.0f;
+constexpr float kHurtSwitchMinCurrentDist = 1100.0f;
+constexpr float kHurtSwitchCloserMargin = 450.0f;
+
+struct OrderPauseInput
+{
+	bool enabled = true;
+	bool orderActive = false;
+	bool busyAction = false;
+	bool enemyVisible = false;
+	bool enemyInVehicle = false;
+	bool rocketStandoff = false;
+	float enemyDist = 0.0f;
+	float leaveDist = 0.0f;
+	int classId = -1;
+	bool recentlyHurt = false;
+};
+
+inline bool ShouldSkirmishPauseOrder(const OrderPauseInput& in)
+{
+	if (!in.enabled || !in.orderActive || in.busyAction || !in.enemyVisible)
+		return false;
+	if (in.enemyInVehicle && !in.rocketStandoff)
+		return false;
+	if (in.classId == kClassEngineer && !in.recentlyHurt && in.enemyDist >= kEngineerCombatEngageDist)
+		return false;
+	return in.enemyDist > 0.0f && in.enemyDist <= in.leaveDist;
+}
+
+// 2. When hit from a known damage origin much closer than the locked far enemy (playtest 160813:
+//    BE #21 kept target #9 at 2991 HU while NF #10 killed him from 612 HU), break the far lock
+//    and turn immediately toward the close shooter.
+inline bool ShouldHurtSwitchFarTarget(bool enabled, bool hasCurrentEnemy, bool currentEnemyVisible,
+	float currentEnemyDist, bool damageOriginValid, float damageOriginDist)
+{
+	if (!enabled || !damageOriginValid || !(damageOriginDist > 64.0f))
+		return false;
+	if (!hasCurrentEnemy || !currentEnemyVisible)
+		return true;
+	return currentEnemyDist >= kHurtSwitchMinCurrentDist &&
+		damageOriginDist + kHurtSwitchCloserMargin < currentEnemyDist;
+}
+
+// 3. On initial contact (first skirmish decision), take nearby cover immediately when exposed
+//    outside close quarters instead of waiting until 35% HP is lost.
+inline bool ShouldTryInitialContactCover(bool enabled, int steps, int covers,
+	float dist, float nearDist, bool rocketStandoff)
+{
+	if (!enabled || steps > 0 || covers > 0 || rocketStandoff)
+		return false;
+	return dist >= nearDist + 80.0f && dist >= 240.0f;
+}
+
+inline bool ShouldEscalateSkirmishNoProgress(float elapsedSinceProgress)
+{
+	return elapsedSinceProgress >= kSkirmishNoProgressSeconds;
+}
 } // namespace EmpiresSkirmishLogic
 
 #endif

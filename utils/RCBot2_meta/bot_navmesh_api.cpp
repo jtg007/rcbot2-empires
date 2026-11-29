@@ -1896,8 +1896,10 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 	}
 	if (exitCell < 0)
 	{
-		RCBOT_DIAG("[RCBOT2] nav-detour-fail reason=no-exit exits=%d z=%.0f target=(%.0f %.0f %.0f) box=(%.0f %.0f)-(%.0f %.0f)\n",
-			exitChecks, planeZ, target.x, target.y, target.z, box.mins.x, box.mins.y, box.maxs.x, box.maxs.y);
+		RCBOT_DIAG("[RCBOT2] nav-detour-fail reason=no-exit exits=%d z=%.0f target=(%.0f %.0f %.0f) box=(%.0f %.0f)-(%.0f %.0f) plan_us=%lld\n",
+			exitChecks, planeZ, target.x, target.y, target.z, box.mins.x, box.mins.y, box.maxs.x, box.maxs.y,
+			static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
+				std::chrono::steady_clock::now() - planStart).count()));
 		return false;
 	}
 	const auto searchDone = std::chrono::steady_clock::now();
@@ -2669,12 +2671,11 @@ private:
 // building site); near the start only when the vehicle itself is already boxed in (tight hull hits a building at
 // the start), so a vehicle parked between buildings can leave. Otherwise a gap narrower than the vehicle next to
 // the start would stay open (Palmbay NF: CV wedged between armory and radar).
-std::unordered_set<unsigned> AreasUnderBuildings(const edict_t* drivenVehicle, const Vector& from, const Vector& to,
-	const CNavArea* startArea, unsigned goalId, float vehicleHalf)
+std::unordered_set<unsigned> AreasUnderBuildingsLegacy(const std::vector<BuildingBox>& boxes, const Vector& from,
+	const Vector& to, const CNavArea* startArea, unsigned goalId, float vehicleHalf)
 {
 	constexpr float kKeepOutNearEnds = 400.0f;
 	std::unordered_set<unsigned> occupied;
-	const std::vector<BuildingBox> boxes = CollectSolidBuildings(drivenVehicle);
 	if (boxes.empty())
 		return occupied;
 	const float tightHalf = (std::max)(16.0f, vehicleHalf);
@@ -2718,6 +2719,139 @@ std::unordered_set<unsigned> AreasUnderBuildings(const edict_t* drivenVehicle, c
 				break;
 			}
 		}
+	}
+	return occupied;
+}
+
+// TODO 17 (CPU spikes): the legacy scan traced every nav area against every building on each vehicle route
+// plan (Canyon 22-bot playtest 20261129-160813: 351 plans >= 15 ms, max 33 ms). Which areas a building blocks
+// depends only on the building's bounds and the vehicle half width, not on start or goal, so it is cached per
+// building: areas blocked for the 16-unit hull and, separately, areas blocked only for the vehicle hull (the
+// legacy scan skips the latter within 400 units of the route ends). Map change or a new mesh clears the cache.
+namespace
+{
+	struct OccupiedAreaHit { unsigned id; Vector center; };
+	struct OccupiedBoxKey
+	{
+		const void* handle;
+		int b[6];
+		int half;
+		bool operator<(const OccupiedBoxKey& o) const
+		{
+			if (handle != o.handle)
+				return handle < o.handle;
+			for (int k = 0; k < 6; ++k)
+				if (b[k] != o.b[k])
+					return b[k] < o.b[k];
+			return half < o.half;
+		}
+	};
+	struct OccupiedBoxEntry
+	{
+		std::vector<OccupiedAreaHit> narrow; // blocked for the 16-unit hull
+		std::vector<OccupiedAreaHit> wide;   // clear for 16, blocked for the vehicle hull
+	};
+	std::map<OccupiedBoxKey, OccupiedBoxEntry> s_occupiedCache;
+	std::string s_occupiedCacheMap;
+	int s_occupiedCacheAreas = -1;
+
+	const OccupiedBoxEntry& OccupiedAreasForBox(const BuildingBox& box, float tightHalf)
+	{
+		OccupiedBoxKey key;
+		key.handle = box.handle;
+		key.b[0] = static_cast<int>(std::floor(box.mins.x)); key.b[1] = static_cast<int>(std::floor(box.mins.y));
+		key.b[2] = static_cast<int>(std::floor(box.mins.z)); key.b[3] = static_cast<int>(std::floor(box.maxs.x));
+		key.b[4] = static_cast<int>(std::floor(box.maxs.y)); key.b[5] = static_cast<int>(std::floor(box.maxs.z));
+		key.half = static_cast<int>(tightHalf);
+		auto found = s_occupiedCache.find(key);
+		if (found != s_occupiedCache.end())
+			return found->second;
+		if (s_occupiedCache.size() > 1024)
+			s_occupiedCache.clear(); // moving commander vehicles leave stale keys behind
+		OccupiedBoxEntry& entry = s_occupiedCache[key];
+		FOR_EACH_VEC(TheNavAreas, i)
+		{
+			CNavArea* area = TheNavAreas[i];
+			if (area == nullptr)
+				continue;
+			const Vector center = area->GetCenter();
+			if (!InPaddedBox(center, box, tightHalf) || center.z + 12.0f + 72.0f < box.mins.z || center.z + 12.0f > box.maxs.z)
+				continue;
+			const Vector probe(center.x, center.y, center.z + 12.0f);
+			g_detourHalf = 16.0f;
+			if (!HullClearOfBuilding(probe, probe, box))
+				entry.narrow.push_back({ area->GetID(), center });
+			else
+			{
+				g_detourHalf = tightHalf;
+				if (!HullClearOfBuilding(probe, probe, box))
+					entry.wide.push_back({ area->GetID(), center });
+			}
+			g_detourHalf = 16.0f;
+		}
+		return entry;
+	}
+}
+
+std::unordered_set<unsigned> AreasUnderBuildings(const edict_t* drivenVehicle, const Vector& from, const Vector& to,
+	const CNavArea* startArea, unsigned goalId, float vehicleHalf)
+{
+	const std::vector<BuildingBox> boxes = CollectSolidBuildings(drivenVehicle);
+	const int mode = rcbot_empires_nav_occupied_cache.GetInt();
+	if (mode <= 0 || boxes.empty())
+		return AreasUnderBuildingsLegacy(boxes, from, to, startArea, goalId, vehicleHalf);
+	const char* map = gpGlobals != nullptr ? STRING(gpGlobals->mapname) : nullptr;
+	if (map == nullptr || s_occupiedCacheMap != map || s_occupiedCacheAreas != TheNavAreas.Count())
+	{
+		s_occupiedCache.clear();
+		s_occupiedCacheMap = map != nullptr ? map : "";
+		s_occupiedCacheAreas = TheNavAreas.Count();
+	}
+	constexpr float kKeepOutNearEnds = 400.0f;
+	const float tightHalf = (std::max)(16.0f, vehicleHalf);
+	const unsigned startId = startArea->GetID();
+	bool startBoxedIn = false;
+	{
+		const Vector probe(from.x, from.y, startArea->GetCenter().z + 12.0f);
+		g_detourHalf = tightHalf;
+		for (const BuildingBox& box : boxes)
+			if (InPaddedBox(probe, box, tightHalf) && !HullClearOfBuilding(probe, probe, box))
+			{
+				startBoxedIn = true;
+				break;
+			}
+		g_detourHalf = 16.0f;
+	}
+	std::unordered_set<unsigned> occupied;
+	for (const BuildingBox& box : boxes)
+	{
+		const OccupiedBoxEntry& entry = OccupiedAreasForBox(box, tightHalf);
+		for (const OccupiedAreaHit& hit : entry.narrow)
+			if (hit.id != startId && hit.id != goalId)
+				occupied.insert(hit.id);
+		for (const OccupiedAreaHit& hit : entry.wide)
+		{
+			if (hit.id == startId || hit.id == goalId)
+				continue;
+			const bool nearEnd = (startBoxedIn && (hit.center - from).Length2D() < kKeepOutNearEnds) ||
+				(hit.center - to).Length2D() < kKeepOutNearEnds;
+			if (!nearEnd)
+				occupied.insert(hit.id);
+		}
+	}
+	if (mode >= 2)
+	{
+		const std::unordered_set<unsigned> legacy = AreasUnderBuildingsLegacy(boxes, from, to, startArea, goalId, vehicleHalf);
+		std::size_t missing = 0;
+		std::size_t extra = 0;
+		for (unsigned id : legacy)
+			if (occupied.count(id) == 0)
+				++missing;
+		for (unsigned id : occupied)
+			if (legacy.count(id) == 0)
+				++extra;
+		RCBOT_DIAG("[RCBOT2] vehicle-nav occupied-verify cached=%zu legacy=%zu missing=%zu extra=%zu boxes=%zu cache=%zu\n",
+			occupied.size(), legacy.size(), missing, extra, boxes.size(), s_occupiedCache.size());
 	}
 	return occupied;
 }

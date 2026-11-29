@@ -486,6 +486,8 @@ public:
 	 */
 	virtual bool startGame ();
 	virtual bool checkStuck ();
+	// checkStuck() taps jump + duck on a stuck bot; a mod with its own unstick handling can say no.
+	virtual bool allowStuckHop () const { return true; }
 	virtual void currentlyDead ();
 
 	// A narrowly scoped lifecycle escape hatch for bots that are deliberately

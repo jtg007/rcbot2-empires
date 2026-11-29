@@ -886,8 +886,11 @@ bool CBot :: checkStuck ()
 			m_bThinkStuck = true;
 			m_fPercentMoved = 0.1f;
 
-			m_pButtons->jump();
-			m_pButtons->duck(0.25f,randomFloat(0.2f,0.4f));
+			if (allowStuckHop())
+			{
+				m_pButtons->jump();
+				m_pButtons->duck(0.25f,randomFloat(0.2f,0.4f));
+			}
 
 			if ( m_fStrafeTime < engine->Time() )
 			{

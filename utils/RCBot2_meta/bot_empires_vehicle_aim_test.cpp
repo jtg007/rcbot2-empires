@@ -94,6 +94,16 @@ int main()
 		Expect(Near(InfantryAimHeight(36.0f), 22.32f, 0.1f), "crouching soldier chest height ~22 HU");
 		Expect(Near(InfantryAimHeight(16.0f), 8.0f, 0.1f), "prone soldier aim height ~8 HU");
 
+		// TODO 24: repair pad aims at platform instead of empty air under crane arm.
+		Expect(Near(BuildingAimZ("emp_building_repairstation", 30.0f, 28.0f, 334.0f), 58.0f, 0.1f),
+			"repair pad aims at platform (~origin+28) instead of box midpoint (182)");
+		Expect(Near(BuildingAimZ("emp_building_repairstation", 30.0f, 28.0f, 60.0f), 45.0f, 0.1f),
+			"short repair pad clamps to halfway between origin and roof");
+		Expect(Near(BuildingAimZ("emp_building_refinery", -190.0f, -326.0f, 32.0f), -79.0f, 0.1f),
+			"map refinery with deep below-ground bounds keeps halfway-to-roof aim");
+		Expect(Near(BuildingAimZ("emp_building_barracks", 0.0f, 0.0f, 180.0f), 90.0f, 0.1f),
+			"standard building aims halfway between origin and roof");
+
 		float minP = 0.0f, maxP = 0.0f;
 		BlendedPitchLimits(90.0f, -30.0f, 10.0f, -30.0f, 3.0f, minP, maxP);
 		Expect(Near(minP, -30.0f) && Near(maxP, 10.0f), "front localYaw=90 uses full front pitch limit");
@@ -221,6 +231,29 @@ int main()
 		const TurretWeaponSummary sMixed = SummarizeTurretWeapons(weapons, ammo, clips, modes, groups, 0, kAttack, kAttack2);
 		Expect(sMixed.mgMixed == kAttack && sMixed.mgPure == 0 && ShouldRetreatForLoadoutOrAmmo(sMixed),
 			"shared MG+cannon button detected as mgMixed and triggers refit");
+
+		// TODO 23: CanDamageArmour distinguishes empty tanks & MG-only APCs from armed tanks.
+		Expect(CanDamageArmour(false, 0, false), "unknown weapons fall back to CanDamageArmour=true");
+		Expect(CanDamageArmour(true, s1.armour, s1.heavyLeft), "loaded missile group can damage armour");
+		Expect(CanDamageArmour(true, s2.armour, s2.heavyLeft), "infantry group with group-1 missiles still can damage armour");
+		Expect(!CanDamageArmour(true, sEmpty.armour, sEmpty.heavyLeft),
+			"tank with empty cannon and empty missiles cannot damage armour");
+
+		std::int32_t apcWeapons[8] = { 7, 255, 255, 255, 255, 255, 255, 255 }; // standard MG only
+		std::int32_t apcAmmo[8]    = { 124, 0, 0, 0, 0, 0, 0, 0 };
+		std::int32_t apcClips[8]   = { 5, 0, 0, 0, 0, 0, 0, 0 };
+		std::uint8_t apcModes[8]   = { 1, 0, 0, 0, 0, 0, 0, 0 };
+		std::uint8_t apcGroups[48] = {};
+		apcGroups[0] = 1;
+		const TurretWeaponSummary sApcMg = SummarizeTurretWeapons(apcWeapons, apcAmmo, apcClips, apcModes, apcGroups, 0, kAttack, kAttack2);
+		Expect(sApcMg.valid && sApcMg.activeMgLeft && !CanDamageArmour(true, sApcMg.armour, sApcMg.heavyLeft),
+			"MG-only APC cannot damage armour (keeps MG for infantry only)");
+
+		// Armour-piercing MG (ID 8) can still damage armour via activeArmourMask.
+		apcWeapons[0] = 8;
+		const TurretWeaponSummary sApcAp = SummarizeTurretWeapons(apcWeapons, apcAmmo, apcClips, apcModes, apcGroups, 0, kAttack, kAttack2);
+		Expect(sApcAp.valid && CanDamageArmour(true, sApcAp.armour, sApcAp.heavyLeft),
+			"AP-MG APC can damage armour");
 	}
 
 	if (g_failures != 0)

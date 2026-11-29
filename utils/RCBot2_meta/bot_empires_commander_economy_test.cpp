@@ -76,6 +76,21 @@ int main()
 	Require(NextBuild(inventory, 5000.0f, type) == Decision::Build && type == Armory, "ECON-8b no pad before a factory is placed");
 	inventory.siteAvailable[VehicleFactory] = true;
 
+	// Save for the second refinery instead of an armory while an engineer walks to a site (Canyon 120448).
+	inventory = AllSites();
+	inventory.count[Refinery] = 1;
+	inventory.count[Barracks] = 1;
+	inventory.count[Radar] = 1;
+	inventory.siteAvailable[Refinery] = false;
+	inventory.siteAvailable[VehicleFactory] = false;
+	Require(NextBuild(inventory, 5000.0f, type, -1, true) == Decision::NoSite, "ECON-8c no armory while refinery 2 waits for a site");
+	Require(NextBuild(inventory, 5000.0f, type, -1, false) == Decision::Build && type == Armory, "ECON-8d legacy builds the armory");
+	inventory.count[Radar] = 0;
+	Require(NextBuild(inventory, 5000.0f, type, -1, true) == Decision::Build && type == Radar, "ECON-8e radar still goes ahead");
+	inventory.count[Refinery] = 2;
+	inventory.count[Radar] = 1;
+	Require(NextBuild(inventory, 5000.0f, type, -1, true) == Decision::Build && type == Armory, "ECON-8f armory once two refineries stand");
+
 	// Nothing available at all.
 	inventory = Inventory();
 	Require(NextBuild(inventory, 5000.0f, type) == Decision::NoSite, "ECON-9 no site anywhere");
@@ -187,6 +202,54 @@ int main()
 		const Box2D vf0{1500.0f, 0.0f, 180.0f, -414.0f, -828.0f, 920.0f, 828.0f};
 		const Box2D vf180{1500.0f, 0.0f, 0.0f, -414.0f, -828.0f, 920.0f, 828.0f};
 		Require(near(BoxGap(a, vf0), 480.0f) && near(BoxGap(a, vf180), 986.0f), "GAP-5 asymmetric box uses its yaw");
+	}
+
+	// TODO 2: Refinery site waits for an own engineer within 1800 HU instead of dropping on a passing rifleman.
+	{
+		Require(ClassifyRefinerySite(true, 1500.0f, 9000.0f, 9000.0f, 2) == RefinerySiteStatus::Ready,
+			"REF-1 base refinery inside CV reach is ready immediately");
+		Require(ClassifyRefinerySite(true, 8000.0f, 6000.0f, 6000.0f, 2) == RefinerySiteStatus::OutOfReach,
+			"REF-2 nobody within 3800 HU is out of reach");
+		Require(ClassifyRefinerySite(true, 8000.0f, 150.0f, 150.0f, 2) == RefinerySiteStatus::BlockedByHull,
+			"REF-3 player inside 250 HU hull clearance blocks placement");
+		Require(ClassifyRefinerySite(true, 8000.0f, 600.0f, 7500.0f, 2) == RefinerySiteStatus::NeedsEngineer,
+			"REF-4 passing rifleman at 600 HU without nearby engineer stays NeedsEngineer");
+		Require(ClassifyRefinerySite(false, 8000.0f, 600.0f, 7500.0f, 2) == RefinerySiteStatus::Ready,
+			"REF-5 legacy mode drops refinery on passing rifleman");
+		Require(ClassifyRefinerySite(true, 8000.0f, 600.0f, 1200.0f, 2) == RefinerySiteStatus::Ready,
+			"REF-6 escorted engineer arriving within 1800 HU makes site ready");
+		Require(ClassifyRefinerySite(true, 8000.0f, 600.0f, 9999.0f, 0) == RefinerySiteStatus::Ready,
+			"REF-7 zero field engineers falls back to Ready");
+	}
+
+	// TODO 22: Local CV retreat pad cap & anti-ping-pong scoring.
+	{
+		Require(!CvRetreatPadEligible(14000.0f, 15000.0f, 1500.0f), "CVRET-1 rejects 14,000 HU forward pad");
+		Require(!CvRetreatPadEligible(300.0f, 2500.0f, 1500.0f), "CVRET-2 rejects pad already under CV (< 500 HU)");
+		Require(!CvRetreatPadEligible(1500.0f, 1600.0f, 1500.0f), "CVRET-3 rejects pad barely farther from threat");
+		Require(CvRetreatPadEligible(1500.0f, 2400.0f, 1500.0f), "CVRET-4 accepts local pad clearly safer than current spot");
+		const float sDef = ScoreCvRetreatCandidate(2200.0f, true, false, 9000.0f, 0.0f);
+		const float sOpen = ScoreCvRetreatCandidate(2200.0f, false, false, 9000.0f, 0.0f);
+		Require(sDef > sOpen, "CVRET-5 sheltering behind friendly defense scores higher");
+		const float sForward = ScoreCvRetreatCandidate(2200.0f, false, true, 3000.0f, 0.8f);
+		const float sPingPong = ScoreCvRetreatCandidate(2400.0f, false, true, 500.0f, -0.9f);
+		Require(sForward > sPingPong, "CVRET-6 reversing back toward last retreat origin is heavily penalized");
+	}
+
+	// TODO 20: Commander does not build comfort/forward buildings under vehicle attack in base.
+	{
+		Require(DecideBuildUnderFire(false, Armory, false, 1, 0, true, false, 500.0f) == UnderFireAction::Normal,
+			"UF-1 normal build when base is safe");
+		Require(DecideBuildUnderFire(true, Armory, false, 1, 0, true, false, 500.0f) == UnderFireAction::BuildMlTurret,
+			"UF-2 replaces armory under vehicle attack with emergency ML turret");
+		Require(DecideBuildUnderFire(true, Armory, false, 1, 1, true, true, 500.0f) == UnderFireAction::HoldFunds,
+			"UF-3 holds funds when an ML turret already covers the threat");
+		Require(DecideBuildUnderFire(true, Barracks, false, 0, 0, true, false, 500.0f) == UnderFireAction::Normal,
+			"UF-4 still allows rebuilding the last barracks under fire");
+		Require(DecideBuildUnderFire(true, Barracks, true, 1, 0, true, false, 500.0f) == UnderFireAction::BuildMlTurret,
+			"UF-5 blocks forward second barracks under base attack");
+		Require(DecideBuildUnderFire(true, Repair, false, 1, 4, true, false, 500.0f) == UnderFireAction::HoldFunds,
+			"UF-6 holds funds when ML turret cap (4) reached");
 	}
 
 	std::cout << "PASS commander economy policy\n";
