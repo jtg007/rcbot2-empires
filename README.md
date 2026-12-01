@@ -157,9 +157,9 @@ Front support (pending match verification): spawn APCs look for dry flank parkin
 
 ## Quick Start
 
-1. **Install [Metamod:Source][mms]** on your Empires dedicated server.
-2. **Download the plugin**: grab `rcbot2-empires-linux-x86.zip` (or `-windows-x86.zip`) from [Releases](../../releases) (`latest` tracks `main`) and extract it into `empires/`. Or [build from source](#build).
-3. **Verify `empires/addons/metamod/rcbot2.vdf`**:
+1. **Install [Metamod:Source][mms]** (`1.11`, `1.12`, or `2.0`; if you run SourceMod, stay on `1.11` or `1.12`). On Linux, the prebuilt binary requires **glibc 2.36+** (Debian 12+ / Ubuntu 24.04+).
+2. **Download and extract the plugin**: grab `rcbot2-empires-linux-x86.zip` (or `-windows-x86.zip`) from [Releases](../../releases) (`latest` tracks `main`) and extract it into `empires/` so the zip's `addons/` folder merges with `empires/addons/`. Nothing needs to be compiled — the zip already includes the binaries, configs, and `addons/metamod/rcbot2.vdf`. *(Or [build from source](#build); `scripting/rcbot_sample.sp` is only an optional SourceMod example.)*
+3. **Restart the server and verify it loaded**: run `meta list` in the server console and check that `RCBot2` is listed. If it does not load, check the server log and `empires/addons/rcbot2/rcbot2_loader.log`, and verify `empires/addons/metamod/rcbot2.vdf`:
 
    ```vdf
    "Metamod Plugin"
@@ -176,13 +176,15 @@ Front support (pending match verification): spawn APCs look for dry flank parkin
    sv_cheats 1; p_nav_generate
    ```
 
-   *(Takes up to a minute per map.)*
+   Wait for generation to finish (up to a minute per map; the `.nav` file is saved automatically), then set `sv_cheats 0`.
 
 5. **Add bots** from the server console:
 
    ```console
-   rcbotd addbot <class> <team> <name>
+   rcbotd addbot [class] [team] [name]
    ```
+
+   All arguments are optional (e.g. `rcbotd addbot 3 2` adds a Northern Faction Engineer, or `rcbotd addbot` uses defaults).
 
    - **Teams:** `2` = Northern Faction, `3` = Brenodi Empire
    - **Classes:** `0` = Scout, `1` = Rifleman, `2` = Grenadier, `3` = Engineer
@@ -190,7 +192,7 @@ Front support (pending match verification): spawn APCs look for dry flank parkin
 
 > [!NOTE]
 > - **Windows:** Untested in game; features that read fixed offsets in the Linux server binary fall back automatically ([docs/WINDOWS.md](docs/WINDOWS.md)).
-> - **Metamod version:** Prebuilt releases are compiled against Metamod:Source 1.12 (API 16) and load on Metamod 1.11, 1.12, and 2.0. You do not need to upgrade Metamod to 2.0 or compile `scripting/rcbot_sample.sp` (that file is only an optional SourceMod example).
+> - **Metamod version:** Prebuilt releases are compiled against Metamod:Source 1.12 (API 16) and load on Metamod 1.11, 1.12, and 2.0.
 
 ---
 
