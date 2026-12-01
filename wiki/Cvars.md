@@ -11,6 +11,7 @@ this page lists all of them, including test and development switches. Set them o
 | Cvar | Default | Meaning | Read in |
 |---|---:|---|---|
 | `rcbot_empires_bot_name_tag` | [AI] | Tag in front of generated names (`[AI] M. Berg`, initial + surname from the faction's list); empty = no tag. | `bot.cpp` |
+| `rcbot_empires_bot_names` | "" | Optional comma-separated custom name list for normal bots (prefixed with `rcbot_empires_bot_name_tag`); empty = built-in faction lists. | `bot.cpp` |
 
 ## Commander
 
@@ -36,6 +37,7 @@ this page lists all of them, including test and development switches. Set them o
 | Cvar | Default | Meaning | Read in |
 |---|---:|---|---|
 | `rcbot_empires_engineer_quota` | -1 | Field engineers per team (seated commander not counted): -1 = auto `max(1, (players + 2) / 4)`, raised by `rcbot_empires_squad_engineers`; N = fixed, 0 = off. Below quota, one bot is picked for engineer; the switch is sent at its death and stays pending while it lives (`class-switch`). | `bot_empires_team_director.cpp` |
+| `rcbot_empires_dynamic_classes` | 1 | Normal bots dynamically switch classes on their next death based on team needs (anti-armor Grenadiers against enemy vehicles, trimming excess Scouts/Engineers into Riflemen/Grenadiers, factoring in human teammates; 0 = off). | `bot_empires_team_director.cpp` |
 | `rcbot_empires_squad_engineers` | 2 | Engineers per bot squad (a squad of n bots wants `min(2, (n + 1) / 2)`), filled first; a bot picked for it within 20 s of its spawn or 1200 units of an own spawn respawns at once as engineer (`class-switch kill`). 0 = team quota only. | `bot_empires_team_director.cpp` |
 | `rcbot_empires_use_build` | 1 | Soldiers build/repair an own unfinished building or turret within 1000 units with +use when no own engineer is within 450 units, at most 3 per building (`use-build`). | `bot_empires_use_build.cpp` |
 | `rcbot_empires_engineer_first_perk_now` | 1 | An engineer's slot-1 perk (repair/revive) is active from its first life, as if picked before spawning. | `bot_empires.cpp` |
@@ -49,6 +51,7 @@ this page lists all of them, including test and development switches. Set them o
 | `rcbot_empires_engibot_limit` | 2 | Maximum EngiBots per team (0-8). | `bot_empires_engibot.cpp` |
 | `rcbot_empires_engibot_leash` | 2500 | EngiBots work only within this distance of their team CV (else their first spawn). | `bot_empires_engibot.cpp` |
 | `rcbot_empires_engibot_max_humans` | 0 | Auto-disable `/buildengibot` and kick active EngiBots when at least this many human players are connected (0 = no limit; respects `rcbot_ignore_spectators`). | `bot_empires_engibot.cpp` |
+| `rcbot_empires_engibot_names` | Builder Bob,Fix It Felix | Comma-separated custom names for bought EngiBots (extra ones fall back to `EngiBot NF/BE <n>`). | `bot_empires_engibot.cpp` |
 | `rcbot_empires_vacancy_revive` | 1 | Bots may run the death-vacancy Engineer Mass Revive transaction (promote/revive/restore) once per vacancy epoch. | `bot_empires.cpp` |
 
 ## Infantry combat

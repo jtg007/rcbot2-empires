@@ -4613,6 +4613,31 @@ const char* GeneratedSurname(const char* name)
 	const char* dot = name != nullptr ? std::strstr(name, ". ") : nullptr;
 	return dot != nullptr && dot > name && dot[-1] >= 'A' && dot[-1] <= 'Z' ? dot + 2 : nullptr;
 }
+
+std::vector<std::string> ParseCsvNames(const char* raw)
+{
+	std::vector<std::string> out;
+	if (raw == nullptr || *raw == '\0')
+		return out;
+	const char* p = raw;
+	while (*p != '\0')
+	{
+		const char* comma = std::strchr(p, ',');
+		const char* end = comma != nullptr ? comma : p + std::strlen(p);
+		const char* a = p;
+		while (a < end && (*a == ' ' || *a == '\t'))
+			++a;
+		const char* b = end;
+		while (b > a && (b[-1] == ' ' || b[-1] == '\t'))
+			--b;
+		if (b > a)
+			out.emplace_back(a, static_cast<std::size_t>(b - a));
+		if (comma == nullptr)
+			break;
+		p = comma + 1;
+	}
+	return out;
+}
 }
 
 // 2 or 3 if the name is a generated name from that faction's list, else 0.
@@ -4660,27 +4685,58 @@ void ApplyDistinctBotName(edict_t* pEdict, const char* szName, int team, int bot
 	}
 	else if (empires && (team == 2 || team == 3))
 	{
-		static const char kInitials[] = "ABCDEFGHJKLMNPRSTVW";
-		const char* const* surnames = team == 2 ? kNfSurnames : kBeSurnames;
 		const char* tag = rcbot_empires_bot_name_tag.GetString();
 		const char* space = tag != nullptr && *tag != '\0' ? " " : "";
-		// Prefer a surname nobody uses yet; a full list falls back to unique initial + surname.
-		const int start = randomInt(0, kSurnameCount - 1);
-		int pick = start;
-		for (int k = 0; k < kSurnameCount; ++k)
-			if (!taken(surnames[(start + k) % kSurnameCount], false))
-			{
-				pick = (start + k) % kSurnameCount;
-				break;
-			}
-		const int initials = static_cast<int>(sizeof(kInitials)) - 1;
-		const int firstInitial = randomInt(0, initials - 1);
-		for (int k = 0; k < initials * kSurnameCount; ++k)
+		const std::vector<std::string> customNames = ParseCsvNames(rcbot_empires_bot_names.GetString());
+		if (!customNames.empty())
 		{
-			snprintf(name, sizeof(name), "%s%s%c. %s", tag != nullptr ? tag : "", space,
-				kInitials[(firstInitial + k) % initials], surnames[(pick + k / initials) % kSurnameCount]);
-			if (!taken(name, true))
-				break;
+			const int count = static_cast<int>(customNames.size());
+			const int start = randomInt(0, count - 1);
+			bool picked = false;
+			for (int k = 0; k < count; ++k)
+			{
+				snprintf(name, sizeof(name), "%s%s%s", tag != nullptr ? tag : "", space,
+					customNames[(start + k) % count].c_str());
+				if (!taken(name, true))
+				{
+					picked = true;
+					break;
+				}
+			}
+			if (!picked)
+			{
+				const std::string& base = customNames[start];
+				for (int n = 2; n < 100; ++n)
+				{
+					snprintf(name, sizeof(name), "%s%s%s (%d)", tag != nullptr ? tag : "", space,
+						base.c_str(), n);
+					if (!taken(name, true))
+						break;
+				}
+			}
+		}
+		else
+		{
+			static const char kInitials[] = "ABCDEFGHJKLMNPRSTVW";
+			const char* const* surnames = team == 2 ? kNfSurnames : kBeSurnames;
+			// Prefer a surname nobody uses yet; a full list falls back to unique initial + surname.
+			const int start = randomInt(0, kSurnameCount - 1);
+			int pick = start;
+			for (int k = 0; k < kSurnameCount; ++k)
+				if (!taken(surnames[(start + k) % kSurnameCount], false))
+				{
+					pick = (start + k) % kSurnameCount;
+					break;
+				}
+			const int initials = static_cast<int>(sizeof(kInitials)) - 1;
+			const int firstInitial = randomInt(0, initials - 1);
+			for (int k = 0; k < initials * kSurnameCount; ++k)
+			{
+				snprintf(name, sizeof(name), "%s%s%c. %s", tag != nullptr ? tag : "", space,
+					kInitials[(firstInitial + k) % initials], surnames[(pick + k / initials) % kSurnameCount]);
+				if (!taken(name, true))
+					break;
+			}
 		}
 	}
 	else

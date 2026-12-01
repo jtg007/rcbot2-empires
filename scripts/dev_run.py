@@ -468,9 +468,10 @@ def run_match(args):
         # Mark before DEV_PRE/bots: waitfor in DEV_CMDS also sees lines logged
         # while the bots join (e.g. a Commander placing its first building).
         mark = server.mark()
-        # A fixed DEV_ROSTER is the scenario: no engineer-quota class switches (DEV_PRE may turn it back on).
+        # A fixed DEV_ROSTER is the scenario: no automatic class switches (DEV_PRE may turn them back on).
         if ROSTER:
             server.send("rcbot_empires_engineer_quota 0")
+            server.send("rcbot_empires_dynamic_classes 0")
         # DEV_PRE: console commands before the bots join (e.g. "rcbot_empires_auto_commander 0").
         for command in filter(None, (c.strip() for c in os.environ.get("DEV_PRE", "").split(";"))):
             server.send(command)

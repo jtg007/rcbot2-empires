@@ -229,7 +229,8 @@ These are the core switches you can set in `addons/rcbot2/config/config.ini`, `s
 | `rcbot_empires_vehicles` | `1` | Bots buy, drive, and fight with vehicles (`0` = off) |
 | `rcbot_bot_quota_interval` | `10` | Seconds between `bot_quota.ini` checks (`0` or lower disables the quota file and uses `min_bots`/`max_bots`; default `config.ini` sets `-1`) |
 | `rcbot_wait_for_human_team` | `1` | Automatic bot filling waits until a human has joined a playing team (`rcbotd addbot` is not affected) |
-| `rcbot_empires_bot_name_tag` | `[AI]` | Tag in front of generated faction names; empty = no tag (see [Bot names](#bot-names)) |
+| `rcbot_empires_bot_name_tag` | `[AI]` | Tag in front of generated faction/custom bot names; empty = no tag (see [Bot names](#bot-names)) |
+| `rcbot_empires_bot_names` | `""` | Optional comma-separated custom name list for normal bots (empty = built-in faction lists) |
 
 ### Common Gameplay Settings
 
@@ -237,10 +238,12 @@ These are the core switches you can set in `addons/rcbot2/config/config.ini`, `s
 |---|---:|---|
 | `rcbot_empires_billnye` | `-1` | Bill Nye jeep ramming mode (`-1` NF on rainbowroad, `0` off, `2` NF, `3` BE) |
 | `rcbot_empires_debug_log` | `0` | `1` = verbose bot diagnostics in the server log, including `match-flow` status lines |
+| `rcbot_empires_dynamic_classes` | `1` | Normal bots dynamically switch classes on their next death based on team needs (anti-armor Grenadiers against enemy vehicles, trimming excess Scouts/Engineers into Riflemen/Grenadiers, factoring in human teammates; `0` = off) |
 | `rcbot_empires_engibot_cost` | `100` | Team resources per EngiBot |
 | `rcbot_empires_engibot_leash` | `2500` | EngiBot operating radius around the team CV |
 | `rcbot_empires_engibot_limit` | `2` | Maximum EngiBots per team (`0`–`8`) |
 | `rcbot_empires_engibot_max_humans` | `0` | Auto-disable `/buildengibot` and kick active EngiBots when at least this many human players are connected (`0` = no limit; respects `rcbot_ignore_spectators`) |
+| `rcbot_empires_engibot_names` | `Builder Bob,Fix It Felix` | Comma-separated custom names for bought EngiBots (extra ones fall back to `EngiBot NF/BE <n>`) |
 | `rcbot_empires_engineer_deployables` | `3` | Refinery fortification (bits): `1` camera/radar behind the wall, `2` three-part wall on the enemy side |
 | `rcbot_empires_engineer_help_human` | `2` | Engineer bots per team that autonomously build/repair near a human commander's CV |
 | `rcbot_empires_engineer_quota` | `-1` | Field engineers per team (`-1` = auto, `N` = fixed, `0` = off) |
@@ -252,7 +255,7 @@ These are the core switches you can set in `addons/rcbot2/config/config.ini`, `s
 
 ### Bot names
 
-Bots get a fixed name in Battlefield style for the whole match: a tag (`rcbot_empires_bot_name_tag`), an initial, and a plain surname from their faction's list (NF e.g. `[AI] M. Berg`, BE e.g. `[AI] J. Morales`). The class is not part of the name because roles change. A bot without a team is `Bot <n>` until it joins; a team switch gives it a name from the new faction's list. Names passed to `addbot` or set in bot profiles stay.
+By default, normal bots get a fixed name in Battlefield style for the whole match: a tag (`rcbot_empires_bot_name_tag`), an initial, and a plain surname from their faction's list (NF e.g. `[AI] M. Berg`, BE e.g. `[AI] J. Morales`). To use your own names instead, set `rcbot_empires_bot_names` to a comma-separated list (e.g. `rcbot_empires_bot_names "Alpha,Bravo,Charlie"`), or place numbered profile files in `addons/rcbot2/profiles/1.ini`, `2.ini`, …; names passed to `rcbotd addbot` also stay. Bought EngiBots use `rcbot_empires_engibot_names` (default `"Builder Bob,Fix It Felix"`).
 
 ### Advanced & Tuning Cvars
 

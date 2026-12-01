@@ -411,6 +411,49 @@ int main()
 		e.emergency = true;
 		Check(KillSpawnBlock(e) == nullptr, "emergency: 2000 saved and 5 s after the last are allowed");
 	}
+	{
+		// Dynamic team-needs class switching (rcbot_empires_dynamic_classes).
+		DynamicClassInput in;
+		in.counts[0] = 3; in.counts[1] = 1; in.counts[2] = 0; in.counts[3] = 1;
+		in.engineerQuota = 1; in.enemyVehicles = 0; in.unfinishedOwn = 0;
+		DynamicClassDecision d = DecideDynamicClassSwitch(in);
+		Check(d.fromClass == 0 && d.toClass == 2, "3 scouts & 0 grenadiers: switch excess scout to grenadier");
+
+		in.counts[0] = 2; in.counts[2] = 1;
+		d = DecideDynamicClassSwitch(in);
+		Check(d.fromClass == 0 && d.toClass == 1, "2 scouts in 5-player team: switch excess scout to rifleman");
+
+		in.counts[0] = 1; in.counts[1] = 2;
+		d = DecideDynamicClassSwitch(in);
+		Check(d.toClass == -1, "balanced 5-player team (1/2/1/1): no switch");
+
+		DynamicClassInput armor;
+		armor.counts[0] = 1; armor.counts[1] = 4; armor.counts[2] = 1; armor.counts[3] = 2;
+		armor.engineerQuota = 2; armor.enemyVehicles = 2; armor.unfinishedOwn = 0;
+		d = DecideDynamicClassSwitch(armor);
+		Check(d.fromClass == 1 && d.toClass == 2, "2 enemy vehicles with 1 grenadier: promote rifleman to grenadier");
+
+		DynamicClassInput excessEng;
+		excessEng.counts[0] = 0; excessEng.counts[1] = 1; excessEng.counts[2] = 1; excessEng.counts[3] = 4;
+		excessEng.engineerQuota = 2; excessEng.enemyVehicles = 0; excessEng.unfinishedOwn = 1;
+		d = DecideDynamicClassSwitch(excessEng);
+		Check(d.toClass == -1, "excess engineers kept while friendly buildings are unfinished");
+
+		excessEng.unfinishedOwn = 0;
+		d = DecideDynamicClassSwitch(excessEng);
+		Check(d.fromClass == 3 && d.toClass == 1, "excess engineers rebalanced to rifleman once construction done");
+
+		DynamicClassInput noRifle;
+		noRifle.counts[0] = 0; noRifle.counts[1] = 0; noRifle.counts[2] = 3; noRifle.counts[3] = 1;
+		noRifle.engineerQuota = 1; noRifle.enemyVehicles = 0; noRifle.unfinishedOwn = 0;
+		d = DecideDynamicClassSwitch(noRifle);
+		Check(d.fromClass == 2 && d.toClass == 1, "zero riflemen with 3 grenadiers: rebalance one to rifleman");
+
+		DynamicClassInput tiny;
+		tiny.counts[0] = 2; tiny.counts[1] = 0; tiny.counts[2] = 0; tiny.counts[3] = 0;
+		d = DecideDynamicClassSwitch(tiny);
+		Check(d.toClass == -1, "tiny team (< 3): no dynamic switch");
+	}
 	if (g_failures == 0)
 		std::printf("team director tests PASS\n");
 	return g_failures == 0 ? 0 : 1;

@@ -709,7 +709,9 @@ public:
 	void tickTeamDirector();
 	// Engineer quota (rcbot_empires_engineer_quota, bot_empires_team_director.cpp): one bot of the team
 	// switches class at its next death when the team has too few field engineers.
-	void tickEmpiresEngineerQuota(int team, float now);
+	bool tickEmpiresEngineerQuota(int team, float now);
+	// Dynamic team-needs class switching (rcbot_empires_dynamic_classes, bot_empires_team_director.cpp).
+	void tickEmpiresDynamicClasses(int team, float now, int enemyVehicles, int unfinishedOwn);
 	void requestEmpiresClassSwitch(int classId, int field, int quota, int players);
 	void sendEmpiresClassSwitch();
 	bool m_bEmpiresClassSwitchPending = false;

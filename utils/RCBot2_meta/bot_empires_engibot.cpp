@@ -256,23 +256,45 @@ void HandleEngibotRequest(edict_t* speaker, const int speakerId, const bool test
 	if (reason == nullptr)
 	{
 		int slot = -1;
-		char name[32];
-		// Names from the user (27.11.): the first free of the two, further ones (engibot_limit > 2) numbered.
-		static const char* const kNames[] = {"Builder Bob", "Fix It Felix"};
+		char name[48];
+		// Comma-separated names from rcbot_empires_engibot_names; further ones fall back to numbered names.
 		snprintf(name, sizeof(name), "EngiBot %s %d", team == 2 ? "NF" : "BE", s_engibots[team].count + 1);
-		for (const char* candidate : kNames)
+		const char* rawNames = rcbot_empires_engibot_names.GetString();
+		if (rawNames != nullptr)
 		{
-			bool used = false;
-			for (int i = 0; i < s_engibots[team].count && !used; ++i)
+			const char* p = rawNames;
+			while (*p != '\0')
 			{
-				edict_t* e = PlayerByUserId(s_engibots[team].userIds[i]);
-				IPlayerInfo* info = e != nullptr && playerinfomanager != nullptr ? playerinfomanager->GetPlayerInfo(e) : nullptr;
-				used = info != nullptr && info->GetName() != nullptr && std::strstr(info->GetName(), candidate) != nullptr;
-			}
-			if (!used)
-			{
-				snprintf(name, sizeof(name), "%s", candidate);
-				break;
+				const char* comma = std::strchr(p, ',');
+				const char* end = comma != nullptr ? comma : p + std::strlen(p);
+				const char* a = p;
+				while (a < end && (*a == ' ' || *a == '\t'))
+					++a;
+				const char* b = end;
+				while (b > a && (b[-1] == ' ' || b[-1] == '\t'))
+					--b;
+				if (b > a)
+				{
+					char candidate[48];
+					const std::size_t len = (std::min)(sizeof(candidate) - 1, static_cast<std::size_t>(b - a));
+					std::memcpy(candidate, a, len);
+					candidate[len] = '\0';
+					bool used = false;
+					for (int i = 0; i < s_engibots[team].count && !used; ++i)
+					{
+						edict_t* e = PlayerByUserId(s_engibots[team].userIds[i]);
+						IPlayerInfo* info = e != nullptr && playerinfomanager != nullptr ? playerinfomanager->GetPlayerInfo(e) : nullptr;
+						used = info != nullptr && info->GetName() != nullptr && std::strstr(info->GetName(), candidate) != nullptr;
+					}
+					if (!used)
+					{
+						snprintf(name, sizeof(name), "%s", candidate);
+						break;
+					}
+				}
+				if (comma == nullptr)
+					break;
+				p = comma + 1;
 			}
 		}
 		if (!CBots::createBot("3", team == 2 ? "2" : "3", name, &slot) || slot < 0 || CBots::getBot(slot) == nullptr ||

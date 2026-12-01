@@ -68,6 +68,7 @@ struct TeamState
 	Board board;
 	float nextUpdate = 0.0f;
 	float nextLog = 0.0f;
+	float dynamicClassNext = 0.0f;
 	std::string lastSignature;
 	float alertUntil = -1.0f;
 	float allDefendUntil = -1.0f; // TODO 32 all-in base defense
@@ -614,11 +615,11 @@ float s_engineerQuotaNext[4] = {};
 // all). 10-bot DMZ 20261128-112725: the only engineer per team became commander, a refinery 10,500 HU from the
 // CV was never built, NF bought 1 vehicle and BE none. Counts field engineers (class or pending switch, not the
 // seated commander); below the quota one bot is chosen and switches at its next death.
-void CBotEmpires::tickEmpiresEngineerQuota(int team, float now)
+bool CBotEmpires::tickEmpiresEngineerQuota(int team, float now)
 {
 	const int setting = rcbot_empires_engineer_quota.GetInt();
 	if (setting == 0 || team < 0 || team >= 4 || now < s_engineerQuotaNext[team])
-		return;
+		return false;
 	s_engineerQuotaNext[team] = now + 5.0f;
 	struct Candidate
 	{
@@ -691,7 +692,7 @@ void CBotEmpires::tickEmpiresEngineerQuota(int team, float now)
 		anyShort = anyShort || squadShort(c.squad);
 	const int quota = setting > 0 ? setting : (std::max)(1, (players + 2) / 4);
 	if ((field >= quota && !anyShort) || candidates.empty())
-		return;
+		return false;
 	Candidate* best = nullptr;
 	int bestScore = -1;
 	for (Candidate& c : candidates)
@@ -713,7 +714,7 @@ void CBotEmpires::tickEmpiresEngineerQuota(int team, float now)
 		}
 	}
 	if (best == nullptr)
-		return;
+		return false;
 	best->bot->requestEmpiresClassSwitch(EMP_CLASS_ENGINEER, field, quota, players);
 	// The class applies only at the next spawn (sendEmpiresClassSwitch): a bot that just spawned for a squad
 	// short of engineers dies at once, as a player would re-pick in the spawn; otherwise the switch waited
@@ -734,6 +735,106 @@ void CBotEmpires::tickEmpiresEngineerQuota(int team, float now)
 			engine->GetPlayerUserId(bot->getEdict()), team, best->squad, squadEngineers[best->squad], field, quota, sinceSpawn, spawnDist);
 		helpers->ClientCommand(bot->getEdict(), "kill\n");
 	}
+	return true;
+}
+
+void CBotEmpires::tickEmpiresDynamicClasses(int team, float now, int enemyVehicles, int unfinishedOwn)
+{
+	if (!rcbot_empires_dynamic_classes.GetBool() || team < 0 || team >= 4 ||
+		engine == nullptr || gpGlobals == nullptr || playerinfomanager == nullptr)
+		return;
+	TeamState& state = s_team[team];
+	if (now < state.dynamicClassNext)
+		return;
+	state.dynamicClassNext = now + 15.0f;
+	struct Candidate
+	{
+		CBotEmpires* bot;
+		int classId;
+		bool dead;
+		int squad;
+	};
+	std::vector<Candidate> candidates;
+	DynamicClassInput input;
+	input.enemyVehicles = enemyVehicles;
+	input.unfinishedOwn = unfinishedOwn;
+	int squadEngineers[kMaxClients] = {};
+	int squadMembers[kMaxClients] = {};
+	for (int i = 1; i <= gpGlobals->maxClients && i < kMaxClients; ++i)
+	{
+		edict_t* e = engine->PEntityOfEntIndex(i);
+		IPlayerInfo* info = e != nullptr && !e->IsFree() ? playerinfomanager->GetPlayerInfo(e) : nullptr;
+		if (info == nullptr || !info->IsConnected() || info->IsHLTV() || info->GetTeamIndex() != team || EmpiresIsEngibot(e))
+			continue;
+		int commander = 0;
+		if (readEmpiresEntityIntProperty(e, "m_bCommander", commander) && commander != 0)
+			continue;
+		int classId = -1;
+		bool desired = false, desiredKnown = false;
+		const char* classProperty = nullptr;
+		readEmpiresClass(e, classId, desired, desiredKnown, classProperty);
+		CBot* bot = info->IsFakeClient() ? CBots::getBotPointer(e) : nullptr;
+		CBotEmpires* emp = bot != nullptr ? static_cast<CBotEmpires*>(bot) : nullptr;
+		if (emp != nullptr && emp->empiresPlannedClass() >= EMP_CLASS_SCOUT && emp->empiresPlannedClass() <= EMP_CLASS_ENGINEER)
+			classId = emp->empiresPlannedClass();
+		if (classId < EMP_CLASS_SCOUT || classId > EMP_CLASS_ENGINEER)
+			continue;
+		if (classId == EMP_CLASS_ENGINEER && emp != nullptr && emp->m_iCommanderEntryStage != 0)
+			continue;
+		++input.counts[classId];
+		int squad = 0;
+		readEmpiresIntProperty(e, "m_iSquad", squad);
+		if (squad <= 0 || squad >= kMaxClients)
+			squad = 0;
+		if (squad > 0)
+		{
+			++squadMembers[squad];
+			if (classId == EMP_CLASS_ENGINEER)
+				++squadEngineers[squad];
+		}
+		if (emp == nullptr || emp->isControlledTestOnly() || emp->m_bEmpiresClassSwitchPending ||
+			emp->m_iCommanderEntryStage != 0 || emp->m_iCommanderBuildStage != 0 ||
+			emp->m_vehicle.stage != EmpiresVehicleStage::NONE || EmpiresLawlietIsCrew(team, i))
+			continue;
+		if (classId == EMP_CLASS_ENGINEER && emp->m_iBuildAssignStage != 0)
+			continue;
+		candidates.push_back({ emp, classId, info->IsDead() || info->GetHealth() <= 0, squad });
+	}
+	const int players = input.counts[0] + input.counts[1] + input.counts[2] + input.counts[3];
+	const int engSetting = rcbot_empires_engineer_quota.GetInt();
+	input.engineerQuota = engSetting > 0 ? engSetting : (std::max)(1, (players + 2) / 4);
+	const int perSquad = engSetting < 0 ? (std::max)(0, rcbot_empires_squad_engineers.GetInt()) : 0;
+	const DynamicClassDecision decision = DecideDynamicClassSwitch(input);
+	if (decision.toClass < EMP_CLASS_SCOUT || decision.toClass > EMP_CLASS_ENGINEER || decision.fromClass < 0)
+		return;
+	Candidate* best = nullptr;
+	int bestScore = -1;
+	for (Candidate& c : candidates)
+	{
+		if (c.classId != decision.fromClass)
+			continue;
+		if (c.classId == EMP_CLASS_ENGINEER && perSquad > 0 && c.squad > 0)
+		{
+			const int squadWant = (std::min)(perSquad, (squadMembers[c.squad] + 1) / 2);
+			if (squadEngineers[c.squad] <= squadWant)
+				continue; // never pull an engineer that would make its squad short
+		}
+		int score = c.dead ? 100 : 10;
+		if (c.squad == 0)
+			score += 5;
+		if (score > bestScore)
+		{
+			bestScore = score;
+			best = &c;
+		}
+	}
+	if (best == nullptr)
+		return;
+	best->bot->requestEmpiresClassSwitch(decision.toClass, input.counts[3], input.engineerQuota, players);
+	RCBOT_DIAG("[RCBOT2] class-switch dynamic team=%d userid=%d from=%d to=%d reason=%s counts=%d/%d/%d/%d enemy_veh=%d unbuilt=%d\n",
+		team, engine->GetPlayerUserId(best->bot->getEdict()), best->classId, decision.toClass,
+		decision.reason != nullptr ? decision.reason : "-",
+		input.counts[0], input.counts[1], input.counts[2], input.counts[3], enemyVehicles, unfinishedOwn);
 }
 
 void CBotEmpires::tickTeamDirector()
@@ -748,7 +849,7 @@ void CBotEmpires::tickTeamDirector()
 	if (now < state.nextUpdate)
 		return;
 	state.nextUpdate = now + kUpdateSeconds;
-	tickEmpiresEngineerQuota(team, now);
+	const bool engineerSwitched = tickEmpiresEngineerQuota(team, now);
 	ExpireHotZones(team, now);
 	const CEmpiresMod* mod = static_cast<const CEmpiresMod*>(CBotGlobals::getCurrentMod());
 	if (mod == nullptr)
@@ -833,6 +934,7 @@ void CBotEmpires::tickTeamDirector()
 	int ownCvEntity = -1, enemyCvEntity = -1;
 	float cvHealthShare = 1.0f;
 	int coreCounts[4] = {};
+	int unfinishedOwnBuildings = 0;
 	std::vector<Candidate> ownBarracks;
 	std::vector<Candidate> enemyBarracks;
 	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
@@ -918,6 +1020,8 @@ void CBotEmpires::tickTeamDirector()
 		const int weight = WatchedWeight(cls, kind);
 		if (bTeam == team)
 		{
+			if (!built)
+				++unfinishedOwnBuildings;
 			if (weight > 0)
 			{
 				// Damage: health went down since the last sample (unfinished buildings only go up).
@@ -1257,6 +1361,8 @@ void CBotEmpires::tickTeamDirector()
 				now - state.vfGrace.factoryAt);
 		}
 	}
+	if (!engineerSwitched)
+		tickEmpiresDynamicClasses(team, now, static_cast<int>(enemyVehicles.size()), unfinishedOwnBuildings);
 	if (ownCvKnown && cvHealthShare < 0.35f)
 	{
 		state.stabilization.extend(now + kUpdateSeconds * 2.0f, "cv-health");

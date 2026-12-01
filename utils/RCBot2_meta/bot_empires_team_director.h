@@ -824,6 +824,105 @@ inline bool AllowClassSwitchSuicide(bool spawnOnly, float sinceSpawn, float spaw
 		return true;
 	return sinceSpawn < 65.0f && spawnDist < 120.0f;
 }
+
+// Dynamic class switching based on team needs (rcbot_empires_dynamic_classes).
+// Counts all non-commander, non-EngiBot team players (humans + bots, including pending switches).
+struct DynamicClassInput
+{
+	int counts[4] = {};        // 0=Scout, 1=Rifleman, 2=Grenadier, 3=Engineer
+	int engineerQuota = 1;     // minimum field engineers wanted for the team
+	int enemyVehicles = 0;     // known active enemy vehicles/APCs
+	int unfinishedOwn = 0;     // own buildings currently under construction
+};
+
+struct DynamicClassDecision
+{
+	int fromClass = -1;        // source class to pull from (-1 = none)
+	int toClass = -1;          // target class (-1 = no switch needed)
+	const char* reason = nullptr;
+};
+
+inline DynamicClassDecision DecideDynamicClassSwitch(const DynamicClassInput& in)
+{
+	DynamicClassDecision out;
+	const int scouts = in.counts[0];
+	const int riflemen = in.counts[1];
+	const int grenadiers = in.counts[2];
+	const int engineers = in.counts[3];
+	const int players = scouts + riflemen + grenadiers + engineers;
+	if (players < 3)
+		return out;
+
+	const int engQuota = in.engineerQuota > 0 ? in.engineerQuota : 1;
+	const int maxScouts = players <= 4 ? 1 : (players / 4 > 1 ? players / 4 : 1);
+	int wantGrenadiers = 1;
+	if (in.enemyVehicles >= 1)
+	{
+		const int scaled = (players + 2) / 4;
+		if (scaled > wantGrenadiers)
+			wantGrenadiers = scaled;
+		if (in.enemyVehicles >= 2 && players >= 4 && wantGrenadiers < 2)
+			wantGrenadiers = 2;
+	}
+	const int maxEngineers = (engQuota + 1) > (players / 2) ? (engQuota + 1) : (players / 2);
+	const bool canPullEngineer = in.unfinishedOwn == 0 && engineers > engQuota + 1;
+
+	// 1. Need anti-armor / anti-building Grenadier.
+	if (grenadiers < wantGrenadiers)
+	{
+		if (scouts > maxScouts)
+			out.fromClass = 0;
+		else if (canPullEngineer)
+			out.fromClass = 3;
+		else if (riflemen > 1)
+			out.fromClass = 1;
+		else if (scouts > 0)
+			out.fromClass = 0;
+		else if (riflemen > 0)
+			out.fromClass = 1;
+		if (out.fromClass >= 0)
+		{
+			out.toClass = 2;
+			out.reason = in.enemyVehicles > 0 ? "enemy-armor" : "need-grenadier";
+			return out;
+		}
+	}
+
+	// 2. Too many Scouts: shift an extra Scout to frontline Rifleman.
+	if (scouts > maxScouts)
+	{
+		out.fromClass = 0;
+		out.toClass = 1;
+		out.reason = "excess-scout";
+		return out;
+	}
+
+	// 3. Too many Engineers once construction is caught up (e.g. several humans went Engineer).
+	if (players >= 4 && in.unfinishedOwn == 0 && engineers > maxEngineers)
+	{
+		out.fromClass = 3;
+		out.toClass = (grenadiers < wantGrenadiers || (in.enemyVehicles > 0 && grenadiers < riflemen)) ? 2 : 1;
+		out.reason = "excess-engineer";
+		return out;
+	}
+
+	// 4. Zero Riflemen in a 4+ player team: rebalance a surplus Grenadier or Scout.
+	if (players >= 4 && riflemen == 0)
+	{
+		if (grenadiers > wantGrenadiers + 1)
+			out.fromClass = 2;
+		else if (scouts > 1)
+			out.fromClass = 0;
+		if (out.fromClass >= 0)
+		{
+			out.toClass = 1;
+			out.reason = "need-rifleman";
+			return out;
+		}
+	}
+
+	return out;
+}
 } // namespace EmpiresTeamDirector
 
 // Runtime (bot_empires_team_director.cpp). Board of team 2/3 or nullptr before the first update.
