@@ -250,7 +250,12 @@ float* VehicleArmorSides(const edict_t* e)
 {
 	edict_t* edict = const_cast<edict_t*>(e);
 	if (edict == nullptr || edict->IsFree() || edict->GetUnknown() == nullptr ||
-		edict->GetClassName() == nullptr || std::strcmp(edict->GetClassName(), "emp_vehicle") != 0)
+		edict->GetClassName() == nullptr)
+		return nullptr;
+	const char* cls = edict->GetClassName();
+	if (std::strcmp(cls, "emp_vehicle") != 0 &&
+		std::strcmp(cls, "emp_nf_commander") != 0 &&
+		std::strcmp(cls, "emp_imp_commander") != 0)
 		return nullptr;
 	if (!EmpiresBinaryOffsetsTrusted())
 		return nullptr;
@@ -948,6 +953,11 @@ void EmpiresAmmoRequestClear(int team, int vehicle)
 
 namespace
 {
+bool IsRepairableVehicleClass(const edict_t* e)
+{
+	return IsClass(e, "emp_vehicle") || IsClass(e, "emp_nf_commander") || IsClass(e, "emp_imp_commander");
+}
+
 edict_t* RepairRequestVehicle(int team)
 {
 	if (team < 0 || team > 3 || gpGlobals == nullptr)
@@ -956,7 +966,7 @@ edict_t* RepairRequestVehicle(int team)
 	if (r.vehicle <= 0 || gpGlobals->curtime > r.until)
 		return nullptr;
 	edict_t* e = engine->PEntityOfEntIndex(r.vehicle);
-	if (e == nullptr || e->IsFree() || !IsClass(e, "emp_vehicle"))
+	if (e == nullptr || e->IsFree() || !IsRepairableVehicleClass(e))
 		return nullptr;
 	return e;
 }
@@ -2705,7 +2715,7 @@ bool VehicleNeedsBaseRepair(const CBotEmpires* bot, edict_t* e, float maxSpeed, 
 {
 	worstSide = -1;
 	armorDamaged = false;
-	if (bot == nullptr || e == nullptr || e->IsFree() || !IsClass(e, "emp_vehicle") || !EmpiresVehicleAlive(bot, e))
+	if (bot == nullptr || e == nullptr || e->IsFree() || !IsRepairableVehicleClass(e) || !EmpiresVehicleAlive(bot, e))
 		return false;
 	if (EmpiresVehicleExceedsSpeed(e, maxSpeed))
 		return false;
@@ -2758,7 +2768,7 @@ edict_t* FindBaseVehicleForEngibotRepair(CBotEmpires* bot, int team, int& worstS
 	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 	{
 		edict_t* e = engine->PEntityOfEntIndex(i);
-		if (e == nullptr || e->IsFree() || !IsClass(e, "emp_vehicle") ||
+		if (e == nullptr || e->IsFree() || !IsRepairableVehicleClass(e) ||
 			EmpiresVehicleReadInt(bot, e, "m_iTeamNum", -1) != team)
 			continue;
 		const Vector at = CBotGlobals::entityOrigin(e);
@@ -2944,7 +2954,7 @@ void CBotEmpires::tickEmpiresVehicle()
 			}
 		}
 		if (now < v.nextDecision || now < v.cooldownUntil ||
-			(!rcbot_empires_vehicles.GetBool() && !EmpiresIsEngibot(m_pEdict)))
+			(!rcbot_empires_vehicles.GetBool() && !EmpiresIsEngibot(m_pEdict) && !isEmpiresEngineerClass()))
 			return;
 		v.nextDecision = now + (isEmpiresEngineerClass() ? 0.5f : 2.0f * getEmpiresPersonalityWeights().vehicleBuyDelayScale);
 		const char* skip = nullptr;
@@ -3032,6 +3042,45 @@ void CBotEmpires::tickEmpiresVehicle()
 			{
 				edict_t* hurt = empiresRepairCallAllowed(RepairRequestVehicle(team)) ? RepairRequestVehicle(team) : nullptr;
 				RepairRequest& r = s_repairRequest[team];
+				// Commander Guard order on a friendly vehicle or Command Vehicle: repair it whenever
+				// hull or armor is damaged (normal engineers and EngiBots alike).
+				const int guardTarget = readEmpiresGuardTargetIndex();
+				if (guardTarget > 0 && guardTarget < gpGlobals->maxEntities)
+				{
+					edict_t* guardVeh = engine->PEntityOfEntIndex(guardTarget);
+					if (guardVeh != nullptr && !guardVeh->IsFree() && IsRepairableVehicleClass(guardVeh) &&
+						EmpiresVehicleReadInt(this, guardVeh, "m_iTeamNum", -1) == team)
+					{
+						int side = -1;
+						bool armorDamaged = false;
+						if (VehicleNeedsBaseRepair(this, guardVeh, 120.0f, side, armorDamaged))
+						{
+							const bool canClaim = r.vehicle <= 0 || now > r.until || r.vehicle == guardTarget ||
+								(r.engineerUserId != userId && now > r.claimUntil) || !r.human;
+							if (canClaim)
+							{
+								const bool fresh = r.vehicle != guardTarget;
+								if (fresh)
+								{
+									r = RepairRequest();
+									r.vehicle = guardTarget;
+									r.driverUserId = -1;
+								}
+								r.origin = CBotGlobals::entityOrigin(guardVeh);
+								r.until = (std::max)(r.until, now + 20.0f);
+								r.side = side;
+								r.armorDamaged = armorDamaged;
+								r.baseScan = true;
+								r.human = true;
+								hurt = guardVeh;
+								if (fresh)
+									RCBOT_DIAG("[RCBOT2] guard-vehicle-repair userid=%d veh=%d class=%s dist=%.0f side=%d armor=%d\n",
+										userId, guardTarget, guardVeh->GetClassName(), Dist2D(getOrigin(), r.origin), side,
+										armorDamaged ? 1 : 0);
+							}
+						}
+					}
+				}
 				// EngiBots also repair damaged own vehicles in the base / on a repair pad without a
 				// bot repair call (e.g. human-driven or parked vehicles, TODO 7.1).
 				if (hurt == nullptr && RepairRequestVehicle(team) == nullptr && EmpiresIsEngibot(m_pEdict))
@@ -4169,6 +4218,31 @@ void CBotEmpires::tickEmpiresVehicle()
 		// neighbour side, run 223745); hull work only needs reach.
 		const bool standing = armorKnown ? atSide && Dist2D(getOrigin(), goal) < 60.0f && reach < 95.0f :
 			reach < 75.0f;
+		// Aim at the nearest OBB point when a kit trace actually hits the vehicle there;
+		// on large sloped hulls (especially Command Vehicles) the OBB corner can be empty air,
+		// so fall back to the vehicle's center where the solid body sits.
+		auto pickRepairAim = [&]() -> Vector {
+			const Vector nearest = NearestOnVehicle(hurt, eye);
+			Vector center;
+			VectorTransform(mid, toWorld, center);
+			if (enginetrace != nullptr)
+			{
+				Vector dir = nearest - eye;
+				const float len = dir.Length();
+				if (len > 1.0f)
+				{
+					trace_t tr;
+					Ray_t ray;
+					ray.Init(eye, eye + dir * (145.0f / len));
+					CTraceFilterSimple filter(m_pEdict->GetUnknown(), 0);
+					enginetrace->TraceRay(ray, MASK_SHOT, &filter, &tr);
+					if (tr.m_pEnt != nullptr && hurt->GetUnknown() != nullptr &&
+						tr.m_pEnt == hurt->GetUnknown()->GetBaseEntity())
+						return nearest;
+				}
+			}
+			return center;
+		};
 		if (!standing)
 		{
 			// Pressed against the hull (reach 15, run 223126): step out first,
@@ -4200,7 +4274,7 @@ void CBotEmpires::tickEmpiresVehicle()
 			// (Canyon 20261129-120448, #17 at APC 500: reach 47-76, hp 55 never rose).
 			if (kitActive && reach < 85.0f && (!armorKnown || rcbot_empires_repair_weld_passing.GetBool()))
 			{
-				VectorAngles(NearestOnVehicle(hurt, eye) - eye, v.view);
+				VectorAngles(pickRepairAim() - eye, v.view);
 				v.buttons = IN_ATTACK;
 				v.assistOverride = true;
 			}
@@ -4223,10 +4297,7 @@ void CBotEmpires::tickEmpiresVehicle()
 		else
 		{
 			v.assistOverride = true;
-			// Nearest hull point, not the face centre: that is often beyond the
-			// kit's 100 units (run 225223: right side stayed 35; aiming at the
-			// nearest point mended it 35 -> 140 in run 223126).
-			VectorAngles(NearestOnVehicle(hurt, eye) - eye, v.view);
+			VectorAngles(pickRepairAim() - eye, v.view);
 			if (kitActive)
 				v.buttons = IN_ATTACK;
 			// The OBB overhangs the hull (gun barrel at the front, left side):
@@ -8790,6 +8861,8 @@ bool CBotEmpires::empiresRepairCallAllowed(edict_t* hurt)
 {
 	if (hurt == nullptr || m_pEdict == nullptr)
 		return false;
+	if (engine != nullptr && readEmpiresGuardTargetIndex() == engine->IndexOfEdict(hurt))
+		return true; // explicitly ordered to guard this vehicle/CV
 	if (commanderOrderHoldsFrom(hurt))
 		return false;
 	return !EmpiresIsEngibot(m_pEdict) || EmpiresEngibotWithinLeash(m_pEdict, CBotGlobals::entityOrigin(hurt));

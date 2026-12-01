@@ -4991,17 +4991,22 @@ bool CBotEmpires::readEmpiresCommanderMove(Vector& target, bool& synthetic,
 			engine->PEntityOfEntIndex(targetIndex) : nullptr;
 		if (targetEdict == nullptr || targetEdict->IsFree() || targetEdict == m_pEdict)
 			return false;
-		// An Engineer guarding a friendly building repairs it (tickEmpiresGuardOrder).
+		// An Engineer guarding a friendly building repairs it (tickEmpiresGuardOrder);
+		// an Engineer actively repairing a guarded vehicle/CV stays in REPAIR_ASSIST until full.
 		int classId = -1;
 		bool classDesired = false;
 		bool classDesiredKnown = false;
 		const char* classPropertyName = nullptr;
 		if (commandType == 4 && targetEdict->GetClassName() != nullptr &&
-			std::strncmp(targetEdict->GetClassName(), "emp_building", 12) == 0 &&
 			CClassInterface::getTeam(targetEdict) == CClassInterface::getTeam(m_pEdict) &&
 			readEmpiresClass(m_pEdict, classId, classDesired, classDesiredKnown, classPropertyName) &&
 			classId == EMP_CLASS_ENGINEER)
-			return false;
+		{
+			if (std::strncmp(targetEdict->GetClassName(), "emp_building", 12) == 0)
+				return false;
+			if (m_vehicle.stage == EmpiresVehicleStage::REPAIR_ASSIST && m_vehicle.vehicleIndex == targetIndex)
+				return false;
+		}
 		target = CBotGlobals::entityOrigin(targetEdict);
 		if (!target.IsValid())
 			return false;
@@ -8912,10 +8917,23 @@ void CBotEmpires::damageEmpiresTestGuardBuilding(int entIndex)
 	CClassInterfaceValue healthValue(serverClass->m_pNetworkName, "m_iHealth", 0);
 	healthValue.findOffset();
 	int* health = healthValue.getIntPointer(building);
-	if (health == nullptr)
+	if (health != nullptr)
+	{
+		*health = 100;
+		RCBOT_DIAG("[RCBOT2] guard-order test damaged building %d to 100\n", entIndex);
 		return;
-	*health = 100;
-	RCBOT_DIAG("[RCBOT2] guard-order test damaged building %d to 100\n", entIndex);
+	}
+	// Vehicles / Command Vehicles expose m_iHealth via datamap rather than SendProp.
+	CBaseEntity* base = building->GetUnknown() != nullptr ? building->GetUnknown()->GetBaseEntity() : nullptr;
+	const datamap_t* map = base != nullptr ? CBaseEntity_GetDataDescMap(base) : nullptr;
+	const unsigned hpOff = map != nullptr ? UTIL_FindInDataMap(map, "m_iHealth") : 0;
+	if (hpOff == 0)
+		return;
+	int* dmHealth = reinterpret_cast<int*>(reinterpret_cast<char*>(base) + hpOff);
+	const int nextHp = (*dmHealth > 60) ? (*dmHealth - 40) : 100;
+	*dmHealth = nextHp;
+	building->m_fStateFlags |= FL_EDICT_CHANGED | FL_FULL_EDICT_CHANGED;
+	RCBOT_DIAG("[RCBOT2] guard-order test damaged vehicle %d to %d\n", entIndex, nextHp);
 }
 
 void CBotEmpires::tickEmpiresGuardOrder()
@@ -17731,11 +17749,25 @@ void CBotEmpires::freeMapMemory()
 // A standing commander order keeps an engineer from a vehicle's repair or ammo call, except near
 // the order: guard and attack location stay set for the whole round (RE commander-order-types),
 // so a guard on the repair station blocked every call right there (expert review 15.11.).
+int CBotEmpires::readEmpiresGuardTargetIndex() const
+{
+	if (m_iEmpiresTestGuardTarget > 0)
+		return m_iEmpiresTestGuardTarget;
+	int order = 0;
+	if (m_pEdict == nullptr || m_pEdict->IsFree() ||
+		!readEmpiresIntProperty(m_pEdict, "m_iCommandType", order) || order != 4)
+		return -1;
+	return ReadEmpiresCommandTargetIndex(m_pEdict);
+}
+
 bool CBotEmpires::commanderOrderHoldsFrom(edict_t* vehicle)
 {
+	if (vehicle == nullptr || m_pEdict == nullptr || engine == nullptr || gpGlobals == nullptr)
+		return false;
+	if (m_iEmpiresTestGuardTarget > 0 && m_iEmpiresTestGuardTarget == engine->IndexOfEdict(vehicle))
+		return false;
 	int order = 0;
-	if (vehicle == nullptr || m_pEdict == nullptr || engine == nullptr || gpGlobals == nullptr ||
-		!readEmpiresIntProperty(m_pEdict, "m_iCommandType", order) || order == 0)
+	if (!readEmpiresIntProperty(m_pEdict, "m_iCommandType", order) || order == 0)
 		return false;
 	const Vector at = CBotGlobals::entityOrigin(vehicle);
 	if (order == 4)

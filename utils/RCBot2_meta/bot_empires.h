@@ -863,6 +863,7 @@ public:
 	bool tickEmpiresEngibot(); // bot_empires_engibot.cpp
 	bool empiresRepairCallAllowed(edict_t* hurt); // bot_empires_vehicle.cpp
 	bool commanderOrderHoldsFrom(edict_t* vehicle); // bot_empires.cpp
+	int readEmpiresGuardTargetIndex() const; // bot_empires.cpp
 	bool tickEngibotTurretOrder(struct EngibotTurretJob& job, int team, int order); // bot_empires_engibot.cpp
 	void applyEmpiresTeamClassName(); // bot_empires_engibot.cpp
 	void tickEmpiresBuildAssignment();
