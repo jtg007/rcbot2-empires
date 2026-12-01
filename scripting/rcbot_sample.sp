@@ -1,5 +1,7 @@
 /**
- * Sample plugin for native calls to RCBot2 from SourceMod.
+ * Minimal sample plugin for native calls to RCBot2 from SourceMod.
+ * For full Empires server-owner controls (admin menu, add/kick/fill, toggles, and !votebots),
+ * use scripting/rcbot2_empires.sp instead.
  */
 #pragma semicolon 1
 #include <sourcemod>

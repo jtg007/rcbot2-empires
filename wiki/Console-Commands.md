@@ -22,6 +22,19 @@ User IDs: the first bot normally has userid 2 in a fresh test server.
 
 Bot quota: `rcbot_bot_quota_interval`, `config/bot_quota.ini`, `min_bots`/`max_bots` ([Cvars](Cvars.md#related-cvars-not-rcbot_empires_)).
 
+## Optional SourceMod plugin (`scripting/rcbot2_empires.sp`)
+
+| Command | Access | Purpose |
+|---|---|---|
+| `!votebots [on\|off\|status]` / `!vb` (`sm_votebots`) | All players | Low-pop vote to turn normal bots ON (`humans <= sm_rcbot_votebots_max_humans`) or OFF anytime. |
+| `!botstatus` (`sm_botstatus`) | All players | Show humans, normal bots, EngiBots per team, fill mode, feature switches, and `!votebots` status. |
+| `!botmenu` / `!rcbot` (`sm_botmenu`) | Admin (`generic`) | Open interactive RCBot2 control panel (also registered under `!admin` → **RCBot2 Management**). |
+| `sm_addbot [class] [team] [name]` / `sm_addbots <count> [team] [class]` | Admin (`generic`) | Add one or more bots (`scout`/`rifle`/`gren`/`engi`, `nf`/`be`, or numbers). |
+| `sm_kickbot [nf\|be]` / `sm_kickbots [all\|nf\|be\|engibots\|<count>]` | Admin (`generic`) | Kick normal bots or EngiBots cleanly. |
+| `sm_bots <on\|off\|toggle\|status>` / `sm_botfill <total\|off>` / `sm_botquota <on\|off\|sec>` | Admin (`config`) | Master switch, auto-fill total target, and `bot_quota.ini` mode toggle. |
+| `sm_botcmd`, `sm_botveh`, `sm_botengi`, `sm_botdynclass` `[on\|off\|toggle]` | Admin (`config`) | Live toggles for Auto-Commander, Vehicles, EngiBots, and Dynamic Classes. |
+| `sm_forcevotebots [on\|off]` | Admin (`vote`) | Start a `!votebots` vote immediately (bypasses cooldown and low-pop limit). |
+
 ## Diagnosis (most used)
 
 | Command | Arguments | Purpose |

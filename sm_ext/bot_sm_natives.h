@@ -9,6 +9,9 @@ cell_t sm_RCBotIsWaypointAvailable(IPluginContext *pContext, const cell_t *param
 
 cell_t sm_RCBotCreate(IPluginContext *pContext, const cell_t *params);
 cell_t sm_RCBotIsClientBot(IPluginContext *pContext, const cell_t *params);
+cell_t sm_RCBotIsEngibot(IPluginContext *pContext, const cell_t *params);
+cell_t sm_RCBotGetMinBots(IPluginContext *pContext, const cell_t *params);
+cell_t sm_RCBotGetMaxBots(IPluginContext *pContext, const cell_t *params);
 
 cell_t sm_RCBotSetProfileInt(IPluginContext *pContext, const cell_t *params);
 cell_t sm_RCBotGetProfileInt(IPluginContext *pContext, const cell_t *params);
@@ -21,6 +24,9 @@ const sp_nativeinfo_t g_RCBotNatives[] = {
 	
 	{ "RCBot2_CreateBot", sm_RCBotCreate },
 	{ "IsRCBot2Client", sm_RCBotIsClientBot },
+	{ "RCBot2_IsEngibot", sm_RCBotIsEngibot },
+	{ "RCBot2_GetMinBots", sm_RCBotGetMinBots },
+	{ "RCBot2_GetMaxBots", sm_RCBotGetMaxBots },
 	
 	{ "RCBot2_SetProfileInt", sm_RCBotSetProfileInt },
 	{ "RCBot2_GetProfileInt", sm_RCBotGetProfileInt },

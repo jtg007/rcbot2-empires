@@ -9,7 +9,7 @@
 [![Status](https://img.shields.io/badge/status-Work%20in%20Progress-yellow)](#features)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-green)](LICENSE)
 
-[Quick Start](#quick-start) · [Features](#features) · [EngiBots](#engibots-for-human-commanders) · [Settings](#settings) · [Known Issues](#known-issues) · [Build](#build) · [Development](#development)
+[Quick Start](#quick-start) · [Features](#features) · [SourceMod Plugin](#sourcemod-admin-plugin--votebots) · [EngiBots](#engibots-for-human-commanders) · [Settings](#settings) · [Known Issues](#known-issues) · [Build](#build) · [Development](#development)
 
 </div>
 
@@ -158,7 +158,7 @@ Front support (pending match verification): spawn APCs look for dry flank parkin
 ## Quick Start
 
 1. **Install [Metamod:Source][mms]** (`1.11`, `1.12`, or `2.0`; if you run SourceMod, stay on `1.11` or `1.12`). On Linux, the prebuilt binary requires **glibc 2.36+** (Debian 12+ / Ubuntu 24.04+).
-2. **Download and extract the plugin**: grab `rcbot2-empires-linux-x86.zip` (or `-windows-x86.zip`) from [Releases](../../releases) (`latest` tracks `main`) and extract it into `empires/` so the zip's `addons/` folder merges with `empires/addons/`. Nothing needs to be compiled — the zip already includes the binaries, configs, and `addons/metamod/rcbot2.vdf`. *(Or [build from source](#build); `scripting/rcbot_sample.sp` is only an optional SourceMod example.)*
+2. **Download and extract the plugin**: grab `rcbot2-empires-linux-x86.zip` (or `-windows-x86.zip`) from [Releases](../../releases) (`latest` tracks `main`) and extract it into `empires/` so the zip's `addons/` folder merges with `empires/addons/`. Nothing needs to be compiled — the zip already includes the binaries, configs, `addons/metamod/rcbot2.vdf`, and the precompiled SourceMod admin & `!votebots` plugin (`addons/sourcemod/plugins/rcbot2_empires.smx`, harmlessly ignored if you do not run SourceMod). *(Or [build from source](#build).)*
 3. **Restart the server and verify it loaded**: run `meta list` in the server console and check that `RCBot2` is listed. If it does not load, check the server log and `empires/addons/rcbot2/rcbot2_loader.log`, and verify `empires/addons/metamod/rcbot2.vdf`:
 
    ```vdf
@@ -193,6 +193,50 @@ Front support (pending match verification): spawn APCs look for dry flank parkin
 > [!NOTE]
 > - **Windows:** Untested in game; features that read fixed offsets in the Linux server binary fall back automatically ([docs/WINDOWS.md](docs/WINDOWS.md)).
 > - **Metamod version:** Prebuilt releases are compiled against Metamod:Source 1.12 (API 16) and load on Metamod 1.11, 1.12, and 2.0.
+
+---
+
+## SourceMod Admin Plugin & `!votebots`
+
+Servers running SourceMod (`1.11` or `1.12`) get [`rcbot2_empires.smx`](scripting/rcbot2_empires.sp) precompiled right inside the release zip (`addons/sourcemod/plugins/rcbot2_empires.smx`, with source in `addons/sourcemod/scripting/`). Just extract the release zip into `empires/` and restart — no compilation or extra setup needed. On first load it creates `cfg/sourcemod/rcbot2_empires.cfg`. Both `adminmenu.smx` and `rcbot2.ext` are optional (it integrates into `!admin` and reads exact EngiBot/`min_bots`/`max_bots` state when available, and falls back cleanly otherwise).
+
+*(If you edit `scripting/rcbot2_empires.sp` yourself, recompile it with `spcomp rcbot2_empires.sp` using `scripting/include/rcbot2.inc`.)*
+
+### Player commands
+- `!votebots` / `/votebots` (alias `!vb`, console `sm_votebots [on|off|status]`): starts a Yes/No vote to enable bots during low pop (`humans <= sm_rcbot_votebots_max_humans`, default `12`) or to disable bots again (voting bots **off** is always allowed regardless of player count).
+- `!botstatus` (`sm_botstatus`): shows live human, normal bot, and EngiBot counts per team along with active fill/feature settings and `!votebots` status.
+
+### Admin commands & menu
+- `!botmenu` / `!rcbot` (`sm_botmenu`, also added as **RCBot2 Management** in `!admin`): interactive menu for adding bots by team/class, kicking normal bots or EngiBots, switching fill/quota presets, toggling features live, and managing `!votebots`.
+- `sm_addbot [class] [team] [name]` · `sm_addbots <count> [team] [class]` (paced bulk add; raises `max_bots` automatically when needed so auto-fill keeps added bots)
+- `sm_kickbot [nf|be]` · `sm_kickbots [all|nf|be|engibots|<count>]`
+- `sm_bots <on|off|toggle|status>` · `sm_botfill <total|off>` · `sm_botquota <on|off|seconds>`
+- `sm_botcmd`, `sm_botveh`, `sm_botengi`, `sm_botdynclass` (`[on|off|toggle]`) · `sm_forcevotebots [on|off]`
+
+<details>
+<summary><strong>SourceMod plugin cvars (<code>cfg/sourcemod/rcbot2_empires.cfg</code>)</strong></summary>
+
+<br>
+
+| Cvar | Default | Description |
+|---|---:|---|
+| `sm_rcbot_votebots_enabled` | `1` | Enable/disable player `!votebots` |
+| `sm_rcbot_votebots_max_humans` | `12` | Max humans allowed to vote bots ON (`0` = no limit; voting bots OFF is always allowed) |
+| `sm_rcbot_votebots_min_humans` | `1` | Minimum humans required to start `!votebots` |
+| `sm_rcbot_votebots_percent` | `0.60` | Fraction of cast votes required to pass (`0.50`–`1.00`) |
+| `sm_rcbot_votebots_duration` | `20` | Vote menu duration in seconds |
+| `sm_rcbot_votebots_cooldown` | `120` | Cooldown in seconds between votes |
+| `sm_rcbot_votebots_delay` | `15` | Seconds after map start before `!votebots` is allowed |
+| `sm_rcbot_votebots_fill` | `10` | Target total players (`max_bots`) when `!votebots` enables bots in min/max mode (`0` = keep RCBot2 config) |
+| `sm_rcbot_votebots_use_quota` | `0` | `1` = voting bots ON activates `bot_quota.ini` (`rcbot_bot_quota_interval 10`) instead of `max_bots` fill |
+| `sm_rcbot_votebots_solo_instant` | `1` | `1` = when only 1 eligible human is online, `!votebots` applies immediately without a popup |
+| `sm_rcbot_votebots_reset_empty` | `1` | `1` = restore the server's default `rcbot_bots_enabled` state once all humans disconnect |
+| `sm_rcbot_votebots_reset_map` | `0` | `1` = restore the server's default `rcbot_bots_enabled` state on map change |
+| `sm_rcbot_votebots_ignore_spec` | `0` | `1` = only humans on NF/BE count toward `!votebots` limits and receive the vote menu |
+| `sm_rcbot_autostop_humans` | `0` | Automatically disable normal bots (`rcbot_bots_enabled 0`) once at least this many humans are online (`0` = off) |
+| `sm_rcbot_chat_prefix` | `[RCBot2]` | Prefix for chat and command replies |
+
+</details>
 
 ---
 

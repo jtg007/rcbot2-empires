@@ -48,6 +48,23 @@ native int RCBot2_CreateBot(const char[] name);
 native int IsRCBot2Client(int client);
 
 /**
+ * Returns true if the client index is a commander-bought Empires EngiBot.
+ *
+ * @error Invalid client index.
+ */
+native bool RCBot2_IsEngibot(int client);
+
+/**
+ * Returns the current rcbotd config min_bots setting (-1 when disabled).
+ */
+native int RCBot2_GetMinBots();
+
+/**
+ * Returns the current rcbotd config max_bots setting (-1 when disabled).
+ */
+native int RCBot2_GetMaxBots();
+
+/**
  * Sets the profile property to the given integer value.
  * 
  * @noreturn
@@ -97,6 +114,9 @@ public void __ext_rcbot2_SetNTVOptional() {
 	MarkNativeAsOptional("RCBot2_IsWaypointAvailable");
 	MarkNativeAsOptional("RCBot2_CreateBot");
 	MarkNativeAsOptional("IsRCBot2Client");
+	MarkNativeAsOptional("RCBot2_IsEngibot");
+	MarkNativeAsOptional("RCBot2_GetMinBots");
+	MarkNativeAsOptional("RCBot2_GetMaxBots");
 	MarkNativeAsOptional("RCBot2_SetProfileInt");
 	MarkNativeAsOptional("RCBot2_GetProfileInt");
 	MarkNativeAsOptional("RCBot2_SetProfileFloat");

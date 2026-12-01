@@ -32,8 +32,39 @@ jobs:
       - name: Run unit tests
         run: scripts/run_unit_tests.sh
 
+  # Compile the optional SourceMod admin / !votebots plugin once (bytecode is
+  # platform-independent) so release zips work out of the box on Linux & Windows.
+  sourcemod_plugin:
+    name: Build SourceMod plugin
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Compile rcbot2_empires.sp
+        shell: bash
+        run: |
+          SM_VER="$(curl -fsSL https://sm.alliedmods.net/smdrop/1.12/sourcemod-latest-linux)"
+          curl -fsSL "https://sm.alliedmods.net/smdrop/1.12/${SM_VER}" \
+            | tar -xz -C /tmp addons/sourcemod/scripting
+          mkdir -p dist_sm/addons/sourcemod/plugins dist_sm/addons/sourcemod/scripting/include
+          cp scripting/rcbot2_empires.sp dist_sm/addons/sourcemod/scripting/
+          cp scripting/include/rcbot2.inc dist_sm/addons/sourcemod/scripting/include/
+          /tmp/addons/sourcemod/scripting/spcomp64 \
+            -i/tmp/addons/sourcemod/scripting/include \
+            -iscripting/include \
+            scripting/rcbot2_empires.sp \
+            -odist_sm/addons/sourcemod/plugins/rcbot2_empires.smx
+
+      - name: Upload SourceMod plugin
+        uses: actions/upload-artifact@v7
+        with:
+          name: sourcemod-plugin
+          path: dist_sm/
+          if-no-files-found: error
+
   build:
     name: Build ${{ matrix.name }}
+    needs: [sourcemod_plugin]
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container }}
     strategy:
@@ -145,6 +176,12 @@ jobs:
           done < <(find post/package -name '*.so' -type f)
           [ "$found" = 1 ] || { echo "::error::no .so built"; exit 1; }
 
+      - name: Add SourceMod plugin to package
+        uses: actions/download-artifact@v7
+        with:
+          name: sourcemod-plugin
+          path: rcbot2/post/package
+
       - name: Package zip
         shell: bash
         working-directory: rcbot2/post/package
@@ -201,7 +238,7 @@ jobs:
         if: github.ref == 'refs/heads/main'
         run: |
           SHORT="${GITHUB_SHA::7}"
-          NOTES="Automatic build of main at ${SHORT} (run #${GITHUB_RUN_NUMBER}). Unzip into the game folder (e.g. empires/), so that addons/ merges with the existing one. Requires Metamod:Source 1.11, 1.12, or 2.0 (built against Metamod 1.12 / API 16)."
+          NOTES="Automatic build of main at ${SHORT} (run #${GITHUB_RUN_NUMBER}). Unzip into the game folder (e.g. empires/), so that addons/ merges with the existing one. Includes the precompiled SourceMod admin & !votebots plugin (addons/sourcemod/plugins/rcbot2_empires.smx). Requires Metamod:Source 1.11, 1.12, or 2.0 (built against Metamod 1.12 / API 16)."
           gh release delete latest --cleanup-tag --yes || true
           gh release create latest dist/*.zip \
             --title "Latest build (main, ${SHORT})" --notes "$NOTES" \

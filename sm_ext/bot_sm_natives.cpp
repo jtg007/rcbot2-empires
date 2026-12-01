@@ -132,6 +132,8 @@ cell_t sm_RCBotGetProfileFloat(IPluginContext* pContext, const cell_t* params) {
 	return sp_ftoc(*value);
 }
 
+bool EmpiresIsEngibot(const edict_t* player);
+
 cell_t sm_RCBotIsClientBot(IPluginContext *pContext, const cell_t *params) {
 	const int client = params[1];
 	if (client < 1 || client > gpGlobals->maxClients) {
@@ -139,6 +141,28 @@ cell_t sm_RCBotIsClientBot(IPluginContext *pContext, const cell_t *params) {
 		return 0;
 	}
 	return CBots::getBot(client - 1) != nullptr;
+}
+
+cell_t sm_RCBotIsEngibot(IPluginContext *pContext, const cell_t *params) {
+	const int client = params[1];
+	if (client < 1 || client > gpGlobals->maxClients) {
+		pContext->ThrowNativeError("Invalid client index %d", client);
+		return 0;
+	}
+	const CBot* bot = CBots::getBot(client - 1);
+	return (bot != nullptr && EmpiresIsEngibot(bot->getEdict())) ? 1 : 0;
+}
+
+cell_t sm_RCBotGetMinBots(IPluginContext *pContext, const cell_t *params) {
+	(void)pContext;
+	(void)params;
+	return CBots::getMinBots();
+}
+
+cell_t sm_RCBotGetMaxBots(IPluginContext *pContext, const cell_t *params) {
+	(void)pContext;
+	(void)params;
+	return CBots::getMaxBots();
 }
 
 int* GetIntProperty(CBotProfile* profile, const RCBotProfileVar profileVar) {
