@@ -11,6 +11,7 @@
 #include "bot_empires_vehicle_context_steer.h"
 #include "bot_buttons.h"
 #include "bot_cvars.h"
+#include "bot_empires_team_director.h"
 #include "bot_globals.h"
 #include "bot_mods.h"
 #include "bot_getprop.h"
@@ -50,6 +51,8 @@ ConVar rcbot_empires_vehicle_turn_test("rcbot_empires_vehicle_turn_test", "0", 0
 	"Debug purchases only: 1 normal turn, 2 handbrake pulse, 3 coast straight, 4 brake straight");
 ConVar rcbot_empires_apc_cover_park("rcbot_empires_apc_cover_park", "1", 0,
 	"8.4: a spawn APC without a contested flag parks out of sight 1000-2300 HU before the nearest enemy building (1000-1800 HU at flags; else enemy CV) instead of driving into it");
+ConVar rcbot_empires_apc_route_stage("rcbot_empires_apc_route_stage", "1", 0,
+	"Spawn APC without a hidden spot: when the straight line back from the enemy building misses the navmesh, stage 2500-4500 HU before the end of its own vehicle route instead of holding at the base (2 = tests: route only, skip the straight line)");
 ConVar rcbot_empires_vehicle_spread_wait("rcbot_empires_vehicle_spread_wait", "1", 0,
 	"Each vehicle claims its front support / APC park / staging spot; other vehicles of the team skip spots "
 	"within 500 HU of a claim (DMZ human test 27.11.: two tanks got the same front spot and wedged)");
@@ -668,8 +671,8 @@ float DropDistance(const Vector& p, float yaw, float range)
 
 // World-only sight line a vehicle body can follow (two traces at its half width).
 // Sight for vehicle targets: world and buildings block (a world-only trace let tanks in the
-// enemy base shoot at infantry inside and behind barracks, human test 15.11.). Players and
-// vehicles do not block; the physbox only fills a building's interior for vehicles.
+// enemy base shoot at infantry inside and behind barracks, human test 15.11.). Movement
+// checks with a driven vehicle also see wrecks; live tanks and players can move out of the way.
 class CVehicleSightFilter : public CTraceFilter
 {
 public:
@@ -702,6 +705,8 @@ public:
 		}
 		if (std::strcmp(cls, "emp_eng_map_model") == 0)
 			return RCBotNavMesh::IsBuiltEmpiresMapObject(e);
+		if (m_ignored != nullptr && rcbot_empires_nav_wreck_detour.GetBool() && EmpiresVehicleIsWreck(e))
+			return true;
 		return std::strncmp(cls, "emp_building_", 13) == 0 ||
 			std::strcmp(cls, "emp_nf_commander") == 0 || std::strcmp(cls, "emp_imp_commander") == 0;
 	}
@@ -840,6 +845,12 @@ EscortClaim s_escortClaim[4];
 EmpiresAmmoRequest s_ammoRequest[4][kEmpiresAmmoRequestSlots];
 
 } // namespace
+
+// TODO 32 (user 29.11.): the team director checks for core damage on the own CV (an armor side used up).
+int EmpiresVehicleArmorSide(const edict_t* e, int side)
+{
+	return ReadArmorSide(e, side);
+}
 
 // Hull plus all armor sides; used to see whether a rocket hit (bot_empires_skirmish.cpp).
 bool EmpiresVehicleDamageTotal(const edict_t* e, float& out)
@@ -1143,6 +1154,14 @@ bool EmpiresVehicleAlive(const CBotEmpires* bot, const edict_t* vehicle)
 	if (ReadEntityFloat(vehicle, "m_flTotalHealth", health) && health <= 0.0f)
 		return false;
 	return true;
+}
+
+bool EmpiresVehicleIsWreck(const edict_t* vehicle)
+{
+	if (vehicle == nullptr || vehicle->IsFree() || vehicle->GetClassName() == nullptr ||
+		std::strcmp(vehicle->GetClassName(), "emp_vehicle") != 0)
+		return false;
+	return !EmpiresVehicleAlive(nullptr, vehicle);
 }
 
 namespace
@@ -2039,6 +2058,19 @@ bool IsNearFactoryBay(edict_t* factory, const Vector& pos, const float radius = 
 		t = (std::max)(0.0f, (std::min)(1.0f, ((pos.x - a.x) * ab.x + (pos.y - a.y) * ab.y) / lenSq));
 	const Vector closest(a.x + ab.x * t, a.y + ab.y * t, a.z);
 	return Dist2D(pos, closest) < radius;
+}
+
+bool InFactoryBounds(edict_t* factory, const Vector& point, float pad = 0.0f)
+{
+	ICollideable* collision = factory != nullptr && !factory->IsFree() ? factory->GetCollideable() : nullptr;
+	if (collision == nullptr)
+		return false;
+	Vector local;
+	VectorITransform(point, collision->CollisionToWorldTransform(), local);
+	const Vector& mins = collision->OBBMins();
+	const Vector& maxs = collision->OBBMaxs();
+	return local.x >= mins.x - pad && local.x <= maxs.x + pad &&
+		local.y >= mins.y - pad && local.y <= maxs.y + pad;
 }
 
 bool HasNearbyHumanPlayer(const int team, const Vector& pos, const float radius)
@@ -2962,7 +2994,24 @@ void CBotEmpires::tickEmpiresVehicle()
 				// works while moving, so get out after 10 s anyway.
 				const bool seatedLong = now - v.passengerSince > 10.0f;
 				const bool lawlietStay = client > 0 && EmpiresLawlietStayInVehicle(team, client, inVehicle);
-				if (!lawlietStay && (driver < 0 || (sampled && speed < 150.0f) || seatedLong))
+				// TODO 30b (user 29.11.): passengers always get out when the vehicle is about to die - hull below 25 %
+				// or 15 % of it lost within 2 s - also a Lawliet crew and at any speed (exit works up to 1760 u/s).
+				bool dying = false;
+				float hull = -1.0f, hullMax = -1.0f;
+				if (rcbot_empires_passenger_bail.GetBool() && ReadVehicleHealth(seat, hull) && ReadVehicleMaxHealth(seat, hullMax) &&
+					hullMax > 0.0f)
+				{
+					if (v.passengerHull < 0.0f || now - v.passengerHullAt > 2.0f || hull > v.passengerHull)
+					{
+						v.passengerHull = hull;
+						v.passengerHullAt = now;
+					}
+					dying = hull < hullMax * 0.25f || v.passengerHull - hull >= hullMax * 0.15f;
+				}
+				if (dying)
+					RCBOT_DIAG("[RCBOT2] vehicle passenger-bail userid=%d vehicle=%d hull=%.0f/%.0f lost2s=%.0f speed=%.0f\n",
+						userId, inVehicle, hull, hullMax, v.passengerHull - hull, speed);
+				if (dying || (!lawlietStay && (driver < 0 || (sampled && speed < 150.0f) || seatedLong)))
 				{
 					RCBOT_DIAG("[RCBOT2] vehicle passenger-exit userid=%d vehicle=%d driver=%d speed=%.0f seated=%.0f at=(%.0f %.0f %.0f)\n",
 						userId, inVehicle, driver, speed, now - v.passengerSince, at.x, at.y, at.z);
@@ -5122,7 +5171,7 @@ void CBotEmpires::tickEmpiresVehicle()
 						Vector stage = origin; // nothing on the mesh: hold here rather than push in
 						bool staged = false;
 						for (float back : {2500.0f, 3000.0f, 2000.0f, 3500.0f, 4500.0f})
-							if (!staged && home.Length() > 1.0f &&
+							if (!staged && home.Length() > 1.0f && rcbot_empires_apc_route_stage.GetInt() != 2 &&
 								RCBotNavMesh::ClosestPointOnMesh(front + home.Normalized() * back, 800.0f, stage) &&
 								Dist2D(stage, front) > 1500.0f)
 							{
@@ -5131,6 +5180,91 @@ void CBotEmpires::tickEmpiresVehicle()
 								else
 									++rejOwnPark;
 							}
+						if (!staged && rcbot_empires_apc_route_stage.GetBool())
+						{
+							// Canyon/cliff maps: the straight line misses the mesh. Walk back along the own vehicle
+							// route to the front instead (one route search costs ~35 ms on Canyon: again after 60 s, 20 s without a spot, or when the front moved).
+							if (Dist2D(v.routeStageFor, front) > 500.0f || now - v.routeStageAt > (v.routeStageKnown ? 60.0f : 20.0f) || now < v.routeStageAt)
+							{
+								v.routeStageFor = front;
+								v.routeStageAt = now;
+								v.routeStageKnown = false;
+								Vector routeGoal = front;
+								RCBotNavMesh::ClosestPointOnMesh(front, 1500.0f, routeGoal);
+								RCBotNavMesh::Path route;
+								const RCBotNavMesh::PathResult result =
+									RCBotNavMesh::BuildVehiclePath(origin, routeGoal, route, v.width, true, v.waterDepth);
+								const float frontDist = Dist2D(origin, front);
+								if (result == RCBotNavMesh::PathResult::SUCCESS && route.points.size() >= 2)
+								{
+									int rejRouteSeen = 0, rejRouteOwn = 0;
+									Vector firstOk(0, 0, 0);
+									bool firstOkKnown = false;
+									for (float back : {2500.0f, 3000.0f, 3500.0f, 4500.0f})
+									{
+										// Point `back` HU of route before its end, and not closer than 1500 to the front.
+										float remain = 0.0f;
+										Vector at = route.points.back();
+										for (size_t i = route.points.size() - 1; i > 0; --i)
+										{
+											const Vector& a = route.points[i - 1];
+											const Vector& b = route.points[i];
+											const float seg = Dist2D(a, b);
+											if (remain + seg >= back)
+											{
+												const float t = seg > 1.0f ? (back - remain) / seg : 0.0f;
+												at = b + (a - b) * t;
+												remain = back;
+												break;
+											}
+											remain += seg;
+											at = a;
+										}
+										if (remain < back - 1.0f || Dist2D(at, front) < 1500.0f || Dist2D(at, origin) < 300.0f)
+											continue;
+										Vector mesh = at;
+										if (!RCBotNavMesh::ClosestPointOnMesh(at, 300.0f, mesh))
+											continue;
+										if (!apcSpotClearOfOwn(mesh))
+										{
+											++rejRouteOwn;
+											continue;
+										}
+										if (!firstOkKnown)
+										{
+											firstOk = mesh;
+											firstOkKnown = true;
+										}
+										if (worldClear(front + Vector(0, 0, 64), mesh + Vector(0, 0, 64)) ||
+											worldClear(front + Vector(0, 0, 160), mesh + Vector(0, 0, 90)))
+										{
+											++rejRouteSeen;
+											continue;
+										}
+										v.routeStage = mesh;
+										v.routeStageKnown = true;
+										break;
+									}
+									if (!v.routeStageKnown && firstOkKnown)
+									{
+										v.routeStage = firstOk; // seen, but still better than holding at the base
+										v.routeStageKnown = true;
+									}
+									RCBOT_DIAG("[RCBOT2] apc-route-stage userid=%d found=%d spot=(%.0f %.0f %.0f) route=%.0f front_dist=%.0f partial=%d rej_seen=%d rej_own=%d\n",
+										userId, v.routeStageKnown ? 1 : 0, v.routeStage.x, v.routeStage.y, v.routeStage.z,
+										route.length, frontDist, route.partial ? 1 : 0, rejRouteSeen, rejRouteOwn);
+								}
+								else
+									RCBOT_DIAG("[RCBOT2] apc-route-stage userid=%d found=0 reason=no-route front_dist=%.0f\n", userId, frontDist);
+								if (!v.routeStageKnown && frontDist > 2000.0f)
+									RCBOT_DIAG("[RCBOT2] stall-escalate who=apc-stage stage=2 reason=no-route-stage\n");
+							}
+							if (v.routeStageKnown && Dist2D(v.routeStage, front) > 1500.0f)
+							{
+								stage = v.routeStage;
+								staged = true;
+							}
+						}
 						if (!staged)
 							stage = Dist2D(origin, front) > 2000.0f ? origin : (ownCvKnown ? ownCvOrigin : origin);
 						{
@@ -5370,6 +5504,25 @@ void CBotEmpires::tickEmpiresVehicle()
 			v.goal = enemyCvOrigin;
 			v.goalValid = true;
 			goalKind = 4;
+		}
+		// TODO 32 all-in base defense (user 29.11.): vehicles out in the field do not kill-spawn (only infantry does)
+		// but drive home to the threatened CV; the normal targeting fights the attackers on the way and there.
+		if (rcbot_empires_base_defense_all.GetBool() && !v.commanderCV && !EmpiresLawlietIsCrew(team, client))
+		{
+			const EmpiresTeamDirector::Board* defendBoard = EmpiresTeamDirectorBoard(team);
+			if (defendBoard != nullptr && defendBoard->allDefend && defendBoard->alert.valid())
+			{
+				const Vector home(defendBoard->alert.pos[0], defendBoard->alert.pos[1], defendBoard->alert.pos[2]);
+				if (Dist2D(origin, home) > 2500.0f)
+				{
+					if (!v.goalValid || goalKind != 0 || Dist2D(v.goal, home) > 500.0f)
+						RCBOT_DIAG("[RCBOT2] vehicle all-defend userid=%d veh=%d home=(%.0f %.0f %.0f) dist=%.0f\n", userId,
+							v.vehicleIndex, home.x, home.y, home.z, Dist2D(origin, home));
+					v.goal = home;
+					v.goalValid = true;
+					goalKind = 0;
+				}
+			}
 		}
 		if (v.goalValid && (goalKind != v.goalKind || Dist2D(v.goal, v.goalLogged) > 500.0f))
 		{
@@ -5902,7 +6055,41 @@ void CBotEmpires::tickEmpiresVehicle()
 		}
 		else
 			v.parkArriveAt = 0.0f;
-		if (!lawlietDrive && !v.retreating && !v.billNye && !v.commanderCV && (hullFrac < retreatHull || armorGone) &&
+		// TODO 30 (user 29.11.): a spawn APC under fire with no own soldier or vehicle within 1500 does not sit it
+		// out: 10 % of its hull+armor lost within 5 s starts the normal retreat (pad / home).
+		bool apcFlee = false;
+		if (spawnApcHull && rcbot_empires_apc_flee_alone.GetBool() && !lawlietDrive && !v.retreating && !v.commanderCV &&
+			now >= v.retreatCooldownUntil)
+		{
+			if (v.apcHitWinTotal < 0.0f || now - v.apcHitWinAt > 5.0f || total > v.apcHitWinTotal)
+			{
+				v.apcHitWinAt = now;
+				v.apcHitWinTotal = total;
+			}
+			else if (total < v.apcHitWinTotal * 0.90f)
+			{
+				bool friendNear = false;
+				for (int i = 1; i <= gpGlobals->maxClients && !friendNear; ++i)
+				{
+					edict_t* p = engine->PEntityOfEntIndex(i);
+					if (p == nullptr || p->IsFree() || p == m_pEdict || !CBotGlobals::entityIsAlive(p) ||
+						CClassInterface::getTeam(p) != team)
+						continue;
+					friendNear = Dist2D(CBotGlobals::entityOrigin(p), origin) < 1500.0f &&
+						EmpiresVehiclePlayerVehicle(this, p) != v.vehicleIndex;
+				}
+				if (!friendNear)
+				{
+					apcFlee = true;
+					RCBOT_DIAG("[RCBOT2] vehicle apc-flee userid=%d veh=%d lost=%.0f/%.0f in=%.1fs pos=(%.0f %.0f %.0f)\n",
+						userId, v.vehicleIndex, v.apcHitWinTotal - total, v.apcHitWinTotal, now - v.apcHitWinAt,
+						origin.x, origin.y, origin.z);
+				}
+				v.apcHitWinAt = now;
+				v.apcHitWinTotal = total;
+			}
+		}
+		if (!lawlietDrive && !v.retreating && !v.billNye && !v.commanderCV && (hullFrac < retreatHull || armorGone || apcFlee) &&
 			now >= v.retreatCooldownUntil)
 		{
 			v.retreating = true;
@@ -6628,14 +6815,25 @@ void CBotEmpires::tickEmpiresVehicle()
 	// -------- follow a navmesh route unless the goal is close and in sight
 	// A new vehicle stands in the factory bay, inside the factory's box. Planned from there, the
 	// building detour ran along the factory side into a gap between crates and a tower instead of
-	// out of the bay (human test 15.11., run 20261115-125702, stuck at (1708 9688)). First drive
-	// straight ahead (the bay faces out) until clear of every building box, then plan.
+	// out of the bay (human test 15.11., run 20261115-125702, stuck at (1708 9688)). Drive
+	// straight until clear of this factory's rotated bounds. Nearby buildings still block the
+	// driving hull, but their margins must not extend the straight leg into the Canyon crater.
+	const float factoryExitPad = v.width * 0.5f + 112.0f;
 	if (!v.exitChecked && !v.commanderCV)
 	{
 		v.exitChecked = true;
-		const float pad = v.width * 0.5f + 112.0f;
-		if (RCBotNavMesh::PointNearBuilding(origin, 0.0f))
+		edict_t* exitFactory = v.factory.get();
+		if (!InFactoryBounds(exitFactory, origin))
 		{
+			// A bot taking over a vehicle in a bay did not necessarily buy it.
+			Vector factoryOrigin;
+			int factoryTeam = -1;
+			exitFactory = nullptr;
+			findEmpiresVehicleFactory(team, exitFactory, factoryOrigin, factoryTeam);
+		}
+		if (InFactoryBounds(exitFactory, origin))
+		{
+			v.factory = exitFactory;
 			const Vector dir = YawDir(heading);
 			for (float d = 200.0f; d <= 2200.0f; d += 50.0f)
 			{
@@ -6643,7 +6841,7 @@ void CBotEmpires::tickEmpiresVehicle()
 				if (!DriveLineClear(origin, p, v.width * 0.5f))
 					break;
 				v.exitPoint = p;
-				if (!RCBotNavMesh::PointNearBuilding(p, pad))
+				if (!InFactoryBounds(exitFactory, p, factoryExitPad))
 					break;
 			}
 			if (Dist2D(origin, v.exitPoint) >= 200.0f)
@@ -6651,13 +6849,13 @@ void CBotEmpires::tickEmpiresVehicle()
 				v.exitUntil = now + 6.0f + Dist2D(origin, v.exitPoint) / 150.0f;
 				RCBOT_DIAG("[RCBOT2] vehicle factory-exit start userid=%d veh=%d from=(%.0f %.0f) to=(%.0f %.0f) dist=%.0f clear=%d\n",
 					userId, v.vehicleIndex, origin.x, origin.y, v.exitPoint.x, v.exitPoint.y, Dist2D(origin, v.exitPoint),
-					RCBotNavMesh::PointNearBuilding(v.exitPoint, pad) ? 0 : 1);
+					InFactoryBounds(exitFactory, v.exitPoint, factoryExitPad) ? 0 : 1);
 			}
 		}
 	}
 	if (v.exitUntil > 0.0f)
 	{
-		const bool clear = !RCBotNavMesh::PointNearBuilding(origin, v.width * 0.5f + 112.0f);
+		const bool clear = !InFactoryBounds(v.factory.get(), origin, factoryExitPad);
 		// Check beyond the exit before accelerating down the ramp. On Palmbay a vehicle that
 		// started braking only once clear of the bay was already too fast to stay on the plateau.
 		const bool dropBeyondExit = !SafeHeading(v.exitPoint, heading, 950.0f);

@@ -3040,6 +3040,7 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 					EmpiresTeamDirector::RoleGoal(*board, selfClient) : nullptr;
 				EmpiresHumanFeel::GroupPushInput gin;
 				gin.enabled = rcbot_empires_group_push.GetBool();
+				gin.cohesion = rcbot_empires_squad_cohesion.GetBool();
 				gin.valid = myGoal != nullptr && myGoal->entity > 0 && !isEmpiresEngineerClass() &&
 					!commanderDutyBlocksSideTasks() && !EmpiresLawlietBlocksSideTasks(team, selfClient) &&
 					m_iEmpiresNavGoalType != NAVGOAL_REPAIR && m_iEmpiresNavGoalType != NAVGOAL_DEFEND;
@@ -3047,6 +3048,10 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 				if (gin.enabled && gin.valid)
 				{
 					const Vector goalPos(myGoal->pos[0], myGoal->pos[1], myGoal->pos[2]);
+					const float myGoalDist = empiresNavGoalDistance2D(origin, goalPos);
+					int squad = 0;
+					if (gin.cohesion)
+						readEmpiresIntProperty(m_pEdict, "m_iSquad", squad);
 					float bestGap = 1.0e9f;
 					for (int c = 1; c <= gpGlobals->maxClients && c < EmpiresTeamDirector::kMaxClients; ++c)
 					{
@@ -3057,11 +3062,16 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 							continue;
 						edict_t* buddy = engine->PEntityOfEntIndex(c);
 						if (buddy == nullptr || buddy->IsFree() || !CBotGlobals::entityIsAlive(buddy) ||
+							CClassInterface::getTeam(buddy) != team || EmpiresPlayerLifeStateDead(buddy) ||
 							EmpiresVehiclePlayerVehicle(this, buddy) >= 0)
+							continue;
+						int buddySquad = 0;
+						if (gin.cohesion && (squad <= 0 || !readEmpiresIntProperty(buddy, "m_iSquad", buddySquad) ||
+							buddySquad != squad))
 							continue;
 						const Vector bPos = CBotGlobals::entityOrigin(buddy);
 						const float bGoalDist = empiresNavGoalDistance2D(bPos, goalPos);
-						if (bGoalDist <= dist + 150.0f)
+						if (bGoalDist <= myGoalDist + 150.0f)
 							continue; // only wait for teammates behind us
 						const float gap = empiresNavGoalDistance2D(origin, bPos);
 						if (gap < bestGap)
@@ -3112,17 +3122,24 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 				EmpiresTeamDirector::RoleGoal(*board, selfClient) : nullptr;
 			EmpiresHumanFeel::GroupPushInput gin;
 			gin.enabled = rcbot_empires_group_push.GetBool();
+			gin.cohesion = rcbot_empires_squad_cohesion.GetBool();
 			gin.valid = myGoal != nullptr && !hasSomeConditions(CONDITION_SEE_CUR_ENEMY) && m_pEnemy.get() == nullptr &&
 				EmpiresVehiclePlayerVehicle(this, m_pEdict) < 0;
 			gin.goalDist = dist;
 			if (gin.valid && m_groupPushWait.buddyUserId > 0)
 			{
 				if (edict_t* buddy = CBotGlobals::playerByUserId(m_groupPushWait.buddyUserId);
-					buddy != nullptr && CBotGlobals::entityIsAlive(buddy))
+					buddy != nullptr && CBotGlobals::entityIsAlive(buddy) && !EmpiresPlayerLifeStateDead(buddy) &&
+					CClassInterface::getTeam(buddy) == team && EmpiresVehiclePlayerVehicle(this, buddy) < 0)
 				{
-					gin.trailingBuddy = true;
-					gin.buddyUserId = m_groupPushWait.buddyUserId;
-					gin.buddyDist = empiresNavGoalDistance2D(origin, CBotGlobals::entityOrigin(buddy));
+					const int buddyClient = engine->IndexOfEdict(buddy);
+					const EmpiresTeamDirector::Goal* buddyGoal = buddyClient > 0 &&
+						buddyClient < EmpiresTeamDirector::kMaxClients &&
+						board->role[buddyClient] == EmpiresTeamDirector::ROLE_PUSH ?
+						EmpiresTeamDirector::RoleGoal(*board, buddyClient) : nullptr;
+					gin.trailingBuddy = buddyGoal != nullptr && buddyGoal->entity == myGoal->entity;
+					if (gin.trailingBuddy)
+						gin.buddyDist = empiresNavGoalDistance2D(origin, CBotGlobals::entityOrigin(buddy));
 				}
 			}
 			const int prevBuddy = m_groupPushWait.buddyUserId;

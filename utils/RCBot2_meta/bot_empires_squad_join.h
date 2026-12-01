@@ -34,8 +34,23 @@ namespace RCBotEmpiresSquadJoin
 		int unassignedBots = 0;
 		int lowestUnassignedUserId = 0;
 		int currentUserId = 0;
+		int targetSize = kEmpiresSquadCapacity; // TODO 32: fill a bot squad only up to this size
 		std::vector<SquadObservation> squads;
 	};
+
+	// TODO 32 (user 29.11.: why are the bots not in squads?): bots filled one squad up to 5, so a team with 4-5
+	// free bots had a single squad and no lanes. One squad per lane instead: 4-5 free bots -> 2 squads, from
+	// 6 -> 3, each at most 5 (Empires limit) and at least 2.
+	inline int LaneSquadSize(int freeBots)
+	{
+		const int squads = freeBots >= 6 ? 3 : (freeBots >= 4 ? 2 : 1);
+		int size = (freeBots + squads - 1) / squads;
+		if (size < 2)
+			size = 2;
+		if (size > kEmpiresSquadCapacity)
+			size = kEmpiresSquadCapacity;
+		return size;
+	}
 
 	struct Result
 	{
@@ -63,7 +78,7 @@ namespace RCBotEmpiresSquadJoin
 			if (squad.id <= 0)
 				continue;
 			highestSquadId = (std::max)(highestSquadId, squad.id);
-			if (!squad.humanOwned && squad.members < kEmpiresSquadCapacity)
+			if (!squad.humanOwned && squad.members < (std::min)(input.targetSize, kEmpiresSquadCapacity))
 				return { Status::JOIN, squad.id };
 		}
 

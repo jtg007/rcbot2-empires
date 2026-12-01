@@ -419,6 +419,36 @@ static bool EnemyKnownAt(int team, edict_t* enemy, Vector& at)
 	return EmpiresTeamIntelKnownPos(team, enemy, at);
 }
 
+// Stop short of a resource point: the site check wants every friend >= kHullClearance from it, and the
+// point's prop sits at its centre (Canyon 20261129-003123: #10 jumped 35 s against prop #65 at res_6 and
+// blocked its own refinery). Shared by the base escort and the TODO 25 lane escorts.
+static Vector EscortStandoffGoal(CBotEmpires* escort, const Vector& point)
+{
+	Vector escortGoal = point;
+	if (escort == nullptr || rcbot_empires_escort_standoff.GetFloat() <= 0.0f)
+		return escortGoal;
+	const float standoff = (std::max)(rcbot_empires_escort_standoff.GetFloat(), kHullClearance + 100.0f);
+	Vector toward = CBotGlobals::entityOrigin(escort->getEdict()) - point;
+	toward.z = 0.0f;
+	const float baseYaw = toward.Length2D() > 1.0f ? std::atan2(toward.y, toward.x) : 0.0f;
+	for (int step = 0; step < 8; ++step)
+	{
+		// 0, +45, -45, +90, -90 ... degrees from the engineer's side
+		const float yaw = baseYaw + static_cast<float>((step + 1) / 2) * (step % 2 == 1 ? 1.0f : -1.0f) * 0.785398f;
+		const Vector probe(point.x + std::cos(yaw) * standoff, point.y + std::sin(yaw) * standoff, point.z);
+		Vector onMesh;
+		if (!RCBotNavMesh::ClosestPointOnMesh(probe, 300.0f, onMesh))
+			continue;
+		const float fromPoint = (onMesh - point).Length2D();
+		if (fromPoint < kHullClearance + 50.0f || fromPoint > kNearVehicleRange - 400.0f ||
+			std::fabs(onMesh.z - point.z) > 200.0f)
+			continue;
+		escortGoal = onMesh;
+		break;
+	}
+	return escortGoal;
+}
+
 static bool EnemyKnownNear(int team, edict_t* enemy, const Vector& to, float range, bool flat)
 {
 	Vector at;
@@ -476,7 +506,17 @@ bool FrontYaw(const Vector& at, int team, float& yaw, const char*& source)
 bool FrontYawUncached(const Vector& at, int team, float& yaw, const char*& source)
 {
 	const Vector enemy = EnemyCommanderOrigin(at, team);
-	if (RCBotNavMesh::IsLoaded())
+	if (RCBotNavMesh::IsLoaded() && rcbot_empires_front_field.GetBool())
+	{
+		Vector aim;
+		if (RCBotNavMesh::VehicleFieldLeg(team, enemy, at, 1500.0f, 150.0f, 60.0f, aim) && (aim - at).Length2D() > 100.0f)
+		{
+			yaw = std::atan2(aim.y - at.y, aim.x - at.x) * 180.0f / 3.14159265f;
+			source = "field";
+			return true;
+		}
+	}
+	else if (RCBotNavMesh::IsLoaded())
 	{
 		RCBotNavMesh::Path route;
 		if (RCBotNavMesh::BuildVehiclePath(at, enemy, route, 150.0f) == RCBotNavMesh::PathResult::SUCCESS &&
@@ -754,7 +794,12 @@ float BuildingGapMargin(int type, int team, const Vector& spot, float yaw, const
 	for (const BuildingInfo& info : buildings)
 	{
 		const bool involvesFactory = type == VehicleFactory || info.type == VehicleFactory;
-		const float need = involvesFactory ? factoryGap : 96.0f;
+		// TODO 29 (user 29.11., playtest 184942 screenshot: vehicles wedged between CV, barracks and hangar): two
+		// large buildings keep a vehicle-wide lane between them instead of a 96-unit half gap; turrets stay close.
+		const bool turretPair = type == MgTurret || type == MlTurret || info.type == MgTurret || info.type == MlTurret;
+		const float vehicleGap = rcbot_empires_building_vehicle_gap.GetFloat();
+		const float need = involvesFactory ? (std::max)(factoryGap, turretPair ? 0.0f : vehicleGap) :
+			(turretPair ? 96.0f : (std::max)(96.0f, vehicleGap));
 		if (need <= 0.0f)
 			continue;
 		edict_t* e = engine->PEntityOfEntIndex(info.entity);
@@ -1928,9 +1973,35 @@ void CBotEmpires::tickCommanderEconomy()
 			return EmpiresPriority::BetterCandidateNear(a->empiresEngineerJob(), a->distanceFrom(building),
 				b->empiresEngineerJob(), b->distanceFrom(building), rcbot_empires_build_assign_near.GetFloat());
 		});
+		CBotEmpires* const chosen = candidates.front();
+		// Someone already builds it on site: a walk longer than the remaining build time adds nothing
+		// (Canyon 210205: barracks #434 sent engineers 16544 / 21018 / 3722 HU away at 50, 230, 233 of 250 HP,
+		// all three orders ended without a hit).
+		if (rcbot_empires_build_assign_eta.GetBool())
+		{
+			int onSite = 0;
+			for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
+			{
+				CBot* bot = CBots::getBot(slot);
+				if (bot != nullptr && bot->inUse() && bot->isAlive() && bot->getEdict() != nullptr &&
+					static_cast<CBotEmpires*>(bot)->m_iUseBuildTarget == info.entity)
+					++onSite;
+			}
+			if (onSite > 0)
+			{
+				const float remaining = static_cast<float>((std::max)(0, info.maxHealth - info.health)) / (2.0f * onSite);
+				const float walk = chosen->distanceFrom(building) * 1.3f / 200.0f;
+				if (walk > remaining)
+				{
+					tries->next = now + 10.0f;
+					RCBOT_DIAG("[RCBOT2] commander-econ defer building=%d class=%s reason=on-site-faster helpers=%d remaining_s=%.0f walk_s=%.0f engineer_userid=%d\n",
+						info.entity, building->GetClassName(), onSite, remaining, walk, engine->GetPlayerUserId(chosen->getEdict()));
+					continue;
+				}
+			}
+		}
 		++tries->tries;
 		tries->next = now + 10.0f;
-		CBotEmpires* const chosen = candidates.front();
 		const EmpiresPriority::Job job = chosen->empiresEngineerJob();
 		const bool assigned = chosen->requestEmpiresBuildAssignment(building, tier);
 		if (assigned)
@@ -2153,8 +2224,107 @@ void CBotEmpires::tickCommanderEconomy()
 		return RefineryScore(a.income, a.distance, a.enemySide) > RefineryScore(b.income, b.distance, b.enemySide);
 	});
 
+	// TODO 25 lane build-out (user 29.11.): with squad lanes active, each lane's own engineer walks to the free
+	// resource point of that lane nearest the own CV, so refineries go up along every lane at once instead of
+	// one escort from the base at a time.
+	const EmpiresTeamDirector::Board* laneBoard = rcbot_empires_commander_lane_build.GetBool() ?
+		EmpiresTeamDirectorBoard(team) : nullptr;
+	const bool laneMode = laneBoard != nullptr && laneBoard->flanks && siteEnemyKnown;
+	auto laneOf = [&](const Vector& p)
+	{
+		const float h[3] = { vehicleOrigin.x, vehicleOrigin.y, vehicleOrigin.z };
+		const float en[3] = { siteEnemyCv.x, siteEnemyCv.y, siteEnemyCv.z };
+		const float q[3] = { p.x, p.y, p.z };
+		return EmpiresTeamDirector::FlankSideOf(h, en, q);
+	};
+	auto botLane = [&](CBotEmpires* bot)
+	{
+		const int c = bot != nullptr ? engine->IndexOfEdict(bot->getEdict()) : 0;
+		return laneBoard != nullptr && c > 0 && c < EmpiresTeamDirector::kMaxClients ? laneBoard->flank[c] : 0;
+	};
+	auto axisFraction = [&](const Vector& p)
+	{
+		return AxisFraction(vehicleOrigin.x, vehicleOrigin.y, siteEnemyCv.x, siteEnemyCv.y, p.x, p.y);
+	};
+	auto laneEngineerWalking = [&](int lane)
+	{
+		const int uid = state.laneEscortUserId[lane];
+		if (uid <= 0)
+			return false;
+		for (int i = 1; i <= gpGlobals->maxClients; ++i)
+		{
+			edict_t* player = engine->PEntityOfEntIndex(i);
+			if (player == nullptr || player->IsFree() || engine->GetPlayerUserId(player) != uid)
+				continue;
+			if (!CBotGlobals::entityIsAlive(player))
+				return false;
+			CBot* botPtr = CBots::getBotPointer(player);
+			CBotEmpires* empBot = botPtr != nullptr ? static_cast<CBotEmpires*>(botPtr) : nullptr;
+			return empBot != nullptr && empBot->m_iBuildAssignStage == 0 && empBot->m_bEmpiresCommanderMoveTestActive;
+		}
+		return false;
+	};
+	bool laneEscorted = false;
+	if (laneMode && inventory.count[Refinery] < 6)
+	{
+		for (int lane = EmpiresTeamDirector::FLANK_A; lane <= EmpiresTeamDirector::FLANK_C; ++lane)
+		{
+			if (now < state.laneEscortUntil[lane] && laneEngineerWalking(lane))
+			{
+				laneEscorted = true;
+				continue;
+			}
+			state.laneEscortUntil[lane] = 0.0f;
+			state.laneEscortUserId[lane] = -1;
+			state.laneEscortRes[lane] = -1;
+			const Site* bestSite = nullptr;
+			CBotEmpires* bestEngineer = nullptr;
+			for (const Site& site : escortSites)
+			{
+				if (site.enemySide || laneOf(site.origin) != lane || site.resIndex == state.escortResIndex)
+					continue;
+				bool taken = false;
+				for (int other = EmpiresTeamDirector::FLANK_A; other <= EmpiresTeamDirector::FLANK_C; ++other)
+					taken = taken || (other != lane && state.laneEscortRes[other] == site.resIndex);
+				if (taken || (bestSite != nullptr && site.distance >= bestSite->distance))
+					continue;
+				CBotEmpires* engineerForSite = nullptr;
+				float engineerDist = 1.0e9f;
+				for (CBotEmpires* engineer : freeEngineers)
+				{
+					if (engineer->empiresDeployBusy() || botLane(engineer) != lane ||
+						engine->GetPlayerUserId(engineer->getEdict()) == state.escortEngineerUserId)
+						continue;
+					const float d = engineer->distanceFrom(site.origin);
+					if (d < engineerDist)
+					{
+						engineerDist = d;
+						engineerForSite = engineer;
+					}
+				}
+				if (engineerForSite == nullptr)
+					continue;
+				bestSite = &site;
+				bestEngineer = engineerForSite;
+			}
+			if (bestSite == nullptr || bestEngineer == nullptr)
+				continue;
+			const Vector goal = EscortStandoffGoal(bestEngineer, bestSite->origin);
+			if (!bestEngineer->requestEmpiresCommanderMoveTest(goal))
+				continue;
+			state.laneEscortUntil[lane] = now + kEscortSeconds;
+			state.laneEscortRes[lane] = bestSite->resIndex;
+			state.laneEscortUserId[lane] = engine->GetPlayerUserId(bestEngineer->getEdict());
+			laneEscorted = true;
+			freeEngineers.erase(std::remove(freeEngineers.begin(), freeEngineers.end(), bestEngineer), freeEngineers.end());
+			RCBOT_DIAG("[RCBOT2] commander-econ lane-escort team=%d lane=%d engineer_userid=%d res_index=%d point=(%.0f %.0f %.0f) cv_distance=%.0f fraction=%.2f\n",
+				team, lane, state.laneEscortUserId[lane], bestSite->resIndex, bestSite->origin.x, bestSite->origin.y,
+				bestSite->origin.z, bestSite->distance, axisFraction(bestSite->origin));
+		}
+	}
+
 	// To bring a distant site into build range, also charge the Engineer's walk.
-	if (refinerySites.empty() && inventory.count[Refinery] < 4 && now >= state.escortUntil)
+	if (refinerySites.empty() && inventory.count[Refinery] < 4 && now >= state.escortUntil && !laneEscorted)
 	{
 		const Site* best = nullptr;
 		CBotEmpires* escort = nullptr;
@@ -2173,33 +2343,8 @@ void CBotEmpires::tickCommanderEconomy()
 					escort = engineer;
 				}
 			}
-		// Stop short of the point: the site check wants every friend >= kHullClearance from it, and the
-		// point's prop sits at its centre (Canyon 20261129-003123: #10 jumped 35 s against prop #65 at
-		// res_6 and blocked its own refinery).
-		Vector escortGoal = best != nullptr ? best->origin : Vector(0, 0, 0);
-		if (best != nullptr && escort != nullptr && rcbot_empires_escort_standoff.GetFloat() > 0.0f)
-		{
-			const float standoff = (std::max)(rcbot_empires_escort_standoff.GetFloat(), kHullClearance + 100.0f);
-			Vector toward = CBotGlobals::entityOrigin(escort->getEdict()) - best->origin;
-			toward.z = 0.0f;
-			const float baseYaw = toward.Length2D() > 1.0f ? std::atan2(toward.y, toward.x) : 0.0f;
-			for (int step = 0; step < 8; ++step)
-			{
-				// 0, +45, -45, +90, -90 ... degrees from the engineer's side
-				const float yaw = baseYaw + static_cast<float>((step + 1) / 2) * (step % 2 == 1 ? 1.0f : -1.0f) * 0.785398f;
-				const Vector probe(best->origin.x + std::cos(yaw) * standoff, best->origin.y + std::sin(yaw) * standoff,
-					best->origin.z);
-				Vector onMesh;
-				if (!RCBotNavMesh::ClosestPointOnMesh(probe, 300.0f, onMesh))
-					continue;
-				const float fromPoint = (onMesh - best->origin).Length2D();
-				if (fromPoint < kHullClearance + 50.0f || fromPoint > kNearVehicleRange - 400.0f ||
-					std::fabs(onMesh.z - best->origin.z) > 200.0f)
-					continue;
-				escortGoal = onMesh;
-				break;
-			}
-		}
+		const Vector escortGoal = best != nullptr && escort != nullptr ? EscortStandoffGoal(escort, best->origin) :
+			(best != nullptr ? best->origin : Vector(0, 0, 0));
 		if (best != nullptr && escort != nullptr && escort->requestEmpiresCommanderMoveTest(escortGoal))
 		{
 			state.escortUntil = now + (rcbot_empires_commander_refinery_first.GetBool() && inventory.count[Refinery] < 2 ?
@@ -2222,8 +2367,10 @@ void CBotEmpires::tickCommanderEconomy()
 		inventory.siteAvailable[VehicleFactory] = false;
 
 	BuildType type = Refinery;
+	// TODO 25: keep the price of refinery 1/2 back during the opening (first 5 min) while they wait for a site.
 	Decision decision = NextBuild(inventory, resources, type, rcbot_empires_commander_first.GetInt(),
-		rcbot_empires_commander_refinery_first.GetBool());
+		rcbot_empires_commander_refinery_first.GetBool(),
+		rcbot_empires_commander_refinery_reserve.GetBool() && now < 300.0f);
 	// Forward barracks after the factory (user 2026-11-20): when no spot beside the empty factory site was
 	// free (Palmbay NF plateau: both barracks spots lay in the factory box), build it next to the placed
 	// factory; the search then knows the factory box and keeps its exit lane free.
@@ -2263,7 +2410,7 @@ void CBotEmpires::tickCommanderEconomy()
 	// General forward barracks near the front (TODO 5.23): once the core base is up, drop a second
 	// barracks near an on-foot teammate (preferring an Engineer) who is far from every own barracks
 	// and has no nearby enemy, so infantry spawn near the front (TODO 5.24).
-	if (!forwardBarracks && inventory.count[VehicleFactory] > 0 && inventory.count[Barracks] < 2 &&
+	if (!forwardBarracks && !laneMode && inventory.count[VehicleFactory] > 0 && inventory.count[Barracks] < 2 &&
 		now >= state.forwardBarracksRetryAt)
 	{
 		const Vector enemyCv = EnemyCommanderOrigin(vehicleOrigin, team);
@@ -2344,6 +2491,183 @@ void CBotEmpires::tickCommanderEconomy()
 			else
 			{
 				decision = Decision::Saving;
+			}
+		}
+	}
+	// TODO 25 lane barracks (user 29.11.): exactly one forward barracks per active squad lane, at about half the
+	// base-to-base distance (30-55 % of the base axis, never past the middle), after the first two refineries and
+	// before radar and factory (the second one after the factory once it is researched,
+	// rcbot_empires_lane_barracks_vf_first). Built beside an own soldier standing there (prefer the lane's engineer); with
+	// nobody there the lane's engineer walks to the resource point of the lane nearest the 45 % mark first.
+	const bool refineryChosen = (decision == Decision::Build || decision == Decision::Saving) && type == Refinery;
+	if (!forwardBarracks && laneMode && !refineryChosen && inventory.count[Refinery] >= 2 &&
+		now >= state.laneBarracksRetryAt)
+	{
+		state.laneBarracksRetryAt = now + 5.0f;
+		bool laneUsed[4] = {};
+		for (int c = 1; c < EmpiresTeamDirector::kMaxClients; ++c)
+			if (laneBoard->flank[c] >= EmpiresTeamDirector::FLANK_A && laneBoard->flank[c] <= EmpiresTeamDirector::FLANK_C)
+				laneUsed[laneBoard->flank[c]] = true;
+		std::vector<Vector> ownBarracks;
+		std::vector<Vector> ownRefineries;
+		for (const BuildingInfo& info : buildings)
+		{
+			edict_t* b = engine->PEntityOfEntIndex(info.entity);
+			if (b == nullptr || b->IsFree())
+				continue;
+			if (info.type == Barracks)
+				ownBarracks.push_back(CBotGlobals::entityOrigin(b));
+			else if (info.type == Refinery)
+				ownRefineries.push_back(CBotGlobals::entityOrigin(b));
+		}
+		// TODO 32 (user 29.11.): refineries first - every used lane has its own refinery (or no free point on
+		// its own half) before any lane gets a forward barracks; then at most ForwardBarracksTarget in total
+		// (1, then 2), one per lane.
+		bool lanesRefined = true;
+		int forwardCount = 0;
+		for (const Vector& b : ownBarracks)
+			if (axisFraction(b) >= kLaneBarracksServedFraction)
+				++forwardCount;
+		if (laneBoard->laneCount > 0)
+		{
+			for (int lane = EmpiresTeamDirector::FLANK_A; lane <= EmpiresTeamDirector::FLANK_C; ++lane)
+			{
+				if (!laneUsed[lane])
+					continue;
+				bool refined = false;
+				for (const Vector& r : ownRefineries)
+					refined = refined || laneOf(r) == lane;
+				bool freeSite = false;
+				for (const Site& site : escortSites)
+					freeSite = freeSite || (laneOf(site.origin) == lane && axisFraction(site.origin) <= EmpiresTeamDirector::kLaneOwnHalfFraction);
+				for (const Site& site : refinerySites)
+					freeSite = freeSite || (laneOf(site.origin) == lane && axisFraction(site.origin) <= EmpiresTeamDirector::kLaneOwnHalfFraction);
+				if (!refined && freeSite)
+					lanesRefined = false;
+			}
+		}
+		// User 29.11.: once the factory is researched it goes before the second lane barracks (Canyon 15v15
+		// 20261129-194545: both lane barracks after the research took the money, factory +63 s NF / +139 s BE).
+		const bool factoryFirst = rcbot_empires_lane_barracks_vf_first.GetBool() && researchUnlocked &&
+			inventory.count[VehicleFactory] == 0 && forwardCount >= 1;
+		const bool barracksAllowed = !factoryFirst && (laneBoard->laneCount <= 0 ||
+			(lanesRefined && forwardCount < EmpiresTeamDirector::ForwardBarracksTarget(laneBoard->laneCount)));
+		for (int lane = EmpiresTeamDirector::FLANK_A; lane <= EmpiresTeamDirector::FLANK_C && !forwardBarracks && barracksAllowed; ++lane)
+		{
+			if (!laneUsed[lane])
+				continue;
+			bool served = false;
+			for (const Vector& b : ownBarracks)
+				served = served || (laneOf(b) == lane && axisFraction(b) >= kLaneBarracksServedFraction);
+			if (served)
+				continue;
+			edict_t* bestPlayer = nullptr;
+			Vector bestPos(0.0f, 0.0f, 0.0f);
+			bool bestIsEng = false;
+			float bestGap = 1.0e9f;
+			for (int i = 1; i <= gpGlobals->maxClients; ++i)
+			{
+				edict_t* player = engine->PEntityOfEntIndex(i);
+				if (player == nullptr || player->IsFree() || player == m_pEdict ||
+					CClassInterface::getTeam(player) != team || !CBotGlobals::entityIsAlive(player) ||
+					EmpiresVehiclePlayerVehicle(this, player) >= 0)
+					continue;
+				const Vector at = CBotGlobals::entityOrigin(player);
+				const float fraction = axisFraction(at);
+				if (laneOf(at) != lane || !LaneBarracksSpotOk(fraction))
+					continue;
+				float nearestBarracks = 1.0e9f;
+				for (const Vector& b : ownBarracks)
+					nearestBarracks = (std::min)(nearestBarracks, (b - at).Length2D());
+				if (nearestBarracks <= kForwardBarracksDistance)
+					continue;
+				bool enemyNear = false;
+				for (int j = 1; j <= gpGlobals->maxClients && !enemyNear; ++j)
+				{
+					edict_t* other = engine->PEntityOfEntIndex(j);
+					if (other == nullptr || other->IsFree() || !CBotGlobals::entityIsAlive(other))
+						continue;
+					const int otherTeam = CClassInterface::getTeam(other);
+					enemyNear = (otherTeam == 2 || otherTeam == 3) && otherTeam != team &&
+						EnemyKnownNear(team, other, at, 1200.0f, true);
+				}
+				if (enemyNear)
+					continue;
+				CBot* botPtr = CBots::getBotPointer(player);
+				const bool isEng = botPtr != nullptr && static_cast<CBotEmpires*>(botPtr)->isEmpiresEngineerClass();
+				const float gap = std::fabs(fraction - kLaneBarracksTargetFraction);
+				if (bestPlayer == nullptr || (isEng && !bestIsEng) || (isEng == bestIsEng && gap < bestGap))
+				{
+					bestPlayer = player;
+					bestPos = at;
+					bestIsEng = isEng;
+					bestGap = gap;
+				}
+			}
+			if (bestPlayer != nullptr)
+			{
+				type = Barracks;
+				if (resources >= kCost[Barracks])
+				{
+					decision = Decision::Build;
+					forwardBarracks = true;
+					forwardCenter = bestPos;
+					state.laneBarracksRetryAt = now + 30.0f;
+					RCBOT_DIAG("[RCBOT2] commander-econ lane-barracks team=%d lane=%d uid=%d eng=%d pos=(%.0f %.0f %.0f) fraction=%.2f\n",
+						team, lane, engine->GetPlayerUserId(bestPlayer), bestIsEng ? 1 : 0, bestPos.x, bestPos.y, bestPos.z,
+						axisFraction(bestPos));
+				}
+				else
+					decision = Decision::Saving; // the barracks comes before radar and factory (see factoryFirst)
+				break;
+			}
+			// Nobody there yet: the lane's engineer walks to the lane's point nearest the 45 % mark.
+			if (now < state.laneWalkUntil[lane])
+				continue;
+			Vector target(0.0f, 0.0f, 0.0f);
+			float targetGap = 1.0e9f;
+			auto consider = [&](const Vector& p)
+			{
+				const float fraction = axisFraction(p);
+				if (laneOf(p) != lane || !LaneBarracksSpotOk(fraction))
+					return;
+				const float gap = std::fabs(fraction - kLaneBarracksTargetFraction);
+				if (gap < targetGap)
+				{
+					targetGap = gap;
+					target = p;
+				}
+			};
+			for (const Vector& r : ownRefineries)
+				consider(r);
+			for (const Site& site : escortSites)
+				consider(site.origin);
+			for (const Site& site : refinerySites)
+				consider(site.origin);
+			if (targetGap > 1.0e8f)
+				continue;
+			CBotEmpires* walker = nullptr;
+			float walkerDist = 1.0e9f;
+			for (CBotEmpires* engineer : freeEngineers)
+			{
+				if (engineer->empiresDeployBusy() || botLane(engineer) != lane)
+					continue;
+				const float d = engineer->distanceFrom(target);
+				if (d < walkerDist)
+				{
+					walkerDist = d;
+					walker = engineer;
+				}
+			}
+			if (walker == nullptr)
+				continue;
+			const Vector goal = EscortStandoffGoal(walker, target);
+			if (walker->requestEmpiresCommanderMoveTest(goal))
+			{
+				state.laneWalkUntil[lane] = now + 60.0f;
+				freeEngineers.erase(std::remove(freeEngineers.begin(), freeEngineers.end(), walker), freeEngineers.end());
+				RCBOT_DIAG("[RCBOT2] commander-econ lane-barracks-walk team=%d lane=%d engineer_userid=%d goal=(%.0f %.0f %.0f) fraction=%.2f\n",
+					team, lane, engine->GetPlayerUserId(walker->getEdict()), goal.x, goal.y, goal.z, axisFraction(target));
 			}
 		}
 	}
@@ -2614,6 +2938,21 @@ void CBotEmpires::tickCommanderEconomy()
 		EmpiresSpatial::Point at{};
 		int usedRing = -1;
 		size_t checked = 0;
+		// The selected site can be over 1,000 units from the soldier who anchors the search.
+		auto enemyAtBarracksSpot = [&](const Vector& spot) -> edict_t* {
+			for (int j = 1; j <= gpGlobals->maxClients; ++j)
+			{
+				edict_t* other = engine->PEntityOfEntIndex(j);
+				if (other == nullptr || other->IsFree() || !CBotGlobals::entityIsAlive(other) ||
+					EmpiresPlayerLifeStateDead(other))
+					continue;
+				const int otherTeam = CClassInterface::getTeam(other);
+				if ((otherTeam == 2 || otherTeam == 3) && otherTeam != team &&
+					EnemyKnownNear(team, other, spot, 1500.0f, true))
+					return other;
+			}
+			return nullptr;
+		};
 		// Rings 0-4 around the CV; if none has any valid factory spot, rings 5.. around teammates.
 		std::vector<Vector> teammateCenters;
 		bool teammateStage = false;
@@ -2697,7 +3036,28 @@ void CBotEmpires::tickCommanderEconomy()
 					continue;
 				}
 				const Vector spot(candidate.origin.x, candidate.origin.y, candidate.origin.z);
+				if (forwardBarracks && type == Barracks && enemyAtBarracksSpot(spot) != nullptr)
+					continue;
 				float turn = 0.0f, free = 0.0f;
+				// RepairPadYaw plans vehicle routes (~25 ms per spot): with the vehicle-wide building gap more spots fail
+				// the gap test, and one pad placement checked 40 spots in a 1-s frame (Canyon 192506). A spot clearly short
+				// of the gap at the cheap yaw (rotation moves a pad edge by less than 150) skips the route planning.
+				if (type == Repair)
+				{
+					const float roughGap = BuildingGapMargin(int(type), team, spot, yawAt(spot, true), vehicleOrigin, buildings);
+					if (roughGap < -150.0f)
+					{
+						++gapSkipped;
+						if (!haveGapFallback || roughGap > gapFallbackGap)
+						{
+							gapFallback = candidate.origin;
+							gapFallbackGap = roughGap;
+							gapFallbackRing = ring;
+							haveGapFallback = true;
+						}
+						continue;
+					}
+				}
 				const float yaw = type == Repair ? RepairPadYaw(spot, team, true, &turn, &free) : yawAt(spot, true);
 				if (!lanes.empty() && BlocksLane(spot, yaw, boxMins, boxMaxs, lanes))
 					continue;
@@ -2846,6 +3206,18 @@ void CBotEmpires::tickCommanderEconomy()
 		}
 		if (!laneFree)
 			at = first.selected.origin;
+		if (forwardBarracks && type == Barracks)
+		{
+			const Vector spot(at.x, at.y, at.z);
+			if (edict_t* enemy = enemyAtBarracksSpot(spot))
+			{
+				state.laneBarracksRetryAt = now + 30.0f;
+				state.forwardBarracksRetryAt = (std::max)(state.forwardBarracksRetryAt, now + 30.0f);
+				RCBOT_DIAG("[RCBOT2] commander-econ forward-barracks-skip team=%d reason=enemy-at-spot spot=(%.0f %.0f %.0f) enemy_userid=%d\n",
+					team, spot.x, spot.y, spot.z, engine->GetPlayerUserId(enemy));
+				return;
+			}
+		}
 		// Forward barracks first (user 2026-11-20): with the nearest own barracks far from the factory
 		// spot, buyers spawn there and walk across the map (Palmbay NF: ~6000 around a cliff ring, buyers
 		// timed out on the way). Build a barracks beside the spot, not in front of the ramp, then the factory.
@@ -2907,6 +3279,8 @@ void CBotEmpires::tickCommanderEconomy()
 						++tooFar;
 						continue;
 					}
+					if (enemyAtBarracksSpot(c) != nullptr)
+						continue;
 					if (len < bestLen)
 					{
 						bestLen = len;

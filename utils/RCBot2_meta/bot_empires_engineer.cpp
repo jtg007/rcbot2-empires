@@ -43,6 +43,16 @@ namespace
 	// is only used to rank a normal support target. The kit's own trace remains
 	// authoritative when the action is executed.
 	constexpr float kEmpiresEngineerSupportTraceWindow = 400.0f;
+
+	bool InsideBarracks(const ICollideable& collision, const Vector& position)
+	{
+		Vector local;
+		VectorITransform(position, collision.CollisionToWorldTransform(), local);
+		const Vector mins = collision.OBBMins();
+		const Vector maxs = collision.OBBMaxs();
+		return local.x >= mins.x && local.x <= maxs.x && local.y >= mins.y && local.y <= maxs.y &&
+			local.z >= mins.z - 16.0f && local.z < maxs.z;
+	}
 	class CEmpiresEngineerShotTraceFilter : public CTraceFilter
 	{
 	public:
@@ -135,6 +145,107 @@ bool CBotEmpires::isEmpiresRepairableBuildingClass(
 	return false;
 }
 
+bool CBotEmpires::handleEmpiresBarracksRepair()
+{
+	if (gpGlobals == nullptr || engine == nullptr || servertools == nullptr || !isAlive())
+		return false;
+	const float now = gpGlobals->curtime;
+	edict_t* barracks = m_hEmpiresBarracksRepair.get();
+	const auto finish = [&](const char* reason) {
+		RCBOT_DIAG("[RCBOT2] barracks-repair end userid=%d building=%d reason=%s time=%.2f\n",
+			engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(barracks), reason, now);
+		m_hEmpiresBarracksRepair = nullptr;
+		m_flEmpiresBarracksHoldUntil = 0.0f;
+		return false;
+	};
+	if (barracks == nullptr && now < m_flEmpiresBarracksScanAt)
+		return false;
+	if (!isEmpiresEngineerClass() || commanderDutyBlocksSideTasks() || empiresVehicleOwnsBot() ||
+		EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0)
+		return barracks != nullptr ? finish("other-duty") : false;
+	const Vector origin = getOrigin();
+	int health = 0, maxHealth = 0;
+	const auto inspect = [&](edict_t* building) {
+		const ICollideable* collision = building->GetCollideable();
+		bool built = false;
+		return collision != nullptr && CClassInterface::getTeam(building) == getTeam() &&
+			InsideBarracks(*collision, origin) &&
+			readEmpiresEntityBoolProperty(building, "m_bFullyBuilt", built) && built &&
+			readEmpiresEntityIntProperty(building, "m_iHealth", health) && health > 0 &&
+			readEmpiresEntityIntProperty(building, "m_iMaxHealth", maxHealth) && maxHealth > 0;
+	};
+	if (barracks == nullptr)
+	{
+		m_flEmpiresBarracksScanAt = now + 0.35f;
+		const bool ownOrder = EmpiresCommanderOrderIsOurs(getTeam(), engine->IndexOfEdict(m_pEdict));
+		if ((isEmpiresCommanderMoveActive() && !ownOrder) || m_bBootstrapOnly ||
+			m_iReviveTarget != 0 || m_iAmmoCrateStage != 0 || m_deploy.stage >= 2)
+			return false;
+		for (CBaseEntity* e = servertools->FirstEntity(); e != nullptr; e = servertools->NextEntity(e))
+		{
+			auto* net = reinterpret_cast<IServerUnknown*>(e)->GetNetworkable();
+			edict_t* b = net != nullptr ? net->GetEdict() : nullptr;
+			const char* name = b != nullptr && !b->IsFree() ? b->GetClassName() : nullptr;
+			if (name == nullptr || (std::strcmp(name, "emp_building_barracks") != 0 &&
+				std::strcmp(name, "emp_building_nf_barracks") != 0 &&
+				std::strcmp(name, "emp_building_imp_barracks") != 0) || !inspect(b) || health >= maxHealth)
+				continue;
+			barracks = b;
+			break;
+		}
+		if (barracks == nullptr)
+			return false;
+
+		m_hEmpiresBarracksRepair = barracks;
+		m_flEmpiresBarracksHoldUntil = 0.0f;
+		endEmpiresSkirmish("barracks-repair");
+		takeEmpiresMovement("barracks-repair");
+		if (isEmpiresCommanderMoveActive())
+		{
+			clearNavigationAttemptCooldownForStartAnchorRetry();
+			m_bEmpiresCommanderMoveRouteIssued = false;
+			m_bEmpiresCommanderMoveRetrying = true;
+		}
+		if (isEmpiresEngineerRepairActionActive() && m_pEmpiresEngineerRepairActionBuilding != barracks)
+			interruptEmpiresEngineerSupportForCombat("barracks-repair");
+		RCBOT_DIAG("[RCBOT2] barracks-repair start userid=%d building=%d health=%d/%d time=%.2f\n",
+			engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(barracks), health, maxHealth, now);
+	}
+	else if (!inspect(barracks))
+	{
+		failEmpiresEngineerRepairAction("barracks-lost");
+		return finish("barracks-lost");
+	}
+	else if (m_eEmpiresEngineerRepairActionState == EmpiresEngineerRepairActionState::FAILED &&
+		health < maxHealth && m_flEmpiresBarracksHoldUntil == 0.0f)
+	{
+		m_flEmpiresBarracksScanAt = now + 10.0f;
+		RCBOT_DIAG("[RCBOT2] stall-escalate who=barracks-repair stage=2 reason=no-progress userid=%d building=%d\n",
+			engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(barracks));
+		return finish("no-progress");
+	}
+
+	holdEmpiresHealPosition();
+	if (health < maxHealth)
+	{
+		m_flEmpiresBarracksHoldUntil = 0.0f;
+		if (!isEmpiresEngineerRepairActionActive() &&
+			!requestEmpiresEngineerRepairOnce(engine->IndexOfEdict(barracks), true))
+		{
+			m_flEmpiresBarracksScanAt = now + 10.0f;
+			return finish("repair-rejected");
+		}
+		return true;
+	}
+	if (m_flEmpiresBarracksHoldUntil == 0.0f)
+	{
+		m_flEmpiresBarracksHoldUntil = now + 1.0f;
+		RCBOT_DIAG("[RCBOT2] barracks-repair hold userid=%d building=%d health=%d/%d time=%.2f\n",
+			engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(barracks), health, maxHealth, now);
+	}
+	return now < m_flEmpiresBarracksHoldUntil ? true : finish("hold-complete");
+}
+
 bool CBotEmpires::findEmpiresEngineerNearbySupportTarget(
 	int& buildingIndex) const
 {
@@ -207,24 +318,21 @@ bool CBotEmpires::findEmpiresEngineerNearbySupportTarget(
 
 		const Vector collisionOrigin = pCollision->GetCollisionOrigin();
 		const Vector mins = pCollision->OBBMins();
-		const Vector maxs = pCollision->OBBMaxs();
-		const Vector mid = (mins + maxs) * 0.5f;
 		// Only from the building's own floor: the repair walks straight in, which
 		// fails from a storey above (as_escort turret 292 from z -24, base -255).
 		const float floorDelta = getOrigin().z - (collisionOrigin.z + mins.z);
 		if (floorDelta > 100.0f || floorDelta < -100.0f)
 			continue;
-		const Vector targetPoints[] =
+		// Distance to the building's box, not its centre: a radar is up to 384 wide, so an engineer at its wall
+		// stood 460-570 from the centre and never took over (Canyon 15v15 29.11.: NF engineers arrived at the
+		// radar via goal-roam and walked on). The repair action walks in until the kit reaches.
+		const matrix3x4_t& toWorld = pCollision->CollisionToWorldTransform();
+		Vector localEye, closest;
+		VectorITransform(eye, toWorld, localEye);
+		CalcClosestPointOnAABB(mins, pCollision->OBBMaxs(), localEye, closest);
+		const float distance = (closest - localEye).Length();
+		if (distance < bestDistance)
 		{
-			collisionOrigin + mid,
-			collisionOrigin + Vector(mid.x, mid.y, maxs.z)
-		};
-		for (const Vector& targetPoint : targetPoints)
-		{
-			const float distance = (targetPoint - eye).Length();
-			if (distance >= bestDistance)
-				continue;
-
 			bestDistance = distance;
 			buildingIndex = engine->IndexOfEdict(pBuilding);
 		}
@@ -2437,9 +2545,11 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 	const bool topShotParentKnown = topShotHit != nullptr &&
 		readEmpiresWeaponHandleProperty(topShotHit, "m_hParent",
 			topShotParent);
+	const ICollideable* barracksCollision = pBuilding == m_hEmpiresBarracksRepair.get() ?
+		pBuilding->GetCollideable() : nullptr;
 	Vector kitAim = m_vEmpiresKitAim;
 	const bool kitAimFound = findEmpiresKitAim(pBuilding, eye, kitAim,
-		m_iEmpiresEngineerRepairActionFrames > 1);
+		m_iEmpiresEngineerRepairActionFrames > 1, barracksCollision != nullptr);
 	m_vEmpiresKitAim = kitAim;
 	if (kitAimFound)
 	{
@@ -2468,9 +2578,25 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 		lookAtEdict(pBuilding);
 		setLookAtTask(LOOK_EDICT);
 	}
-	const Vector repairAim = kitAimFound ? kitAim :
+	Vector repairAim = kitAimFound ? kitAim :
 		(surfaceShotHit == pBuilding ? surfaceAim : (centerShotHit == pBuilding ? centerAim :
 		(topVisible ? topAim : (surfaceVisible ? surfaceAim : centerAim))));
+	if (barracksCollision != nullptr && !kitAimFound)
+	{
+		// With no wall within kit reach, walk toward the nearest side from inside.
+		const matrix3x4_t& toWorld = barracksCollision->CollisionToWorldTransform();
+		Vector localEye;
+		VectorITransform(eye, toWorld, localEye);
+		const Vector mins = barracksCollision->OBBMins(), maxs = barracksCollision->OBBMaxs();
+		const float edgeDistances[] = {localEye.x - mins.x, maxs.x - localEye.x,
+			localEye.y - mins.y, maxs.y - localEye.y};
+		const int edge = std::min_element(edgeDistances, edgeDistances + 4) - edgeDistances;
+		const int axis = edge / 2;
+		localEye[axis] = edge % 2 == 0 ? mins[axis] : maxs[axis];
+		VectorTransform(localEye, toWorld, repairAim);
+		setLookVector(repairAim);
+		setLookAtTask(LOOK_VECTOR);
+	}
 	// handleWeapons() runs after the normal think-phase doLook().  Recompute
 	// the existing look task here so the same outgoing RunPlayerMove command
 	// that carries repair input is also aimed at the building.
@@ -2667,7 +2793,11 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 	// origin. Walk straight at the aim until the view ray hits within reach
 	// (as_escort turret 292: kit used from 290 away, health never rose).
 	const float viewHitDistance = viewRayFraction >= 0.0f ? viewRayFraction * 8192.0f : 0.0f;
-	if (viewHitDistance > 85.0f && (repairAim - eye).Length2D() > 40.0f)
+	Vector step = viewForward;
+	step.z = 0.0f;
+	const bool roomInside = barracksCollision == nullptr ||
+		(!kitAimFound && InsideBarracks(*barracksCollision, getOrigin() + step * 24.0f));
+	if (roomInside && viewHitDistance > 85.0f && (repairAim - eye).Length2D() > 40.0f)
 	{
 		m_fForwardSpeed = 250.0f;
 		// Keep the action alive while the distance shrinks.
@@ -2762,6 +2892,8 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 		return;
 	}
 
+	if (barracksCollision != nullptr && health < m_iEmpiresEngineerRepairActionHealthLast)
+		m_iEmpiresEngineerRepairActionHealthLast = health;
 	if (health > m_iEmpiresEngineerRepairActionHealthLast)
 	{
 		if (logger != nullptr)

@@ -376,6 +376,41 @@ int main()
 		Check(AllowClassSwitchSuicide(false, 57.6f, 812.0f), "legacy mode keeps old OR check");
 	}
 
+	{
+		// TODO 32 lanes from the map.
+		int lanes[3] = {};
+		const int threeSides[4] = { 0, 3, 2, 4 }; // A 3, B 2, C 4 points
+		Check(PickMapLanes(threeSides, 3, lanes) == 3 && lanes[0] == FLANK_A && lanes[1] == FLANK_B && lanes[2] == FLANK_C,
+			"three sides, three squads: three lanes in FLANK order");
+		Check(PickMapLanes(threeSides, 2, lanes) == 2 && lanes[0] == FLANK_A && lanes[1] == FLANK_C,
+			"two squads take the two richest sides (C 4, A 3)");
+		const int linear[4] = { 0, 0, 0, 6 };
+		Check(PickMapLanes(linear, 3, lanes) == 0, "linear map (all centre): no lanes");
+		Check(PickMapLanes(threeSides, 1, lanes) == 0, "one squad: no lanes");
+		const int two[4] = { 0, 2, 2, 0 };
+		Check(PickMapLanes(two, 4, lanes) == 2 && lanes[0] == FLANK_A && lanes[1] == FLANK_B, "four squads, two sides: two lanes");
+		const int l3[3] = { FLANK_A, FLANK_B, FLANK_C };
+		Check(SquadMapLane(1, false, l3, 3) == FLANK_A && SquadMapLane(2, false, l3, 3) == FLANK_B &&
+			SquadMapLane(3, false, l3, 3) == FLANK_C && SquadMapLane(4, false, l3, 3) == FLANK_A, "squads round-robin over lanes");
+		Check(SquadMapLane(2, true, l3, 3) == FLANK_NONE && SquadMapLane(0, false, l3, 3) == FLANK_NONE, "human-led / no squad: no lane");
+		Check(!BuildupDone(2, 1, 2, 60.0f), "build-up: a lane without refinery holds the push");
+		Check(!BuildupDone(2, 2, 1, 60.0f), "build-up: second forward barracks missing");
+		Check(BuildupDone(2, 2, 2, 60.0f), "build-up done: refinery per lane, two forward barracks");
+		Check(BuildupDone(3, 3, 2, 60.0f), "three lanes: two forward barracks are enough");
+		Check(BuildupDone(2, 0, 0, kBuildupMaxSeconds), "build-up ends after 8 minutes");
+		Check(BuildupDone(0, 0, 0, 0.0f), "no lanes: no build-up");
+		Check(AllDefendTriggered(2, true, true, 0.5f, 0.6f), "all-in defense: two vehicles, CV hit, armor side gone, hull 50 %");
+		Check(!AllDefendTriggered(1, true, true, 0.5f, 0.6f), "one vehicle is not enough");
+		Check(!AllDefendTriggered(3, false, true, 0.5f, 0.6f), "CV not being hit");
+		Check(!AllDefendTriggered(3, true, false, 0.5f, 0.6f), "all armor sides left: no core damage yet");
+		Check(!AllDefendTriggered(3, true, true, 0.8f, 0.6f), "hull still at 80 %");
+		KillSpawnInput e;
+		e.alive = true; e.onFoot = true; e.sinceCombat = 100.0f; e.savedDistance = 2000.0f; e.ticketsKnown = true;
+		e.tickets = 200.0f; e.ticketsMax = 300.0f; e.sinceTeamKillSpawn = 5.0f;
+		Check(KillSpawnBlock(e) != nullptr, "normal: 2000 saved and 5 s team cooldown block");
+		e.emergency = true;
+		Check(KillSpawnBlock(e) == nullptr, "emergency: 2000 saved and 5 s after the last are allowed");
+	}
 	if (g_failures == 0)
 		std::printf("team director tests PASS\n");
 	return g_failures == 0 ? 0 : 1;

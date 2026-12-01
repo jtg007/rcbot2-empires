@@ -118,6 +118,28 @@ inline float RefineryScore(float income, float distance, bool enemySide)
 	return RefineryScore(income, distance) * (enemySide ? 0.5f : 1.0f);
 }
 
+// TODO 25 lane build-out (user 29.11.): each squad lane (team director flanks A/B/C) gets its refineries from
+// its own engineer and exactly one forward barracks at about half the base-to-base distance, never past the
+// middle. AxisFraction: 0 at the own CV, 1 at the enemy CV, projected on the base axis.
+constexpr float kLaneBarracksMinFraction = 0.30f;
+constexpr float kLaneBarracksMaxFraction = 0.55f;
+constexpr float kLaneBarracksTargetFraction = 0.45f;
+inline float AxisFraction(float hx, float hy, float ex, float ey, float px, float py)
+{
+	const float ax = ex - hx, ay = ey - hy;
+	const float len2 = ax * ax + ay * ay;
+	if (len2 < 1.0f)
+		return 0.0f;
+	return ((px - hx) * ax + (py - hy) * ay) / len2;
+}
+inline bool LaneBarracksSpotOk(float fraction)
+{
+	return fraction >= kLaneBarracksMinFraction && fraction <= kLaneBarracksMaxFraction;
+}
+// One forward barracks per lane: a lane counts as served by an own barracks on that lane at least this far
+// out (fraction of the base axis), so the start barracks beside the CV does not count.
+constexpr float kLaneBarracksServedFraction = 0.20f;
+
 struct Step { BuildType type; int targetCount; };
 
 // Economy first (income is the only source), then infantry support, vehicles, the repair pad right
@@ -154,8 +176,11 @@ enum class Decision { Build, Saving, NoSite, Done };
 // saveForRefinery: while one of the first two refineries has no site yet (no own unit within build range of
 // a free resource point, an engineer is on the way), do not spend on armory or turrets; that money is the
 // refinery once the engineer arrives (Canyon 20261129-120448: NF armory before its second refinery).
+// reserveForRefinery (TODO 25, Canyon 16v16 20261129-184942: both commanders built the radar first, 423->27 and
+// 455->58, because refinery 1/2 had no site yet and was skipped): while refinery 1 or 2 waits for a site, keep
+// its price (100 each) back; any other step is built only from what is left above that reserve.
 inline Decision NextBuild(const Inventory& inventory, float resources, BuildType& type, int firstType = -1,
-	bool saveForRefinery = false)
+	bool saveForRefinery = false, bool reserveForRefinery = false)
 {
 	if (firstType >= 0 && firstType < TypeCount && inventory.count[firstType] < 1 &&
 		inventory.siteAvailable[firstType])
@@ -183,6 +208,12 @@ inline Decision NextBuild(const Inventory& inventory, float resources, BuildType
 		if (saveForRefinery && refineryWaiting &&
 			(step.type == Armory || step.type == MgTurret || step.type == MlTurret))
 			return Decision::NoSite;
+		if (reserveForRefinery && refineryWaiting && step.type != Refinery)
+		{
+			const int missing = (std::max)(0, 2 - inventory.count[Refinery]);
+			if (resources - kCost[Refinery] * static_cast<float>(missing) < kCost[step.type])
+				return Decision::NoSite;
+		}
 		type = step.type;
 		return resources >= kCost[step.type] ? Decision::Build : Decision::Saving;
 	}

@@ -138,6 +138,10 @@ bool PointNearBuilding(const Vector &point, float pad);
 // maxClimbDeg: no climbing into areas steeper than this (0 = no limit; commander CV, 9.8).
 PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, float width,
 	bool allowPartial = false, float maxWaterDepth = 32.0f, const edict_t* drivenVehicle = nullptr, float maxClimbDeg = 0.0f);
+// Vehicle distance field toward goal (TODO 27): one reverse Dijkstra per slot (team), rebuilt when the goal moved
+// > 500, the width changed or it is older than maxAge. aim = the area centre about `lead` along the cheapest
+// vehicle way from `from` (or goal if nearer). False without mesh or when `from` cannot reach the goal.
+bool VehicleFieldLeg(int slot, const Vector& goal, const Vector& from, float lead, float width, float maxAge, Vector& aim);
 // Closes the path link the vehicle is stuck on, for vehicles only. Returns its
 // index in areaIds or -1.
 int BlockVehicleEdgeAt(const Vector &position, const std::vector<unsigned int> &areaIds, float seconds);

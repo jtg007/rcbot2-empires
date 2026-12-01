@@ -888,6 +888,8 @@ public:
 
 	virtual bool select_CWeapon ( CWeapon *pWeapon );
 	virtual bool selectBotWeapon ( CBotWeapon *pBotWeapon );
+	// Last chance to adjust buttons, view and weapon selection before the user command is built (runPlayerMove).
+	virtual void beforePlayerCommand () {}
 
 	MyEHandle m_pLookEdict;
 

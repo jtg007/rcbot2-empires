@@ -480,7 +480,14 @@ struct GroupPushInput
 	bool trailingBuddy = false;  // living teammate on same push goal farther from goal than us
 	int buddyUserId = -1;
 	float buddyDist = 1.0e9f;    // 2D distance between bot and buddy
+	// rcbot_empires_squad_cohesion (user 29.11.: squads drifted apart over the whole map, Canyon 15v15):
+	// wait on the whole way, for buddies up to 3000 behind, up to 12 s, then 12 s cooldown.
+	bool cohesion = false;
 };
+constexpr float kSquadCohesionMaxGap = 3000.0f;
+constexpr float kSquadCohesionJoinDist = 500.0f;
+constexpr float kSquadCohesionMaxWait = 12.0f;
+constexpr float kSquadCohesionCooldown = 12.0f;
 
 struct GroupPushWaitState
 {
@@ -506,16 +513,17 @@ struct GroupPushWaitState
 				cooldownUntil = now + 8.0f;
 				return BuddyWaitEvent::ENDED_INTERRUPTED;
 			}
-			if (!in.trailingBuddy || in.buddyDist <= kGroupPushBuddyJoinDist)
+			const float cooldown = in.cohesion ? kSquadCohesionCooldown : kGroupPushCooldownSeconds;
+			if (!in.trailingBuddy || in.buddyDist <= (in.cohesion ? kSquadCohesionJoinDist : kGroupPushBuddyJoinDist))
 			{
 				reset();
-				cooldownUntil = now + kGroupPushCooldownSeconds;
+				cooldownUntil = now + cooldown;
 				return BuddyWaitEvent::ENDED_DONE;
 			}
-			if (now - startedAt >= kGroupPushMaxWaitSeconds)
+			if (now - startedAt >= (in.cohesion ? kSquadCohesionMaxWait : kGroupPushMaxWaitSeconds))
 			{
 				reset();
-				cooldownUntil = now + kGroupPushCooldownSeconds;
+				cooldownUntil = now + cooldown;
 				return BuddyWaitEvent::ENDED_TIMEOUT;
 			}
 			return BuddyWaitEvent::NONE;
@@ -523,9 +531,11 @@ struct GroupPushWaitState
 
 		if (!in.enabled || !in.valid || now < cooldownUntil)
 			return BuddyWaitEvent::NONE;
-		if (in.goalDist < kGroupPushGoalMinDist || in.goalDist > kGroupPushGoalMaxDist)
+		if (in.goalDist < kGroupPushGoalMinDist || (!in.cohesion && in.goalDist > kGroupPushGoalMaxDist))
 			return BuddyWaitEvent::NONE;
-		if (in.trailingBuddy && in.buddyDist >= kGroupPushBuddyMinGap && in.buddyDist <= kGroupPushBuddyMaxGap)
+		const float minGap = in.cohesion ? kSquadCohesionJoinDist + 200.0f : kGroupPushBuddyMinGap;
+		const float maxGap = in.cohesion ? kSquadCohesionMaxGap : kGroupPushBuddyMaxGap;
+		if (in.trailingBuddy && in.buddyDist >= minGap && in.buddyDist <= maxGap)
 		{
 			active = true;
 			buddyUserId = in.buddyUserId;

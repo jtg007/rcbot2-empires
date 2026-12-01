@@ -96,6 +96,51 @@ def main():
         good = qa.audit_run(good_dir)
         expect(good["fail_count"] == 0, f"clean run has 0 FAILs (got {good['fail_count']})")
 
+        # 3. Team plan package (TODO 25-32): lanes, build-up, fight flow, frames, lane spawns, all-in defense.
+        plan_dir = os.path.join(tmp, "plan-run")
+        os.makedirs(plan_dir)
+        with open(os.path.join(plan_dir, "summary.txt"), "w") as f:
+            f.write("TOTAL  6000  650000  12  1  30  300  15  18  2  0\nCrashes: none\n")
+        lines = [
+            "[RCBOT2] commander-econ lane-escort team=2 lane=1 engineer_userid=5 res_index=3 point=(1 2 3) cv_distance=4000 fraction=0.30",
+            "[RCBOT2] commander-econ lane-barracks team=2 lane=1 uid=5 eng=1 pos=(1 2 3) fraction=0.45",
+            "[RCBOT2] commander-econ lane-barracks-walk team=3 lane=2 engineer_userid=8 goal=(1 2 3) fraction=0.44",
+            "[RCBOT2] team-director team=2 buildup-done t=312 lanes=2 refinery_lanes=2 forward_barracks=2",
+            "[RCBOT2] spawn-select lane userid=5 lane=1 spawn_id=40 at=(1 2) front=900",
+            "[RCBOT2] spawn-select userid=5 team=2 class=1 reason=lane spawn_id=40 dist_front=900 cands=3 enabled=3 apcs=0 base_attack=0 ids=40",
+            "[RCBOT2] spawn-select userid=6 team=2 class=1 reason=base spawn_id=32 dist_front=9000 cands=3 enabled=3 apcs=0 base_attack=0 ids=32",
+            "[RCBOT2] team-director team=3 all-defend start vehicles=2 t=500",
+            "[RCBOT2] vehicle all-defend userid=9 veh=300 home=(1 2 3) dist=6000",
+            "[RCBOT2] vehicle apc-flee userid=10 veh=301 lost=90/800 in=3.0s pos=(1 2 3)",
+            "[RCBOT2] bot-frame us=61000 think_us=50000 move_us=11000 bots=31 top=5:9000/8000,6:7000/6000,7:5000/4000",
+        ]
+        for k in range(10):
+            lines.append(f"[RCBOT2] skirmish start userid={k} enemy_userid=20 dist=600 band=300-900 class=1 vehicle=0 flank=0 rear=0")
+            lines.append(f"[RCBOT2] skirmish end userid={k} reason=enemy-far secs=1.{k} steps=1 blocked=0 pauses=0 covers=1 odds_back=0 flanks=0 rear=0 class_mode=0")
+        lines.append("[RCBOT2] skirmish switch userid=1 enemy_userid=21 dist=500 secs=3.0")
+        with open(os.path.join(plan_dir, "server.log"), "w") as f:
+            f.write("\n".join(lines) + "\n")
+        plan = qa.audit_run(plan_dir)
+        levels = {c["name"]: c["level"] for c in plan["checks"]}
+        expect(plan["lane_escorts"] == 1 and plan["lane_barracks"] == 1 and plan["lane_barracks_walks"] == 1,
+               "counts lane escorts, barracks and walks separately")
+        expect(plan["buildup_done"] == {"2": 312.0} and levels["lane_buildup"] == "PASS", "reads build-up end per team")
+        expect(plan["spawn_lane"] == 1 and plan["spawn_total"] == 2, "counts lane spawns against all spawn selections")
+        expect(plan["all_defend"] == 1 and plan["vehicle_all_defend"] == 1 and plan["apc_flee"] == 1, "counts all-in defense and APC flee")
+        expect(plan["bot_frames_15ms"] == 1 and plan["bot_frame_max_us"] == 61000 and levels["bot_frames_>=15ms"] == "WARN",
+               "slow bot frame over 50 ms warns")
+        expect(plan["skirmish_starts"] == 10 and plan["skirmish_switches"] == 1 and plan["skirmish_median_secs"] < 2.0 and
+               levels["skirmish_flow"] == "WARN", "short fights (median < 2 s) warn")
+        nobuild_dir = os.path.join(tmp, "nobuild-run")
+        os.makedirs(nobuild_dir)
+        with open(os.path.join(nobuild_dir, "summary.txt"), "w") as f:
+            f.write("TOTAL  6000  650000  12  1  30  300  15  18  2  0\nCrashes: none\n")
+        with open(os.path.join(nobuild_dir, "server.log"), "w") as f:
+            f.write(lines[0] + "\n")
+        nobuild = qa.audit_run(nobuild_dir)
+        expect({c["name"]: c["level"] for c in nobuild["checks"]}["lane_buildup"] == "WARN",
+               "lanes active but build-up never finished warns")
+
     print("quality audit tests PASS")
 
 

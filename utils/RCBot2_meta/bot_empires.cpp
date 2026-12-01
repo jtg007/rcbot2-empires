@@ -1196,6 +1196,9 @@ void CBotEmpires::setup()
 	m_flEmpiresMortarActionDeadline = 0.0f;
 	m_flEmpiresMortarActionShellDeadline = 0.0f;
 	m_eEmpiresEngineerRepairActionState = EmpiresEngineerRepairActionState::IDLE;
+	m_hEmpiresBarracksRepair = nullptr;
+	m_flEmpiresBarracksScanAt = 0.0f;
+	m_flEmpiresBarracksHoldUntil = 0.0f;
 	m_iEmpiresEngineerRepairActionTeam = -1;
 	m_iEmpiresEngineerRepairActionExpectedIndex = -1;
 	m_iEmpiresEngineerRepairActionExpectedUserId = -1;
@@ -1924,6 +1927,9 @@ void CBotEmpires::pollEmpiresHurt(int health, bool worldDamage, const Vector* da
 bool CBotEmpires::hurt(edict_t* pAttacker, const int iHealthNow,
 	const bool bDontHide)
 {
+	if (m_hEmpiresBarracksRepair.get() != nullptr)
+		return CBot::hurt(pAttacker, iHealthNow, true);
+
 	// Human test 26.11.: bots did not react when shot from outside their view. A polled hit from an
 	// unseen shooter has no attacker, and CBot::hurt returns before its turn; use the damage origin.
 	// TODO 18 (playtest 160813: BE #21 held target #9 at 2991 HU while NF #10 killed him from 612 HU):
@@ -2220,6 +2226,13 @@ bool CBotEmpires::hurt(edict_t* pAttacker, const int iHealthNow,
 void CBotEmpires::handleWeapons()
 {
 	watchdogEmpiresEngineerBuildAction("handleWeapons");
+
+	if (m_hEmpiresBarracksRepair.get() != nullptr)
+	{
+		if (isEmpiresEngineerRepairActionActive())
+			handleEmpiresEngineerRepairAction();
+		return;
+	}
 
 	// Commander movement owns the bot's objective and input boundary.  Do not
 	// let combat, support or diagnostic action handlers replace it.
@@ -3081,6 +3094,9 @@ void CBotEmpires::sendEmpiresClassSwitch()
 
 void CBotEmpires::died(edict_t* pKiller, const char* pszWeapon)
 {
+	m_hEmpiresBarracksRepair = nullptr;
+	m_flEmpiresBarracksScanAt = 0.0f;
+	m_flEmpiresBarracksHoldUntil = 0.0f;
 	m_bEmpiresClassSwitchRespawn = false;
 	sendEmpiresClassSwitch();
 	// Cover outcome for the hurt-cover A/B (rcbot_empires_threat_map): died while still in cover.
@@ -3916,6 +3932,15 @@ void CBotEmpires::alterOutgoingUserCmd(CBotCmd& command)
 		return;
 	if (applyEmpiresLawlietCommand(command))
 		return;
+
+	if (m_hEmpiresBarracksRepair.get() != nullptr)
+	{
+		const bool waiting = m_flEmpiresBarracksHoldUntil > 0.0f;
+		if (waiting)
+			command.forwardmove = command.sidemove = command.upmove = 0.0f;
+		command.buttons &= waiting ? IN_DUCK : IN_ATTACK;
+		return;
+	}
 
 	// This is the final command boundary. A competing action may have left
 	// stale attack or movement buttons in the generic command, but it must never
@@ -5168,7 +5193,8 @@ void CBotEmpires::onNavigationIntentTerminal(
 		m_iEmpiresSquadSpatialRequestToken = 0;
 		return;
 	}
-	if (m_bSkirmishPausedOrder && result == RCBotNavigation::Result::CANCELLED)
+	if ((m_bSkirmishPausedOrder || m_hEmpiresBarracksRepair.get() != nullptr) &&
+		result == RCBotNavigation::Result::CANCELLED)
 		return;
 	if (!m_commanderMoveShadow.HasActiveOrder() ||
 		intent.id != m_iEmpiresCommanderMoveNavigationIntentId)
@@ -6028,6 +6054,9 @@ void CBotEmpires::getTasks(const unsigned iIgnore)
 	// covers the brief Parent->Decision dispatch window so legacy squad offsets
 	// cannot acquire movement while validated child slots are being resolved.
 	if (ownsEmpiresSquadSpatialMovement())
+		return;
+
+	if (handleEmpiresBarracksRepair())
 		return;
 
 	// A real Commander MOVE (or the test hook that drives this same consumer)
@@ -7545,13 +7574,16 @@ void CBotEmpires::modThink()
 			at.x, at.y, at.z);
 		helpers->ClientCommand(m_pEdict, "kill\n");
 	}
+	const bool repairingBarracks = m_hEmpiresBarracksRepair.get() != nullptr;
 	tickEmpiresLawliet();
-	tickEmpiresVehicle();
+	if (!repairingBarracks)
+		tickEmpiresVehicle();
 	tickEmpiresVoidSuicide();
-	tickEmpiresKillSpawn();
+	if (!repairingBarracks)
+		tickEmpiresKillSpawn();
 	const int lawlietClient = engine != nullptr && m_pEdict != nullptr ? engine->IndexOfEdict(m_pEdict) : 0;
 	const bool lawlietBusy = lawlietClient > 0 && EmpiresLawlietBlocksSideTasks(getTeam(), lawlietClient);
-	if (!empiresVehicleOwnsBot() && !commanderVehicleEntryActive() && !lawlietBusy)
+	if (!repairingBarracks && !empiresVehicleOwnsBot() && !commanderVehicleEntryActive() && !lawlietBusy)
 	{
 		tickEmpiresTacticalReload();
 		// EngiBots: ammo calls of vehicles at the base only (human test 15.11.: a tank called for
@@ -8618,7 +8650,8 @@ bool CBotEmpires::requestEmpiresBuildAssignment(edict_t* building, int tier)
 // The Engineer kit traces only 100 units from the eye (server binary,
 // CWeaponNFEngineerKit::PrimaryAttack), so what counts is the distance to the
 // building's collision surface, not to its origin.
-bool CBotEmpires::findEmpiresKitAim(edict_t* building, const Vector& eye, Vector& aim, const bool keepAim) const
+bool CBotEmpires::findEmpiresKitAim(edict_t* building, const Vector& eye, Vector& aim, const bool keepAim,
+	bool insideBarracks) const
 {
 	constexpr float kReach = 92.0f;
 	if (enginetrace == nullptr || building == nullptr || building->IsFree() ||
@@ -8650,26 +8683,33 @@ bool CBotEmpires::findEmpiresKitAim(edict_t* building, const Vector& eye, Vector
 		if (!hit.startsolid && hit.fraction < 1.0f && world.fraction >= hit.fraction)
 			return true;
 	}
+	const auto probe = [&](float direction, float rise) {
+		Vector dir(std::cos(direction), std::sin(direction), rise);
+		VectorNormalize(dir);
+		Ray_t ray;
+		ray.Init(eye, eye + dir * kReach);
+		trace_t hit;
+		enginetrace->ClipRayToEntity(ray, MASK_SHOT, building->GetIServerEntity(), &hit);
+		if (hit.startsolid || hit.fraction >= 1.0f || hit.fraction * kReach >= best)
+			return;
+		trace_t world;
+		enginetrace->TraceRay(ray, MASK_SHOT, &worldOnly, &world);
+		if (world.fraction < hit.fraction)
+			return;
+		best = hit.fraction * kReach;
+		aim = eye + dir * (best + 8.0f);
+		found = true;
+	};
 	for (const float yawOffset : {0.0f, -0.35f, 0.35f, -0.7f, 0.7f})
-	{
 		for (const float rise : {0.0f, -0.35f, 0.35f, -0.7f})
-		{
-			Vector dir(std::cos(yaw + yawOffset), std::sin(yaw + yawOffset), rise);
-			VectorNormalize(dir);
-			Ray_t ray;
-			ray.Init(eye, eye + dir * kReach);
-			trace_t hit;
-			enginetrace->ClipRayToEntity(ray, MASK_SHOT, building->GetIServerEntity(), &hit);
-			if (hit.startsolid || hit.fraction >= 1.0f || hit.fraction * kReach >= best)
-				continue;
-			trace_t world;
-			enginetrace->TraceRay(ray, MASK_SHOT, &worldOnly, &world);
-			if (world.fraction < hit.fraction)
-				continue;
-			best = hit.fraction * kReach;
-			aim = eye + dir * (best + 8.0f);
-			found = true;
-		}
+			probe(yaw + yawOffset, rise);
+	if (!found && insideBarracks)
+	{
+		// An Engineer inside a barracks can be closer to the outer wall or the floor
+		// than to the surfaces in the direction of the building origin.
+		for (int i = 0; i < 8; ++i)
+			for (const float rise : {0.0f, -0.65f, -2.5f})
+				probe(yaw + i * 0.7853982f, rise);
 	}
 	return found;
 }
@@ -12238,6 +12278,7 @@ void CBotEmpires::observeEmpiresSquadGameplay()
 	}
 
 	int unassignedBotCount = 0;
+	int teamBotCount = 0; // TODO 32 lane squads: bots on this team, the bot itself included
 	int lowestUnassignedBotUserId = 0;
 	std::vector<RCBotEmpiresSquadJoin::SquadObservation> squads;
 	const int currentUserId = engine->GetPlayerUserId(m_pEdict);
@@ -12283,6 +12324,7 @@ void CBotEmpires::observeEmpiresSquadGameplay()
 		CBot* pOtherBot = CBots::getBotPointer(pPlayer);
 		if (pOtherBot == nullptr || pOtherBot->isControlledTestOnly())
 			continue;
+		++teamBotCount;
 		if (teammateSquad > 0)
 			continue;
 
@@ -12299,6 +12341,9 @@ void CBotEmpires::observeEmpiresSquadGameplay()
 	}
 
 	RCBotEmpiresSquadJoin::Input input;
+	// TODO 32: one bot squad per lane (the commander bot does not join a squad).
+	if (rcbot_empires_squad_lane_split.GetBool())
+		input.targetSize = RCBotEmpiresSquadJoin::LaneSquadSize((std::max)(0, teamBotCount - 1));
 	input.ownSquad = squad;
 	input.attempts = m_iEmpiresSquadJoinAttempts;
 	input.unassignedBots = unassignedBotCount;
@@ -15224,6 +15269,54 @@ bool CBotEmpires::resolveBootstrapSpawnId(const int team, int& spawnId, edict_t*
 		}
 		if (chosen != nullptr)
 			reason = "vf-buyer";
+	}
+
+	// Rule 2b (TODO 31, user 29.11.): with squad lanes active a bot spawns at the most forward spawn of its own
+	// lane (forward barracks, APC, flag group), so it does not cross the map to reach its lane. Lanes as the team
+	// director draws them: own CV to enemy CV axis (FlankSideOf). Nothing forward in the lane: rules below.
+	if (chosen == nullptr && !hasConfiguredSpawnId && ownCvKnown && rcbot_empires_spawn_lane.GetBool() &&
+		engine != nullptr && gpGlobals != nullptr)
+	{
+		const EmpiresTeamDirector::Board* board = EmpiresTeamDirectorBoard(team);
+		const int client = engine->IndexOfEdict(m_pEdict);
+		const int myLane = board != nullptr && board->flanks && client > 0 && client < EmpiresTeamDirector::kMaxClients ?
+			board->flank[client] : EmpiresTeamDirector::FLANK_NONE;
+		const char* enemyCvClassLane = enemyTeam == EMP_TEAM_NF ? "emp_nf_commander" : "emp_imp_commander";
+		Vector enemyCvLane = vec3_origin;
+		bool enemyCvLaneKnown = false;
+		if (myLane != EmpiresTeamDirector::FLANK_NONE)
+			for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities && !enemyCvLaneKnown; ++i)
+			{
+				edict_t* e = engine->PEntityOfEntIndex(i);
+				if (e != nullptr && !e->IsFree() && e->GetClassName() != nullptr &&
+					std::strcmp(e->GetClassName(), enemyCvClassLane) == 0)
+				{
+					enemyCvLane = CBotGlobals::entityOrigin(e);
+					enemyCvLaneKnown = true;
+				}
+			}
+		if (enemyCvLaneKnown)
+		{
+			const float h[3] = { ownCvOrigin.x, ownCvOrigin.y, ownCvOrigin.z };
+			const float en[3] = { enemyCvLane.x, enemyCvLane.y, enemyCvLane.z };
+			for (const SpawnCandidate& c : candidates)
+			{
+				if (!candidateUsable(c) || !c.enabled || dist2D(c.origin, ownCvOrigin) < 2500.0f)
+					continue;
+				const float q[3] = { c.origin.x, c.origin.y, c.origin.z };
+				if (EmpiresTeamDirector::FlankSideOf(h, en, q) != myLane)
+					continue;
+				if (chosen == nullptr || c.frontDist2D < chosen->frontDist2D)
+					chosen = &c;
+			}
+			if (chosen != nullptr)
+			{
+				reason = "lane";
+				RCBOT_DIAG("[RCBOT2] spawn-select lane userid=%d lane=%d spawn_id=%d at=(%.0f %.0f) front=%.0f\n",
+					engine->GetPlayerUserId(m_pEdict), myLane, chosen->id, chosen->origin.x, chosen->origin.y,
+					chosen->frontDist2D);
+			}
+		}
 	}
 
 	// Rule 3: Living friendly APC with active spawn point -> infantry attacks from APC.

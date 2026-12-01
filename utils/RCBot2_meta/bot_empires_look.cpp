@@ -226,8 +226,9 @@ bool CBotEmpires::applyCustomLookAngles(const QAngle& requiredAngles, QAngle& vi
 		targetPitch = EmpiresLookLogic::ClampFloat(targetPitch + dPitch, -89.0f, 89.0f);
 	}
 
-	// Freeze pitch when non-combat look target is nearly straight above/below (< 48 HU 2D).
-	const bool freezePitch = !combat && !urgent && !onLadder() &&
+	// Keep casual vertical looks level, but the kit must reach close repair surfaces
+	// even when aiming down from inside a barracks (Canyon 20261129-220544).
+	const bool freezePitch = !combat && !urgent && !onLadder() && !isEmpiresEngineerRepairActionActive() &&
 		m_iLookTask != LOOK_GROUND && (m_vLookAt - getEyePosition()).Length2D() < 48.0f;
 
 	float pitch = viewAngles.x;

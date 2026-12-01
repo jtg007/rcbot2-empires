@@ -61,6 +61,7 @@
 #include "bot.h"
 #include "bot_empires_binary.h"
 #include "bot_cvars.h"
+#include <chrono>
 #include "bot_schedule.h"
 #include "bot_task.h"
 #include "bot_buttons.h"
@@ -399,6 +400,7 @@ void CBroadcastVoiceCommand :: execute ( CBot *pBot )
 void CBot::runPlayerMove()
 {
 	const int cmdnumbr = cmd.command_number + 1;
+	beforePlayerCommand();
 
 	//////////////////////////////////
 	Q_memset(&cmd, 0, sizeof cmd);
@@ -5192,12 +5194,23 @@ void CBots :: botThink ()
 
 #endif
 
+	// TODO 27 (start lag, Canyon 31-bot playtest 20261129-184942: game time ran at 58 % for 30 s when the bots
+	// left the spawn): time think and player move of every bot; a frame that needs >= 15 ms logs both totals
+	// and the three most expensive bots (bot-frame), so the next run shows which part and which bots.
+	const bool frameProfile = rcbot_empires_frame_profile.GetBool();
+	using FrameClock = std::chrono::steady_clock;
+	long long frameThinkUs = 0, frameMoveUs = 0;
+	int frameBots = 0;
+	struct FrameTop { int userId = -1; long long us = 0; long long thinkUs = 0; };
+	FrameTop frameTop[3];
 	for ( short i = 0; i < RCBOT_MAXPLAYERS; i ++ )
 	{
 		pBot = m_Bots[i];
 
 		if ( pBot->inUse() )
 		{
+			const FrameClock::time_point botStart = frameProfile ? FrameClock::now() : FrameClock::time_point();
+			long long botThinkUs = 0;
 			if (pBot->suppressBotThink())
 			{
 				if (!wasSuppressed[i])
@@ -5233,6 +5246,8 @@ void CBots :: botThink ()
 				pBot->setMoveLookPriority(MOVELOOK_THINK);
 				pBot->think();
 				pBot->setMoveLookPriority(MOVELOOK_EVENT);
+				if (frameProfile)
+					botThinkUs = std::chrono::duration_cast<std::chrono::microseconds>(FrameClock::now() - botStart).count();
 
 				#ifdef _DEBUG
 
@@ -5254,7 +5269,32 @@ void CBots :: botThink ()
 			}
 
 			pBot->runPlayerMove();
+			if (frameProfile)
+			{
+				const long long botUs = std::chrono::duration_cast<std::chrono::microseconds>(FrameClock::now() - botStart).count();
+				frameThinkUs += botThinkUs;
+				frameMoveUs += botUs - botThinkUs;
+				++frameBots;
+				int slot = -1;
+				for (int k = 0; k < 3; ++k)
+					if (botUs > frameTop[k].us && (slot < 0 || frameTop[k].us < frameTop[slot].us))
+						slot = k;
+				if (slot >= 0)
+				{
+					frameTop[slot].userId = engine->GetPlayerUserId(pBot->getEdict());
+					frameTop[slot].us = botUs;
+					frameTop[slot].thinkUs = botThinkUs;
+				}
+			}
 		}
+	}
+	if (frameProfile && frameThinkUs + frameMoveUs >= 15000)
+	{
+		std::sort(frameTop, frameTop + 3, [](const FrameTop& a, const FrameTop& b) { return a.us > b.us; });
+		RCBOT_DIAG("[RCBOT2] bot-frame us=%lld think_us=%lld move_us=%lld bots=%d top=%d:%lld/%lld,%d:%lld/%lld,%d:%lld/%lld\n",
+			frameThinkUs + frameMoveUs, frameThinkUs, frameMoveUs, frameBots,
+			frameTop[0].userId, frameTop[0].us, frameTop[0].thinkUs, frameTop[1].userId, frameTop[1].us, frameTop[1].thinkUs,
+			frameTop[2].userId, frameTop[2].us, frameTop[2].thinkUs);
 	}
 
 #ifdef _DEBUG

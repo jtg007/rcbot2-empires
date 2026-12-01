@@ -3,6 +3,9 @@
 #ifndef __BOT_EMPIRES_WRECK_CLEAR_H__
 #define __BOT_EMPIRES_WRECK_CLEAR_H__
 
+struct edict_t;
+bool EmpiresVehicleIsWreck(const edict_t* vehicle);
+
 namespace EmpiresWreckClear
 {
 constexpr float kFactoryBayRadius = 500.0f;    // emp_vehicle_build +-150 box + vehicle half-length

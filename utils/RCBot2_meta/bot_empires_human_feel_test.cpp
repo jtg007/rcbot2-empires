@@ -145,6 +145,21 @@ int main()
 		Check(g.update(40.0f, in) == BuddyWaitEvent::STARTED && g.active, "group push starts after cooldown");
 		Check(g.update(44.6f, in) == BuddyWaitEvent::ENDED_TIMEOUT && !g.active, "group push times out at 4.5 s");
 	}
+	{
+		GroupPushWaitState g;
+		GroupPushInput in;
+		in.valid = in.trailingBuddy = in.cohesion = true;
+		in.goalDist = 5000.0f;
+		in.buddyUserId = 5;
+		in.buddyDist = 2000.0f;
+		Check(g.update(10.0f, in) == BuddyWaitEvent::STARTED, "squad waits early on a long route");
+		Check(g.update(15.0f, in) == BuddyWaitEvent::NONE && g.active, "squad waits past the legacy limit");
+		Check(g.update(22.0f, in) == BuddyWaitEvent::ENDED_TIMEOUT, "squad wait stops after 12 s");
+		Check(g.update(33.9f, in) == BuddyWaitEvent::NONE, "squad wait respects its cooldown");
+		Check(g.update(34.0f, in) == BuddyWaitEvent::STARTED, "squad can wait again after 12 s");
+		in.buddyDist = 500.0f;
+		Check(g.update(36.0f, in) == BuddyWaitEvent::ENDED_DONE, "squad moves on once buddy closes in");
+	}
 
 	// Road mine placement eligibility.
 	{

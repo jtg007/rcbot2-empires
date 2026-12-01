@@ -292,6 +292,22 @@ def audit_run(run_dir, session_override=None, short_scenario=False):
         "stall_escalate_total": 0,
         "stall_escalate_by_who": {},
         "match_flow_deviations": [],
+        # 29.11. playtest 184942 package (TODO 25-32)
+        "buildup_done": {},
+        "lane_escorts": 0,
+        "lane_barracks": 0,
+        "lane_barracks_walks": 0,
+        "skirmish_starts": 0,
+        "skirmish_switches": 0,
+        "skirmish_secs": [],
+        "skirmish_median_secs": 0.0,
+        "spawn_total": 0,
+        "spawn_lane": 0,
+        "all_defend": 0,
+        "vehicle_all_defend": 0,
+        "apc_flee": 0,
+        "bot_frames_15ms": 0,
+        "bot_frame_max_us": 0,
     }
 
     if os.path.isfile(summary_path):
@@ -436,6 +452,40 @@ def audit_run(run_dir, session_override=None, short_scenario=False):
         if m:
             metrics["jump_total"] += int(m.group(2))
 
+        if "[RCBOT2] team-director " in line and " buildup-done " in line:
+            tm = re.search(r"team=(\d+) buildup-done t=([\d.]+)", line)
+            if tm:
+                metrics["buildup_done"][tm.group(1)] = float(tm.group(2))
+        elif "[RCBOT2] commander-econ lane-escort " in line:
+            metrics["lane_escorts"] += 1
+        elif "[RCBOT2] commander-econ lane-barracks-walk " in line:
+            metrics["lane_barracks_walks"] += 1
+        elif "[RCBOT2] commander-econ lane-barracks " in line:
+            metrics["lane_barracks"] += 1
+        elif "[RCBOT2] skirmish start " in line:
+            metrics["skirmish_starts"] += 1
+        elif "[RCBOT2] skirmish switch " in line:
+            metrics["skirmish_switches"] += 1
+        elif "[RCBOT2] skirmish end " in line:
+            sm = re.search(r"secs=([\d.]+)", line)
+            if sm:
+                metrics["skirmish_secs"].append(float(sm.group(1)))
+        elif "[RCBOT2] spawn-select lane " in line:
+            metrics["spawn_lane"] += 1
+        elif "[RCBOT2] spawn-select userid=" in line:
+            metrics["spawn_total"] += 1
+        elif "[RCBOT2] team-director " in line and " all-defend start " in line:
+            metrics["all_defend"] += 1
+        elif "[RCBOT2] vehicle all-defend " in line:
+            metrics["vehicle_all_defend"] += 1
+        elif "[RCBOT2] vehicle apc-flee " in line:
+            metrics["apc_flee"] += 1
+        elif "[RCBOT2] bot-frame us=" in line:
+            fm = re.search(r"bot-frame us=(\d+)", line)
+            if fm:
+                metrics["bot_frames_15ms"] += 1
+                metrics["bot_frame_max_us"] = max(metrics["bot_frame_max_us"], int(fm.group(1)))
+
         m = RE_STALL_ESCALATE.search(line)
         if m:
             metrics["stall_escalate_total"] += 1
@@ -452,6 +502,9 @@ def audit_run(run_dir, session_override=None, short_scenario=False):
                 if us >= 15000:
                     metrics["cpu_spikes_15ms"] += 1
 
+    secs = sorted(metrics["skirmish_secs"])
+    metrics["skirmish_median_secs"] = round(secs[len(secs) // 2], 1) if secs else 0.0
+    metrics.pop("skirmish_secs", None)
     metrics["goal_roam_fail_loops"] = sum(1 for _, c in roam_fail_counts.items() if c >= 5)
     metrics["stall_escalate_by_who"] = dict(stall_counts.most_common(12))
 
@@ -577,6 +630,29 @@ def audit_run(run_dir, session_override=None, short_scenario=False):
     check("perf", "cpu_spikes_>=15ms",
           "WARN" if metrics["cpu_spikes_15ms"] > 10 or metrics["cpu_max_us"] >= 40000 else "PASS",
           f"max={metrics['cpu_max_us']/1000.0:.1f}ms spikes(>=15ms)={metrics['cpu_spikes_15ms']}")
+    # Whole bot frame (rcbot_empires_frame_profile, TODO 27): start lag when all bots leave the spawn.
+    check("perf", "bot_frames_>=15ms",
+          "WARN" if metrics["bot_frames_15ms"] > 50 or metrics["bot_frame_max_us"] >= 50000 else "PASS",
+          f"frames={metrics['bot_frames_15ms']} max={metrics['bot_frame_max_us']/1000.0:.1f}ms")
+
+    # 7. Team plan (TODO 25/31/32): lanes, build-up before the push, lane spawns, all-in defense.
+    lane_activity = metrics["lane_escorts"] + metrics["lane_barracks"] + metrics["lane_barracks_walks"]
+    if lane_activity > 0 or metrics["buildup_done"]:
+        done = ", ".join(f"team{t}@{v:.0f}s" for t, v in sorted(metrics["buildup_done"].items())) or "none"
+        lvl = "WARN" if lane_activity > 0 and not metrics["buildup_done"] else "PASS"
+        check("teamplan", "lane_buildup", lvl,
+              f"escorts={metrics['lane_escorts']} barracks={metrics['lane_barracks']} walks={metrics['lane_barracks_walks']} buildup_done={done}")
+    if metrics["spawn_total"] + metrics["spawn_lane"] > 0:
+        check("teamplan", "lane_spawns", "PASS",
+              f"lane={metrics['spawn_lane']} of {metrics['spawn_total']} spawn selections")
+    if metrics["all_defend"] or metrics["vehicle_all_defend"] or metrics["apc_flee"]:
+        check("teamplan", "base_defense_all", "PASS",
+              f"all_defend={metrics['all_defend']} vehicles_home={metrics['vehicle_all_defend']} apc_flee={metrics['apc_flee']}")
+    # Fight flow (TODO 26): very short fights mean stop-and-go restarts.
+    if metrics["skirmish_starts"] >= 10:
+        check("combat", "skirmish_flow",
+              "WARN" if metrics["skirmish_median_secs"] < 2.0 else "PASS",
+              f"starts={metrics['skirmish_starts']} switches={metrics['skirmish_switches']} median={metrics['skirmish_median_secs']}s")
 
     metrics["checks"] = checks
     metrics["fail_count"] = sum(1 for c in checks if c["level"] == "FAIL")
@@ -618,6 +694,10 @@ def print_compare(a, b):
         ("vehicle give-ups", a["vehicle_give_ups"], b["vehicle_give_ups"], False),
         ("goal-roam loops", a["goal_roam_fail_loops"], b["goal_roam_fail_loops"], False),
         ("CPU max (ms)", round(a["cpu_max_us"] / 1000.0, 1), round(b["cpu_max_us"] / 1000.0, 1), False),
+        ("bot frames>=15ms", a.get("bot_frames_15ms", 0), b.get("bot_frames_15ms", 0), False),
+        ("skirmish median s", a.get("skirmish_median_secs", 0.0), b.get("skirmish_median_secs", 0.0), True),
+        ("lane escorts", a.get("lane_escorts", 0), b.get("lane_escorts", 0), True),
+        ("lane barracks", a.get("lane_barracks", 0), b.get("lane_barracks", 0), True),
     ]
     sa, sb = a.get("snapshots", {}), b.get("snapshots", {})
     if sa.get("available") and sb.get("available"):

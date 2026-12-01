@@ -101,6 +101,22 @@ inline SkirmishBandResult ComputeSkirmishBand(const SkirmishBandInput& in)
 	return out;
 }
 
+// TODO 26 (Canyon 16v16 playtest 20261129-184942): fights ended after a median 2.5 s, 18x enemy-far and 9x
+// new-enemy, and each restart resumed the order, stopped again and ran to contact cover again (stop-and-go).
+// With continuity a fight ends on distance only after the enemy stayed beyond the leave distance this long,
+// and a new enemy switches the target without restarting the fight.
+constexpr float kSkirmishFarGrace = 2.0f;
+inline bool ShouldEndSkirmishFar(bool continuity, bool active, float farForSeconds)
+{
+	if (!continuity || !active)
+		return true;
+	return farForSeconds >= kSkirmishFarGrace;
+}
+inline bool ShouldSwitchSkirmishTarget(bool continuity, bool active, bool sameEnemy)
+{
+	return continuity && active && !sameEnemy;
+}
+
 // Hysteresis exit distance for handleEmpiresSkirmish (bounded so long-range bots never freeze).
 inline float ComputeLeaveDist(float farDist, bool skirmishActive, bool scoutFlank, bool engineerRear)
 {

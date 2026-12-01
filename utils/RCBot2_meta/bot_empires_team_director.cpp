@@ -4,6 +4,8 @@
 // enemies and unfinished enemy buildings next to own buildings.
 #include "bot.h"
 #include "bot_cvars.h"
+
+int EmpiresVehicleArmorSide(const edict_t* e, int side); // bot_empires_vehicle.cpp
 #include "bot_empires.h"
 #include "bot_empires_binary.h"
 #include "bot_empires_lawliet.h"
@@ -68,6 +70,8 @@ struct TeamState
 	float nextLog = 0.0f;
 	std::string lastSignature;
 	float alertUntil = -1.0f;
+	float allDefendUntil = -1.0f; // TODO 32 all-in base defense
+	bool buildupLogged = false;
 	int alertScore = 0;       // threat score of board.alert's own building, last time it triggered
 	float alertSeen = -1.0f;  // last time board.alert's building triggered itself
 	Stabilization stabilization;
@@ -1170,6 +1174,37 @@ void CBotEmpires::tickTeamDirector()
 			threatReason = reason;
 		}
 	}
+	// TODO 32 all-in base defense (user 29.11.): more than one enemy vehicle at the own CV while the CV is hit
+	// sends every free infantry bot home (kill-spawn with emergency rules); the CV becomes the alert target.
+	if (rcbot_empires_base_defense_all.GetBool() && ownCvKnown)
+	{
+		int nearCv = 0;
+		for (const Vector& v : enemyVehicles)
+			if (Dist2D(v, ownCv) < kAllDefendRadius)
+				++nearCv;
+		const Watched* cvWatched = nullptr;
+		for (const Watched& w : watched)
+			if (std::strcmp(w.kind, "cv") == 0)
+				cvWatched = &w;
+		bool armorSideGone = false;
+		edict_t* cvEdict = ownCvEntity > 0 ? engine->PEntityOfEntIndex(ownCvEntity) : nullptr;
+		for (int side = 0; side < 4 && cvEdict != nullptr; ++side)
+		{
+			const int armor = EmpiresVehicleArmorSide(cvEdict, side);
+			armorSideGone = armorSideGone || (armor >= 0 && armor <= 0);
+		}
+		if (cvWatched != nullptr && AllDefendTriggered(nearCv, cvWatched->damaged, armorSideGone, cvHealthShare,
+			rcbot_empires_base_defense_all_hull.GetFloat()))
+		{
+			if (now > state.allDefendUntil)
+				RCBOT_DIAG("[RCBOT2] team-director team=%d all-defend start vehicles=%d hull=%.2f t=%.0f\n", team, nearCv,
+					cvHealthShare, now);
+			state.allDefendUntil = now + kAllDefendHold;
+			threat = cvWatched;
+			threatReason = "all-defend";
+			threatScore = 100000;
+		}
+	}
 	if (threat != nullptr)
 	{
 		Vector spot;
@@ -1239,6 +1274,7 @@ void CBotEmpires::tickTeamDirector()
 		}
 	}
 	board.phase = alert ? PHASE_BASE_ALERT : (now <= state.stabilization.until ? PHASE_STABILIZE : PHASE_PUSH);
+	board.allDefend = alert && now <= state.allDefendUntil;
 
 	// --- Roles of the free infantry bots (stable by client index).
 	int clients[kMaxClients];
@@ -1309,8 +1345,6 @@ void CBotEmpires::tickTeamDirector()
 			++distinctBotSquads;
 		}
 	}
-	board.flanks = FlanksActive(rcbot_empires_squad_flanks.GetBool(), count, distinctBotSquads) && homeKnown && enemyCvKnown;
-	const bool threeLanes = ThreeLanesActive(rcbot_empires_squad_flanks.GetBool(), count, distinctBotSquads) && homeKnown && enemyCvKnown;
 	auto flankOf = [&](const Vector& spot)
 	{
 		if (!homeKnown || !enemyCvKnown)
@@ -1319,6 +1353,69 @@ void CBotEmpires::tickTeamDirector()
 		const float p[3] = { spot.x, spot.y, spot.z };
 		return FlankSideOf(h, en, p);
 	};
+	auto axisFraction = [&](const Vector& spot)
+	{
+		const float ax = enemyCv.x - home.x, ay = enemyCv.y - home.y;
+		const float len2 = ax * ax + ay * ay;
+		return len2 < 1.0f ? 0.0f : ((spot.x - home.x) * ax + (spot.y - home.y) * ay) / len2;
+	};
+	// TODO 32 (user 29.11.): lanes from the map on every map, one lane per bot squad (2 or 3).
+	const bool mapLanes = rcbot_empires_lane_map.GetBool() && rcbot_empires_squad_flanks.GetBool() &&
+		homeKnown && enemyCvKnown && count >= kFlankMinFree;
+	board.laneCount = 0;
+	if (mapLanes)
+	{
+		int sidePoints[4] = {};
+		for (const Candidate& r : resources)
+			++sidePoints[flankOf(r.spot)];
+		board.laneCount = PickMapLanes(sidePoints, distinctBotSquads, board.lanes);
+		board.flanks = board.laneCount >= 2;
+	}
+	else
+		board.flanks = FlanksActive(rcbot_empires_squad_flanks.GetBool(), count, distinctBotSquads) && homeKnown && enemyCvKnown;
+	const bool threeLanes = mapLanes ? board.laneCount >= 2 :
+		ThreeLanesActive(rcbot_empires_squad_flanks.GetBool(), count, distinctBotSquads) && homeKnown && enemyCvKnown;
+	// TODO 32 build-up: every lane its refinery and the forward barracks before the push (own half only).
+	board.buildup = false;
+	if (mapLanes && board.laneCount >= 2 && rcbot_empires_buildup_phase.GetBool())
+	{
+		int lanesWithRefinery = 0;
+		for (int l = 0; l < board.laneCount; ++l)
+		{
+			const int lane = board.lanes[l];
+			bool served = false;
+			for (const Candidate& r : ownForward)
+				served = served || (std::strcmp(r.kind, "own-refinery") == 0 && flankOf(r.spot) == lane);
+			if (!served)
+			{
+				// No free point left on the own half of this lane: nothing to build there.
+				bool freePoint = false;
+				for (const Candidate& r : resources)
+				{
+					if (flankOf(r.spot) != lane || axisFraction(r.spot) > kLaneOwnHalfFraction)
+						continue;
+					bool taken = false;
+					for (const Vector& ref : refineries)
+						taken = taken || Dist2D(ref, r.spot) < 400.0f;
+					freePoint = freePoint || !taken;
+				}
+				served = !freePoint;
+			}
+			if (served)
+				++lanesWithRefinery;
+		}
+		int forwardBarracks = 0;
+		for (const Candidate& b : ownBarracks)
+			if (axisFraction(b.spot) >= 0.20f)
+				++forwardBarracks;
+		board.buildup = !BuildupDone(board.laneCount, lanesWithRefinery, forwardBarracks, now);
+		if (!board.buildup && !state.buildupLogged)
+		{
+			state.buildupLogged = true;
+			RCBOT_DIAG("[RCBOT2] team-director team=%d buildup-done t=%.0f lanes=%d refinery_lanes=%d forward_barracks=%d\n",
+				team, now, board.laneCount, lanesWithRefinery, forwardBarracks);
+		}
+	}
 
 	// --- Push goals: open / enemy flags nearest home; without flags enemy refineries, forward barracks
 	// and free resource points; the enemy CV last.
@@ -1413,6 +1510,10 @@ void CBotEmpires::tickTeamDirector()
 		if (ApproachSpot(enemyCv, homeKnown, home, 450.0f, spot) && reachable(spot))
 			push.push_back({ enemyCvEntity, spot, enemyCvFromAnchor ? "enemy-base" : "enemy-cv", 0.0f });
 	}
+	// TODO 32 build-up: squads secure their lane on the own half; the enemy half waits until it is done.
+	if (board.buildup)
+		push.erase(std::remove_if(push.begin(), push.end(),
+			[&](const Candidate& c) { return axisFraction(c.spot) > kLaneOwnHalfFraction; }), push.end());
 	std::sort(push.begin(), push.end(), [](const Candidate& a, const Candidate& b) { return a.sortKey < b.sortKey; });
 	{
 		std::vector<int> sides;
@@ -1492,6 +1593,12 @@ void CBotEmpires::tickTeamDirector()
 			board.split.defense += board.split.push;
 		board.split.push = 0;
 	}
+	if (board.allDefend)
+	{
+		board.split.defense = count;
+		board.split.hold = 0;
+		board.split.push = 0;
+	}
 	int roles[kMaxClients];
 	AssignRoles(prev, locked, count, board.split, roles);
 	int pushIndex = 0, holdIndex = 0;
@@ -1500,7 +1607,9 @@ void CBotEmpires::tickTeamDirector()
 		const int i = clients[k];
 		board.role[i] = roles[k];
 		const int squad = squads[k];
-		board.flank[i] = board.flanks ? SquadFlank(squad, squad > 0 && squad < kMaxClients && humanLed[squad], threeLanes) : FLANK_NONE;
+		const bool squadHumanLed = squad > 0 && squad < kMaxClients && humanLed[squad];
+		board.flank[i] = !board.flanks ? FLANK_NONE : (mapLanes ? SquadMapLane(squad, squadHumanLed, board.lanes, board.laneCount) :
+			SquadFlank(squad, squadHumanLed, threeLanes));
 		if (roles[k] == ROLE_PUSH)
 		{
 			const int side = FlankGoal(board.pushSide, board.pushCount, board.flank[i]);
@@ -1827,6 +1936,7 @@ void CBotEmpires::tickEmpiresKillSpawn()
 	in.ticketsMax = board->ticketsMax;
 	in.sinceOwnKillSpawn = now - m_flKillSpawnLast;
 	in.sinceTeamKillSpawn = now - state->board.lastKillSpawn;
+	in.emergency = board->allDefend && std::strcmp(reason, "base-alert") == 0;
 	const char* block = KillSpawnBlock(in);
 	if (block != nullptr)
 	{

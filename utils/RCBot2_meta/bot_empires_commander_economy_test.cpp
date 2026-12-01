@@ -54,6 +54,39 @@ int main()
 
 	inventory.count[VehicleFactory] = 1;
 	Require(NextBuild(inventory, 400.0f, type) == Decision::Build && type == Repair, "ECON-5 repair pad right after the factory (M5)");
+	{
+		// TODO 25: start of a real-economy match, no engineer at a resource point yet (no refinery site).
+		Inventory start;
+		start.count[Barracks] = 1; // the map's start barracks
+		for (int t = 0; t < TypeCount; ++t)
+			start.siteAvailable[t] = true;
+		start.siteAvailable[Refinery] = false;
+		BuildType pick = Refinery;
+		Require(NextBuild(start, 450.0f, pick, -1, true, false) == Decision::Build && pick == Radar,
+			"RFRES-1 legacy: radar takes the start money while refineries have no site");
+		Require(NextBuild(start, 450.0f, pick, -1, true, true) == Decision::NoSite,
+			"RFRES-2 reserve: 450 - 2x100 < 400, the radar waits for the refineries");
+		Require(NextBuild(start, 650.0f, pick, -1, true, true) == Decision::Build && pick == Radar,
+			"RFRES-3 reserve: enough money above the reserve builds the radar");
+		start.count[Refinery] = 1;
+		Require(NextBuild(start, 450.0f, pick, -1, true, true) == Decision::NoSite,
+			"RFRES-4 one refinery: 450 - 100 < 400 still waits");
+		start.count[Refinery] = 2;
+		Require(NextBuild(start, 450.0f, pick, -1, true, true) == Decision::Build && pick == Radar,
+			"RFRES-5 two refineries: no reserve");
+		start.count[Refinery] = 0;
+		start.siteAvailable[Refinery] = true;
+		Require(NextBuild(start, 450.0f, pick, -1, true, true) == Decision::Build && pick == Refinery,
+			"RFRES-6 refinery site available: refinery first");
+	}
+	{
+		// TODO 25 lane barracks: own CV at (0,0), enemy CV at (10000,0).
+		Require(std::fabs(AxisFraction(0, 0, 10000, 0, 4500, 3000) - 0.45f) < 0.001f, "LANEB-1 fraction ignores the lateral offset");
+		Require(LaneBarracksSpotOk(AxisFraction(0, 0, 10000, 0, 4500, -2500)), "LANEB-2 45 % is a lane barracks spot");
+		Require(!LaneBarracksSpotOk(AxisFraction(0, 0, 10000, 0, 6000, 0)), "LANEB-3 past the middle is refused");
+		Require(!LaneBarracksSpotOk(AxisFraction(0, 0, 10000, 0, 1500, 0)), "LANEB-4 next to the base is no forward barracks");
+		Require(AxisFraction(0, 0, 0, 0, 5, 5) == 0.0f, "LANEB-5 unknown enemy base: fraction 0");
+	}
 
 	Require(NextBuild(inventory, 50.0f, type) == Decision::Saving && type == Repair, "ECON-6 saves instead of skipping");
 

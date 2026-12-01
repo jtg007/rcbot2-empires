@@ -269,6 +269,16 @@ int main()
 		Expect(!ShouldEscalateSkirmishNoProgress(21.9f), "under 22 s -> no progress escalation yet");
 		Expect(ShouldEscalateSkirmishNoProgress(22.0f), "22 s without progress -> escalate");
 	}
+	{
+		Expect(ShouldEndSkirmishFar(false, true, 0.0f), "legacy: far ends at once");
+		Expect(ShouldEndSkirmishFar(true, false, 0.0f), "not active: nothing to keep");
+		Expect(!ShouldEndSkirmishFar(true, true, 1.9f), "continuity: brief step out keeps the fight");
+		Expect(ShouldEndSkirmishFar(true, true, 2.0f), "continuity: 2 s beyond leave distance ends it");
+		Expect(ShouldSwitchSkirmishTarget(true, true, false), "continuity: new enemy switches target");
+		Expect(!ShouldSwitchSkirmishTarget(false, true, false), "legacy: new enemy restarts");
+		Expect(!ShouldSwitchSkirmishTarget(true, true, true), "same enemy: no switch");
+		Expect(!ShouldSwitchSkirmishTarget(true, false, false), "first contact starts a fight");
+	}
 
 	if (g_failures != 0)
 	{

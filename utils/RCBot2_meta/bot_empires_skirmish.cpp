@@ -12,6 +12,7 @@
 // side at once; repeated blocks escalate (stage 1: stand and crouch, stage 2: hand the fight back to
 // the old approach for a while), each with a stall-escalate line.
 #include "bot_empires.h"
+#include "in_buttons.h"
 #include "bot_empires_skirmish_logic.h"
 #include "bot_globals.h"
 #include "bot_getprop.h"
@@ -217,6 +218,7 @@ void CBotEmpires::endEmpiresSkirmish(const char* reason)
 		m_bSkirmishActive = false;
 		m_pSkirmishEnemy = nullptr;
 		m_iSkirmishPhase = 0;
+		m_flSkirmishFarSince = -1.0f;
 		const int saved = m_iMoveLookPriority;
 		setMoveLookPriority(MOVELOOK_OVERRIDE);
 		stopMoving();
@@ -340,6 +342,11 @@ bool CBotEmpires::handleEmpiresSkirmish()
 		allyDist < dist + 300.0f;
 	// Hysteresis: once skirmishing, the approach takes over only well outside the band.
 	const float leaveDist = EmpiresSkirmishLogic::ComputeLeaveDist(farDist, m_bSkirmishActive, scoutFlank, engineerRear);
+	// Use the same contact distance for free movement and for pausing a move order.
+	const float engageDist = rcbot_empires_skirmish_engage_dist.GetFloat();
+	const bool infantryContact = !inVehicle && (seen ||
+		(m_bSkirmishActive && now - m_flSkirmishLastSeen < sightGrace));
+	const float contactDist = infantryContact ? (std::max)(leaveDist, engageDist) : leaveDist;
 	const bool orderActive = m_bEmpiresCommanderMoveRouteIssued && !m_bEmpiresCommanderMoveFinished &&
 		!m_bEmpiresCommanderMoveFailed;
 	if (orderActive && !m_bSkirmishPausedOrder)
@@ -358,7 +365,7 @@ bool CBotEmpires::handleEmpiresSkirmish()
 		pauseIn.enemyInVehicle = inVehicle;
 		pauseIn.rocketStandoff = rocketStandoff;
 		pauseIn.enemyDist = dist;
-		pauseIn.leaveDist = leaveDist;
+		pauseIn.leaveDist = contactDist;
 		pauseIn.classId = classId;
 		pauseIn.recentlyHurt = (now - m_flLastPolledHurtAt) < 3.0f;
 		if (!EmpiresSkirmishLogic::ShouldSkirmishPauseOrder(pauseIn))
@@ -368,15 +375,34 @@ bool CBotEmpires::handleEmpiresSkirmish()
 			engine->GetPlayerUserId(m_pEdict), engine->GetPlayerUserId(enemy), dist, classId,
 			pauseIn.recentlyHurt ? 1 : 0);
 	}
-	if (dist > leaveDist)
+	const bool continuity = rcbot_empires_skirmish_continuity.GetBool();
+	if (dist > contactDist)
 	{
-		endEmpiresSkirmish("enemy-far");
+		if (m_flSkirmishFarSince < 0.0f)
+			m_flSkirmishFarSince = now;
+		if (EmpiresSkirmishLogic::ShouldEndSkirmishFar(continuity, m_bSkirmishActive, now - m_flSkirmishFarSince))
+		{
+			m_flSkirmishFarSince = -1.0f;
+			endEmpiresSkirmish("enemy-far");
+		}
+		// Within the grace the fight (and a paused order) stays; the normal attack handling aims meanwhile.
 		return false;
 	}
+	m_flSkirmishFarSince = -1.0f;
 
 	IPlayerInfo* enemyInfoProgress = playerinfomanager != nullptr ? playerinfomanager->GetPlayerInfo(enemy) : nullptr;
 	const int enemyHpNow = enemyInfoProgress != nullptr ? enemyInfoProgress->GetHealth() : -1;
-	if (!m_bSkirmishActive || m_pSkirmishEnemy.get() != enemy)
+	if (EmpiresSkirmishLogic::ShouldSwitchSkirmishTarget(continuity, m_bSkirmishActive, m_pSkirmishEnemy.get() == enemy))
+	{
+		// Same fight, other target: keep phase, cover and step counters (contact cover stays once per fight).
+		RCBOT_DIAG("[RCBOT2] skirmish switch userid=%d enemy_userid=%d dist=%.0f secs=%.1f\n",
+			engine->GetPlayerUserId(m_pEdict), engine->GetPlayerUserId(enemy), dist, now - m_flSkirmishStarted);
+		m_pSkirmishEnemy = enemy;
+		m_flSkirmishProgressAt = now;
+		m_iSkirmishLastEnemyHp = enemyHpNow;
+		calloutEmpiresEnemy(enemy);
+	}
+	else if (!m_bSkirmishActive || m_pSkirmishEnemy.get() != enemy)
 	{
 		if (m_bSkirmishActive)
 			endEmpiresSkirmish("new-enemy");
@@ -1101,6 +1127,19 @@ void CBotEmpires::trackEmpiresRocketShot(float now)
 	const int count = (std::max)(0, w->getClip1(this)) + (std::max)(0, w->getAmmo(this));
 	const bool fired = m_iRpgLastCount >= 0 && count < m_iRpgLastCount;
 	m_iRpgLastCount = count;
+	if (fired && rcbot_empires_rpg_guide.GetBool())
+	{
+		edict_t* target = m_pEnemy.get();
+		if (target != nullptr && CBotGlobals::entityIsValid(target))
+		{
+			// Rocket speed 2000 (rpg-rocket.md); a little margin for the turn-in, at most 2.5 s.
+			const float dist = (CBotGlobals::entityOrigin(target) - getOrigin()).Length();
+			m_flRpgGuideUntil = now + (std::min)(2.5f, dist / 2000.0f + 0.4f);
+			m_hRpgGuideTarget = target;
+			RCBOT_DIAG("[RCBOT2] rpg-guide start userid=%d target=%d dist=%.0f hold=%.1f\n", engine->GetPlayerUserId(m_pEdict),
+				engine->IndexOfEdict(target), dist, m_flRpgGuideUntil - now);
+		}
+	}
 	if (!fired || m_iRpgShotVehicle > 0)
 		return;
 	edict_t* enemy = m_pEnemy.get();
@@ -1474,4 +1513,33 @@ bool CBotEmpires::handleEmpiresShaken()
 	}
 	setMoveLookPriority(saved);
 	return true;
+}
+
+// TODO 33 (user 29.11.): the guided RPG only steers while primary fire is held until impact; a weapon switch or a
+// look away lets it fly on unguided. During the flight keep the button, the RPG and the view on the target.
+void CBotEmpires::beforePlayerCommand()
+{
+	if (m_flRpgGuideUntil <= 0.0f || gpGlobals == nullptr)
+		return;
+	const float now = gpGlobals->curtime;
+	edict_t* target = m_hRpgGuideTarget.get();
+	CBotWeapon* w = getCurrentWeapon();
+	const bool rpgInHand = w != nullptr && (w->getID() == 13 || w->getID() == 27);
+	const bool targetOk = target != nullptr && CBotGlobals::entityIsValid(target) && CBotGlobals::entityIsAlive(target);
+	if (now >= m_flRpgGuideUntil || !isAlive() || !rpgInHand || !targetOk)
+	{
+		RCBOT_DIAG("[RCBOT2] rpg-guide end userid=%d reason=%s\n", engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
+			now >= m_flRpgGuideUntil ? "time" : (!isAlive() ? "dead" : (!rpgInHand ? "weapon" : "target")));
+		m_flRpgGuideUntil = 0.0f;
+		m_hRpgGuideTarget = nullptr;
+		return;
+	}
+	const int index = engine->IndexOfEdict(target);
+	const bool player = index > 0 && index <= gpGlobals->maxClients;
+	const Vector aim = CBotGlobals::entityOrigin(target) + Vector(0.0f, 0.0f, player ? 40.0f : 60.0f);
+	QAngle angles;
+	VectorAngles(aim - getEyePosition(), angles);
+	m_vViewAngles = angles;
+	m_iButtons |= IN_ATTACK;
+	m_iSelectWeapon = 0;
 }

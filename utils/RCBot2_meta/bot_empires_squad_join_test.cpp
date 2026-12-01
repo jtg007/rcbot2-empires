@@ -40,5 +40,15 @@ int main()
 	Input human;
 	human.squads = { { 1, 5, true } };
 	assert(Select(human).squadId == 2);
+
+	// TODO 32 lane squads: 4 free bots -> squads of 2, so the third bot opens squad 2.
+	assert(LaneSquadSize(4) == 2 && LaneSquadSize(5) == 3 && LaneSquadSize(6) == 2 && LaneSquadSize(10) == 4);
+	assert(LaneSquadSize(15) == 5 && LaneSquadSize(2) == 2); // SQJOIN-13 sizes
+	Input lane;
+	lane.targetSize = LaneSquadSize(4);
+	lane.squads = { { 1, 2, false } };
+	assert(Select(lane).squadId == 2); // SQJOIN-14 full lane squad -> next squad
+	lane.squads = { { 1, 2, false }, { 2, 1, false } };
+	assert(Select(lane).squadId == 2); // SQJOIN-15 fills the second lane squad
 	return 0;
 }

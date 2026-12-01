@@ -5,6 +5,7 @@
 # match-flow check against MATCH_FLOW.md (scripts/match_flow.py; measurement only, never changes the exit status).
 # Usage: scripts/dev_team_match.sh [map] [minutes]   (default emp_palmbay 12)
 #        DEV_REAL_ECON=1 scripts/dev_team_match.sh [map] [minutes]  (production economy instead of fast server.cfg/testing.cfg)
+#        TEAM_BOTS=30 ...  (other bot count, e.g. 15 vs 15 like the human playtests; default 10)
 #        scripts/dev_team_match.sh --summarize RUN_DIR  (read-only, no server start)
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -31,7 +32,7 @@ else
   fi
   OUT="$(mktemp)"
   trap 'rm -f "$OUT"' EXIT
-  "$ROOT/scripts/dev.sh" "$MAP" 10 "$MINUTES" 2>&1 | tee "$OUT" |
+  "$ROOT/scripts/dev.sh" "$MAP" "${TEAM_BOTS:-10}" "$MINUTES" 2>&1 | tee "$OUT" |
     awk '/^== Run|Health check|Crashes|Run result/ {print; fflush()}' || status=$?
   RUN="$(sed -nE 's/^== Run: .*\((.*)\)$/\1/p' "$OUT" | head -n 1)"
   if [[ $status != 0 && -z "$RUN" ]]; then

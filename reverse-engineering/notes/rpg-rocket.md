@@ -36,3 +36,11 @@ Aim directly at the target and keep the view on it until impact (line-of-sight g
 velocity*distance/2000 makes the rocket fly to the lead point on the view ray, i.e. miss ahead of the target, as
 long as the bot keeps holding that lead. Do not switch weapons or look away during flight; the bot cannot fire a
 second RPG rocket until the first one is gone. Steering lag against fast crossing targets is small but untested.
+
+## Player observation (user, 29.11.)
+
+In game the guided RPG only steers while the shooter keeps **primary fire held** until impact; releasing the
+button lets the rocket fly on unguided. The static reading of SeekThink above does not show a button check, so the
+check is elsewhere (weapon think or the missile owner test) and is not located yet. Bot consequence: after the shot
+hold IN_ATTACK, keep the RPG selected and the view on the target until impact (about distance / 2000 s).
+Measured before any fix: 16 of 30 bot RPG shots hit (runs 28.-29.11., `rpg-shot ... hit=`), 800-1500 u only 2 of 7.

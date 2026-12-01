@@ -373,6 +373,8 @@ struct EmpiresVehicleBrain
 	int passengerSeat = -1;       // seated as passenger (APC spawn): sampled vehicle for the speed check
 	bool passengerExit = false;   // GIVE_UP_EXIT started as passenger: short cooldown after leaving
 	float passengerSince = 0.0f;  // first seen in this passenger seat
+	float passengerHullAt = 0.0f; // TODO 30b: 2-s hull window of the seat while riding
+	float passengerHull = -1.0f;
 	float exitSince = 0.0f;       // GIVE_UP_EXIT start: escalate when the exit stays blocked
 	int exitStep = 0;             // 0 = USE only, 1.. = seat change / nudge tried
 	float exitNudgeUntil = 0.0f;  // after taking the driver seat: drive a little to free an exit point
@@ -456,6 +458,8 @@ struct EmpiresVehicleBrain
 	float assistWalkSince = 0.0f;
 	bool assistOverride = false;
 	float lastHealth = 0.0f;
+	float apcHitWinAt = 0.0f;      // TODO 30 APC flee: 5-s damage window start
+	float apcHitWinTotal = -1.0f;
 	bool retreating = false;
 	bool parkValid = false;
 	bool homeParkValid = false;
@@ -549,6 +553,12 @@ struct EmpiresVehicleBrain
 	float parkBestDistance = 0.0f;
 	Vector rejectedPark = Vector(0, 0, 0);
 	float rejectedParkUntil = 0.0f;
+	// Spawn APC staging along its own vehicle route when the straight back line from the front misses the mesh
+	// (emp_canyon run 20261129-210205: APC held 83 s next to the base).
+	Vector routeStage = Vector(0, 0, 0);
+	Vector routeStageFor = Vector(0, 0, 0);
+	float routeStageAt = -100.0f;
+	bool routeStageKnown = false;
 	float parkArriveAt = 0.0f;    // TODO 5.14a: spawn APC at its spot since (0 = not there)
 	float parkArriveTotal = 0.0f; // hull + armor when it got there (damage window of 15 s)
 	Vector supportFlag = Vector(0, 0, 0); // front flag the support spot belongs to
@@ -678,6 +688,7 @@ public:
 	void died(edict_t* pKiller, const char* pszWeapon) override;
 	void killed(edict_t* pVictim, char* weapon) override;
 	void modThink() override;
+	void beforePlayerCommand() override; // TODO 33 RPG guidance hold
 	// The generic stuck hop (jump + duck every check) fired on engineers standing still at work with a
 	// move target still set: bots bobbed up and down (user 29.11., Crossroads 10 bots 7 min: 56 of 63
 	// duck presses, 58 jumps, mostly at speed 0). The navmesh follower has its own staged unstick.
@@ -831,6 +842,12 @@ public:
 		Vector site;
 		float siteRetryAt = 0.0f;
 		float forwardBarracksRetryAt = 0.0f; // forward barracks beside a far factory spot (user 20.11.)
+		// TODO 25 lane build-out, indexed by EmpiresTeamDirector::FlankSide (1..3).
+		float laneEscortUntil[4] = {};
+		int laneEscortRes[4] = { -1, -1, -1, -1 };
+		int laneEscortUserId[4] = { -1, -1, -1, -1 };
+		float laneWalkUntil[4] = {};
+		float laneBarracksRetryAt = 0.0f;
 		float forwardPadRetryAt = 0.0f; // forward repair pad beside a far finished barracks/factory (TODO 5.5)
 		Vector siteScanOrigin = Vector(0, 0, 0); // CV position at the first factory search: the scan stays anchored at the base
 		bool siteScanOriginSet = false;
@@ -867,7 +884,8 @@ public:
 	int m_iBuildAssignEscalations = 0;
 	bool m_bBuildAssignRequireSpot = false;
 	std::vector<Vector> m_vBuildAssignBadSpots;
-	bool findEmpiresKitAim(edict_t* building, const Vector& eye, Vector& aim, bool keepAim = false) const;
+	bool findEmpiresKitAim(edict_t* building, const Vector& eye, Vector& aim, bool keepAim = false,
+		bool insideBarracks = false) const;
 	float m_fBuildAssignNextLog = 0.0f;
 	Vector m_vEmpiresKitAim = Vector(0.0f, 0.0f, 0.0f);
 	bool findEmpiresBuildStandSpot(edict_t* building, Vector& spot) const;
@@ -975,6 +993,7 @@ private:
 	Vector m_vSkirmishGoal;
 	float m_flSkirmishStarted = 0.0f;
 	float m_flSkirmishLastSeen = 0.0f;
+	float m_flSkirmishFarSince = -1.0f; // TODO 26: enemy beyond the leave distance since (continuity grace)
 	float m_flSkirmishPhaseStarted = 0.0f;
 	float m_flSkirmishPhaseUntil = 0.0f;
 	float m_flSkirmishDisabledUntil = 0.0f;
@@ -1002,6 +1021,10 @@ private:
 	void trackEmpiresRocketShot(float now);
 	int m_iRpgLastCount = -1;
 	int m_iRpgShotVehicle = 0;
+	// TODO 33 (user 29.11.): the guided RPG steers only while primary fire stays held: hold fire, the RPG and the view
+	// on the target until impact.
+	float m_flRpgGuideUntil = 0.0f;
+	MyEHandle m_hRpgGuideTarget;
 	float m_flRpgShotCheck = 0.0f;
 	float m_flRpgShotBefore = 0.0f;
 	float m_flRpgShotDist = 0.0f;
@@ -1436,6 +1459,7 @@ private:
 	void failEmpiresMortarAction(const char* reason);
 	bool isEmpiresMortarActionActive() const;
 	bool isEmpiresEngineerRepairActionActive() const;
+	bool handleEmpiresBarracksRepair();
 	bool isEmpiresEngineerBuildSelectionActive() const;
 	bool isEmpiresEngineerBuildActionActive() const;
 	bool isEmpiresEngineerResupplyActionActive() const;
@@ -1734,6 +1758,9 @@ private:
 	float m_flEmpiresMortarActionShellDeadline = 0.0f;
 	EmpiresEngineerRepairActionState m_eEmpiresEngineerRepairActionState =
 		EmpiresEngineerRepairActionState::IDLE;
+	MyEHandle m_hEmpiresBarracksRepair;
+	float m_flEmpiresBarracksScanAt = 0.0f;
+	float m_flEmpiresBarracksHoldUntil = 0.0f;
 	int m_iEmpiresEngineerRepairActionTeam = -1;
 	int m_iEmpiresEngineerRepairActionExpectedIndex = -1;
 	int m_iEmpiresEngineerRepairActionExpectedUserId = -1;

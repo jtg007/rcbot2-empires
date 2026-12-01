@@ -47,6 +47,8 @@ struct Route
 	int goalId = -1;
 	Vector goal = vec3_origin;
 	RCBotNavMesh::Path path;
+	Vector escapeTarget = vec3_origin;
+	float escapeUntil = 0.0f;
 	std::size_t point = 0;
 	std::size_t transitionAreaIndex = 0;
 	int lastObservedArea = -1;
@@ -694,6 +696,12 @@ bool GetLookaheadTarget(const CBot* bot, const float lookaheadDist, Vector& outT
 	if (route == nullptr || !route->active || !sameIntent(*route) ||
 		route->point >= route->path.points.size())
 		return false;
+	if (route->escapeUntil > 0.0f)
+	{
+		outTarget = route->escapeTarget;
+		outVertical = false;
+		return true;
+	}
 
 	bool ladderAhead = bot->onLadder();
 	if (!ladderAhead)
@@ -758,6 +766,29 @@ void Frame()
 		if (!sameIntent(route))
 		{
 			resetRoute(route);
+			continue;
+		}
+		if (route.escapeUntil > 0.0f)
+		{
+			const Vector here = bot->getOrigin();
+			if ((route.escapeTarget - here).Length2D() < 24.0f)
+			{
+				const std::uint64_t intentId = route.intentId;
+				const Vector goal = route.goal;
+				bot->finishNavigationAttemptOnly(RCBotNavigation::Result::CANCELLED, "navmesh-last-exit-replan");
+				resetRoute(route);
+				StartForIntent(bot, intentId, goal);
+			}
+			else if (engine->Time() >= route.escapeUntil)
+			{
+				bot->handleNavigationProviderFailure(RCBotNavigation::Provider::NAVMESH,
+					RCBotNavigation::FailureClass::MOVEMENT, RCBotNavigation::FailureReason::PATH_STUCK,
+					RCBotNavigation::Result::PATH_STUCK, "navmesh-last-exit-escape-timeout");
+				resetRoute(route);
+			}
+			else if (!bot->setNavigationMoveTarget(route.intentId, RCBotNavigation::Provider::NAVMESH,
+				route.attemptId, Vector(route.escapeTarget.x, route.escapeTarget.y, here.z)))
+				resetRoute(route);
 			continue;
 		}
 		observeAreaTransition(route, bot);
@@ -835,6 +866,7 @@ void Frame()
 				bool buildingBlocked = false;
 				edict_t* closedDoor = nullptr;
 				edict_t* blockingBuilding = nullptr;
+				Vector wallNormal = vec3_origin;
 				bool steepLow = false;
 				Vector steepAt(0, 0, 0);
 				// Feet blocked by a building, hip height free (crossroads NF repair pad (892 -12150):
@@ -972,6 +1004,8 @@ void Frame()
 						{
 							doorBlocked = true;
 							closedDoor = e;
+							if (std::strcmp(hitName, "emp_eng_walls") == 0)
+								wallNormal = Vector(hit.plane.normal.x, hit.plane.normal.y, 0.0f);
 						}
 						RCBOT_DIAG("[RCBOT2] navmesh-stuck-trace lift=%.0f frac=%.2f start_solid=%d hit=%s index=%d end=(%.0f %.0f %.0f) normal=(%.2f %.2f %.2f)\n",
 							lift, hit.fraction, hit.startsolid ? 1 : 0,
@@ -1190,8 +1224,26 @@ void Frame()
 							RCBOT_DIAG("[RCBOT2] navmesh-edge-block-miss exact=%d near=%d areas=%zu\n",
 								exactArea, nearArea, route.path.areaIds.size());
 					}
-					// Last-exit trap: stage 2 walk straight to another area with open exits, stage 3 respawn.
-					if (lastExitHit && engine != nullptr && enginetrace != nullptr)
+					// Temporary box blocks can close all exits together, without shortening an
+					// individual link's cooldown (friendly wall in Canyon, area 41571).
+					const int startArea = exactArea > 0 ? exactArea : nearArea;
+					bool stepAwayFromWall = false;
+					if (!lastExitHit && edgeSeconds > 0.0f && startArea > 0 && rcbot_empires_nav_keep_last_exit.GetBool())
+					{
+						lastExitHit = RCBotNavMesh::OpenExitCount(static_cast<unsigned>(startArea), 0) == 0;
+						const char* blockerClass = closedDoor != nullptr ? closedDoor->GetClassName() : nullptr;
+						stepAwayFromWall = !lastExitHit && blockerClass != nullptr && std::strcmp(blockerClass, "emp_eng_walls") == 0;
+						if (lastExitHit || stepAwayFromWall)
+						{
+							lastExitArea = static_cast<unsigned>(startArea);
+							RCBOT_DIAG("[RCBOT2] stall-escalate who=navmesh stage=1 reason=%s userid=%d area=%u block_seconds=%.0f at=(%.0f %.0f %.0f)\n",
+								lastExitHit ? "last-exit-timed-block" : "wall-block", engine->GetPlayerUserId(bot->getEdict()),
+								lastExitArea, edgeSeconds, here.x, here.y, here.z);
+						}
+					}
+					// A wall can cut off the route ahead even if a local link remains.
+					// Try a checked step away before replanning.
+					if ((lastExitHit || stepAwayFromWall) && enginetrace != nullptr)
 					{
 						LipEscape& esc = s_lipEscape[slot];
 						const float now = engine->Time();
@@ -1216,9 +1268,11 @@ void Frame()
 								if (!RCBotNavMesh::ClosestPointOnMesh(here + Vector(std::cos(angle), std::sin(angle), 0.0f) * range,
 									48.0f, spot) || std::fabs(spot.z - here.z) > 40.0f)
 									continue;
-								const int area = RCBotNavMesh::GetNearestAreaId(spot);
-								if (area <= 0 || static_cast<unsigned>(area) == lastExitArea ||
+								const int area = RCBotNavMesh::GetAreaIdAtPosition(spot);
+								if (area <= 0 || (lastExitHit && static_cast<unsigned>(area) == lastExitArea) ||
 									RCBotNavMesh::OpenExitCount(static_cast<unsigned>(area), 0) == 0)
+									continue;
+								if (stepAwayFromWall && DotProduct(spot - here, wallNormal) < 32.0f)
 									continue;
 								const float len = (spot - here).Length2D();
 								if (len < 32.0f || len >= best)
@@ -1239,15 +1293,16 @@ void Frame()
 						IPlayerInfo* pinfo = playerinfomanager != nullptr ? playerinfomanager->GetPlayerInfo(bot->getEdict()) : nullptr;
 						const bool onFoot = pinfo == nullptr || (!pinfo->IsDead() && !pinfo->IsInAVehicle());
 						const RCBotNavStuckBlock::LastExitAction action = RCBotNavStuckBlock::DecideLastExit(esc.lastExitCount,
-							best < 1.0e8f, onFoot && helpers != nullptr && now - esc.lastRespawnAt > 60.0f);
+							best < 1.0e8f, lastExitHit && onFoot && helpers != nullptr && now - esc.lastRespawnAt > 60.0f);
 						const int uid = engine->GetPlayerUserId(bot->getEdict());
 						if (action == RCBotNavStuckBlock::LastExitAction::ESCAPE)
 						{
-							esc.to = bestTo;
-							esc.duck = false;
-							esc.until = now + (std::min)(4.0f, 0.5f + best / 150.0f);
-							RCBOT_DIAG("[RCBOT2] stall-escalate who=navmesh stage=2 reason=last-exit-escape userid=%d area=%u bot=(%.0f %.0f %.0f) to=(%.0f %.0f) dist=%.0f count=%d\n",
-								uid, lastExitArea, here.x, here.y, here.z, bestTo.x, bestTo.y, best, esc.lastExitCount);
+							route.escapeTarget = bestTo;
+							route.escapeUntil = now + (std::min)(4.0f, 0.5f + best / 150.0f);
+							RCBOT_DIAG("[RCBOT2] stall-escalate who=navmesh stage=2 reason=%s userid=%d area=%u bot=(%.0f %.0f %.0f) to=(%.0f %.0f) dist=%.0f count=%d\n",
+								stepAwayFromWall ? "wall-escape" : "last-exit-escape", uid, lastExitArea,
+								here.x, here.y, here.z, bestTo.x, bestTo.y, best, esc.lastExitCount);
+							continue;
 						}
 						else if (action == RCBotNavStuckBlock::LastExitAction::RESPAWN)
 						{
@@ -1258,7 +1313,7 @@ void Frame()
 							esc.lastRespawnAt = now;
 							helpers->ClientCommand(bot->getEdict(), "kill\n");
 						}
-						else
+						else if (lastExitHit)
 							RCBOT_DIAG("[RCBOT2] stall-escalate who=navmesh stage=3 reason=last-exit-wait userid=%d area=%u count=%d\n",
 								uid, lastExitArea, esc.lastExitCount);
 					}

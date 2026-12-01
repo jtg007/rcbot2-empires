@@ -217,6 +217,8 @@ constexpr float kKillSpawnBotCooldown = 90.0f;    // per bot
 constexpr float kKillSpawnTeamCooldown = 15.0f;   // one per team in this window
 constexpr float kKillSpawnMinTickets = 20.0f;
 constexpr float kKillSpawnMinTicketShare = 0.25f;
+constexpr float kKillSpawnEmergencySaved = 1500.0f;      // TODO 32 all-in defense
+constexpr float kKillSpawnEmergencyTeamCooldown = 2.0f;
 
 struct KillSpawnInput
 {
@@ -232,6 +234,7 @@ struct KillSpawnInput
 	float ticketsMax = 0.0f;
 	float sinceOwnKillSpawn = 1.0e9f;
 	float sinceTeamKillSpawn = 1.0e9f;
+	bool emergency = false;     // TODO 32 all-in base defense: shorter saved distance and team cooldown
 };
 
 // nullptr = allowed, else the first rule that blocks.
@@ -249,7 +252,7 @@ inline const char* KillSpawnBlock(const KillSpawnInput& in)
 		return "foreign-order";
 	if (in.sinceCombat < kKillSpawnNoCombat)
 		return "combat";
-	if (in.savedDistance < kKillSpawnMinSaved)
+	if (in.savedDistance < (in.emergency ? kKillSpawnEmergencySaved : kKillSpawnMinSaved))
 		return "too-close";
 	if (!in.ticketsKnown)
 		return "tickets-unknown";
@@ -258,7 +261,7 @@ inline const char* KillSpawnBlock(const KillSpawnInput& in)
 		return "tickets-low";
 	if (in.sinceOwnKillSpawn < kKillSpawnBotCooldown)
 		return "bot-cooldown";
-	if (in.sinceTeamKillSpawn < kKillSpawnTeamCooldown)
+	if (in.sinceTeamKillSpawn < (in.emergency ? kKillSpawnEmergencyTeamCooldown : kKillSpawnTeamCooldown))
 		return "team-cooldown";
 	return nullptr;
 }
@@ -370,6 +373,11 @@ struct Board
 	int holdSide[kMaxGoals] = {};
 	int flank[kMaxClients] = {};
 	float lastKillSpawn = -1.0e9f;
+	// TODO 32 (user 29.11.): lanes from the map, build-up before the push, all-in base defense.
+	int laneCount = 0;          // squad lanes in use (0 = no lanes)
+	int lanes[3] = {};          // FLANK_* of each lane
+	bool buildup = false;       // own half only until every lane has its refinery and the forward barracks stand
+	bool allDefend = false;     // >= 2 enemy vehicles at the own CV and the CV hit: all free infantry defend
 };
 
 // Goal the client's role points to (push/hold/alert/base), nullptr without a role or goal.
@@ -631,6 +639,71 @@ inline int SquadFlank(int squad, bool humanLed, bool threeLanes = false)
 inline bool FlanksActive(bool enabled, int freeInfantry, int distinctBotSquads = 2)
 {
 	return enabled && freeInfantry >= kFlankMinFree && distinctBotSquads >= 2;
+}
+
+// TODO 32 (user 29.11.): lanes come from the map. Each side of the base axis (A left, B right, C centre) that
+// holds resource points is a possible lane, the richest first; as many lanes as bot squads (at most 3), at least
+// 2 or none. out[] lists them in FLANK_* order so squad numbers map the same way on every update.
+inline int PickMapLanes(const int sidePoints[4], int botSquads, int* out)
+{
+	int order[3] = { FLANK_A, FLANK_B, FLANK_C };
+	for (int a = 0; a < 3; ++a)
+		for (int b = a + 1; b < 3; ++b)
+			if (sidePoints[order[b]] > sidePoints[order[a]])
+			{
+				const int t = order[a];
+				order[a] = order[b];
+				order[b] = t;
+			}
+	int available = 0;
+	for (int k = 0; k < 3; ++k)
+		if (sidePoints[order[k]] > 0)
+			++available;
+	int n = (std::min)(available, (std::min)(botSquads, 3));
+	if (n < 2)
+		return 0;
+	int picked[3] = {};
+	for (int k = 0; k < n; ++k)
+		picked[k] = order[k];
+	int m = 0;
+	for (int lane = FLANK_A; lane <= FLANK_C; ++lane)
+		for (int k = 0; k < n; ++k)
+			if (picked[k] == lane)
+				out[m++] = lane;
+	return n;
+}
+
+inline int SquadMapLane(int squad, bool humanLed, const int* lanes, int laneCount)
+{
+	if (squad <= 0 || humanLed || laneCount <= 0)
+		return FLANK_NONE;
+	return lanes[(squad - 1) % laneCount];
+}
+
+// Build-up is done once every lane has an own refinery (or no free point left on its side) and the forward
+// barracks target stands: 1 from 2 lanes on, then 2 (user: "mindestens 1 forward barrack, dann 2", refineries
+// first). kBuildupMaxSeconds bounds it so a blocked lane never stops the push for good.
+constexpr float kBuildupMaxSeconds = 480.0f;
+constexpr float kLaneOwnHalfFraction = 0.55f; // base-axis share counted as the own half during build-up
+inline int ForwardBarracksTarget(int laneCount)
+{
+	return laneCount >= 2 ? 2 : 0;
+}
+inline bool BuildupDone(int laneCount, int lanesWithRefinery, int forwardBarracks, float sinceStart)
+{
+	if (laneCount <= 0 || sinceStart >= kBuildupMaxSeconds)
+		return true;
+	return lanesWithRefinery >= laneCount && forwardBarracks >= ForwardBarracksTarget(laneCount);
+}
+
+// All-in base defense (user 29.11.): more than one enemy vehicle at the own CV while the CV is being hit, and only
+// once the CV is really in trouble: an armor side used up (hits go into the hull, "core damage") and the hull
+// below hullLimit of its maximum.
+constexpr float kAllDefendRadius = 3000.0f;
+constexpr float kAllDefendHold = 20.0f;
+inline bool AllDefendTriggered(int enemyVehiclesNearCv, bool cvDamaged, bool armorSideGone, float hullShare, float hullLimit)
+{
+	return enemyVehiclesNearCv >= 2 && cvDamaged && armorSideGone && hullShare < hullLimit;
 }
 
 inline bool ThreeLanesActive(bool enabled, int freeInfantry, int distinctBotSquads = 3)

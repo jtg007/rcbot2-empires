@@ -9,7 +9,7 @@ work item 6.9. The plugin builds with MSVC (x86) in CI, but it is **not tested i
 2. Every map needs `empires\maps\<map>.nav` (`sv_cheats 1; p_nav_generate`, then `sv_cheats 0`).
 3. Console: `meta list` (RCBot2 listed), `rcbot_empires_debug_log 1`, `rcbotd addbot 1 2 TestBot`.
 4. Expected log line: `[RCBOT2] empires binary size=0 crc=00000000 trusted=0`. **Never set `rcbot_empires_force_offsets 1` on Windows** (garbage reads, crashes).
-5. Report: that log line, warnings/errors, map, bot count, what worked, last 50 console lines and dump on a crash. A plugin built for Metamod 2.0 headers is rejected by Metamod 1.12 (build against its `1.12-dev` branch).
+5. Report: that log line, warnings/errors, map, bot count, what worked, last 50 console lines and dump on a crash. Prebuilt releases target Metamod 1.12 (API 16) and load on Metamod 1.11, 1.12, and 2.0.
 
 ## Works without fixed offsets
 
