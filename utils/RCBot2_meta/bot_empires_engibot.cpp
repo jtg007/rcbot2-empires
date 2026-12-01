@@ -138,11 +138,20 @@ void Prune(int team)
 		const int now = e != nullptr ? CClassInterface::getTeam(e) : -1;
 		if (e != nullptr && now != team && now >= 2)
 		{
-			char command[32];
-			snprintf(command, sizeof(command), "kickid %d\n", t.userIds[i]);
-			engine->ServerCommand(command);
-			RCBOT_DIAG("[RCBOT2] engibot kick userid=%d team=%d reason=team-change now=%d\n", t.userIds[i], team, now);
-			continue;
+			IPlayerInfo* info = playerinfomanager != nullptr ? playerinfomanager->GetPlayerInfo(e) : nullptr;
+			if (info != nullptr)
+			{
+				info->ChangeTeam(team);
+				RCBOT_DIAG("[RCBOT2] engibot restore-team userid=%d team=%d from=%d\n", t.userIds[i], team, now);
+			}
+			else
+			{
+				char command[32];
+				snprintf(command, sizeof(command), "kickid %d\n", t.userIds[i]);
+				engine->ServerCommand(command);
+				RCBOT_DIAG("[RCBOT2] engibot kick userid=%d team=%d reason=team-change now=%d\n", t.userIds[i], team, now);
+				continue;
+			}
 		}
 		if (e == nullptr)
 		{

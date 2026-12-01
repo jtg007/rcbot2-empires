@@ -17002,9 +17002,24 @@ bool CBotEmpires::startGame()
 			}
 		}
 
-		// This is the public Empires command route. Only team selection is
-		// performed here; class, loadout and spawn are separate stages.
-		helpers->ClientCommand(m_pEdict, command);
+		// EngiBots (paid for by a commander) and bots with an explicit team request bypass
+		// CEmpPlayer::JoinTeam's CEmpTeam::CanJoin team-balance check (which otherwise flips
+		// the bot to the opposite team when one side has more players) via IPlayerInfo::ChangeTeam,
+		// calling CEmpPlayer::ChangeTeam directly on both Linux and Windows.
+		const bool forceExplicitTeam = EmpiresIsEngibot(m_pEdict) ||
+			(m_iDesiredTeam == EMP_TEAM_NF || m_iDesiredTeam == EMP_TEAM_BE);
+		IPlayerInfo* joinInfo = (forceExplicitTeam && playerinfomanager != nullptr) ?
+			playerinfomanager->GetPlayerInfo(m_pEdict) : nullptr;
+		if (joinInfo != nullptr)
+		{
+			joinInfo->ChangeTeam(requestedTeam);
+		}
+		else
+		{
+			// Public Empires command route for auto-balanced bots. Only team selection is
+			// performed here; class, loadout and spawn are separate stages.
+			helpers->ClientCommand(m_pEdict, command);
+		}
 		// The dead bot on its new team is respawnable at once: PlayerDeathThink runs
 		// CEmpGameRules::FPlayerCanRespawn 0x39a4f0, which takes a ticket (tickets_balance -1.0,
 		// 0x39aba6) although the class/spawn stages have not run and the spawn fails, then the real
