@@ -44,10 +44,11 @@ this page lists all of them, including test and development switches. Set them o
 | `rcbot_empires_engineer_turrets` | 1 | Repair-role engineers build MG and ML turrets on the front side of own refineries. | `bot_empires_turret_build.cpp`, `bot_empires_commander_economy.cpp` |
 | `rcbot_empires_engineer_deployables` | 3 | Bits: 1 camera (plus radar with a second detection slot) behind the refinery wall, 2 three-part wall on the refinery's enemy side. | `bot_empires_deployables.cpp` |
 | `rcbot_empires_engineer_help_human` | 2 | With a human commander, up to this many engineer bots per team build/repair unfinished or damaged buildings near the CV on their own (0 = only on the commander's guard order). | `bot_empires_engibot.cpp`, `bot_commands.cpp`, `bot_empires.h` |
-| `rcbot_empires_engibot` | 1 | Commanders can buy base engineer bots with `/buildengibot`. | `bot_empires_engibot.cpp` |
+| `rcbot_empires_engibot` | 1 | Commanders can buy base engineer bots with `/buildengibot`; setting `0` kicks active EngiBots (separate from `rcbot_bots_enabled`). | `bot_empires_engibot.cpp` |
 | `rcbot_empires_engibot_cost` | 100 | Team resources per EngiBot. | `bot_empires_engibot.cpp` |
 | `rcbot_empires_engibot_limit` | 2 | Maximum EngiBots per team (0-8). | `bot_empires_engibot.cpp` |
 | `rcbot_empires_engibot_leash` | 2500 | EngiBots work only within this distance of their team CV (else their first spawn). | `bot_empires_engibot.cpp` |
+| `rcbot_empires_engibot_max_humans` | 0 | Auto-disable `/buildengibot` and kick active EngiBots when at least this many human players are connected (0 = no limit; respects `rcbot_ignore_spectators`). | `bot_empires_engibot.cpp` |
 | `rcbot_empires_vacancy_revive` | 1 | Bots may run the death-vacancy Engineer Mass Revive transaction (promote/revive/restore) once per vacancy epoch. | `bot_empires.cpp` |
 
 ## Infantry combat
@@ -158,6 +159,7 @@ Added 2026-11-23 in `bot_empires_skirmish.cpp` (item 3.25). Measured in two pair
 
 | Cvar | Default | Meaning |
 |---|---:|---|
+| `rcbot_bots_enabled` | 1 | Master switch for normal bots (`auto-fill`, `bot_quota.ini`, `rcbotd addbot`); setting `0` kicks active normal bots without affecting EngiBots. |
 | `rcbot_bot_quota_interval` | 10 | Seconds between bot-quota checks; 0 or lower disables the quota (`config/bot_quota.ini` maps human count to bot count). `min_bots` / `max_bots` (config.ini) clamp the target; EngiBots do not count. |
 | `rcbot_wait_for_human_team` | 1 | Automatic bot filling (quota and `min_bots`/`max_bots`) waits until a human is on a playing team (team ≥ 2); manual `rcbotd addbot` is not affected. `0` = fill as soon as the server counts players. |
 | `rcbot_bot_squads_percent` | 50 | Percentage of time bots form squads with other bots (set in `config.ini`: `rcbot_bots_form_squads 1`). |

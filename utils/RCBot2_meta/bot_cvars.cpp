@@ -232,6 +232,7 @@ ConVar rcbot_empires_commander_orders("rcbot_empires_commander_orders", "1", 0, 
 ConVar rcbot_empires_engibot_limit("rcbot_empires_engibot_limit", "2", 0, "maximum EngiBots per team (0-8)");
 ConVar rcbot_empires_engineer_help_human("rcbot_empires_engineer_help_human", "2", 0, "with a human commander, up to this many engineer bots per team build and repair the team's unfinished or damaged buildings near the CV on their own (0 = only on the commander's guard order)");
 ConVar rcbot_empires_engibot_leash("rcbot_empires_engibot_leash", "2500", 0, "EngiBots work only within this distance of their team CV (else their first spawn)");
+ConVar rcbot_empires_engibot_max_humans("rcbot_empires_engibot_max_humans", "0", 0, "disable EngiBots and kick active ones when at least this many human players are connected (0 = no limit)");
 ConVar rcbot_empires_vehicle_drivers("rcbot_empires_vehicle_drivers", "-1", 0, "maximum number of bots per team that use a vehicle at the same time (Bill Nye not counted); -1 = 40% of the team bots, at least 2");
 ConVar rcbot_empires_vehicle_debug_mixed("rcbot_empires_vehicle_debug_mixed", "0", 0, "tests only: bought tanks get the MG on the cannon's fire button (mixed loadout, TODO 3.10d)");
 ConVar rcbot_empires_vehicle_debug_team("rcbot_empires_vehicle_debug_team", "0", 0, "tests only: 2 or 3 = only bots of this team buy or adopt vehicles (infantry-vs-vehicle tests); 0 = both");
@@ -261,6 +262,7 @@ ConVar rcbot_addbottime("rcbot_addbottime", "5", 0, "The time in seconds for bot
 ConVar rcbot_gamerules_offset("rcbot_gamerules_offset", "5", 0, "offset for gamerules object");
 ConVar rcbot_datamap_offset("rcbot_datamap_offset", "0", 0, "offset for datamaps");
 ConVar rcbot_bot_quota_interval("rcbot_bot_quota_interval", "10", 0, "Interval between bot quota checks, 0 or lower to disable");
+ConVar rcbot_bots_enabled("rcbot_bots_enabled", "1", 0, "1 = enable normal bots (auto-fill, bot_quota.ini, rcbotd addbot); 0 = disable normal bots and kick active ones without affecting EngiBots");
 ConVar rcbot_show_welcome_msg("rcbot_show_welcome_msg", "1", 0, "Show welcome message on player connect");//Not referenced properly? [APG]RoboCop[CL]
 ConVar rcbot_force_class("rcbot_force_class", "0", 0, "Force bots to choose specified class, kills alive bots on change (1 - 9, set to 0 for none)");
 ConVar rcbot_ignore_spectators("rcbot_ignore_spectators", "0", 0, "Ignore spectators when calculating target number of bots");

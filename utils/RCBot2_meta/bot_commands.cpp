@@ -468,6 +468,11 @@ CBotCommandInline AddBotCommand("addbot", CMD_ACCESS_BOT | CMD_ACCESS_DEDICATED,
 		//else
 		//bOkay = CBots::createBot();
 
+	if (!rcbot_bots_enabled.GetBool()) {
+		CBotGlobals::botMessage(pEntity, 0, "error: normal bots are disabled (rcbot_bots_enabled 0)");
+		return COMMAND_ACCESSED;
+	}
+
 	if (CBots::createBot(args[0], args[1], args[2])) {
 		CBotGlobals::botMessage(pEntity, 0, "bot adding...");
 	}

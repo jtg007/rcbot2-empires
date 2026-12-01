@@ -203,6 +203,7 @@ extern ConVar rcbot_empires_test_human_hold;
 extern ConVar rcbot_empires_select_owned_weapon;
 extern ConVar rcbot_empires_lawliet_driver_stays;
 extern ConVar rcbot_empires_engibot_leash;
+extern ConVar rcbot_empires_engibot_max_humans;
 extern ConVar rcbot_empires_engineer_help_human;
 extern ConVar rcbot_empires_vehicle_drivers;
 extern ConVar rcbot_empires_vehicle_debug_team;
@@ -236,6 +237,7 @@ extern ConVar rcbot_addbottime;
 extern ConVar rcbot_gamerules_offset;
 extern ConVar rcbot_datamap_offset;
 extern ConVar rcbot_bot_quota_interval;
+extern ConVar rcbot_bots_enabled;
 extern ConVar rcbot_wait_for_human_team;
 
 //Synergy Cvars

@@ -5141,6 +5141,8 @@ int CBots::levelInit()
 
 #define CHECK_STRING(str) (((str)==NULL)?"NULL":(str))
 
+static int CountEmpiresEngibots();
+
 void CBots :: botThink ()
 {
 #ifdef RCBOT_VPROF_ENABLED
@@ -5309,16 +5311,32 @@ void CBots :: botThink ()
 	// A bootstrap fake client is deliberately not a normal RCBot. Keep the
 	// quota reconciler out of this controlled lifecycle so it cannot create or
 	// remove an unrelated bot while the bootstrap client is under test.
-	if (!automaticBotsSuppressed() && m_flAddKickBotTime < engine->Time() && needToAddBot() )
+	if (!automaticBotsSuppressed())
 	{
-		createBot(nullptr, nullptr, nullptr);
-	}
-	else if (!automaticBotsSuppressed() && needToKickBot ())
-	{
-		if (rcbot_nonrandom_kicking.GetBool()) {
-			kickChosenBot();
-		} else {
-			kickRandomBot();
+		if (!rcbot_bots_enabled.GetBool())
+		{
+			static float s_nextDisabledKick = 0.0f;
+			const float now = engine->Time();
+			if (s_nextDisabledKick > now + 10.0f)
+				s_nextDisabledKick = 0.0f;
+			const int normalBots = CBots::numBots() - CountEmpiresEngibots();
+			if (normalBots > 0 && now >= s_nextDisabledKick)
+			{
+				kickRandomBot(static_cast<unsigned>(normalBots));
+				s_nextDisabledKick = now + 2.0f;
+			}
+		}
+		else if (m_flAddKickBotTime < engine->Time() && needToAddBot() )
+		{
+			createBot(nullptr, nullptr, nullptr);
+		}
+		else if (needToKickBot ())
+		{
+			if (rcbot_nonrandom_kicking.GetBool()) {
+				kickChosenBot();
+			} else {
+				kickRandomBot();
+			}
 		}
 	}
 }
@@ -5437,7 +5455,7 @@ static int CountEmpiresEngibots()
 
 bool CBots :: needToAddBot ()
 {
-	if (automaticBotsSuppressed())
+	if (automaticBotsSuppressed() || !rcbot_bots_enabled.GetBool())
 		return false;
 
 	if (rcbot_bot_quota_interval.GetFloat() > 0.0f) {

@@ -217,192 +217,234 @@ Human commanders can buy dedicated base-building engineer bots in chat with `/bu
 > [!TIP]
 > Bots will hand over their wages to any teammate who types `wages` in chat.
 
+### Main Server Switches
+
+These are the core switches you can set in `addons/rcbot2/config/config.ini`, `server.cfg`, or live from the server console:
+
+| Cvar | Default | Description |
+|---|---:|---|
+| `rcbot_bots_enabled` | `1` | Enable/disable normal bots (`auto-fill`, `bot_quota.ini`, and `rcbotd addbot`). Setting `0` immediately kicks active normal bots without affecting EngiBots |
+| `rcbot_empires_engibot` | `1` | Enable/disable buyable EngiBots (`/buildengibot`). Setting `0` immediately kicks active EngiBots; separate from `rcbot_bots_enabled` |
+| `rcbot_empires_auto_commander` | `1` | Bot takes the command vehicle when no human commands (`0` = off) |
+| `rcbot_empires_vehicles` | `1` | Bots buy, drive, and fight with vehicles (`0` = off) |
+| `rcbot_bot_quota_interval` | `10` | Seconds between `bot_quota.ini` checks (`0` or lower disables the quota file and uses `min_bots`/`max_bots`; default `config.ini` sets `-1`) |
+| `rcbot_wait_for_human_team` | `1` | Automatic bot filling waits until a human has joined a playing team (`rcbotd addbot` is not affected) |
+| `rcbot_empires_bot_name_tag` | `[AI]` | Tag in front of generated faction names; empty = no tag (see [Bot names](#bot-names)) |
+
+### Common Gameplay Settings
+
+| Cvar | Default | Description |
+|---|---:|---|
+| `rcbot_empires_billnye` | `-1` | Bill Nye jeep ramming mode (`-1` NF on rainbowroad, `0` off, `2` NF, `3` BE) |
+| `rcbot_empires_debug_log` | `0` | `1` = verbose bot diagnostics in the server log, including `match-flow` status lines |
+| `rcbot_empires_engibot_cost` | `100` | Team resources per EngiBot |
+| `rcbot_empires_engibot_leash` | `2500` | EngiBot operating radius around the team CV |
+| `rcbot_empires_engibot_limit` | `2` | Maximum EngiBots per team (`0`–`8`) |
+| `rcbot_empires_engibot_max_humans` | `0` | Auto-disable `/buildengibot` and kick active EngiBots when at least this many human players are connected (`0` = no limit; respects `rcbot_ignore_spectators`) |
+| `rcbot_empires_engineer_deployables` | `3` | Refinery fortification (bits): `1` camera/radar behind the wall, `2` three-part wall on the enemy side |
+| `rcbot_empires_engineer_help_human` | `2` | Engineer bots per team that autonomously build/repair near a human commander's CV |
+| `rcbot_empires_engineer_quota` | `-1` | Field engineers per team (`-1` = auto, `N` = fixed, `0` = off) |
+| `rcbot_empires_engineer_turrets` | `1` | Engineers build MG and ML turrets at friendly refineries |
+| `rcbot_empires_fair_intel` | `1` | Fair team knowledge (use only enemies the team can spot/see/detect; `0` off, `1` both teams, `2` NF only, `3` BE only) |
+| `rcbot_empires_humans_first` | `1` | Engineers prioritize humans for healing, ammo calls, and vehicle repairs |
+| `rcbot_empires_lawliet` | `1` | Desperation APC rush on the enemy CV (`0` off, `1` auto when behind, `2` force NF, `3` force BE) |
+| `rcbot_empires_vehicle_drivers` | `-1` | Max concurrent vehicle drivers per team (`-1` = 40% of team bots, minimum 2) |
+
 ### Bot names
 
-Bots get a fixed name in Battlefield style for the whole match: a tag, an initial and a plain surname from their faction's list (NF e.g. `[AI] M. Berg`, BE e.g. `[AI] J. Morales`). The class is not part of the name because roles change. A bot without a team is `Bot <n>` until it joins; a team switch gives it a name from the new faction's list. Names passed to `addbot` or set in bot profiles stay.
+Bots get a fixed name in Battlefield style for the whole match: a tag (`rcbot_empires_bot_name_tag`), an initial, and a plain surname from their faction's list (NF e.g. `[AI] M. Berg`, BE e.g. `[AI] J. Morales`). The class is not part of the name because roles change. A bot without a team is `Bot <n>` until it joins; a team switch gives it a name from the new faction's list. Names passed to `addbot` or set in bot profiles stay.
+
+### Advanced & Tuning Cvars
+
+All remaining behavior, tuning, A/B, and diagnostic cvars are grouped alphabetically below (default values are tuned for normal matches):
+
+<details>
+<summary><strong>🎖️ Advanced: Commander &amp; Team Strategy</strong> (31 cvars)</summary>
+
+<br>
 
 | Cvar | Default | Description |
 |---|---:|---|
-| `rcbot_empires_bot_name_tag` | `[AI]` | Tag in front of generated names; empty = no tag. Applies to bots named after the change |
-
-### Commander
-
-| Cvar | Default | Description |
-|---|---:|---|
-| `rcbot_empires_auto_commander` | `1` | Bot takes the command vehicle when no human commands |
-| `rcbot_empires_commander_engineer` | `1` | Bot commander spawns as an engineer and builds near the CV |
-| `rcbot_empires_commander_orders` | `1` | Bot commander issues team-director orders to free infantry |
-| `rcbot_empires_fair_intel` | `1` | Fair team knowledge: team director, commander, infantry goals, tank/APC goals and the Lawliet rush use only enemies the team could know (game spotting, own radar 1800 / camera 1200 with line of sight, a living teammate's sight up to 3500, bot sight reports; memory 10 s infantry, 20 s vehicles, 180 s buildings) plus the enemy base's start position (tanks and the Lawliet rush drive to the last known CV position, else that start position). Base alerts on building damage stay immediate. `0` off (bots read the full entity list), `1` both teams, `2` NF only, `3` BE only |
-| `rcbot_empires_threat_map` | `1` | Lean threat map per team (512-unit grid, rebuilt every 1.5 s from fair intel only: known infantry, tanks/APCs, finished enemy MG turrets with their level range, hot zones, own building damage; needs `rcbot_empires_fair_intel`). On: hurt and fight cover prefer low-threat spots and, without a hidden spot, back off to a clearly lower threat; an engineer stalled against a known enemy vehicle gives the job up and the team holds that building for 30–120 s instead of sending the next engineer into the same spot. Its consumers trigger rarely with 10 bots (one hurt cover in a 12-minute match); `scripts/dev_threat_ab.sh` compares off/on. Logs `threat-map`, `cover start … route=threat-retreat`, `cover end`, `stall-escalate who=engineer … reason=enemy-vehicle`, `commander-econ defer` |
-| `rcbot_empires_commander_drive_from` | `1000` | Distance beyond which the commander drives the CV to build sites |
-| `rcbot_empires_commander_boomtank` | `1` | Commander runs over base intruders (`0` off, `1` on except rainbowroad, `2` everywhere) |
-| `rcbot_empires_commander_build_lift` | `1` | The commander's `emp_build` request is lifted above the ground (turrets 14, other buildings 10 units) so bot buildings stand where a human commander's do; at the ground they had ended up that far sunk in |
-| `rcbot_empires_commander_refinery_wait_engineer` | `1` | Do not drop a distant refinery solely because a non-engineer walks within 3800 units; escort a field engineer first and place the refinery once an own engineer is within 1800 units (`0` = legacy) |
-| `rcbot_empires_cv_retreat_local` | `1` | Keep commander CV survival retreats local (repair pads within 3000 units with a verified vehicle route instead of crossing the map to a forward pad), prefer shelter behind friendly turrets/buildings, and remember the last retreat direction for 60 s to avoid ping-ponging (`0` = legacy) |
-| `rcbot_empires_commander_build_under_fire` | `1` | Under known enemy vehicle attack in the base, hold comfort/forward builds (armory, pad, radar, forward barracks/pad) and place an anti-tank ML turret near the threat instead; rebuilding the last barracks remains allowed (`0` = legacy) |
-| `rcbot_empires_build_assign_near` | `2500` | Commander build orders: each job step above idle counts as this many units of extra walk, so an engineer beside the building drops a lower job instead of an idle one walking across the map (`0` = idle engineers always first) |
-| `rcbot_empires_build_assign_eta` | `1` | Commander build orders: no further engineer is sent when a teammate already builds on site and the walk (1.3 × distance at 200 units/s) takes longer than the remaining build time at 2 HP/s per helper |
-| `rcbot_empires_commander_refinery_first` | `1` | While one of the first two refineries has no buildable site, the commander saves instead of building an armory or turrets and re-sends an engineer escort after 60 s instead of 120 s (`0` = legacy) |
-| `rcbot_empires_escort_standoff` | `500` | The commander's engineer escort walks to a navmesh point this far from a distant resource point instead of its centre, so it does not block the refinery site (`0` = centre goal) |
-| `rcbot_empires_commander_first` | `-1` | Test only: building type the auto commander builds first (0 refinery, 1 barracks, 2 radar, 3 armory, 4 repair, 5 vehicle factory); `-1` = normal order |
-| `rcbot_empires_commander_refinery_reserve` | `1` | During the first 5 minutes, while refinery 1 or 2 waits for a site, the commander keeps 100 per missing refinery back and builds nothing that would eat that money (radar, barracks, factory); `0` = legacy (the radar took the start money) |
-| `rcbot_empires_commander_lane_build` | `1` | With squad lanes active, each lane's engineer walks to the lane's free resource point nearest the own CV (`commander-econ lane-escort`), and each lane gets exactly one forward barracks at 30-55 % of the base-to-base distance after the first two refineries, before radar and factory (`lane-barracks`); `0` = one escort from the base, forward barracks only after the factory |
-| `rcbot_empires_lane_barracks_vf_first` | `1` | With the vehicle factory researched and none placed, the second lane barracks waits for the factory (the first still comes first); `0` = both before the factory |
-| `rcbot_empires_building_vehicle_gap` | `400` | Ground gap the commander keeps between two large own buildings so a vehicle lane stays open instead of a half gap (turrets keep 96; a fallback spot is still used when nothing fits); `0` = 96 as before |
-| `rcbot_empires_spawn_lane` | `1` | With squad lanes active a bot spawns at the most forward spawn of its own lane (forward barracks, APC, flag group) before the generic APC/front rules; base alert, base defense and vehicle buyers keep their rules (`spawn-select lane`); `0` = front-nearest |
-| `rcbot_empires_lane_map` | `1` | Squad lanes come from the map: sides of the base axis that hold resource points, richest first, one lane per bot squad (2 or 3; none on a linear map); squads are spread round-robin (`0` = fixed A/B or A/B/C by squad count) |
-| `rcbot_empires_squad_lane_split` | `1` | Bots fill a squad only up to the lane size (4-5 free bots: 2 squads, from 6: 3, 2-5 each) instead of up to 5, so every lane gets its own squad; `0` = fill one squad up to 5 |
-| `rcbot_empires_buildup_phase` | `1` | With map lanes, pushes stay on the own half (55 % of the base axis) until every lane has an own refinery (or no free point) and two forward barracks stand, at most 8 minutes (`team-director buildup-done`); `0` = push at once |
 | `rcbot_empires_base_defense_all` | `1` | Two or more enemy vehicles within 3000 units of the own CV while the CV is hit, one of its armor sides is used up (core damage) and its hull is below `rcbot_empires_base_defense_all_hull`: every free infantry bot defends the CV for 20 s and kill-spawns home with emergency rules (1500 units saved, 2 s team cooldown); vehicles in the field drive home instead (`all-defend`); `0` = about a third defends |
 | `rcbot_empires_base_defense_all_hull` | `0.6` | CV hull share below which the all-in base defense may start |
-
-### Engineers & EngiBots
-
-| Cvar | Default | Description |
-|---|---:|---|
-| `rcbot_empires_engineer_turrets` | `1` | Engineers build MG and ML turrets at friendly refineries |
-| `rcbot_empires_engineer_deployables` | `3` | Refinery fortification (bits): `1` camera behind the wall (plus radar with a second detection slot), `2` three-part wall on the enemy side |
-| `rcbot_empires_engineer_help_human` | `2` | Engineer bots per team that autonomously build/repair near a human commander's CV |
-| `rcbot_empires_engibot` | `1` | Allow commanders to purchase EngiBots |
-| `rcbot_empires_engibot_cost` | `100` | Team resources per EngiBot |
-| `rcbot_empires_engibot_limit` | `2` | Maximum EngiBots per team (`0`–`8`) |
-| `rcbot_empires_engibot_leash` | `2500` | Operating radius around the team CV |
-| `rcbot_empires_vacancy_revive` | `1` | Allow bots to run the death-vacancy Engineer Mass Revive transaction (promote/revive/restore) once per vacancy epoch |
-| `rcbot_empires_deploy_finished_refinery` | `1` | Engineer walls and cameras only at fully built refineries, so an engineer beside a fresh refinery builds it first (`0` = also unfinished ones) |
-| `rcbot_empires_repair_weld_passing` | `1` | An engineer walking to the damaged side of a vehicle welds the nearest hull point whenever it is in kit reach (`0` = only from the side centre) |
-
-### Vehicles & Tactics
-
-| Cvar | Default | Description |
-|---|---:|---|
-| `rcbot_empires_vehicles` | `1` | Bots buy, drive, and fight with vehicles |
-| `rcbot_empires_vehicle_drivers` | `-1` | Max vehicle drivers per team (`-1` = 40% of team bots, minimum 2) |
-| `rcbot_empires_billnye` | `-1` | Bill Nye ramming mode (`-1` NF on rainbowroad, `0` off, `2` NF, `3` BE) |
-| `rcbot_empires_lawliet` | `1` | Lawliet mode, a desperation APC rush on the enemy CV (`0` off, `1` auto when behind in research & map control or tickets, `2` force NF, `3` force BE) |
-| `rcbot_empires_vehicle_mg_no_damage` | `1` | A vehicle MG that fires 1.2 s at a soldier without damage aims at the body on the ground (e.g. a soldier revived lying); after 3 s without damage it takes another target for 10 s |
-| `rcbot_empires_vehicle_runover` | `1` | An armed vehicle runs a soldier over when its MG did no damage in 2 s or he is below the gun, if the straight way (< 1500 units, level, ground ahead) is safe; at most 6 s, then it leaves him for 10 s |
-| `rcbot_empires_lean_defense` | `2` | `2` = no standing base defender and no hold goal on the own side without an alert; `1` = standing defender only from 5 free infantry bots; `0` = from 3 |
-| `rcbot_empires_squad_flanks` | `1` | `1` = from 3 free infantry bots and 2 bot squads per team the director splits squads onto flanks left/right of the canonical base-to-base axis (same geographic sides for both teams, at least 1000 units off the axis), and from 6 free infantry / 3 bot squads into 3 lanes (Squad A left/north, B right/south, C center); bots without a squad or in a human-led squad spread as before; `0` = off |
-| `rcbot_empires_defend_patrol` | `1` | Defend/sector spot held 12 s, then the next spot around it (arrive within 100); 0 = 30 s hold, 250 radius |
-| `rcbot_empires_hot_zones` | `1` | Hot zones: 3 deaths on foot within 30 s / 700 units make the spot hot for 90 s (renewed by each death there); routes pay to enter and per unit inside |
-| `rcbot_empires_self_preservation` | `1` | Two teammates killed by the enemy within 8 s / 600 units of a bot: it falls back from the killer or backs off out of the fight for 5 s (20 s cooldown) |
-| `rcbot_empires_vehicle_missiles` | `1` | Tanks buy the Standard Missile Launcher (fire group 1 only; the NF light tank drops one rear armor plate for the weight limit); the driver selects group 1 against vehicles and buildings, group 2 against infantry |
-| `rcbot_empires_vehicle_cannon_eye` | `1` | Aim turret weapons from the cannon pivot (the game fires every turret weapon at the point the cannon axis hits), resolved once per tick and also used for target sight and the fight movement's fire line; `0` = old aim from hull origin + 90 |
-| `rcbot_empires_vehicle_turret_align` | `1` | Fire once the turret yaw is within 8° (MG on infantry) or 12° (cannon) of the target and the aim is older than 0.4 s, instead of a blind 1.2 s; after 2.5 s fire anyway with a `stall-escalate who=vehicle-aim` line. Chassis without a rotatable turret keep the 1.2 s delay. A fire-group switch holds fire in its tick and the 0.35 s after it; ammo counts span all groups, and a group with only missiles loaded leads at 2300 u/s without drop |
-| `rcbot_empires_vehicle_pitch_limit` | `1` | Hold fire and back off while the target is below the cannon's pitch limits (every chassis has its own minimum range, e.g. NF heavy about 570 units against infantry) |
-| `rcbot_empires_vehicle_keep_route` | `1` | When replanning finds no path to the same goal (e.g. after sliding off the route), keep driving the last route instead of heading straight at the goal |
-| `rcbot_empires_vehicle_spread_wait` | `1` | Each vehicle claims its front support, APC park or staging spot; other vehicles of the team skip spots within 500 units of a claim, so waiting vehicles no longer share one point and wedge into each other |
-| `rcbot_empires_vehicle_spread_push` | `1` | Tanks pushing the same enemy building fan out across distinct angular firing lanes spaced at least 420 units apart (claiming spots via `ClaimWaitSpot`) and ease throttle when rolling close behind a friendly vehicle ahead (`0` = legacy) |
-| `rcbot_empires_vehicle_weapon_target_filter` | `1` | Vehicles without armour-damaging ammo (MG-only APCs or tanks with empty cannons/missiles) do not target or push enemy vehicles/buildings, firing their MG at infantry or triggering resupply immediately instead (`0` = legacy) |
+| `rcbot_empires_build_assign_eta` | `1` | Commander build orders: no further engineer is sent when a teammate already builds on site and the walk (1.3 × distance at 200 units/s) takes longer than the remaining build time at 2 HP/s per helper |
+| `rcbot_empires_build_assign_near` | `2500` | Commander build orders: each job step above idle counts as this many units of extra walk, so an engineer beside the building drops a lower job instead of an idle one walking across the map (`0` = idle engineers always first) |
+| `rcbot_empires_building_vehicle_gap` | `400` | Ground gap the commander keeps between two large own buildings so a vehicle lane stays open instead of a half gap (turrets keep 96; a fallback spot is still used when nothing fits); `0` = 96 as before |
+| `rcbot_empires_buildup_phase` | `1` | With map lanes, pushes stay on the own half (55 % of the base axis) until every lane has an own refinery (or no free point) and two forward barracks stand, at most 8 minutes (`team-director buildup-done`); `0` = push at once |
+| `rcbot_empires_commander_boomtank` | `1` | Commander runs over base intruders (`0` off, `1` on except rainbowroad, `2` everywhere) |
+| `rcbot_empires_commander_build_lift` | `1` | The commander's `emp_build` request is lifted above the ground (turrets 14, other buildings 10 units) so bot buildings stand where a human commander's do; at the ground they had ended up that far sunk in |
+| `rcbot_empires_commander_build_under_fire` | `1` | Under known enemy vehicle attack in the base, hold comfort/forward builds (armory, pad, radar, forward barracks/pad) and place an anti-tank ML turret near the threat instead; rebuilding the last barracks remains allowed (`0` = legacy) |
+| `rcbot_empires_commander_drive_from` | `1000` | Distance beyond which the commander drives the CV to build sites |
+| `rcbot_empires_commander_engineer` | `1` | Bot commander spawns as an engineer and builds near the CV |
 | `rcbot_empires_commander_far_core` | `1` | A commander who is the team's only engineer builds a core building (refinery, radar, factory, first barracks) just outside his zone himself (up to zone + 1500) after about 20 s without a free engineer, treats buildings beside his vehicle's current position as inside the zone, and no longer lets an unfinished building beyond that reach hold up the next placement |
-| `rcbot_empires_factory_builders` | `2` | Engineers the commander sends to an unfinished vehicle factory at once; the nearest free or preemptable engineer goes first. `1` = one builder, chosen by job priority first |
-| `rcbot_empires_engineer_quota` | `-1` | Field engineers per team, the seated commander not counted: `-1` = auto, max(1, (players + 2) / 4), e.g. 3 for 11 players, raised by `rcbot_empires_squad_engineers`; `N` = fixed; `0` = off. Below the quota one bot is picked for engineer (preferring a dead bot, a squad without an engineer, and never the only grenadier); the switch is sent at its death and stays pending while it lives (`class-switch` log lines). Test runs with a fixed `DEV_ROSTER` set it to 0 |
-| `rcbot_empires_squad_engineers` | `2` | Engineers wanted per bot squad (a squad of n bots wants min(2, (n + 1) / 2)); a squad short of engineers is filled first, also above the team quota. With `rcbot_empires_class_switch_kill_spawn_only 1` (default), immediate respawn (`class-switch kill`) happens only right after spawning at a spawn/barracks (or while still on the spawn pad during initial freeze time); bots out in the field switch on their next natural death. `0` = team quota only |
-| `rcbot_empires_class_switch_kill_spawn_only` | `1` | Restrict engineer-quota immediate self-respawn (`class-switch kill`) to bots right at a spawn/barracks (`< 12 s` & `< 400 HU`, or still on the spawn pad `< 120 HU` during freeze time); bots already out in the field switch cleanly on their next death (`0` = legacy) |
-| `rcbot_empires_goal_alert_respect_avoid` | `1` | A defender does not re-pick a base-alert building or an own threatened capture point it just failed to reach (60 s avoid window after `no-path`/`route-ended`/`timeout`); it takes another goal meanwhile and logs `stall-escalate who=goal-roam reason=base-alert-unreachable` once (`0` = legacy re-pick every think) |
-| `rcbot_empires_nav_occupied_cache` | `1` | Vehicle route planning caches per building which nav areas it blocks instead of tracing every area against every building on each plan (median 12 ms → 0.1 ms on Palmbay); `2` also runs the old scan and logs `vehicle-nav occupied-verify`, `0` = old scan |
-| `rcbot_empires_use_build` | `1` | Soldiers (not engineers) build and repair an own unfinished commander building or turret within 1000 units with +use (E), as players can, when no own engineer is within 450 units; at most 3 per building, about 2.5 HP/s each (`use-build` log lines, `stall-escalate who=use-build`). `0` = off |
-| `rcbot_empires_factory_gap` | `300` | Ground gap in units the commander keeps between the vehicle factory and other own buildings, measured between the rotated footprints, both when placing the factory and when placing a building beside it; if no spot has that much room, the roomiest one is used. `0` = off |
+| `rcbot_empires_commander_lane_build` | `1` | With squad lanes active, each lane's engineer walks to the lane's free resource point nearest the own CV (`commander-econ lane-escort`), and each lane gets exactly one forward barracks at 30-55 % of the base-to-base distance after the first two refineries, before radar and factory (`lane-barracks`); `0` = one escort from the base, forward barracks only after the factory |
+| `rcbot_empires_commander_orders` | `1` | Bot commander issues team-director orders to free infantry |
+| `rcbot_empires_commander_refinery_first` | `1` | While one of the first two refineries has no buildable site, the commander saves instead of building an armory or turrets and re-sends an engineer escort after 60 s instead of 120 s (`0` = legacy) |
+| `rcbot_empires_commander_refinery_reserve` | `1` | During the first 5 minutes, while refinery 1 or 2 waits for a site, the commander keeps 100 per missing refinery back and builds nothing that would eat that money (radar, barracks, factory); `0` = legacy (the radar took the start money) |
+| `rcbot_empires_commander_refinery_wait_engineer` | `1` | Do not drop a distant refinery solely because a non-engineer walks within 3800 units; escort a field engineer first and place the refinery once an own engineer is within 1800 units (`0` = legacy) |
 | `rcbot_empires_cv_max_climb` | `22` | Commander CV routes do not climb into navmesh areas steeper than this many degrees (the CV stalls on steeper banks; Palmbay shore). `0` = no limit |
 | `rcbot_empires_cv_no_path_stop` | `1` | A commander CV drive with no vehicle path ends (`stall-escalate who=cv stage=3 reason=no-path`) instead of driving straight at the goal |
-| `rcbot_empires_vehicle_ctx_ground_slopes` | `1` | Context steering and its passage scan treat level-trace hits on drivable ground (normal z >= 0.7) as free, so a rising slope no longer reads as a wall |
-| `rcbot_empires_vehicle_slope_ground` | `1` | The heading check reads ground rising more than 80 units within its look-ahead as ground when a drivable surface (normal z >= 0.7, rise <= 0.7 x distance) is there, so an uphill route no longer counts as a drop and tanks stop rocking at the foot of a hill |
-| `rcbot_empires_vehicle_route_stall` | `1` | A route drive without 150 units less remaining route or goal distance (or 20 degrees less heading error) in 10 s counts as stuck (reverse, block the edge, replan, escalate; `stall-escalate who=vehicle reason=route-no-progress`), also while the vehicle rocks or turns above the stuck speed; not in the own factory bay |
-| `rcbot_empires_vehicle_hold_brake` | `1` | A vehicle holding at its stand (front, park, staging) brakes to 250 u/s on the last approach, stops actively and pulls the handbrake, instead of coasting past or rolling down a slope |
-| `rcbot_empires_vehicle_crate_reach` | `1` | On an ammo trip a crate whose vehicle route ends more than 850 units from it (or has none) is skipped for 90 s (up to four crates remembered, so two unreachable crates no longer alternate; `stall-escalate who=vehicle reason=crate-unreachable`) |
-| `rcbot_empires_vehicle_deep_water` | `1` | Steering edge checks treat water deeper than the vehicle can ford as a drop (the game drowns a vehicle whose body centre is under water) |
-| `rcbot_empires_nav_lip_escape` | `1` | A bot stuck on a building edge (feet blocked, hip height free) or inside a building box walks out along the box axis (checking foot and step height, ducking when airborne) or away from the hit face; after 5 consecutive immobile airborne stucks at the exact same spot, escalates to a clean self-respawn (`geometry-wedged-respawn`, 60 s cooldown). Bots embedded inside a vehicle/CV hull similarly walk out and respawn if still embedded (`vehicle-embedded-escape/-respawn`) |
-| `rcbot_empires_nav_keep_last_exit` | `1` | Limits a block on the last exit to 60 s. A bot trapped by a temporary area block or stalled against an engineer wall checks for a clear step and replans the same order after moving. `0` uses legacy behavior |
-| `rcbot_empires_nav_enemy_vehicle_block` | `1` | Infantry stuck against an enemy vehicle blocks the mesh links through its box for 60 s for every bot (own vehicles keep the soft 15 s edge penalty) |
-| `rcbot_empires_nav_detour_fast` | `1` | On-demand building-detour grid shared per building for 15 s (`0` = old full-grid planner, `2` = both with `nav-detour-compare` log) |
-| `rcbot_empires_vehicle_wall_clearance` | `1` | Vehicle route points keep half a width off walls running along the route, centre in narrow lanes, and add a straight approach point before them |
-| `rcbot_empires_vehicle_narrow_cost` | `1500` | Fixed navmesh route cost per area narrower than the vehicle, so short pillar gaps do not beat wide lanes |
-| `rcbot_empires_vehicle_context_steer` | `1` | Context steering at tight passages: scans ahead up to 1100 units along the route (world, static props, solid buildings and gate pillars), caps lookahead before the passage, aligns onto its axis, brakes actively when arriving off-axis, and scores 16 directions against front-corner traces |
-| `rcbot_empires_vehicle_curve_speed` | `1` | Anticipatory curve speed along the route for all chassis using arc-length Menger curvature (catches multi-segment bends and brakes before corner entry; `0` = off) |
-| `rcbot_empires_vehicle_path_precision` | `1` | Two-stage coast/proportional curve braking (`50 HU/s` coast band on open roads, `18 HU/s` at tight passages/precise points), chassis-graded `brakeDecel` and heading-error speed cap, plus context-steer bias reset on reverse (`0` = off / legacy braking) |
-| `rcbot_empires_engineer_first_perk_now` | `1` | An engineer's slot-1 perk (repair or revive) is active from its first life, as if picked before spawning; the repair upgrade doubles build speed |
-| `rcbot_empires_vehicle_vf_grace` | `90` | Infantry opening: seconds after a team's first finished vehicle factory in a map before its bots start a vehicle purchase; base building, research and infantry go on. Once per map (a rebuilt factory starts no new wait); a known living enemy vehicle or APC ends it at once; `0` = off. The vehicle test scripts set `0` |
-| `rcbot_empires_tank_escort` | `1` | One free engineer per team escorts an own driven tank (≤ 3000 units to start), repairs it when it stands damaged; the tank waits for it on the way to the front |
-| `rcbot_empires_apc_cover_park` | `1` | Without a contested flag, the spawn APC parks out of sight of the nearest enemy building (else waits 2500 units before it) instead of pushing in; park and waiting spots keep 800 units from own buildings and 400 from other own vehicles |
-| `rcbot_empires_apc_route_stage` | `1` | Spawn APC without a hidden spot: when the straight line back from the enemy building misses the navmesh (cliff maps such as `emp_canyon`), it stages 2500–4500 units before the end of its own vehicle route instead of holding at the base (`2` = tests: route only) |
-| `rcbot_empires_apc_retreat_hull` | `0.6` | Hull share below which the spawn APC retreats to a repair pad (tanks keep 0.4) |
-| `rcbot_empires_buddy_repair` | `1` | A free engineer bot repairs a damaged, standing own vehicle within 1200 units when a human drives it or it is empty (hull < 90 % or an armor side < 85 %); `2` also bot-driven (test) |
-| `rcbot_empires_seek_medic` | `0.25` | Health fraction below which a bot out of combat walks to the nearest team engineer and waits to be healed (`0` = off) |
-| `rcbot_empires_pad_stall_escalate` | `1` | A vehicle stalled on the way to a repair pad tries the next pad entrance after 2 stalls and gives the retreat up after 4 (60 s retreat cooldown) |
-| `rcbot_empires_humans_first` | `1` | Humans come first for heal, ammo and repair (see above) |
-| `rcbot_empires_buddy_wait` | `1` | Bots pause briefly while a human engineer heals them on foot (up to 6 s) or repairs their damaged vehicle (up to 8 s), and multi-seat drivers slow down up to 5 s for an approaching human passenger (`0` = off) |
-| `rcbot_empires_personalities` | `1` | Deterministic per-name personality weights (`frontliner`, `flanker`, `hunter`, `builder`) applied lightly to skirmish range, hurt-cover threshold, side-stepping, objective distance bias, and vehicle purchase cadence (`0` = off) |
-| `rcbot_empires_tactical_callouts` | `1` | Throttled team callouts for unspotted enemy armor and bot medic requests, plus engineer response to human medic (`emp_menu_command 31`) and vehicle repair (`30`/`32`) voice calls (`0` = off) |
-| `rcbot_empires_scout_hide` | `1` | Scouts equip the Hide skill (`128`) and crouch still in cover without close enemies so Empires stealth activates (`0` = off) |
-| `rcbot_empires_road_mines` | `1` | Grenadiers on foot lay anti-tank road mines along contested front lanes, flags, resource nodes, and known enemy vehicle routes up to 8 live mines (`0` = off) |
-| `rcbot_empires_group_push` | `1` | Lets leading push infantry pause for a teammate on the same push goal (`0` = off) |
-| `rcbot_empires_squad_cohesion` | `1` | With group push enabled and at least 900 units left to go, waits up to 12 s for a squadmate 700–3000 units behind on the same goal. Wait ends at 500 units or on contact, with a 12 s cooldown after regrouping or timing out. `0` restores the 4.5 s wait for any trailing teammate near the goal |
-| `rcbot_empires_test_human_userid` | `0` | Test only: the bot with this userid counts as a human for `humans_first` and `buddy_repair` |
-| `rcbot_empires_test_human_hold` | `0` | Test only: that bot holds still in its vehicle and makes no calls, like a parked player |
-| `rcbot_empires_select_owned_weapon` | `1` | Switch to owned weapons by `weaponselect`; `0` = old `SetActiveWeapon`, which creates a new weapon with free ammo on every call |
-| `rcbot_empires_lawliet_driver_stays` | `1` | Lawliet: the APC driver stays seated near the enemy CV while the crew fights on foot |
-| `rcbot_empires_kill_spawn` | `1` | Tactical respawn closer to goal (≥ 3800 units closer, 6 s out of combat, tickets > 20 & > 25%, max once per 90 s) |
-| `rcbot_empires_tank_escort_wait` | `0` | `1`: a tank with an escorting engineer stops while it is more than 1500 units ahead (up to 15 s, legacy). `0`: it drives on and holds only while being repaired |
-| `rcbot_empires_vehicle_gap_cost` | `3` | Hot zones: extra vehicle route cost (times the segment length) for nav areas within half the vehicle width + 150 units of two different buildings, so vehicles avoid squeezing between buildings when another way exists; `0` = off |
-| `rcbot_empires_vehicle_clutter_cost` | `1` | Hot zones: extra vehicle route cost per static prop (tree, rock) beyond the first near a nav area centre (at most 3); `0` = off |
-| `rcbot_empires_vehicle_slope_cost` | `1` | Vehicle routes: climbing into a nav area steeper than 20° costs 6× its length, steeper than 30° 20× (times this value); downhill free, nothing closed, so routes go around cover craters; `0` = off |
-| `rcbot_empires_nav_wreck_detour` | `1` | Infantry and vehicle routes account for solid tank wrecks. Vehicle drive-line checks also see wrecks that appeared after the route was planned. `0` disables wreck avoidance |
+| `rcbot_empires_cv_retreat_local` | `1` | Keep commander CV survival retreats local (repair pads within 3000 units with a verified vehicle route instead of crossing the map to a forward pad), prefer shelter behind friendly turrets/buildings, and remember the last retreat direction for 60 s to avoid ping-ponging (`0` = legacy) |
+| `rcbot_empires_escort_standoff` | `500` | The commander's engineer escort walks to a navmesh point this far from a distant resource point instead of its centre, so it does not block the refinery site (`0` = centre goal) |
+| `rcbot_empires_factory_builders` | `2` | Engineers the commander sends to an unfinished vehicle factory at once; the nearest free or preemptable engineer goes first. `1` = one builder, chosen by job priority first |
+| `rcbot_empires_factory_gap` | `300` | Ground gap in units the commander keeps between the vehicle factory and other own buildings, measured between the rotated footprints, both when placing the factory and when placing a building beside it; if no spot has that much room, the roomiest one is used. `0` = off |
 | `rcbot_empires_front_field` | `1` | Commander heading to the front (pad/factory/turret yaw) from one vehicle distance field per team (reverse Dijkstra over the mesh, rebuilt every 60 s or when the enemy CV moved) instead of one route per candidate spot; `0` = route per spot |
-| `rcbot_empires_apc_flee_alone` | `1` | A spawn APC that loses 10 % of hull and armor within 5 s with no own soldier or vehicle within 1500 units starts its retreat (`vehicle apc-flee`); `0` = only the hull threshold |
-| `rcbot_empires_passenger_bail` | `1` | A bot riding as passenger gets out at once when the vehicle is about to die (hull below 25 % or 15 % of it lost within 2 s), also a Lawliet crew and at speed (`vehicle passenger-bail`); `0` = only the slow/no-driver/10 s exits |
-| `rcbot_empires_vehicle_push_hold_escalate` | `1` | Push hold point before an enemy building uses the aim sight test; a vehicle at the hold without a target for 8 s tries another spot and after two drops leaves the building for 60 s (`0` = legacy) |
+| `rcbot_empires_lane_barracks_vf_first` | `1` | With the vehicle factory researched and none placed, the second lane barracks waits for the factory (the first still comes first); `0` = both before the factory |
+| `rcbot_empires_lane_map` | `1` | Squad lanes come from the map: sides of the base axis that hold resource points, richest first, one lane per bot squad (2 or 3; none on a linear map); squads are spread round-robin (`0` = fixed A/B or A/B/C by squad count) |
+| `rcbot_empires_lean_defense` | `2` | `2` = no standing base defender and no hold goal on the own side without an alert; `1` = standing defender only from 5 free infantry bots; `0` = from 3 |
+| `rcbot_empires_spawn_lane` | `1` | With squad lanes active a bot spawns at the most forward spawn of its own lane (forward barracks, APC, flag group) before the generic APC/front rules; base alert, base defense and vehicle buyers keep their rules (`spawn-select lane`); `0` = front-nearest |
+| `rcbot_empires_squad_flanks` | `1` | `1` = from 3 free infantry bots and 2 bot squads per team the director splits squads onto flanks left/right of the canonical base-to-base axis (same geographic sides for both teams, at least 1000 units off the axis), and from 6 free infantry / 3 bot squads into 3 lanes (Squad A left/north, B right/south, C center); bots without a squad or in a human-led squad spread as before; `0` = off |
+| `rcbot_empires_squad_lane_split` | `1` | Bots fill a squad only up to the lane size (4-5 free bots: 2 squads, from 6: 3, 2-5 each) instead of up to 5, so every lane gets its own squad; `0` = fill one squad up to 5 |
+| `rcbot_empires_threat_map` | `1` | Lean threat map per team (512-unit grid, rebuilt every 1.5 s from fair intel only: known infantry, tanks/APCs, finished enemy MG turrets with their level range, hot zones, own building damage; needs `rcbot_empires_fair_intel`). On: hurt and fight cover prefer low-threat spots and, without a hidden spot, back off to a clearly lower threat; an engineer stalled against a known enemy vehicle gives the job up and the team holds that building for 30–120 s instead of sending the next engineer into the same spot |
 
-### Infantry Combat
+</details>
+
+<details>
+<summary><strong>🔧 Advanced: Engineers &amp; Support</strong> (13 cvars)</summary>
+
+<br>
 
 | Cvar | Default | Description |
 |---|---:|---|
-| `rcbot_empires_skirmish` | `1` | Side-step and keep an effective distance in a fight instead of running at the enemy (`2` NF only, `3` BE only, for comparisons) |
-| `rcbot_empires_skirmish_pause_order` | `1` | Infantry walking under a move order pauses its route to skirmish when a visible enemy enters its engagement band and resumes the order afterwards (engineers only when hurt or enemy < 800 HU; 22 s no-progress cap; `0` = keep walking) |
-| `rcbot_empires_skirmish_contact_cover` | `1` | On initial skirmish contact outside close quarters, step into nearby navmesh cover immediately instead of waiting to lose 35 % health (`0` = cover only when retreating/reloading/hurt) |
-| `rcbot_empires_skirmish_squad_alert` | `1` | Ordered infantry without a visible enemy turns its view toward a teammate's fresh fight contact within 1500 units so nearby squadmates react together |
-| `rcbot_empires_hurt_switch_far` | `1` | When hit from a damage origin much closer than the locked far enemy (≥ 1100 units), drop the far lock and turn toward the close shooter immediately |
-| `rcbot_empires_fight_odds` | `1` | Weigh visible enemies against nearby teammates: give ground when outnumbered, press in when ahead |
-| `rcbot_empires_fight_cover` | `1` | Reloading, badly hurt or outnumbered: break line of sight to a close safe spot while still fighting |
-| `rcbot_empires_navmesh_hurt_cover` | `1` | With a navmesh, losing 35 % of max health within 2 s outside a skirmish takes a short navmesh cover (at most 6 s, then 9 s cooldown; spots sideways, diagonal or back, hidden from the shooter or the damage origin) instead of the old waypoint hide spot, and the bot keeps firing at a visible attacker unless reloading; a director push/hold/defense order pauses for the cover, build, revive, vehicle and commander work suppress it |
-| `rcbot_empires_health_poll_hurt` | `1` | Empires sends no `player_hurt` event, so the bot compares its own health every think and treats a drop of at least 3 HP (not fall/world damage, not in a vehicle) as a hit; the current enemy counts as attacker only if seen in the last 1.5 s. Wakes up hurt cover, look-at-damage and the engineer damage interrupt (an unseen graze under 20 % keeps the engineer working; a build assignment is never interrupted). `0` = no hit reaction, as before |
-| `rcbot_empires_join_fight` | `1` | Free infantry joins a teammate's fight within 2000 units (max 2 helpers) |
-| `rcbot_empires_callouts` | `1` | Spot a group or a close enemy for the team (once per team per minute, per bot every 3 minutes) |
-| `rcbot_empires_scout_flank` | `1` | A scout circles to the other side of an enemy a teammate fights (up to 1200 units) |
-| `rcbot_empires_scout_binoculars` | `1` | A scout spots an unspotted enemy 1000–4000 units away with the binoculars (per bot every 45 s, per team every 20 s) |
-| `rcbot_empires_grenadier_rpg` | `1` | A grenadier with rockets keeps 550–1300 units from an enemy vehicle and fires the RPG; at least 400 units from soldiers |
-| `rcbot_empires_rpg_guide` | `1` | After an RPG shot the bot keeps primary fire held, the RPG selected and the view on the target until impact (distance / 2000 + 0.4 s, at most 2.5 s): the guided rocket only steers while fire is held (`rpg-guide start/end`); `0` = tap fire |
-| `rcbot_empires_grenadier_rpg_vehicle_priority` | `1` | A grenadier with rockets breaks off any task (commander orders included) for an RPG shot at an enemy vehicle in sight within 300–2600 units |
+| `rcbot_empires_buddy_repair` | `1` | A free engineer bot repairs a damaged, standing own vehicle within 1200 units when a human drives it or it is empty (hull < 90 % or an armor side < 85 %); `2` also bot-driven (test) |
+| `rcbot_empires_buddy_wait` | `1` | Bots pause briefly while a human engineer heals them on foot (up to 6 s) or repairs their damaged vehicle (up to 8 s), and multi-seat drivers slow down up to 5 s for an approaching human passenger (`0` = off) |
+| `rcbot_empires_class_switch_kill_spawn_only` | `1` | Restrict engineer-quota immediate self-respawn (`class-switch kill`) to bots right at a spawn/barracks (`< 12 s` & `< 400 HU`, or still on the spawn pad `< 120 HU` during freeze time); bots already out in the field switch cleanly on their next death (`0` = legacy) |
+| `rcbot_empires_deploy_finished_refinery` | `1` | Engineer walls and cameras only at fully built refineries, so an engineer beside a fresh refinery builds it first (`0` = also unfinished ones) |
+| `rcbot_empires_engineer_first_perk_now` | `1` | An engineer's slot-1 perk (repair or revive) is active from its first life, as if picked before spawning; the repair upgrade doubles build speed |
 | `rcbot_empires_engineer_rear` | `1` | An engineer in a fight stays behind the teammate closest to the enemy (up to 1600 units) |
+| `rcbot_empires_repair_weld_passing` | `1` | An engineer walking to the damaged side of a vehicle welds the nearest hull point whenever it is in kit reach (`0` = only from the side centre) |
+| `rcbot_empires_seek_medic` | `0.25` | Health fraction below which a bot out of combat walks to the nearest team engineer and waits to be healed (`0` = off) |
+| `rcbot_empires_squad_engineers` | `2` | Engineers wanted per bot squad (a squad of n bots wants min(2, (n + 1) / 2)); a squad short of engineers is filled first, also above the team quota. With `rcbot_empires_class_switch_kill_spawn_only 1` (default), immediate respawn (`class-switch kill`) happens only right after spawning at a spawn/barracks; bots out in the field switch on their next natural death. `0` = team quota only |
+| `rcbot_empires_tank_escort` | `1` | One free engineer per team escorts an own driven tank (≤ 3000 units to start), repairs it when it stands damaged; the tank waits for it on the way to the front |
+| `rcbot_empires_tank_escort_wait` | `0` | `1`: a tank with an escorting engineer stops while it is more than 1500 units ahead (up to 15 s, legacy). `0`: it drives on and holds only while being repaired |
+| `rcbot_empires_use_build` | `1` | Soldiers (not engineers) build and repair an own unfinished commander building or turret within 1000 units with +use (E), as players can, when no own engineer is within 450 units; at most 3 per building, about 2.5 HP/s each (`use-build` log lines, `stall-escalate who=use-build`). `0` = off |
+| `rcbot_empires_vacancy_revive` | `1` | Allow bots to run the death-vacancy Engineer Mass Revive transaction (promote/revive/restore) once per vacancy epoch |
+
+</details>
+
+<details>
+<summary><strong>🚜 Advanced: Vehicles &amp; Navigation</strong> (41 cvars)</summary>
+
+<br>
+
+| Cvar | Default | Description |
+|---|---:|---|
+| `rcbot_empires_apc_cover_park` | `1` | Without a contested flag, the spawn APC parks out of sight of the nearest enemy building (else waits 2500 units before it) instead of pushing in; park and waiting spots keep 800 units from own buildings and 400 from other own vehicles |
+| `rcbot_empires_apc_flee_alone` | `1` | A spawn APC that loses 10 % of hull and armor within 5 s with no own soldier or vehicle within 1500 units starts its retreat (`vehicle apc-flee`); `0` = only the hull threshold |
+| `rcbot_empires_apc_retreat_hull` | `0.6` | Hull share below which the spawn APC retreats to a repair pad (tanks keep 0.4) |
+| `rcbot_empires_apc_route_stage` | `1` | Spawn APC without a hidden spot: when the straight line back from the enemy building misses the navmesh (cliff maps such as `emp_canyon`), it stages 2500–4500 units before the end of its own vehicle route instead of holding at the base (`2` = tests: route only) |
+| `rcbot_empires_lawliet_driver_stays` | `1` | Lawliet: the APC driver stays seated near the enemy CV while the crew fights on foot |
+| `rcbot_empires_nav_detour_fast` | `1` | On-demand building-detour grid shared per building for 15 s (`0` = old full-grid planner, `2` = both with `nav-detour-compare` log) |
+| `rcbot_empires_nav_enemy_vehicle_block` | `1` | Infantry stuck against an enemy vehicle blocks the mesh links through its box for 60 s for every bot (own vehicles keep the soft 15 s edge penalty) |
+| `rcbot_empires_nav_keep_last_exit` | `1` | Limits a block on the last exit to 60 s. A bot trapped by a temporary area block or stalled against an engineer wall checks for a clear step and replans the same order after moving. `0` uses legacy behavior |
+| `rcbot_empires_nav_lip_escape` | `1` | A bot stuck on a building edge (feet blocked, hip height free) or inside a building box walks out along the box axis (checking foot and step height, ducking when airborne) or away from the hit face; after 5 consecutive immobile airborne stucks at the exact same spot, escalates to a clean self-respawn (`geometry-wedged-respawn`, 60 s cooldown). Bots embedded inside a vehicle/CV hull similarly walk out and respawn if still embedded (`vehicle-embedded-escape/-respawn`) |
+| `rcbot_empires_nav_lip_jump` | `1` | Navmesh routes also jump when the next point is 4-18 units higher and a steep surface blocks just above step height (`0` = off) |
+| `rcbot_empires_nav_occupied_cache` | `1` | Vehicle route planning caches per building which nav areas it blocks instead of tracing every area against every building on each plan (median 12 ms → 0.1 ms on Palmbay); `2` also runs the old scan and logs `vehicle-nav occupied-verify`, `0` = old scan |
+| `rcbot_empires_nav_wall_detour` | `0` | Infantry and vehicle routes detour around finished engineer walls, which the navmesh does not know (`0` = walk the mesh through them) |
+| `rcbot_empires_nav_wreck_detour` | `1` | Infantry and vehicle routes account for solid tank wrecks. Vehicle drive-line checks also see wrecks that appeared after the route was planned. `0` disables wreck avoidance |
+| `rcbot_empires_pad_stall_escalate` | `1` | A vehicle stalled on the way to a repair pad tries the next pad entrance after 2 stalls and gives the retreat up after 4 (60 s retreat cooldown) |
+| `rcbot_empires_passenger_bail` | `1` | A bot riding as passenger gets out at once when the vehicle is about to die (hull below 25 % or 15 % of it lost within 2 s), also a Lawliet crew and at speed (`vehicle passenger-bail`); `0` = only the slow/no-driver/10 s exits |
+| `rcbot_empires_vehicle_cannon_eye` | `1` | Aim turret weapons from the cannon pivot (the game fires every turret weapon at the point the cannon axis hits), resolved once per tick and also used for target sight and the fight movement's fire line; `0` = old aim from hull origin + 90 |
+| `rcbot_empires_vehicle_clutter_cost` | `1` | Hot zones: extra vehicle route cost per static prop (tree, rock) beyond the first near a nav area centre (at most 3); `0` = off |
+| `rcbot_empires_vehicle_context_steer` | `1` | Context steering at tight passages: scans ahead up to 1100 units along the route (world, static props, solid buildings and gate pillars), caps lookahead before the passage, aligns onto its axis, brakes actively when arriving off-axis, and scores 16 directions against front-corner traces |
+| `rcbot_empires_vehicle_crate_reach` | `1` | On an ammo trip a crate whose vehicle route ends more than 850 units from it (or has none) is skipped for 90 s (up to four crates remembered, so two unreachable crates no longer alternate; `stall-escalate who=vehicle reason=crate-unreachable`) |
+| `rcbot_empires_vehicle_ctx_ground_slopes` | `1` | Context steering and its passage scan treat level-trace hits on drivable ground (normal z >= 0.7) as free, so a rising slope no longer reads as a wall |
+| `rcbot_empires_vehicle_curve_speed` | `1` | Anticipatory curve speed along the route for all chassis using arc-length Menger curvature (catches multi-segment bends and brakes before corner entry; `0` = off) |
+| `rcbot_empires_vehicle_deep_water` | `1` | Steering edge checks treat water deeper than the vehicle can ford as a drop (the game drowns a vehicle whose body centre is under water) |
+| `rcbot_empires_vehicle_gap_cost` | `3` | Hot zones: extra vehicle route cost (times the segment length) for nav areas within half the vehicle width + 150 units of two different buildings, so vehicles avoid squeezing between buildings when another way exists; `0` = off |
+| `rcbot_empires_vehicle_hold_brake` | `1` | A vehicle holding at its stand (front, park, staging) brakes to 250 u/s on the last approach, stops actively and pulls the handbrake, instead of coasting past or rolling down a slope |
+| `rcbot_empires_vehicle_keep_route` | `1` | When replanning finds no path to the same goal (e.g. after sliding off the route), keep driving the last route instead of heading straight at the goal |
+| `rcbot_empires_vehicle_mg_no_damage` | `1` | A vehicle MG that fires 1.2 s at a soldier without damage aims at the body on the ground (e.g. a soldier revived lying); after 3 s without damage it takes another target for 10 s |
+| `rcbot_empires_vehicle_missiles` | `1` | Tanks buy the Standard Missile Launcher (fire group 1 only; the NF light tank drops one rear armor plate for the weight limit); the driver selects group 1 against vehicles and buildings, group 2 against infantry |
+| `rcbot_empires_vehicle_narrow_cost` | `1500` | Fixed navmesh route cost per area narrower than the vehicle, so short pillar gaps do not beat wide lanes |
+| `rcbot_empires_vehicle_path_precision` | `1` | Two-stage coast/proportional curve braking (`50 HU/s` coast band on open roads, `18 HU/s` at tight passages/precise points), chassis-graded `brakeDecel` and heading-error speed cap, plus context-steer bias reset on reverse (`0` = off / legacy braking) |
+| `rcbot_empires_vehicle_pitch_limit` | `1` | Hold fire and back off while the target is below the cannon's pitch limits (every chassis has its own minimum range, e.g. NF heavy about 570 units against infantry) |
+| `rcbot_empires_vehicle_push_hold_escalate` | `1` | Push hold point before an enemy building uses the aim sight test; a vehicle at the hold without a target for 8 s tries another spot and after two drops leaves the building for 60 s (`0` = legacy) |
+| `rcbot_empires_vehicle_route_stall` | `1` | A route drive without 150 units less remaining route or goal distance (or 20 degrees less heading error) in 10 s counts as stuck (reverse, block the edge, replan, escalate; `stall-escalate who=vehicle reason=route-no-progress`), also while the vehicle rocks or turns above the stuck speed; not in the own factory bay |
+| `rcbot_empires_vehicle_runover` | `1` | An armed vehicle runs a soldier over when its MG did no damage in 2 s or he is below the gun, if the straight way (< 1500 units, level, ground ahead) is safe; at most 6 s, then it leaves him for 10 s |
+| `rcbot_empires_vehicle_slope_cost` | `1` | Vehicle routes: climbing into a nav area steeper than 20° costs 6× its length, steeper than 30° 20× (times this value); downhill free, nothing closed, so routes go around cover craters; `0` = off |
+| `rcbot_empires_vehicle_slope_ground` | `1` | The heading check reads ground rising more than 80 units within its look-ahead as ground when a drivable surface (normal z >= 0.7, rise <= 0.7 x distance) is there, so an uphill route no longer counts as a drop and tanks stop rocking at the foot of a hill |
+| `rcbot_empires_vehicle_spread_push` | `1` | Tanks pushing the same enemy building fan out across distinct angular firing lanes spaced at least 420 units apart (claiming spots via `ClaimWaitSpot`) and ease throttle when rolling close behind a friendly vehicle ahead (`0` = legacy) |
+| `rcbot_empires_vehicle_spread_wait` | `1` | Each vehicle claims its front support, APC park or staging spot; other vehicles of the team skip spots within 500 units of a claim, so waiting vehicles no longer share one point and wedge into each other |
+| `rcbot_empires_vehicle_turret_align` | `1` | Fire once the turret yaw is within 8° (MG on infantry) or 12° (cannon) of the target and the aim is older than 0.4 s, instead of a blind 1.2 s; after 2.5 s fire anyway with a `stall-escalate who=vehicle-aim` line. Chassis without a rotatable turret keep the 1.2 s delay. A fire-group switch holds fire in its tick and the 0.35 s after it; ammo counts span all groups, and a group with only missiles loaded leads at 2300 u/s without drop |
+| `rcbot_empires_vehicle_vf_grace` | `90` | Infantry opening: seconds after a team's first finished vehicle factory in a map before its bots start a vehicle purchase; base building, research and infantry go on. Once per map (a rebuilt factory starts no new wait); a known living enemy vehicle or APC ends it at once; `0` = off. The vehicle test scripts set `0` |
+| `rcbot_empires_vehicle_wall_clearance` | `1` | Vehicle route points keep half a width off walls running along the route, centre in narrow lanes, and add a straight approach point before them |
+| `rcbot_empires_vehicle_weapon_target_filter` | `1` | Vehicles without armour-damaging ammo (MG-only APCs or tanks with empty cannons/missiles) do not target or push enemy vehicles/buildings, firing their MG at infantry or triggering resupply immediately instead (`0` = legacy) |
+
+</details>
+
+<details>
+<summary><strong>🪖 Advanced: Infantry Combat &amp; Tactics</strong> (47 cvars)</summary>
+
+<br>
+
+| Cvar | Default | Description |
+|---|---:|---|
+| `rcbot_empires_callouts` | `1` | Spot a group or a close enemy for the team (once per team per minute, per bot every 3 minutes) |
 | `rcbot_empires_calm_look` | `1` | A bot standing without a route looks toward the last enemy (20 s) or calmly around its facing, not at random points |
-| `rcbot_empires_move_look_own_sight` | `1` | A walking bot turns its view toward the last enemy only if it saw him itself; a teammate's report still sends it there but it keeps looking ahead |
-| `rcbot_empires_smooth_look` | `1` | Decoupled critically-damped pitch/yaw spring-damper turning and content-based look priorities for infantry (fixes shared pitch/yaw momentum wobble) |
-| `rcbot_empires_nav_lookahead` | `1` | Walking navmesh infantry looks smoothly ahead along its route kept level on slopes, holds lost-LOS corners at chest height for 2.5 s, and bounds last-enemy extrapolation |
-| `rcbot_empires_smart_idle_look` | `1` | Standing infantry scans open sightlines instead of staring into walls (< 140 units), adds subtle idle drift, and lifts noise look to chest height |
 | `rcbot_empires_combat_polish` | `1` | Proactive tactical reload outside combat (< 60% clip after 2.5 s without an enemy), asymmetric fire-alignment gate so bots do not fire while turning away, and long-range automatic bursts (> 750 units) |
 | `rcbot_empires_combat_v2` | `3` | Combat v2 wave 1: `0` = off (legacy), `1` = `target_keep` counts only while the current target is visible + 0.2 s corner look-trace cache, `2` = bell-shaped aim error with a small settling base error (scoped snipers nearly exact) + steady aim for the guided RPG (no lead), `3` = all (default) |
-| `rcbot_empires_target_keep` | `600` | Units a newly seen enemy must be closer than the current target before the bot switches (no flicking between enemies firing in bursts) |
+| `rcbot_empires_defend_patrol` | `1` | Defend/sector spot held 12 s, then the next spot around it (arrive within 100); 0 = 30 s hold, 250 radius |
 | `rcbot_empires_enemy_max_dist` | `3000` | A bot on foot takes no enemy player farther away as its target (the current one is kept up to 1.2×); bots in vehicles are not limited. Stops bots on open maps from staring at enemies far across the map; 0 = off |
+| `rcbot_empires_fight_cover` | `1` | Reloading, badly hurt or outnumbered: break line of sight to a close safe spot while still fighting |
+| `rcbot_empires_fight_odds` | `1` | Weigh visible enemies against nearby teammates: give ground when outnumbered, press in when ahead |
 | `rcbot_empires_footstep_speed` | `150` | A bot hears enemy footsteps (within `rcbot_listen_dist`, out of sight) above this speed and turns to them, also with teammates nearby; 0 = generic rule (`rcbot_footstep_speed` 250, never reached in Empires) |
-| `rcbot_empires_target_switch_reaction` | `1` | A target switch during a fight waits 0.05–0.15 s instead of the first-sight reaction of 0.20–0.55 s |
+| `rcbot_empires_goal_alert_respect_avoid` | `1` | A defender does not re-pick a base-alert building or an own threatened capture point it just failed to reach (60 s avoid window after `no-path`/`route-ended`/`timeout`); it takes another goal meanwhile and logs `stall-escalate who=goal-roam reason=base-alert-unreachable` once (`0` = legacy re-pick every think) |
+| `rcbot_empires_grenadier_rpg` | `1` | A grenadier with rockets keeps 550–1300 units from an enemy vehicle and fires the RPG; at least 400 units from soldiers |
+| `rcbot_empires_grenadier_rpg_vehicle_priority` | `1` | A grenadier with rockets breaks off any task (commander orders included) for an RPG shot at an enemy vehicle in sight within 300–2600 units |
+| `rcbot_empires_group_push` | `1` | Lets leading push infantry pause for a teammate on the same push goal (`0` = off) |
+| `rcbot_empires_health_poll_hurt` | `1` | Empires sends no `player_hurt` event, so the bot compares its own health every think and treats a drop of at least 3 HP (not fall/world damage, not in a vehicle) as a hit; the current enemy counts as attacker only if seen in the last 1.5 s. Wakes up hurt cover, look-at-damage and the engineer damage interrupt (an unseen graze under 20 % keeps the engineer working; a build assignment is never interrupted). `0` = no hit reaction, as before |
+| `rcbot_empires_hot_zones` | `1` | Hot zones: 3 deaths on foot within 30 s / 700 units make the spot hot for 90 s (renewed by each death there); routes pay to enter and per unit inside |
 | `rcbot_empires_hurt_look` | `1` | A bot hit by a shooter it does not see turns toward the damage origin for 1–1.5 s; seeing an enemy ends the turn at once |
-| `rcbot_empires_revive_getup` | `2` | A revived bot (revived lying) presses duck until it stands (`1` jump, `2` duck, `3` both; jump does not get it up) |
-| `rcbot_empires_sniper_aim` | `1` | A bot with a scoped rifle scopes in from about 700 units, waits for the bolt-cycle (`m_flNextSecondaryAttack`) before re-scoping after a shot, crouches, lets its aim settle 0.6–1.1 s on a new target and fires at most every 1.7–2.2 s; the aim itself is unchanged |
+| `rcbot_empires_hurt_switch_far` | `1` | When hit from a damage origin much closer than the locked far enemy (≥ 1100 units), drop the far lock and turn toward the close shooter immediately |
+| `rcbot_empires_join_fight` | `1` | Free infantry joins a teammate's fight within 2000 units (max 2 helpers) |
+| `rcbot_empires_kill_spawn` | `1` | Tactical respawn closer to goal (≥ 3800 units closer, 6 s out of combat, tickets > 20 & > 25%, max once per 90 s) |
+| `rcbot_empires_move_look_own_sight` | `1` | A walking bot turns its view toward the last enemy only if it saw him itself; a teammate's report still sends it there but it keeps looking ahead |
+| `rcbot_empires_nav_lookahead` | `1` | Walking navmesh infantry looks smoothly ahead along its route kept level on slopes, holds lost-LOS corners at chest height for 2.5 s, and bounds last-enemy extrapolation |
+| `rcbot_empires_navmesh_hurt_cover` | `1` | With a navmesh, losing 35 % of max health within 2 s outside a skirmish takes a short navmesh cover (at most 6 s, then 9 s cooldown; spots sideways, diagonal or back, hidden from the shooter or the damage origin) instead of the old waypoint hide spot, and the bot keeps firing at a visible attacker unless reloading; a director push/hold/defense order pauses for the cover, build, revive, vehicle and commander work suppress it |
 | `rcbot_empires_order_move_fire` | `1` | A bot on foot under a commander move order still aims and fires at a visible enemy while it keeps walking (`0` = the order suppresses weapon use) |
-| `rcbot_empires_sprint` | `0` | `1`: bots on foot sprint on long walks without an enemy in view (start at 60 stamina, stop at 25); `2` also logs stamina; `0` = never (no measurable gain yet) |
-| `rcbot_empires_sprint_min_dist` | `1200` | Remaining distance to the goal above which a walking bot sprints |
+| `rcbot_empires_personalities` | `1` | Deterministic per-name personality weights (`frontliner`, `flanker`, `hunter`, `builder`) applied lightly to skirmish range, hurt-cover threshold, side-stepping, objective distance bias, and vehicle purchase cadence (`0` = off) |
+| `rcbot_empires_revive_getup` | `2` | A revived bot (revived lying) presses duck until it stands (`1` jump, `2` duck, `3` both; jump does not get it up) |
+| `rcbot_empires_road_mines` | `1` | Grenadiers on foot lay anti-tank road mines along contested front lanes, flags, resource nodes, and known enemy vehicle routes up to 8 live mines (`0` = off) |
+| `rcbot_empires_rpg_guide` | `1` | After an RPG shot the bot keeps primary fire held, the RPG selected and the view on the target until impact (distance / 2000 + 0.4 s, at most 2.5 s): the guided rocket only steers while fire is held (`rpg-guide start/end`); `0` = tap fire |
+| `rcbot_empires_scout_binoculars` | `1` | A scout spots an unspotted enemy 1000–4000 units away with the binoculars (per bot every 45 s, per team every 20 s) |
+| `rcbot_empires_scout_flank` | `1` | A scout circles to the other side of an enemy a teammate fights (up to 1200 units) |
+| `rcbot_empires_scout_hide` | `1` | Scouts equip the Hide skill (`128`) and crouch still in cover without close enemies so Empires stealth activates (`0` = off) |
+| `rcbot_empires_select_owned_weapon` | `1` | Switch to owned weapons by `weaponselect`; `0` = old `SetActiveWeapon`, which creates a new weapon with free ammo on every call |
+| `rcbot_empires_self_preservation` | `1` | Two teammates killed by the enemy within 8 s / 600 units of a bot: it falls back from the killer or backs off out of the fight for 5 s (20 s cooldown) |
+| `rcbot_empires_skirmish` | `1` | Side-step and keep an effective distance in a fight instead of running at the enemy (`2` NF only, `3` BE only, for comparisons) |
+| `rcbot_empires_skirmish_contact_cover` | `1` | On initial skirmish contact outside close quarters, step into nearby navmesh cover immediately instead of waiting to lose 35 % health (`0` = cover only when retreating/reloading/hurt) |
 | `rcbot_empires_skirmish_continuity` | `1` | A fight ends on distance only after the enemy stayed 2 s beyond the leave distance, and a new enemy switches the target instead of restarting the fight (no new order pause/resume, contact cover once per fight; `skirmish switch`); `0` = legacy restart |
 | `rcbot_empires_skirmish_engage_dist` | `1800` | A visible enemy soldier can start an infantry fight and interrupt an eligible move order up to this distance. The bot then closes to its usual weapon range. `0` uses the weapon band to start fights |
+| `rcbot_empires_skirmish_pause_order` | `1` | Infantry walking under a move order pauses its route to skirmish when a visible enemy enters its engagement band and resumes the order afterwards (engineers only when hurt or enemy < 800 HU; 22 s no-progress cap; `0` = keep walking) |
+| `rcbot_empires_skirmish_squad_alert` | `1` | Ordered infantry without a visible enemy turns its view toward a teammate's fresh fight contact within 1500 units so nearby squadmates react together |
+| `rcbot_empires_smart_idle_look` | `1` | Standing infantry scans open sightlines instead of staring into walls (< 140 units), adds subtle idle drift, and lifts noise look to chest height |
+| `rcbot_empires_smooth_look` | `1` | Decoupled critically-damped pitch/yaw spring-damper turning and content-based look priorities for infantry (fixes shared pitch/yaw momentum wobble) |
+| `rcbot_empires_sniper_aim` | `1` | A bot with a scoped rifle scopes in from about 700 units, waits for the bolt-cycle (`m_flNextSecondaryAttack`) before re-scoping after a shot, crouches, lets its aim settle 0.6–1.1 s on a new target and fires at most every 1.7–2.2 s; the aim itself is unchanged |
+| `rcbot_empires_sprint` | `0` | `1`: bots on foot sprint on long walks without an enemy in view (start at 60 stamina, stop at 25); `2` also logs stamina; `0` = never (no measurable gain yet) |
+| `rcbot_empires_sprint_min_dist` | `1200` | Remaining distance to the goal above which a walking bot sprints |
+| `rcbot_empires_squad_cohesion` | `1` | With group push enabled and at least 900 units left to go, waits up to 12 s for a squadmate 700–3000 units behind on the same goal. Wait ends at 500 units or on contact, with a 12 s cooldown after regrouping or timing out. `0` restores the 4.5 s wait for any trailing teammate near the goal |
+| `rcbot_empires_tactical_callouts` | `1` | Throttled team callouts for unspotted enemy armor and bot medic requests, plus engineer response to human medic (`emp_menu_command 31`) and vehicle repair (`30`/`32`) voice calls (`0` = off) |
+| `rcbot_empires_target_keep` | `600` | Units a newly seen enemy must be closer than the current target before the bot switches (no flicking between enemies firing in bursts) |
+| `rcbot_empires_target_switch_reaction` | `1` | A target switch during a fight waits 0.05–0.15 s instead of the first-sight reaction of 0.20–0.55 s |
 
-### Diagnostics & Offsets
+</details>
+
+<details>
+<summary><strong>🛠️ Advanced: Diagnostics, Offsets &amp; Test-Only</strong> (6 cvars)</summary>
+
+<br>
 
 | Cvar | Default | Description |
 |---|---:|---|
-| `rcbot_empires_debug_log` | `0` | `1` = verbose bot diagnostics in the server log, including the `match-flow` team status every 30 game seconds and its events (see `MATCH_FLOW.md`) |
+| `rcbot_empires_commander_first` | `-1` | Test only: building type the auto commander builds first (0 refinery, 1 barracks, 2 radar, 3 armory, 4 repair, 5 vehicle factory); `-1` = normal order |
 | `rcbot_empires_force_offsets` | `0` | Force fixed-offset reads on unknown `server_srv.so` builds (`1` = enable; ignored on Windows) |
-| `rcbot_empires_nav_lip_jump` | `1` | Navmesh routes also jump when the next point is 4-18 units higher and a steep surface blocks just above step height (`0` = off) |
-| `rcbot_empires_legacy_stuck_hop` | `0` | `1`: the generic RCBot stuck check taps jump and duck when a bot barely moves (legacy; made working engineers bob up and down) |
-| `rcbot_empires_nav_wall_detour` | `0` | Infantry and vehicle routes detour around finished engineer walls, which the navmesh does not know (`0` = walk the mesh through them) |
 | `rcbot_empires_frame_profile` | `1` | Times think and player move of every bot; a server frame whose bots need >= 15 ms logs `bot-frame` with both totals and the three most expensive bots; `0` = off |
+| `rcbot_empires_legacy_stuck_hop` | `0` | `1`: the generic RCBot stuck check taps jump and duck when a bot barely moves (legacy; made working engineers bob up and down) |
+| `rcbot_empires_test_human_hold` | `0` | Test only: the bot marked by `rcbot_empires_test_human_userid` holds still in its vehicle and makes no calls, like a parked player |
+| `rcbot_empires_test_human_userid` | `0` | Test only: the bot with this userid counts as a human for `humans_first` and `buddy_repair` |
+
+</details>
 
 ---
 

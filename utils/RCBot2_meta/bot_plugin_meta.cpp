@@ -1282,7 +1282,7 @@ void RCBotPluginMeta::Hook_GameFrame(const bool simulating)
 
 void RCBotPluginMeta::BotQuotaCheck() {
 	// this is configured with config/bot_quota.ini
-	if (rcbot_bot_quota_interval.GetFloat() <= 0.0) {
+	if (rcbot_bot_quota_interval.GetFloat() <= 0.0 || !rcbot_bots_enabled.GetBool()) {
 		return;
 	}
 

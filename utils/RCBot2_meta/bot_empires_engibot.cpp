@@ -96,6 +96,32 @@ int ConnectedClients()
 	return n;
 }
 
+int ConnectedHumans()
+{
+	if (engine == nullptr || gpGlobals == nullptr || playerinfomanager == nullptr)
+		return 0;
+	const bool ignoreSpec = rcbot_ignore_spectators.GetBool();
+	const int testHumanUid = rcbot_empires_test_human_userid.GetInt();
+	int n = 0;
+	for (int i = 1; i <= gpGlobals->maxClients; ++i)
+	{
+		edict_t* e = engine->PEntityOfEntIndex(i);
+		if (e == nullptr || e->IsFree())
+			continue;
+		IPlayerInfo* info = playerinfomanager->GetPlayerInfo(e);
+		if (info == nullptr || !info->IsConnected() || info->IsHLTV())
+			continue;
+		const bool isHuman = !info->IsFakeClient() ||
+			(testHumanUid > 0 && engine->GetPlayerUserId(e) == testHumanUid);
+		if (!isHuman)
+			continue;
+		if (ignoreSpec && CClassInterface::getTeam(e) < 2)
+			continue;
+		++n;
+	}
+	return n;
+}
+
 void Reply(edict_t* speaker, const char* text)
 {
 	RCBotPluginMeta::HudTextMessage(speaker, text);
@@ -204,12 +230,15 @@ void HandleEngibotRequest(edict_t* speaker, const int speakerId, const bool test
 	float before = -1.0f;
 	const int limit = (std::max)(0, (std::min)(kMaxEngibots, rcbot_empires_engibot_limit.GetInt()));
 	const float cost = (std::max)(0.0f, rcbot_empires_engibot_cost.GetFloat());
+	const int maxHumans = rcbot_empires_engibot_max_humans.GetInt();
 	EmpiresNativePlacement::ContextIdentity context;
 	bool commander = false;
 	if (team == 2 || team == 3)
 		Prune(team);
 	if (!rcbot_empires_engibot.GetBool())
 		reason = "disabled";
+	else if (maxHumans > 0 && ConnectedHumans() >= maxHumans)
+		reason = "too-many-humans";
 	else if (team != 2 && team != 3)
 		reason = "no-team";
 	else if (!EmpiresBinaryOffsetsTrusted())
@@ -289,6 +318,8 @@ void HandleEngibotRequest(edict_t* speaker, const int speakerId, const bool test
 		snprintf(reply, sizeof(reply), "Server is full, no slot for an EngiBot");
 	else if (std::strcmp(reason, "disabled") == 0)
 		snprintf(reply, sizeof(reply), "EngiBots are disabled on this server");
+	else if (std::strcmp(reason, "too-many-humans") == 0)
+		snprintf(reply, sizeof(reply), "EngiBots are disabled with %d+ human players", maxHumans);
 	else
 		snprintf(reply, sizeof(reply), "Could not build an EngiBot (%s)", reason);
 	Reply(speaker, reply);
@@ -724,6 +755,27 @@ void EmpiresEngibotFrame()
 	for (int i = 0; i < requests && engine != nullptr && gpGlobals != nullptr; ++i)
 		if (edict_t* speaker = PlayerByUserId(s_requests[i].userId); speaker != nullptr)
 			HandleEngibotRequest(speaker, s_requests[i].userId, s_requests[i].test);
+	const int maxHumans = rcbot_empires_engibot_max_humans.GetInt();
+	const char* kickReason = nullptr;
+	if (!rcbot_empires_engibot.GetBool())
+		kickReason = "disabled";
+	else if (maxHumans > 0 && (s_engibots[2].count > 0 || s_engibots[3].count > 0) && ConnectedHumans() >= maxHumans)
+		kickReason = "too-many-humans";
+	if (kickReason != nullptr && engine != nullptr)
+	{
+		for (int team = 2; team <= 3; ++team)
+		{
+			EngibotTeam& t = s_engibots[team];
+			for (int i = 0; i < t.count; ++i)
+			{
+				char command[32];
+				snprintf(command, sizeof(command), "kickid %d\n", t.userIds[i]);
+				engine->ServerCommand(command);
+				RCBOT_DIAG("[RCBOT2] engibot kick userid=%d team=%d reason=%s\n", t.userIds[i], team, kickReason);
+			}
+			t.count = 0;
+		}
+	}
 	static float s_next = 0.0f;
 	if (gpGlobals != nullptr && s_next - gpGlobals->curtime > 10.0f)
 		s_next = 0.0f; // new map: curtime restarted (expert 15.11.)
