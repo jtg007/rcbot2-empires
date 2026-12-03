@@ -9396,21 +9396,25 @@ void CBotEmpires::handleCommanderVehicleEntry()
 	}
 
 	bool commander = false;
+	bool commanderFlag = false;
 	if (m_iCommanderEntryStage == 3)
 	{
 		if (readCommanderMode(commander) && commander)
 		{
 			m_iCommanderEntryStage = 4;
 			stopMoving();
-			RCBOT_DIAG("[RCBOT2] commander-entry result=COMPLETE userid=%d vehicle=%d native_commander=1\n",
-				m_iCommanderEntryUserId, engine->IndexOfEdict(vehicle));
+			RCBOT_DIAG("[RCBOT2] commander-entry result=COMPLETE userid=%d vehicle=%d team=%d commander=1 m_bCommander=%d\n",
+				m_iCommanderEntryUserId, engine->IndexOfEdict(vehicle), getTeam(),
+				CEmpiresMod::readCommanderFlag(m_pEdict, commanderFlag) ? int(commanderFlag) : -1);
 		}
 		return;
 	}
 
 	if (readCommanderMode(commander) && !commander)
 	{
-		RCBOT_DIAG("[RCBOT2] commander-entry result=LEFT_SEAT userid=%d\n", m_iCommanderEntryUserId);
+		RCBOT_DIAG("[RCBOT2] commander-entry result=LEFT_SEAT userid=%d team=%d commander=0 m_bCommander=%d\n",
+			m_iCommanderEntryUserId, getTeam(),
+			CEmpiresMod::readCommanderFlag(m_pEdict, commanderFlag) ? int(commanderFlag) : -1);
 		m_iCommanderEntryStage = 0;
 	}
 }

@@ -294,6 +294,15 @@ bool ReadCommanderMode(const ContextIdentity& context, bool& commander, Diagnost
 		return Reject(diagnostics, UnavailableReason::CommanderMethodMismatch);
 	commander = reinterpret_cast<IsCommanderFn>(vtable[kIsCommanderSlot])(player);
 	return true;
+#elif defined(_WIN32)
+	ContextIdentity current;
+	if (!CaptureContext(context.index, current, diagnostics))
+		return false;
+	if (!context.matches(current))
+		return Reject(diagnostics, UnavailableReason::StalePlayer);
+	if (!CEmpiresMod::readCommanderFlag(engine->PEntityOfEntIndex(context.index), commander))
+		return Reject(diagnostics, UnavailableReason::CommanderFlagUnavailable);
+	return true;
 #else
 	(void)context;
 	return Reject(diagnostics, UnavailableReason::UnsupportedPlatform);

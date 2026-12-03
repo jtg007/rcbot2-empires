@@ -40,6 +40,7 @@ enum class UnavailableReason
 	CommanderObjectInvalid,
 	CommanderIdentityUnavailable,
 	CommanderMethodMismatch,
+	CommanderFlagUnavailable,
 	ContextHandleInvalid,
 	ContextEntityUnresolved,
 	ContextObjectInvalid,
@@ -76,6 +77,7 @@ inline const char* Name(UnavailableReason reason)
 	case UnavailableReason::CommanderObjectInvalid: return "CommanderObjectInvalid";
 	case UnavailableReason::CommanderIdentityUnavailable: return "CommanderIdentityUnavailable";
 	case UnavailableReason::CommanderMethodMismatch: return "CommanderMethodMismatch";
+	case UnavailableReason::CommanderFlagUnavailable: return "CommanderFlagUnavailable";
 	case UnavailableReason::ContextHandleInvalid: return "ContextHandleInvalid";
 	case UnavailableReason::ContextEntityUnresolved: return "ContextEntityUnresolved";
 	case UnavailableReason::ContextObjectInvalid: return "ContextObjectInvalid";
@@ -155,7 +157,7 @@ inline Result CanPlaceBarracksNative(const ContextIdentity& context, const Vecto
 	return CanPlaceNative(context, origin, 1, diagnostics);
 }
 const char* Name(Result result);
-// Read-only native Commander-mode gate before intentional build requests.
+// Read the commander role for the captured player, including after leaving the vehicle for commander view.
 bool ReadCommanderMode(const ContextIdentity& context, bool& commander, Diagnostics* diagnostics = nullptr);
 
 // Engine-free ABI seam used by focused tests. GetAllObstructions argument order

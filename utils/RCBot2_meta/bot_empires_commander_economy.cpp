@@ -1050,9 +1050,9 @@ void CBotEmpires::tickCommanderEconomy()
 			continue;
 		// In the Commander view the player is not in the vehicle (m_hVehicle 4095); the
 		// office is m_bCommander (player+0x1438, reverse-engineering/notes/commander.md).
-		int isCommander = 0;
+		bool isCommander = false;
 		int inVehicle = -1;
-		if (readEmpiresEntityIntProperty(player, "m_bCommander", isCommander) && isCommander != 0)
+		if (CEmpiresMod::readCommanderFlag(player, isCommander) && isCommander)
 			humanReason = "human-commander";
 		else if (readEmpiresWeaponHandleProperty(player, "m_hVehicle", inVehicle) &&
 			inVehicle == engine->IndexOfEdict(teamVehicle))
@@ -1089,8 +1089,8 @@ void CBotEmpires::tickCommanderEconomy()
 		bool yieldCommander = false;
 		const bool captured = EmpiresNativePlacement::CaptureContext(engine->IndexOfEdict(m_pEdict), yieldContext);
 		const bool modeRead = captured && EmpiresNativePlacement::ReadCommanderMode(yieldContext, yieldCommander);
-		int commanderProp = -1; // same reader as the human check above
-		readEmpiresEntityIntProperty(m_pEdict, "m_bCommander", commanderProp);
+		bool commanderFlag = false;
+		const int commanderProp = CEmpiresMod::readCommanderFlag(m_pEdict, commanderFlag) ? int(commanderFlag) : -1;
 		RCBOT_DIAG("[RCBOT2] commander-econ yield userid=%d team=%d stage=%d mode_read=%d commander=%d m_bCommander=%d vehicle=%d reason=%s\n",
 			engine->GetPlayerUserId(m_pEdict), team, m_iCommanderEntryStage, modeRead ? 1 : 0,
 			yieldCommander ? 1 : 0, commanderProp, seatVehicle,
