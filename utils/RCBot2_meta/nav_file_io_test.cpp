@@ -254,7 +254,8 @@ void TestWriteFileBytes()
 
 	assert( NavFileIO::WriteFileBytes( &fs, "maps/test.nav", "MOD", payload.data(), static_cast<int>( payload.size() ) ) );
 	assert( fs.openHandles == 0 );
-	assert( fs.files[{ "maps/test.nav", "MOD" }] == payload );
+	const std::pair<std::string, std::string> writtenKey( "maps/test.nav", "MOD" );
+	assert( fs.files[writtenKey] == payload );
 
 	fs.failWriteAfterFirstChunk = true;
 	assert( !NavFileIO::WriteFileBytes( &fs, "maps/fail.nav", "MOD", payload.data(), static_cast<int>( payload.size() ) ) );
