@@ -30,6 +30,7 @@
 #include <utlbuffer.h>
 #include <filesystem.h>
 #include <eiface.h>
+#include "nav_file_io.h"
 #include <strtools.h>
 // NOTE: This has to be the last file included!
 #include "tier0/memdbgon.h"
@@ -1203,16 +1204,17 @@ bool CNavMesh::Save( void ) const
 		CP4AutoEditAddFile a( szCorrectPath );
 	}
 **/
-	if ( !filesystem->WriteFile( filename, "MOD", fileBuffer ) )
+	const int numBytes = fileBuffer.TellMaxPut() > 0 ? fileBuffer.TellMaxPut() : 0;
+	if ( !NavFileIO::WriteFileBytes( filesystem, filename, "MOD", fileBuffer.Base(), numBytes ) )
 	{
 		// XXX(JohnS): Nav bails out after analyze regardless of it failed to save work, meaning if your .nav is
 		//             read-only you're about to throw away everything.  This code is old and bad.  Just make a generous
 		//             effort to save a backup, since this is common with e.g. read-only p4 nav files.
 		CFmtStrN< MAX_PATH > sBackupFile( "%s.failedsave", filename ); // .bak voted too likely to conflict with user
 																	   // saved files
-		Warning( "Unable to save %d bytes to %s\n", fileBuffer.Size(), filename );
+		Warning( "Unable to save %d bytes to %s\n", numBytes, filename );
 
-		if ( filesystem->WriteFile( sBackupFile, "MOD", fileBuffer ) )
+		if ( NavFileIO::WriteFileBytes( filesystem, sBackupFile, "MOD", fileBuffer.Base(), numBytes ) )
 		{
 			Warning( "NAV failed to save, saved backup copy to '%s'\n", sBackupFile.Get() );
 		}
@@ -1371,7 +1373,7 @@ const char *GetCleanMapName( const char *pszUnCleanMapName, char (&pszTmp)[256])
 /**
  * Fetch raw nav data into buffer
  */
-static NavErrorType GetNavDataFromFile( CUtlBuffer &outBuffer, bool *pNavDataFromBSP = nullptr )
+static NavErrorType GetNavDataFromFile( std::vector<unsigned char> &outData, bool *pNavDataFromBSP = nullptr )
 {
 	char maptmp[256];
 	const char *pszMapName = GetCleanMapName( STRING( gpGlobals->mapname ), maptmp );
@@ -1380,30 +1382,10 @@ static NavErrorType GetNavDataFromFile( CUtlBuffer &outBuffer, bool *pNavDataFro
 	char filename[MAX_PATH] = { 0 };
 	Q_snprintf( filename, sizeof( filename ), FORMAT_NAVFILE, pszMapName );
 
-	if ( !filesystem->ReadFile( filename, "MOD", outBuffer ) )	// this ignores .nav files embedded in the .bsp ...
+	if ( !NavFileIO::ReadNavFileWithFallback( filesystem, filename, PATH_NAVFILE_EMBEDDED, outData, pNavDataFromBSP ) )
 	{
-		if ( !filesystem->ReadFile( filename, "BSP", outBuffer )	// ... and this looks for one if it's the only one around.
-			// Finally, check for the special embed name for in-BSP nav meshes only
-			&& !filesystem->ReadFile( PATH_NAVFILE_EMBEDDED, "BSP", outBuffer ) )
-		{
-
-			return NAV_CANT_ACCESS_FILE;
-		}
-		if ( pNavDataFromBSP )
-		{
-			*pNavDataFromBSP = true;
-		}
+		return NAV_CANT_ACCESS_FILE;
 	}
-	// 360 has compressed NAVs
-	#ifdef _X360
-		if (CLZMA::IsCompressed( (unsigned char *)fileBuffer.Base() ) )
-		{
-			int originalSize = CLZMA::GetActualSize( (unsigned char *)fileBuffer.Base() );
-			unsigned char *pOriginalData = new unsigned char[originalSize];
-			CLZMA::Uncompress( (unsigned char *)fileBuffer.Base(), pOriginalData );
-			fileBuffer.AssumeMemory( pOriginalData, originalSize, originalSize, CUtlBuffer::READ_ONLY );
-		}
-	#endif // _X360
 	return NAV_OK;
 }
 
@@ -1418,10 +1400,15 @@ const CUtlVector< Place > *CNavMesh::GetPlacesFromNavFile( bool *hasUnnamedPlace
 	char filename[256];
 	Q_snprintf( filename, sizeof( filename ), FORMAT_NAVFILE, STRING( gpGlobals->mapname ) );
 
-	CUtlBuffer fileBuffer( 4096, 1024*1024, CUtlBuffer::READ_ONLY );
-	if ( GetNavDataFromFile( fileBuffer ) != NAV_OK
-			// check magic number
-			|| fileBuffer.GetUnsignedInt() != NAV_MAGIC_NUMBER || !fileBuffer.IsValid() )
+	std::vector<unsigned char> rawNavData;
+	if ( GetNavDataFromFile( rawNavData ) != NAV_OK || rawNavData.empty() )
+	{
+		return NULL;	// Corrupt nav file?
+	}
+
+	CUtlBuffer fileBuffer( rawNavData.data(), static_cast<int>( rawNavData.size() ), CUtlBuffer::READ_ONLY );
+	// check magic number
+	if ( fileBuffer.GetUnsignedInt() != NAV_MAGIC_NUMBER || !fileBuffer.IsValid() )
 	{
 		return NULL;	// Corrupt nav file?
 	}
@@ -1478,12 +1465,19 @@ NavErrorType CNavMesh::Load( void )
 	CNavArea::m_nextID = 1;
 
 	bool navIsInBsp = false;
-	CUtlBuffer fileBuffer( 4096, 1024*1024, CUtlBuffer::READ_ONLY );
-	NavErrorType readResult = GetNavDataFromFile( fileBuffer, &navIsInBsp );
+	std::vector<unsigned char> rawNavData;
+	NavErrorType readResult = GetNavDataFromFile( rawNavData, &navIsInBsp );
 	if ( readResult != NAV_OK )
 	{
 		return readResult;
 	}
+	if ( rawNavData.empty() )
+	{
+		Msg( "Invalid navigation file.\n" );
+		return NAV_INVALID_FILE;
+	}
+
+	CUtlBuffer fileBuffer( rawNavData.data(), static_cast<int>( rawNavData.size() ), CUtlBuffer::READ_ONLY );
 
 	// check magic number
 	if ( fileBuffer.GetUnsignedInt() != NAV_MAGIC_NUMBER || !fileBuffer.IsValid() )

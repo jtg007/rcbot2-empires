@@ -24,6 +24,7 @@
 #include <utlbuffer.h>
 #include <utlhash.h>
 #include <generichash.h>
+#include "nav_file_io.h"
 #include <fmtstr.h>
 // NOTE: This has to be the last file included!
 #include "tier0/memdbgon.h"
@@ -1154,11 +1155,12 @@ void CNavMesh::LoadPlaceDatabase( void )
 	populationData->deleteThis();
 #endif
 
-	CUtlBuffer buf( 0, 0, CUtlBuffer::TEXT_BUFFER );
-	filesystem->ReadFile("NavPlace.db", "GAME", buf);
-
-	if (!buf.Size())
+	std::vector<unsigned char> rawPlaceData;
+	int payloadSize = 0;
+	if ( !NavFileIO::ReadFileBytes( filesystem, "NavPlace.db", "GAME", rawPlaceData, &payloadSize, true ) || payloadSize <= 0 )
 		return;
+
+	CUtlBuffer buf( rawPlaceData.data(), payloadSize, CUtlBuffer::TEXT_BUFFER | CUtlBuffer::READ_ONLY );
 
 	const int maxNameLength = 128;
 	char buffer[ maxNameLength ];
@@ -1745,9 +1747,10 @@ CON_COMMAND_F( nav_dump_selected_set_positions, "Write the (x,y,z) coordinates o
 	Q_snprintf(filename, sizeof(filename), "%s\\maps\\%s_xyz.txt", gamePath,
 			STRING(gpGlobals->mapname));
 
-	if ( !filesystem->WriteFile( filename, "MOD", fileBuffer ) )
+	const int numBytes = fileBuffer.TellMaxPut() > 0 ? fileBuffer.TellMaxPut() : 0;
+	if ( !NavFileIO::WriteFileBytes( filesystem, filename, "MOD", fileBuffer.Base(), numBytes ) )
 	{
-		Warning( "Unable to save %d bytes to %s\n", fileBuffer.Size(), filename );
+		Warning( "Unable to save %d bytes to %s\n", numBytes, filename );
 	}
 	else
 	{
@@ -1762,8 +1765,6 @@ CON_COMMAND_F( nav_show_dumped_positions, "Show the (x,y,z) coordinate positions
 	if ( !UTIL_IsCommandIssuedByServerAdmin() )
 		return;
 
-	CUtlBuffer fileBuffer( 4096, 1024*1024, CUtlBuffer::TEXT_BUFFER );
-
 	// filename is local to game dir for Steam, so we need to prepend game dir for regular file save
 	char gamePath[256];
 	engine->GetGameDir( gamePath, 256 );
@@ -1772,12 +1773,15 @@ CON_COMMAND_F( nav_show_dumped_positions, "Show the (x,y,z) coordinate positions
 	Q_snprintf(filename, sizeof(filename), "%s\\maps\\%s_xyz.txt", gamePath,
 			STRING(gpGlobals->mapname));
 
-	if ( !filesystem->ReadFile( filename, "MOD", fileBuffer ) )
+	std::vector<unsigned char> rawData;
+	int payloadSize = 0;
+	if ( !NavFileIO::ReadFileBytes( filesystem, filename, "MOD", rawData, &payloadSize, true ) )
 	{
 		Warning( "Unable to read %s\n", filename );
 	}
-	else
+	else if ( payloadSize > 0 )
 	{
+		CUtlBuffer fileBuffer( rawData.data(), payloadSize, CUtlBuffer::TEXT_BUFFER | CUtlBuffer::READ_ONLY );
 		while( true )
 		{
 			Vector center;
