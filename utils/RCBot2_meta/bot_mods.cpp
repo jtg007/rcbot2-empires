@@ -429,6 +429,35 @@ void CEmpiresMod::modFrame()
 	updateCapturePoints();
 }
 
+bool CEmpiresMod::readCommanderFlag(edict_t* player, bool& commander)
+{
+	commander = false;
+	if (player == nullptr || player->IsFree() || player->GetUnknown() == nullptr)
+		return false;
+	IServerNetworkable* networkable = player->GetNetworkable();
+	ServerClass* cls = networkable != nullptr ? networkable->GetServerClass() : nullptr;
+	CBaseEntity* entity = player->GetUnknown()->GetBaseEntity();
+	if (entity == nullptr || cls == nullptr || cls->m_pTable == nullptr ||
+		cls->GetName() == nullptr || std::strcmp(cls->GetName(), "CEmpPlayer") != 0)
+		return false;
+
+	// Resolve against the running game's send table once. The stored flag is one byte.
+	static const SendTable* cachedTable = nullptr;
+	static unsigned offset = 0;
+	if (cachedTable != cls->m_pTable)
+	{
+		cachedTable = cls->m_pTable;
+		offset = 0;
+		SendProp* prop = UTIL_FindSendProp(cls->m_pTable, "m_bCommander");
+		if (prop != nullptr && prop->GetType() == DPT_Int && prop->GetNumElements() == 1 && prop->m_nBits == 1)
+			UTIL_FindSendPropInfo(cls, "m_bCommander", &offset);
+	}
+	if (offset == 0)
+		return false;
+	commander = reinterpret_cast<const unsigned char*>(entity)[offset] != 0;
+	return true;
+}
+
 void CEmpiresMod::updateCommanderOrders()
 {
 	if (engine == nullptr || playerinfomanager == nullptr || gpGlobals == nullptr)
@@ -448,7 +477,7 @@ void CEmpiresMod::updateCommanderOrders()
 			continue;
 		bool isCommander = false;
 		if (!info->IsFakeClient() &&
-			readEmpiresEntityBoolProperty(player, "m_bCommander", isCommander) &&
+			readCommanderFlag(player, isCommander) &&
 			isCommander)
 		{
 			const int userId = engine->GetPlayerUserId(player);

@@ -5,7 +5,7 @@
 #   0/1      rcbot_empires_vehicle_maneuvers off/on (curve speed stays off)
 #   ahead    distance along the route from the vehicle (default 700)
 #   lateral  offset to the left of the route line (default 0 = centred)
-#   model    prop model (default models/props/concretebarrier.mdl)
+#   model    prop model (default models/props/concretebarrier.mdl); "emp_eng_walls" = unfinished engineer wall
 # Ends at "vehicle obstacle (passed|timeout|abort)"; timeout is 45 s after placement.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."

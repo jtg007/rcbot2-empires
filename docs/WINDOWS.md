@@ -1,9 +1,10 @@
 # Running and porting the Empires bots on Windows
 
-Status (2026-11-15): the plugin **builds** with MSVC (32-bit) in GitHub Actions. It is **not tested in
-game on Windows yet**. All game-specific reverse engineering was done on the Linux server binary, so a
-part of the bot falls back to simpler behaviour on a Windows server. This page lists what that part
-is and how to port it, step by step.
+On a 32-bit Windows Empires dedicated server running `emp_crossroads` with
+`rcbot_empires_force_offsets 0`, bots on both teams took command. The NF bot
+gave up its seat when a player pressed Use. The player entered the command
+vehicle, opened commander view with F2 and exited. The BE bot stayed in command.
+Features that depend on the Linux binary are listed in section 2.
 
 ## 1. Install and first test
 
@@ -43,16 +44,20 @@ so the Linux numbers cannot simply be reused.
 
 ### Works on Windows (no fixed offsets)
 
-Navigation on the navmesh, combat, classes, captures, commander seat and CV driving, orders through
-the game's own console commands, buildings through `emp_build`, everything read through SendProps,
-datamaps or entity key values.
+Windows reads the named `m_bCommander` SendProp to tell whether a player holds
+the commander role. With `rcbot_empires_debug_log 1`, the bot logs `COMPLETE`
+when it acquires the role and `LEFT_SEAT` when it loses it. The game tracks
+whether commander view is open separately in `m_bInCommanderInterface`.
+
+Other portable paths include navmesh navigation, combat, classes, captures and
+command vehicle driving.
 
 ### Off or reduced on Windows
 
 | Feature | File | Fixed data used (Linux) | Fallback on Windows |
 |---|---|---|---|
 | Revive | `bot_empires_revive.cpp` | player +0x1e34 ragdoll handle, +0x1e3c/+0x1e45 flags, +0x121f revive skill, entity +0x294 abs origin | no revives |
-| Team resources (read/give) | `bot_empires_commander_economy.cpp` | CEmpTeam +0x3a8 team, +0x3b4 ledger -> +0x30 float | economy decisions without the exact team pool |
+| Team resources (read/give) | `bot_empires_commander_economy.cpp` | CEmpTeam +0x3a8 team, +0x3b4 ledger -> +0x30 float | team pool unavailable, so bot commanders skip automatic infantry orders and spending decisions that require the pool |
 | Research state | `bot_empires_commander_economy.cpp` | CEmpTeam +0x3d0/+0x3d4/+0x3d8/+0x3d9, +0x3e4+i | research not tracked |
 | Resource points / refinery spots | `bot_empires_commander_economy.cpp` | entity +0x118 flags, +0x4a8 built, +0x4b0 resource index | fewer refinery placements |
 | EngiBot purchase | `bot_empires_engibot.cpp` | team ledger as above | purchase refused |

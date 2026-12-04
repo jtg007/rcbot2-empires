@@ -47,14 +47,28 @@ inline LastExitAction DecideLastExit(int countAtSpot, bool escapeFound, bool res
 	return respawnAllowed ? LastExitAction::RESPAWN : LastExitAction::WAIT;
 }
 
+// Does a hull standing at planeZ (feet) share height with an obstacle box? Comparing the feet alone skipped boxes
+// that start above them: after its first drive the NF Commander vehicle's bounds begin 64 above the ground, below
+// head height, so no detour was planned (crossroads 20261204-133132, 20261204-134708: 27 stalls each).
+constexpr float kHullHeight = 72.0f;
+inline bool HullSharesBoxHeight(float planeZ, float boxMinZ, float boxMaxZ)
+{
+	return planeZ + kHullHeight >= boxMinZ && planeZ <= boxMaxZ;
+}
+
 // A bot on foot whose hull starts inside a vehicle at both trace heights is embedded in it, not
 // blocked by it (palmbay 20261128-145417: NF engineer #8 280 s inside its own CV hull,
 // navmesh-stuck-trace start_solid=1 hit=emp_nf_commander at lift 2 and 20, on_ground=1). No other
 // stuck branch saw it: no block, no stall-escalate, the geometry respawn wants on_ground=0.
-inline bool IsEmbeddingVehicleClass(const char* name)
+inline bool IsCommanderVehicleClass(const char* name)
 {
 	return name != nullptr && (std::strcmp(name, "emp_nf_commander") == 0 ||
-		std::strcmp(name, "emp_imp_commander") == 0 || std::strcmp(name, "emp_vehicle") == 0);
+		std::strcmp(name, "emp_imp_commander") == 0);
+}
+
+inline bool IsEmbeddingVehicleClass(const char* name)
+{
+	return name != nullptr && (IsCommanderVehicleClass(name) || std::strcmp(name, "emp_vehicle") == 0);
 }
 
 inline bool IsVehicleEmbedded(bool lowStartSolidInVehicle, bool highStartSolidInVehicle, bool onFoot)
@@ -80,21 +94,23 @@ inline VehicleEmbeddedAction DecideVehicleEmbedded(int countAtSpot, bool escapeF
 }
 
 // Wave 2: 4-Stage Engineer Wall Handler (SDK-free so it is unit-tested offline).
-//   Stage 1: low/unbuilt emp_eng_wall* (~19-52 HU above bot feet) -> targeted crouch-jump (+jump + +duck).
-//   Stage 2: solid tall emp_eng_wall* (> 52 HU, finished OR unfinished) -> detour around it,
+//   Stage 1: low/unbuilt emp_eng_wall* (19-66 HU above bot feet) -> targeted crouch-jump (+jump + +duck).
+//            The game allows 68: jump 42 (CheckJumpButton 0x3f56a0) + feet lift 26 (hull 72 -> 46 in the air).
+//   Stage 2: solid tall emp_eng_wall* (> 64 HU above the ground, finished OR unfinished) -> detour around it,
 //            explicitly exempting the wall entity(s) that this specific engineer is actively building/repairing.
 //   Stage 3: walled-off by a solid enemy wall with no short detour -> local breach target for
 //            explosive/deconstruct roles (Grenadier RPG/Mortar/Mine, Engineer Seismic/Deconstruct, Vehicles);
 //            rifle classes (Scout/Rifleman) NEVER fire bullets at walls.
 constexpr float kWallStepMaxHeight = 18.0f;
 constexpr float kWallCrouchJumpMinHeight = 19.0f;
-constexpr float kWallCrouchJumpMaxHeight = 52.0f;
+constexpr float kWallCrouchJumpMaxHeight = 66.0f;
+constexpr float kWallDetourMinHeight = 64.0f; // just below the jump limit; measured from the lower side of the wall
 
 enum class WallObstacleClass
 {
 	NONE = 0,     // <= 18 HU (normal step-up) or non-blocking
-	CROUCH_JUMP,  // 19..52 HU above bot feet -> +jump + +duck
-	SOLID_DETOUR  // > 52 HU -> detour / breach
+	CROUCH_JUMP,  // 19..66 HU above bot feet -> +jump + +duck
+	SOLID_DETOUR  // > 66 HU -> detour / breach
 };
 
 inline bool IsEngineerWallClass(const char* name)
@@ -118,7 +134,7 @@ inline bool ShouldDetourEngineerWall(bool wallDetourCvar, bool isSolid, float wa
 		return false;
 	if (isVehicle)
 		return wallHeight > kWallStepMaxHeight;
-	return wallHeight > kWallCrouchJumpMaxHeight;
+	return wallHeight > kWallDetourMinHeight;
 }
 
 enum class WallBreachRole

@@ -1608,6 +1608,25 @@ CBotCommandInline EmpiresCommanderMoveTestCommand("empires_test_commander_move",
 		return COMMAND_ACCESSED;
 	}, R"(usage "empires_test_commander_move bot <bot_userid> <x> <y> <z> | squad <team> <squad_id> <x> <y> <z>" : test-only MOVE fixture; bot mode preserves Commander BOT path, squad mode issues one Phase-10.6 SQUAD parent/child order from existing live bot-owned membership without joining or moving any member)");
 
+bool EmpiresTestWallWalk(CBotEmpires* bot, int count, float spacing, float lift, float yawStep); // bot_empires_deployables.cpp
+
+CBotCommandInline EmpiresWallWalkTestCommand("empires_test_wall_walk", CMD_ACCESS_CONSOLE_ONLY,
+	[](const CClient* pClient, const BotCommandArgs& args)
+	{
+		auto number = [&](int index, float fallback)
+		{
+			return args[index] != nullptr && *args[index] != '\0' ? static_cast<float>(std::atof(args[index])) : fallback;
+		};
+		edict_t* pBotEdict = args[0] != nullptr ? CBotGlobals::playerByUserId(std::atoi(args[0])) : nullptr;
+		CBot* pBaseBot = pBotEdict != nullptr ? CBots::getBotPointer(pBotEdict) : nullptr;
+		CBotMod* pMod = CBotGlobals::getCurrentMod();
+		const bool ok = pBaseBot != nullptr && pMod != nullptr && pMod->getBotType() == BOTTYPE_EMPIRES &&
+			EmpiresTestWallWalk(static_cast<CBotEmpires*>(pBaseBot), static_cast<int>(number(1, 1.0f)), number(2, 40.0f),
+				number(3, 0.0f), number(4, 0.0f));
+		CBotGlobals::botMessage(pClient != nullptr ? pClient->getPlayer() : nullptr, 0, "empires_test_wall_walk ok=%d", ok ? 1 : 0);
+		return COMMAND_ACCESSED;
+	}, R"(usage "empires_test_wall_walk <bot_userid> [walls] [spacing] [lift] [yaw_step]" : test-only, puts unfinished engineer walls behind each other on flat ground (the last one lift units higher, each turned by yaw_step) and sends the bot across; logs wall-walk start/passed/timeout)");
+
 CBotCommandInline EmpiresGuardTestCommand("empires_test_guard", CMD_ACCESS_CONSOLE_ONLY,
 	[](const CClient* pClient, const BotCommandArgs& args)
 	{
@@ -3749,6 +3768,7 @@ CBotSubcommands* CBotGlobals::m_pCommands = new CBotSubcommands("rcbot", CMD_ACC
 	&EmpiresTestEngibotCommand,
 	&EmpiresTestUnitOrderCommand,
 	&EmpiresTestHelpHumanCommand,
+	&EmpiresWallWalkTestCommand,
 	&EmpiresGuardTestCommand,
 	&EmpiresCommanderYieldTestCommand,
 	&EmpiresBotClientCommandTest,

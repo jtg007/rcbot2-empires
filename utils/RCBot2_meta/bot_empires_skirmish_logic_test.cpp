@@ -23,8 +23,42 @@ bool Near(float a, float b, float eps = 0.01f)
 }
 } // namespace
 
+void TestVehicleGrenade()
+{
+	using namespace EmpiresSkirmishLogic;
+	VehicleGrenadeInput in;
+	in.dist = 600.0f;
+	Expect(VehicleGrenadeBlock(in) == nullptr, "rifleman walks up to a parked tank");
+	in.gunOnBot = true;
+	Expect(VehicleGrenadeBlock(in) != nullptr, "not into its gun alone");
+	in.allyNear = true;
+	Expect(VehicleGrenadeBlock(in) == nullptr, "with a teammate near he goes");
+	in.vehicleSpeed = 300.0f;
+	Expect(VehicleGrenadeBlock(in) != nullptr, "no chase of a moving tank");
+	in.dist = 300.0f;
+	Expect(VehicleGrenadeBlock(in) == nullptr, "passing inside throw range is an opportunity");
+	in.healthFraction = 0.2f;
+	Expect(VehicleGrenadeBlock(in) == nullptr, "even when hurt");
+	in.enemyInfantryDist = 300.0f;
+	Expect(VehicleGrenadeBlock(in) != nullptr, "a soldier next to him comes first");
+	in = VehicleGrenadeInput();
+	in.dist = 1000.0f;
+	Expect(VehicleGrenadeBlock(in) != nullptr, "too far for a rifleman");
+	in.scout = true;
+	Expect(VehicleGrenadeBlock(in) == nullptr, "in reach of a scout");
+	in.healthFraction = 0.4f;
+	Expect(VehicleGrenadeBlock(in) != nullptr, "hurt scout stays away");
+	in.healthFraction = 1.0f;
+	in.othersOnTarget = 2;
+	Expect(VehicleGrenadeBlock(in) != nullptr, "two teammates are enough");
+	in.othersOnTarget = 0;
+	in.alreadyStunned = true;
+	Expect(VehicleGrenadeBlock(in) != nullptr, "no second stun on a stunned vehicle");
+}
+
 int main()
 {
+	TestVehicleGrenade();
 	using namespace EmpiresSkirmishLogic;
 
 	// 1. Shotgun closes in aggressively.

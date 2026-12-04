@@ -9,6 +9,7 @@
 //   Stage 4 (rcbot_empires_combat_polish): proactive tactical reload between
 //     fights + asymmetric fire-alignment gate + long-range automatic bursts.
 #include "bot_empires.h"
+#include "bot_empires_binary.h"
 #include "bot_empires_look_logic.h"
 #include "bot_buttons.h"
 #include "in_buttons.h"
@@ -131,6 +132,7 @@ void CBotEmpires::resetEmpiresLookState()
 	m_flLookContentExpireAt = 0.0f;
 	m_flVerticalLookHoldUntil = 0.0f;
 	m_flNavLookLogAt = 0.0f;
+	m_walkFace = EmpiresLookLogic::WalkFaceState();
 	m_flSmartIdleLogAt = 0.0f;
 	m_iSmartIdleWallPicks = 0;
 	m_iSmartIdleOpenPicks = 0;
@@ -146,6 +148,128 @@ void CBotEmpires::resetEmpiresLookState()
 	m_flAimErrSince = 0.0f;
 	m_flAimErrNext = 0.0f;
 	m_vAimBaseErr = Vector(0.0f, 0.0f, 0.0f);
+}
+
+// Diagnostic (tester 04.12.: "bots walking at the enemy tanks backwards"): real foot velocity against
+// the view. Every 30 s the walked and backward seconds per look task, plus each backward episode >= 1 s.
+void CBotEmpires::trackEmpiresWalkView(const CBotCmd& command)
+{
+	struct WalkView
+	{
+		float last = 0.0f, logAt = 0.0f, moving = 0.0f, back[LOOK_MAX] = {};
+		float episodeSecs = 0.0f, episodeDist = 0.0f;
+		int episodeLook = 0;
+	};
+	static WalkView s_walk[RCBOT_MAXPLAYERS];
+	if (gpGlobals == nullptr || engine == nullptr || m_pEdict == nullptr || m_pEdict->GetUnknown() == nullptr ||
+		!EmpiresBinaryOffsetsTrusted())
+		return;
+	const int idx = engine->IndexOfEdict(m_pEdict);
+	const CBaseEntity* base = m_pEdict->GetUnknown()->GetBaseEntity();
+	if (idx <= 0 || idx >= RCBOT_MAXPLAYERS || base == nullptr)
+		return;
+	WalkView& w = s_walk[idx];
+	const float now = gpGlobals->curtime;
+	const float dt = now - w.last;
+	w.last = now;
+	if (dt <= 0.0f || dt > 0.5f) // map change, respawn gap
+	{
+		if (dt < 0.0f)
+			w = WalkView();
+		w.last = now;
+		return;
+	}
+	const bool onFoot = empiresInfantryLookContext() && !onLadder();
+	const Vector vel = *reinterpret_cast<const Vector*>(reinterpret_cast<const char*>(base) + 0x22c); // m_vecAbsVelocity
+	const float speed = vel.Length2D();
+	const bool walking = onFoot && speed > 60.0f && speed < 600.0f;
+	Vector fwd;
+	AngleVectors(QAngle(0.0f, command.viewangles.y, 0.0f), &fwd);
+	const bool backward = walking && (vel.x * fwd.x + vel.y * fwd.y) / speed < -0.5f;
+	const int look = m_iLookTask >= 0 && m_iLookTask < LOOK_MAX ? static_cast<int>(m_iLookTask) : 0;
+	if (walking)
+		w.moving += dt;
+	if (backward)
+	{
+		w.back[look] += dt;
+		w.episodeSecs += dt;
+		w.episodeDist += speed * dt;
+		w.episodeLook = look;
+	}
+	else if (w.episodeSecs > 0.0f)
+	{
+		if (w.episodeSecs >= 1.0f)
+		{
+			edict_t* enemy = m_pEnemy.get();
+			const bool seen = enemy != nullptr && hasSomeConditions(CONDITION_SEE_CUR_ENEMY);
+			RCBOT_DIAG("[RCBOT2] walk-backward userid=%d secs=%.1f dist=%.0f look=%s seen=%d enemy_dist=%.0f enemy_vehicle=%d "
+				"skirmish=%d shaken=%d cover=%d order=%d lastseen=%.1f at=(%.0f %.0f %.0f)\n",
+				engine->GetPlayerUserId(m_pEdict), w.episodeSecs, w.episodeDist, g_szLookTaskToString[w.episodeLook], seen ? 1 : 0,
+				enemy != nullptr ? distanceFrom(enemy) : -1.0f,
+				enemy != nullptr && EmpiresVehiclePlayerVehicle(this, enemy) >= 0 ? 1 : 0, m_bSkirmishActive ? 1 : 0,
+				m_bShakenActive ? 1 : 0, now < m_flMeshCoverUntil ? 1 : 0, isEmpiresCommanderMoveActive() ? 1 : 0,
+				m_fLastSeeEnemy > 0.0f ? engine->Time() - m_fLastSeeEnemy : -1.0f,
+				getOrigin().x, getOrigin().y, getOrigin().z);
+		}
+		w.episodeSecs = w.episodeDist = 0.0f;
+	}
+	if (now >= w.logAt)
+	{
+		if (w.logAt > 0.0f && w.moving > 1.0f)
+		{
+			float back = 0.0f;
+			for (const float b : w.back)
+				back += b;
+			RCBOT_DIAG("[RCBOT2] walk-view userid=%d moving=%.1f backward=%.1f enemy=%.1f last_enemy=%.1f hurt=%.1f waypoint=%.1f vector=%.1f around=%.1f noise=%.1f\n",
+				engine->GetPlayerUserId(m_pEdict), w.moving, back, w.back[LOOK_ENEMY], w.back[LOOK_LAST_ENEMY], w.back[LOOK_HURT_ORIGIN],
+				w.back[LOOK_WAYPOINT] + w.back[LOOK_WAYPOINT_NEXT_ONLY], w.back[LOOK_VECTOR], w.back[LOOK_AROUND], w.back[LOOK_NOISE]);
+		}
+		w.logAt = now + 30.0f;
+		w.moving = 0.0f;
+		for (float& b : w.back)
+			b = 0.0f;
+	}
+}
+
+// Last word on the view of a walking bot: no look task may leave it walking backwards for no reason.
+void CBotEmpires::faceEmpiresWalkDirection()
+{
+	if (!rcbot_empires_walk_face_route.GetBool() || engine == nullptr || m_pEdict == nullptr ||
+		m_pEdict->GetUnknown() == nullptr)
+		return;
+	const CBaseEntity* base = m_pEdict->GetUnknown()->GetBaseEntity();
+	if (base == nullptr)
+		return;
+	const float now = engine->Time();
+	// Unknown binary (Windows): direction to the next route point, speed from the bot's own position check.
+	Vector vel = m_vMoveTo - getOrigin();
+	vel.z = 0.0f;
+	if (EmpiresBinaryOffsetsTrusted())
+		vel = *reinterpret_cast<const Vector*>(reinterpret_cast<const char*>(base) + 0x22c); // m_vecAbsVelocity
+	else if (vel.NormalizeInPlace() > 24.0f)
+		vel *= m_vVelocity.Length2D();
+	else
+		vel.Init();
+	const Vector eye = getEyePosition();
+	const Vector to = m_vLookAt - eye;
+
+	EmpiresLookLogic::WalkFaceInput in;
+	in.walking = empiresInfantryLookContext() && moveToIsValid() && !onLadder() && vel.Length2D() > 60.0f &&
+		lookAtIsValid() && to.Length2D() > 1.0f && m_iLookTask != LOOK_GROUND;
+	const bool seen = m_pEnemy.get() != nullptr && hasSomeConditions(CONDITION_SEE_CUR_ENEMY);
+	const bool ownRecent = m_pLastEnemy.get() != nullptr && !m_bEmpiresLastEnemyReported && m_fLastSeeEnemy > 0.0f &&
+		now - m_fLastSeeEnemy < EmpiresLookLogic::kLastEnemyHoldSec;
+	const bool engaged = seen && m_bEmpiresCombatEngaged;
+	in.holdView = m_bSkirmishActive || m_bShakenActive || (engaged && distanceFrom(m_pEnemy.get()) < 900.0f);
+	in.fightTarget = engaged || (ownRecent && !seen) || (m_iLookTask == LOOK_HURT_ORIGIN && now < m_fLookSetTime);
+	in.actionTarget = seen || m_iLookTask == LOOK_VECTOR || m_iLookTask == LOOK_EDICT;
+	const float moveYaw = std::atan2(vel.y, vel.x) * EmpiresLookLogic::kRadToDeg;
+	in.lookOffMoveDeg = std::atan2(to.y, to.x) * EmpiresLookLogic::kRadToDeg - moveYaw;
+	if (!EmpiresLookLogic::StepWalkFace(m_walkFace, in, now))
+		return;
+	Vector dir(vel.x, vel.y, 0.0f);
+	dir.NormalizeInPlace();
+	setLookAt(eye + dir * 400.0f);
 }
 
 bool CBotEmpires::empiresInfantryLookContext() const
@@ -234,7 +358,10 @@ bool CBotEmpires::applyCustomLookAngles(const QAngle& requiredAngles, QAngle& vi
 
 	// Keep casual vertical looks level, but the kit must reach close repair surfaces
 	// even when aiming down from inside a barracks (Canyon 20261129-220544).
-	const bool freezePitch = !combat && !urgent && !onLadder() && !isEmpiresEngineerRepairActionActive() &&
+	// Placing a wall or camera aims at ground 46-48 units away: 7 of 16 dev_deploy runs ended aim-blocked with a level
+	// view (20261204-1422* to -1424*).
+	const bool placing = m_deploy.stage >= 2 || m_iAmmoCrateStage != 0;
+	const bool freezePitch = !combat && !urgent && !onLadder() && !isEmpiresEngineerRepairActionActive() && !placing &&
 		m_iLookTask != LOOK_GROUND && (m_vLookAt - getEyePosition()).Length2D() < 48.0f;
 
 	float pitch = viewAngles.x;

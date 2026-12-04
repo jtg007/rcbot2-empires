@@ -2540,7 +2540,10 @@ void CBotEmpires::handleEmpiresEngineerBuildAction()
 		const bool builtKnown = readEmpiresDebugIntProperty(m_pEdict, "m_iEngineerTurretsBuilt", built);
 		const bool allottedKnown = readEmpiresDebugIntProperty(m_pEdict, "m_iEngineerTurretsAllotted", allotted);
 		const bool itemKnown = readEmpiresDebugIntProperty(m_pEdict, "m_iEngineerBuildItem", item);
-		const bool commanderKnown = readEmpiresEntityIntProperty(m_pEdict, "m_bCommander", commander);
+		bool commanderFlag = false;
+		const bool commanderKnown = CEmpiresMod::readCommanderFlag(m_pEdict, commanderFlag);
+		if (commanderKnown)
+			commander = commanderFlag ? 1 : 0;
 		const bool clipKnown = readEmpiresEntityIntProperty(pCurrentWeapon, "m_iClip1", clip);
 		RCBOT_DIAG("[RCBOT2] turret-build-failure userid=%d built=%d/%d allotted=%d/%d item=%d/%d commander=%d/%d clip=%d/%d\n",
 			engine->GetPlayerUserId(m_pEdict), builtKnown ? 1 : 0, built,

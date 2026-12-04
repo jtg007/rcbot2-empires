@@ -717,6 +717,8 @@ public:
 			return RCBotNavMesh::IsBuiltEmpiresMapObject(e);
 		if (m_ignored != nullptr && rcbot_empires_nav_wreck_detour.GetBool() && EmpiresVehicleIsWreck(e))
 			return true;
+		if (std::strcmp(cls, "emp_eng_walls") == 0)
+			return m_ignored != nullptr && rcbot_empires_vehicle_wall_ahead.GetBool() && RCBotNavMesh::IsSolidTallEngineerWall(e, true);
 		return std::strncmp(cls, "emp_building_", 13) == 0 ||
 			std::strcmp(cls, "emp_nf_commander") == 0 || std::strcmp(cls, "emp_imp_commander") == 0;
 	}
@@ -725,6 +727,50 @@ private:
 	const edict_t* m_ignored;
 	bool m_entitiesOnly;
 };
+
+// First engineer wall (finished or not) across the next `reach` units of the route, 0 = none. The route is
+// planned every 4 s only: at 550 u/s a tank ran onto a wall placed 900 ahead before it knew of it and
+// beached on the 58 high piece (runs 20261204, dev_vehicle_obstacle.sh ... emp_eng_walls).
+int EngineerWallOnRoute(const Vector& origin, const std::vector<Vector>& route, std::size_t index, float half,
+	float reach, float& ahead)
+{
+	if (enginetrace == nullptr)
+		return 0;
+	int found = 0;
+	ahead = reach;
+	const Vector mins(-half, -half, 20.0f), maxs(half, half, 70.0f);
+	for (const EmpiresSnapshotWall& wall : GetEmpiresWorldSnapshot().walls)
+	{
+		if (wall.isMapWall || !wall.solid || wall.handle == nullptr || wall.edict == nullptr ||
+			Dist2D(origin, wall.origin) > reach + 400.0f || !RCBotNavMesh::IsSolidTallEngineerWall(wall.edict, true))
+			continue;
+		Vector from = origin;
+		float walked = 0.0f;
+		for (std::size_t k = index; k < route.size() && walked < ahead; ++k)
+		{
+			const float length = Dist2D(from, route[k]);
+			Ray_t ray;
+			ray.Init(from, route[k], mins, maxs);
+			trace_t hit;
+			enginetrace->ClipRayToEntity(ray, MASK_PLAYERSOLID, wall.handle, &hit);
+			if (hit.startsolid && k == index)
+				break; // already against it: the stuck handling backs off
+			if (hit.startsolid || hit.fraction < 1.0f)
+			{
+				const float at = walked + length * (hit.startsolid ? 0.0f : hit.fraction);
+				if (at < ahead)
+				{
+					ahead = at;
+					found = wall.entIndex;
+				}
+				break;
+			}
+			walked += length;
+			from = route[k];
+		}
+	}
+	return found;
+}
 
 constexpr float kVehicleMgInfantryRange = 1200.0f; // MG round 1000 u/s (vehicle_weapons.txt)
 
@@ -1144,7 +1190,8 @@ TeamVehicleSaturation ScanTeamVehicleSaturation(const CBotEmpires* bot, int team
 				EmpiresIsEngibot(e))
 				continue;
 			++s.totalPlayers;
-			if (!info->IsFakeClient() && EmpiresVehicleReadInt(bot, e, "m_bCommander", 0) != 0)
+			bool commander = false;
+			if (!info->IsFakeClient() && CEmpiresMod::readCommanderFlag(e, commander) && commander)
 				s.humanCommander = true;
 		}
 	}
@@ -1276,6 +1323,21 @@ bool EmpiresVehicleExceedsSpeed(edict_t* vehicle, float limit)
 		return false;
 	const Vector& velocity = *reinterpret_cast<const Vector*>(reinterpret_cast<const char*>(entity) + offset);
 	return velocity.Length2D() > limit;
+}
+
+// Seconds left of a scout stun (DisableVehicle 0x696ee0: penalty end +0x954); unknown binary: full heat only.
+float EmpiresVehicleStunLeft(edict_t* vehicle)
+{
+	if (vehicle == nullptr || vehicle->IsFree() || vehicle->GetUnknown() == nullptr || gpGlobals == nullptr)
+		return 0.0f;
+	const CBaseEntity* base = vehicle->GetUnknown()->GetBaseEntity();
+	if (base != nullptr && EmpiresBinaryOffsetsTrusted())
+	{
+		const float left = *reinterpret_cast<const float*>(reinterpret_cast<const char*>(base) + 0x954) - gpGlobals->curtime;
+		return std::isfinite(left) && left > 0.0f && left <= 30.0f ? left : 0.0f;
+	}
+	float heat = 0.0f;
+	return ReadEntityFloat(vehicle, "m_flVehicleHeat", heat) && heat >= 90.0f ? 5.0f : 0.0f;
 }
 
 bool EmpiresVehicleAlive(const CBotEmpires* bot, const edict_t* vehicle)
@@ -1687,7 +1749,7 @@ void ObstacleTestTick(EmpiresVehicleBrain& v, int userId, edict_t* vehicle, int 
 	float speed, float forwardSpeed, float now)
 {
 	VehicleObstacleTest& t = g_obstacleTest;
-	if (t.armed && !t.active && (chassis == 2 || chassis == 10) && !v.commanderCV && v.route.size() >= 2 &&
+	if (t.armed && !t.active && (chassis == 2 || chassis == 10 || std::strcmp(t.model, "emp_eng_walls") == 0) && !v.commanderCV && v.route.size() >= 2 &&
 		v.routeIndex < v.route.size() && forwardSpeed >= t.entrySpeed && servertools != nullptr)
 	{
 		// Walk the route from the vehicle to the point `ahead`.
@@ -1727,20 +1789,32 @@ void ObstacleTestTick(EmpiresVehicleBrain& v, int userId, edict_t* vehicle, int 
 			return;
 		at = hit.endpos;
 		t.armed = false;
-		engine->PrecacheModel(t.model, true);
-		CBaseEntity* entity = servertools->CreateEntityByName("prop_dynamic");
+		// "emp_eng_walls" instead of a model: a freshly placed, unfinished engineer wall piece across the route.
+		const bool engineerWall = std::strcmp(t.model, "emp_eng_walls") == 0;
+		if (!engineerWall)
+			engine->PrecacheModel(t.model, true);
+		CBaseEntity* entity = servertools->CreateEntityByName(engineerWall ? "emp_eng_walls" : "prop_dynamic");
 		if (entity == nullptr)
 		{
 			RCBOT_DIAG("[RCBOT2] vehicle obstacle abort userid=%d reason=create-failed\n", userId);
 			return;
 		}
 		char angles[64];
-		snprintf(angles, sizeof(angles), "0 %.1f 0", YawTo(Vector(0, 0, 0), dir) + 90.0f);
-		servertools->SetKeyValue(entity, "model", t.model);
-		servertools->SetKeyValue(entity, "solid", "6");
+		// Barrier model: long side along local X; wall piece: along local Y.
+		snprintf(angles, sizeof(angles), "0 %.1f 0", YawTo(Vector(0, 0, 0), dir) + (engineerWall ? 0.0f : 90.0f));
+		if (!engineerWall)
+		{
+			servertools->SetKeyValue(entity, "model", t.model);
+			servertools->SetKeyValue(entity, "solid", "6");
+		}
 		servertools->SetKeyValue(entity, "angles", angles);
-		servertools->SetKeyValue(entity, "origin", at);
+		// A wall piece's origin is one end of its 256 units; Spawn() takes team and model from the building name.
+		servertools->SetKeyValue(entity, "origin", engineerWall ? at - Vector(-dir.y, dir.x, 0.0f) * 128.0f : at);
+		if (engineerWall)
+			servertools->SetKeyValue(entity, "classname", chassis < 7 ? "emp_building_nf_wall" : "emp_building_imp_wall");
 		servertools->DispatchSpawn(entity);
+		if (engineerWall)
+			servertools->SetKeyValue(entity, "classname", "emp_eng_walls");
 		edict_t* prop = servergameents != nullptr ? servergameents->BaseEntityToEdict(entity) : nullptr;
 		Vector mins(0, 0, 0);
 		Vector maxs(0, 0, 0);
@@ -1753,7 +1827,19 @@ void ObstacleTestTick(EmpiresVehicleBrain& v, int userId, edict_t* vehicle, int 
 			maxs = c->OBBMaxs();
 			solid = static_cast<int>(c->GetSolid());
 			// Yaw = route + 90: the model's local Y lies along the route.
-			depth = (std::max)(std::fabs(mins.y), std::fabs(maxs.y));
+			depth = engineerWall ? (std::max)(std::fabs(mins.x), std::fabs(maxs.x)) :
+				(std::max)(std::fabs(mins.y), std::fabs(maxs.y));
+			if (engineerWall)
+			{
+				Vector worldMins(0, 0, 0), worldMaxs(0, 0, 0);
+				c->WorldSpaceSurroundingBounds(&worldMins, &worldMaxs);
+				int health = -1, wallTeam = -1;
+				EmpiresPropCache::ReadEntityInt(prop, "m_iHealth", health);
+				EmpiresPropCache::ReadEntityInt(prop, "m_iTeamNum", wallTeam);
+				RCBOT_DIAG("[RCBOT2] vehicle obstacle wall health=%d team=%d solidflags=0x%x height=%.0f above_ground=%.0f measured=%.0f\n",
+					health, wallTeam, c->GetSolidFlags(), worldMaxs.z - worldMins.z, worldMaxs.z - at.z,
+					RCBotNavMesh::EngineerWallHeight(prop));
+			}
 		}
 		t.active = true;
 		t.userId = userId;
@@ -3350,9 +3436,9 @@ void CBotEmpires::tickEmpiresVehicle()
 			{
 				edict_t* p = engine->PEntityOfEntIndex(i);
 				CBot* bot = p != nullptr && !p->IsFree() && p != m_pEdict ? CBots::getBotPointer(p) : nullptr;
-				int commander = 0;
+				bool commander = false;
 				if (bot == nullptr || CClassInterface::getTeam(p) != team || EmpiresVehiclePlayerVehicle(this, p) >= 0 ||
-					(readEmpiresEntityIntProperty(p, "m_bCommander", commander) && commander != 0))
+					(CEmpiresMod::readCommanderFlag(p, commander) && commander))
 					continue;
 				if (static_cast<CBotEmpires*>(bot)->isEmpiresEngineerClass())
 					respawned = i;
@@ -4326,6 +4412,8 @@ void CBotEmpires::tickEmpiresVehicle()
 			}
 			bool researchDone[EmpiresCommanderEconomy::kResearchItemCount] = {};
 			const bool haveResearch = EmpiresReadTeamResearch(team, researchDone);
+			if (rcbot_empires_vehicle_debug_medium.GetBool())
+				researchDone[EmpiresCommanderEconomy::kResearchHeavyTank] = false;
 			float budget = -1.0f;
 			float poolNow = -1.0f;
 			float wagesNow = 0.0f;
@@ -5377,8 +5465,8 @@ void CBotEmpires::tickEmpiresVehicle()
 					EmpiresPlayerLifeStateDead(e) ||
 					info->GetTeamIndex() != enemyTeam || EmpiresVehiclePlayerVehicle(this, e) >= 0)
 					continue;
-				int seatedCommander = 0; // a seated commander's position is the camera above the map
-				if (readEmpiresEntityIntProperty(e, "m_bCommander", seatedCommander) && seatedCommander != 0)
+				bool seatedCommander = false; // a seated commander's position is the camera above the map
+				if (CEmpiresMod::readCommanderFlag(e, seatedCommander) && seatedCommander)
 					continue;
 				const Vector at = CBotGlobals::entityOrigin(e);
 				if (std::fabs(at.z - origin.z) > 160.0f)
@@ -6707,6 +6795,14 @@ void CBotEmpires::tickEmpiresVehicle()
 		v.maxHealth = health;
 	int armor[4] = {-1, -1, -1, -1};
 	int armorMax = EmpiresVehicleReadInt(this, vehicle, "m_iMaxArmorHealth", 0);
+	if (armorMax > 0)
+	{
+		if (v.armorPlate > 0 && armorMax != v.armorPlate)
+			for (int k = 0; k < 4; ++k)
+				v.armorMaxSeen[k] = EmpiresVehicleLoadout::ArmorMaxAfterPlateChange(v.armorMaxSeen[k], v.armorPlate,
+					armorMax, v.refitDone ? v.refitLoadout.armorLevels[k] : -1);
+		v.armorPlate = armorMax;
+	}
 	float worstArmor = 1.0f;
 	int worstSide = -1;
 	float bestArmor = -1.0f;
@@ -7499,7 +7595,9 @@ void CBotEmpires::tickEmpiresVehicle()
 							(!v.ammoTrip && (budget < 0.0f || budget >= EmpiresVehicleLoadout::kMissileCost));
 					}
 					v.refitLoadout = EmpiresVehicleLoadout::ChooseRefitLoadout(
-						nf, chassis, haveResearch ? researchDone : nullptr, !v.ammoTrip, budget, withMissile);
+						nf, chassis, haveResearch ? researchDone : nullptr,
+						EmpiresVehicleLoadout::RefitAllowsUpgrades(v.ammoTrip, armorMax),
+						armorMax > EmpiresVehicleLoadout::kPlainPlateHealth ? -1.0f : budget, withMissile); // better plates are paid for
 					snprintf(command, sizeof(command), "emp_vehicle_chassis %d\n", v.refitLoadout.chassis);
 					break;
 				}
@@ -7857,6 +7955,25 @@ void CBotEmpires::tickEmpiresVehicle()
 		const Vector routeTarget = driveTo;
 		const edict_t* drivenCV = v.commanderCV ? vehicle : nullptr;
 		const edict_t* sightVehicle = v.padInside ? nullptr : vehicle;
+		if (rcbot_empires_vehicle_wall_ahead.GetBool() && now >= v.nextWallCheck && v.route.size() >= 2 &&
+			v.routeIndex < v.route.size())
+		{
+			v.nextWallCheck = now + 0.2f;
+			float wallAhead = 0.0f;
+			// Slightly narrower than the planned corridor, so a route that just clears the wall stays.
+			const int wall = EngineerWallOnRoute(origin, v.route, v.routeIndex, (std::max)(40.0f, v.width * 0.5f - 24.0f),
+				(std::max)(700.0f, speed * 2.2f), wallAhead);
+			if (wall != 0)
+			{
+				RCBOT_DIAG("[RCBOT2] vehicle wall-ahead userid=%d wall=%d ahead=%.0f speed=%.0f pos=(%.0f %.0f %.0f) tick=%d\n",
+					userId, wall, wallAhead, speed, origin.x, origin.y, origin.z, gpGlobals->tickcount);
+				v.nextReplan = now;
+				// Too close to turn away at this speed: brake first (a tank on top of a wall piece does not get off).
+				if (wallAhead < speed * 0.9f + 100.0f && forwardSpeed > 150.0f)
+					v.wallBrakeUntil = now + 1.5f;
+				v.nextWallCheck = now + 1.5f; // the new route may still touch it: no plan every frame
+			}
+		}
 		if ((now >= v.nextReplan || Dist2D(v.routeGoal, driveTo) > 500.0f) &&
 			EmpiresHeavyBudgetCanStart(v.route.empty() && Dist2D(origin, driveTo) <= 600.0f, Dist2D(origin, driveTo)))
 		{
@@ -9146,6 +9263,13 @@ void CBotEmpires::tickEmpiresVehicle()
 		v.movingSince = 0.0f;
 
 	int buttons = 0;
+	if (now < v.wallBrakeUntil)
+	{
+		if (forwardSpeed > 120.0f)
+			forward = -kMaxMove;
+		else
+			v.wallBrakeUntil = 0.0f;
+	}
 	if (lawlietHold)
 	{
 		forward = forwardSpeed > 60.0f ? -kMaxMove * 0.6f : forwardSpeed < -60.0f ? kMaxMove * 0.6f : 0.0f;

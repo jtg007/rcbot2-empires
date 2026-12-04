@@ -381,6 +381,97 @@ int BlockEdgesBehindBox(const Vector &from, const Vector &mins, const Vector &ma
 // Wave 2 (Stufe 2): ALL solid engineer walls taller than 52 HU (finished OR unfinished)
 // are detoured for infantry (and > 18 HU for vehicles), while the specific wall entity(s)
 // an engineer is actively building/repairing are exempted in CollectSolidBuildings.
+// An unfinished wall stands partly in the ground and rises with its health, so the model box (271-355 high)
+// says nothing about the obstacle. Measure the collision top over the world floor at three points.
+float EngineerWallHeight(edict_t *edict)
+{
+	if (edict == nullptr || edict->IsFree() || enginetrace == nullptr || engine == nullptr ||
+		edict->GetIServerEntity() == nullptr || edict->GetCollideable() == nullptr)
+		return -1.0f;
+	struct Entry
+	{
+		int serial = -1;
+		float originZ = 0.0f;
+		float topZ = 0.0f;
+		float height = -1.0f;
+	};
+	static std::unordered_map<int, Entry> s_cache;
+	const int index = engine->IndexOfEdict(edict);
+	ICollideable *collideable = edict->GetCollideable();
+	Vector mins(0, 0, 0), maxs(0, 0, 0);
+	collideable->WorldSpaceSurroundingBounds(&mins, &maxs);
+	const Vector origin = collideable->GetCollisionOrigin();
+	Entry &entry = s_cache[index];
+	const int serial = static_cast<int>(edict->m_NetworkSerialNumber);
+	if (entry.serial == serial && std::fabs(entry.originZ - origin.z) < 1.0f && std::fabs(entry.topZ - maxs.z) < 1.0f)
+		return entry.height;
+	entry.serial = serial;
+	entry.originZ = origin.z;
+	entry.topZ = maxs.z;
+	entry.height = -1.0f;
+	const float yaw = DEG2RAD(collideable->GetCollisionAngles().y);
+	const Vector along(-std::sin(yaw), std::cos(yaw), 0.0f); // a piece is long along its local Y (0..256: origin at one end)
+	const float start = collideable->OBBMins().y, length = collideable->OBBMaxs().y - start;
+	CTraceFilterWorldOnly world;
+	for (const float part : {0.2f, 0.5f, 0.8f})
+	{
+		const float offset = start + length * part;
+		const Vector at(origin.x + along.x * offset, origin.y + along.y * offset, 0.0f);
+		Ray_t down;
+		down.Init(Vector(at.x, at.y, maxs.z + 16.0f), Vector(at.x, at.y, mins.z - 16.0f),
+			Vector(-12.0f, -12.0f, 0.0f), Vector(12.0f, 12.0f, 1.0f));
+		trace_t top, floor;
+		enginetrace->ClipRayToEntity(down, MASK_PLAYERSOLID, edict->GetIServerEntity(), &top);
+		if (top.startsolid || top.fraction >= 1.0f)
+			continue;
+		down.Init(Vector(at.x, at.y, maxs.z + 16.0f), Vector(at.x, at.y, mins.z - 16.0f));
+		enginetrace->TraceRay(down, MASK_PLAYERSOLID_BRUSHONLY, &world, &floor);
+		if (floor.startsolid || floor.fraction >= 1.0f)
+			continue;
+		float ground = floor.endpos.z;
+		// On a slope a jump from the lower side has to clear more than the height above the wall's own foot.
+		const Vector across(std::cos(yaw), std::sin(yaw), 0.0f);
+		for (const float side : {collideable->OBBMins().x - 24.0f, collideable->OBBMaxs().x + 24.0f})
+		{
+			trace_t beside;
+			const Vector foot = at + across * side;
+			down.Init(Vector(foot.x, foot.y, floor.endpos.z + 48.0f), Vector(foot.x, foot.y, floor.endpos.z - 64.0f));
+			enginetrace->TraceRay(down, MASK_PLAYERSOLID_BRUSHONLY, &world, &beside);
+			if (!beside.startsolid && beside.fraction < 1.0f)
+				ground = (std::min)(ground, beside.endpos.z);
+		}
+		entry.height = (std::max)(entry.height, top.endpos.z - ground);
+	}
+	return entry.height;
+}
+
+// The hull stops half a hull in front of the wall, so a ray at its centre missed every wall (the old code then took
+// the model box, 200+, and no bot ever jumped). Walls also stand in and right behind each other: take the highest.
+float EngineerWallTopAhead(const Vector &hullAt, const Vector &dir, float feetZ)
+{
+	class WallsOnly : public CTraceFilter
+	{
+	public:
+		bool ShouldHitEntity(IHandleEntity *entity, int) override
+		{
+			IServerUnknown *unknown = static_cast<IServerUnknown *>(entity);
+			CBaseEntity *base = unknown != nullptr ? unknown->GetBaseEntity() : nullptr;
+			edict_t *e = base != nullptr && servergameents != nullptr ? servergameents->BaseEntityToEdict(base) : nullptr;
+			return e != nullptr && !e->IsFree() && RCBotNavStuckBlock::IsEngineerWallClass(e->GetClassName());
+		}
+		TraceType_t GetTraceType() const override { return TRACE_ENTITIES_ONLY; }
+	} walls;
+	constexpr float kUp = 160.0f; // a full wall: startsolid or a hit far above the jump limit
+	const Vector at = hullAt + dir * 18.0f; // the landing hull reaches 4 to 32 past the wall face
+	Ray_t down;
+	down.Init(Vector(at.x, at.y, feetZ + kUp), Vector(at.x, at.y, feetZ), Vector(-14.0f, -14.0f, 0.0f), Vector(14.0f, 14.0f, 1.0f));
+	trace_t hit;
+	enginetrace->TraceRay(down, MASK_PLAYERSOLID, &walls, &hit);
+	if (hit.startsolid)
+		return feetZ + kUp;
+	return hit.fraction < 1.0f ? hit.endpos.z : -1.0e9f;
+}
+
 bool IsSolidTallEngineerWall(edict_t *edict, bool forVehicle)
 {
 	if (edict == nullptr || edict->IsFree())
@@ -392,7 +483,8 @@ bool IsSolidTallEngineerWall(edict_t *edict, bool forVehicle)
 	Vector mins(0, 0, 0), maxs(0, 0, 0);
 	collideable->WorldSpaceSurroundingBounds(&mins, &maxs);
 	const Vector origin = collideable->GetCollisionOrigin();
-	const float height = (std::max)(maxs.z - mins.z, maxs.z - origin.z);
+	const float measured = EngineerWallHeight(edict);
+	const float height = measured >= 0.0f ? measured : (std::max)(maxs.z - mins.z, maxs.z - origin.z);
 	return RCBotNavStuckBlock::ShouldDetourEngineerWall(
 		rcbot_empires_nav_wall_detour.GetBool(), true, height, false, forVehicle);
 }
@@ -1117,6 +1209,7 @@ constexpr float kDetourCell = 32.0f;
 float g_detourHalf = 16.0f;
 float DetourMargin() { return 96.0f + (g_detourHalf - 16.0f); }
 constexpr float kDetourFloorClearance = 12.0f;
+constexpr float kCommanderVehicleRoom = 8.0f;
 constexpr int kDetourMaxCells = 8100;
 
 struct BuildingBox
@@ -1128,6 +1221,7 @@ struct BuildingBox
 	int entIndex = 0;
 	int serial = 0;
 	int solidFlags = 0;
+	std::vector<IHandleEntity*> parts; // joined engineer walls (JoinedWallBox): all pieces, the box spans them
 };
 
 std::vector<BuildingBox> CollectSolidBuildings(const edict_t* drivenVehicle = nullptr,
@@ -1338,13 +1432,75 @@ bool SegmentHitsBox(const Vector& a, const Vector& b, const BuildingBox& box,
 
 bool HullClearOfBuilding(const Vector& a, const Vector& b, const BuildingBox& box, float* fraction = nullptr)
 {
+	// On foot keep a little room to the Commander vehicle: a detour grazing its corner stopped the bot there for 3 s.
+	const float half = g_detourHalf + (g_detourHalf < 17.0f && RCBotNavStuckBlock::IsCommanderVehicleClass(box.className) ?
+		kCommanderVehicleRoom : 0.0f);
 	Ray_t ray;
-	ray.Init(a, b, Vector(-g_detourHalf, -g_detourHalf, 0.0f), Vector(g_detourHalf, g_detourHalf, 72.0f));
+	ray.Init(a, b, Vector(-half, -half, 0.0f), Vector(half, half, RCBotNavStuckBlock::kHullHeight));
 	trace_t hit;
+	if (!box.parts.empty())
+	{
+		float nearest = 1.0f;
+		for (IHandleEntity* part : box.parts)
+		{
+			enginetrace->ClipRayToEntity(ray, MASK_PLAYERSOLID, part, &hit);
+			nearest = (std::min)(nearest, hit.startsolid ? 0.0f : hit.fraction);
+		}
+		if (fraction != nullptr)
+			*fraction = nearest;
+		return nearest >= 1.0f;
+	}
 	enginetrace->ClipRayToEntity(ray, MASK_PLAYERSOLID, box.handle, &hit);
 	if (fraction != nullptr)
 		*fraction = hit.startsolid ? 0.0f : hit.fraction;
 	return !hit.startsolid && hit.fraction >= 1.0f;
+}
+
+// Engineer walls are built as chains, behind and into each other. A detour planned round one piece ends at the next
+// one (nav-detour-fail no-exit), so pieces without room for a hull between them count as one obstacle.
+BuildingBox JoinedWallBox(const BuildingBox& first, const std::vector<BuildingBox>& boxes)
+{
+	BuildingBox joined = first;
+	if (!RCBotNavStuckBlock::IsEngineerWallClass(first.className))
+		return joined;
+	std::vector<const BuildingBox*> members{&first};
+	const float gap = 2.0f * g_detourHalf;
+	for (std::size_t m = 0; m < members.size(); ++m)
+		for (const BuildingBox& other : boxes)
+		{
+			const BuildingBox& from = *members[m];
+			if (!RCBotNavStuckBlock::IsEngineerWallClass(other.className) || other.mins.x > from.maxs.x + gap ||
+				other.maxs.x < from.mins.x - gap || other.mins.y > from.maxs.y + gap || other.maxs.y < from.mins.y - gap ||
+				other.mins.z > from.maxs.z || other.maxs.z < from.mins.z)
+				continue;
+			bool known = false;
+			for (const BuildingBox* member : members)
+				known = known || member->entIndex == other.entIndex;
+			const float x0 = (std::min)(joined.mins.x, other.mins.x), x1 = (std::max)(joined.maxs.x, other.maxs.x);
+			const float y0 = (std::min)(joined.mins.y, other.mins.y), y1 = (std::max)(joined.maxs.y, other.maxs.y);
+			if (known || x1 - x0 > 1800.0f || y1 - y0 > 1800.0f) // the planning grid must hold it
+				continue;
+			members.push_back(&other);
+			joined.mins = Vector(x0, y0, (std::min)(joined.mins.z, other.mins.z));
+			joined.maxs = Vector(x1, y1, (std::max)(joined.maxs.z, other.maxs.z));
+		}
+	if (members.size() > 1)
+		for (const BuildingBox* member : members)
+			joined.parts.push_back(member->handle);
+	return joined;
+}
+
+// A start pressed against a building overlaps it with the detour hull and the planner ignores that building for the
+// first leg; a wall is thin enough to find its first cell on the far side then. The centre line must stay clear.
+bool LineCrossesWall(const Vector& a, const Vector& b, const BuildingBox& box)
+{
+	if (!RCBotNavStuckBlock::IsEngineerWallClass(box.className))
+		return false;
+	Ray_t ray;
+	ray.Init(a, b);
+	trace_t hit;
+	enginetrace->ClipRayToEntity(ray, MASK_PLAYERSOLID, box.handle, &hit);
+	return !hit.startsolid && hit.fraction < 1.0f;
 }
 
 // Portal points ignore walls: a portal shorter than the vehicle leaves its point at the portal centre, which can
@@ -1763,10 +1919,12 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 	const BuildingBox& box, const std::vector<BuildingBox>& allBoxes,
 	std::vector<Vector>& detour)
 {
-	const float originX = box.mins.x - DetourMargin();
-	const float originY = box.mins.y - DetourMargin();
-	const int width = static_cast<int>((box.maxs.x - box.mins.x + 2.0f * DetourMargin()) / kDetourCell) + 1;
-	const int height = static_cast<int>((box.maxs.y - box.mins.y + 2.0f * DetourMargin()) / kDetourCell) + 1;
+	const bool walls = RCBotNavStuckBlock::IsEngineerWallClass(box.className);
+	const float margin = DetourMargin() + (box.parts.empty() ? 0.0f : 96.0f);
+	const float originX = box.mins.x - margin;
+	const float originY = box.mins.y - margin;
+	const int width = static_cast<int>((box.maxs.x - box.mins.x + 2.0f * margin) / kDetourCell) + 1;
+	const int height = static_cast<int>((box.maxs.y - box.mins.y + 2.0f * margin) / kDetourCell) + 1;
 	if (width <= 0 || height <= 0 || width * height > kDetourMaxCells)
 		return false;
 	const auto planStart = std::chrono::steady_clock::now();
@@ -1788,9 +1946,12 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 	}
 
 	// A bot starting inside the padded box (spawn floor above the mesh) gets its own heights: not shared.
+	// Walls stand on open, uneven ground: rising ground beside them counted as a wall at the one planning height and
+	// left no way out (20-bot match 20261204-140137, refinery (4085 9984): 111 no-exit). On foot only.
+	const float groundRise = planeZ + (walls && g_detourHalf < 17.0f ? 64.0f : 0.0f);
 	const float ceiling = InPaddedBox(from, box, 0.0f) ?
-		(std::max)(planeZ, (std::min)(planeZ + 128.0f, from.z + kDetourFloorClearance)) : planeZ;
-	const bool shareable = ceiling <= planeZ + 0.1f;
+		(std::max)(groundRise, (std::min)(planeZ + 128.0f, from.z + kDetourFloorClearance)) : groundRise;
+	const bool shareable = ceiling <= groundRise + 0.1f;
 	DetourGridCache local;
 	DetourGridCache* grid = nullptr;
 	const float now = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
@@ -1878,7 +2039,7 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 
 	Vector entry(from.x, from.y, planeZ);
 	float enter = 0.0f;
-	if (SegmentHitsBox(from, target, box, DetourMargin() - kDetourCell, &enter) && enter > 0.0f)
+	if (SegmentHitsBox(from, target, box, margin - kDetourCell, &enter) && enter > 0.0f)
 	{
 		const Vector along = from + (target - from) * enter;
 		entry = Vector(along.x, along.y, planeZ);
@@ -1919,7 +2080,7 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 			const Vector point = cellPoint(candidate.second % width, candidate.second / width);
 			bool reachable = true;
 			for (size_t i = 0; i < boxes.size() && reachable; ++i)
-				if (!startOverlaps[i] && !HullClearOfBuilding(actualEntry, point, boxes[i]))
+				if (startOverlaps[i] ? LineCrossesWall(actualEntry, point, boxes[i]) : !HullClearOfBuilding(actualEntry, point, boxes[i]))
 					reachable = false;
 			if (reachable)
 			{
@@ -2159,7 +2320,8 @@ void ApplyBuildingDetours(Path& path, bool skipGoalBuilding = false, const edict
 				(drivenVehicle == nullptr || i + 2 == path.points.size()) &&
 				InPaddedBox(path.points.back(), box, 300.0f))
 				continue;
-			if (planeZ < box.mins.z || planeZ > box.maxs.z || !SegmentHitsBox(a, b, box, (std::max)(16.0f, g_detourHalf)))
+			if (!RCBotNavStuckBlock::HullSharesBoxHeight(planeZ, box.mins.z, box.maxs.z) ||
+				!SegmentHitsBox(a, b, box, (std::max)(16.0f, g_detourHalf) + kCommanderVehicleRoom))
 				continue;
 			float fraction = 1.0f;
 			if (!HullClearOfBuilding(Vector(a.x, a.y, planeZ), Vector(b.x, b.y, planeZ), box, &fraction) &&
@@ -2171,7 +2333,7 @@ void ApplyBuildingDetours(Path& path, bool skipGoalBuilding = false, const edict
 		}
 		if (first != nullptr)
 		{
-			const BuildingBox& box = *first;
+			const BuildingBox box = JoinedWallBox(*first, boxes);
 
 			// Plan to the first route point beyond this building.
 			std::size_t last = i + 1;
@@ -2180,7 +2342,7 @@ void ApplyBuildingDetours(Path& path, bool skipGoalBuilding = false, const edict
 			// detour ended inside the armory, run 205019).
 			auto insideAnyBuilding = [&](const Vector& p) {
 				for (const BuildingBox& other : boxes)
-					if (p.z + kDetourFloorClearance >= other.mins.z && p.z + kDetourFloorClearance <= other.maxs.z &&
+					if (RCBotNavStuckBlock::HullSharesBoxHeight(p.z + kDetourFloorClearance, other.mins.z, other.maxs.z) &&
 						InPaddedBox(p, other, 48.0f))
 						return true;
 				return false;
@@ -2222,7 +2384,8 @@ void ApplyBuildingDetours(Path& path, bool skipGoalBuilding = false, const edict
 					cached = true;
 					break;
 				}
-			const bool planned = cached || PlanDetour(a, path.points[last], planeZ, box, boxes, detour);
+			const bool planned = cached || PlanDetour(a, path.points[last], planeZ, box, boxes, detour) ||
+				(!box.parts.empty() && PlanDetour(a, path.points[last], planeZ, *first, boxes, detour));
 			if (!planned)
 			{
 				failed.erase(std::remove_if(failed.begin(), failed.end(),
@@ -2237,8 +2400,8 @@ void ApplyBuildingDetours(Path& path, bool skipGoalBuilding = false, const edict
 			}
 			const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(
 				std::chrono::steady_clock::now() - started).count();
-			RCBOT_DIAG("[RCBOT2] nav-detour building=%s planned=%d corners=%zu from=(%.0f %.0f) to=(%.0f %.0f) us=%lld cached=%d\n",
-				box.className, planned ? 1 : 0, detour.size(), a.x, a.y,
+			RCBOT_DIAG("[RCBOT2] nav-detour building=%s joined=%zu planned=%d corners=%zu from=(%.0f %.0f) to=(%.0f %.0f) us=%lld cached=%d\n",
+				box.className, box.parts.size(), planned ? 1 : 0, detour.size(), a.x, a.y,
 				path.points[last].x, path.points[last].y, static_cast<long long>(micros), cached ? 1 : 0);
 			if (planned)
 			{
@@ -3235,7 +3398,8 @@ std::unordered_set<unsigned> StartExitsThroughBuildings(const edict_t* drivenVeh
 			const float planeZ = startArea->GetZ(point) + kDetourFloorClearance;
 			for (const BuildingBox& box : boxes)
 			{
-				if (planeZ < box.mins.z || planeZ > box.maxs.z || !SegmentHitsBox(from, point, box, g_detourHalf))
+				if (!RCBotNavStuckBlock::HullSharesBoxHeight(planeZ, box.mins.z, box.maxs.z) ||
+					!SegmentHitsBox(from, point, box, g_detourHalf))
 					continue;
 				if (!HullClearOfBuilding(Vector(from.x, from.y, planeZ), Vector(point.x, point.y, planeZ), box))
 				{

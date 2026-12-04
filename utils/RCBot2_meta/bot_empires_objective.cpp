@@ -1957,6 +1957,232 @@ bool CBotEmpires::handleEmpiresRocketVehicle()
 	return true;
 }
 
+// Like handleEmpiresRocketVehicle for the two grenade classes: the checks in handleEmpiresBuildingAttack
+// ran only without an order and goal (30-bot match 20261204-023742: 2 approaches, 0 throws).
+bool CBotEmpires::handleEmpiresGrenadeVehicle()
+{
+	if (gpGlobals == nullptr || engine == nullptr || m_pSchedules == nullptr || m_pEdict == nullptr ||
+		m_pEdict->IsFree() || !isAlive())
+		return false;
+	const float now = gpGlobals->curtime;
+	trackEmpiresGrenadeVehicle(now);
+	if (m_bGrenadeVehicleActive)
+	{
+		if (m_iEmpiresBuildingActionMode != 0 && handleEmpiresBuildingAttack())
+			return true;
+		m_bGrenadeVehicleActive = false;
+		// A stun needs 6 s to go off and lasts 10 s: no second one on top (it has only two).
+		int thrownClass = -1;
+		bool thrownDesired = false, thrownKnown = false;
+		const char* thrownProp = nullptr;
+		const bool stunThrown = m_flGrenadeVehicleHitAt > now + 5.0f &&
+			readEmpiresClass(m_pEdict, thrownClass, thrownDesired, thrownKnown, thrownProp) && thrownClass == EMP_CLASS_SCOUT;
+		m_flGrenadeVehicleNext = now + (stunThrown ? 14.0f : 1.5f);
+		return false;
+	}
+	if (!rcbot_empires_infantry_vehicle_grenades.GetBool() || now < m_flGrenadeVehicleNext ||
+		now < m_flEmpiresBuildingAttackNext)
+		return false;
+	m_flGrenadeVehicleNext = now + 0.5f;
+	int classId = -1;
+	bool desired = false, desiredKnown = false;
+	const char* prop = nullptr;
+	if (!readEmpiresClass(m_pEdict, classId, desired, desiredKnown, prop) ||
+		(classId != EMP_CLASS_SCOUT && classId != EMP_CLASS_RIFLEMAN))
+		return false;
+	if (m_iEmpiresBuildingActionMode != 0 || m_bShakenActive || m_iReviveTarget != 0 || m_iHealTarget != 0 ||
+		m_iAmmoCrateStage != 0 || m_deploy.stage != 0 || m_iBuildAssignStage > 0 || commanderVehicleEntryActive() ||
+		empiresVehicleOwnsBot() || isEmpiresVehicleActionActive() || lawlietBlocksWeapons() ||
+		empiresHealPatientWaiting() || empiresSeekMedicActive() || now < m_flMeshCoverUntil ||
+		EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0)
+		return false;
+	int humanOrderType = 0;
+	int humanOrderTargetEnt = 0;
+	const bool strictHumanOrder = hasActiveHumanCommanderOrder(&humanOrderType, &humanOrderTargetEnt);
+	if (strictHumanOrder && humanOrderType != EmpiresPriority::kOrderAttackTarget)
+		return false;
+
+	const bool scout = classId == EMP_CLASS_SCOUT;
+	const int team = getTeam();
+	const int enemyTeam = team == EMP_TEAM_NF ? EMP_TEAM_BE : EMP_TEAM_NF;
+	const char* grenade = nullptr;
+	int ammoType = -1;
+	if (const CBaseHandle* weapons = CClassInterface::getWeaponList(m_pEdict))
+		for (int slot = 0; slot < MAX_WEAPONS && grenade == nullptr; ++slot)
+		{
+			edict_t* weapon = EmpiresCarriedWeapon(weapons[slot]);
+			const char* wc = weapon != nullptr ? weapon->GetClassName() : nullptr;
+			if (wc == nullptr || std::strstr(wc, "sticky") == nullptr)
+				continue;
+			// NF spells it "..._sticky_Stun_grenade".
+			const bool stun = std::strstr(wc, "sticky_stun") != nullptr || std::strstr(wc, "sticky_Stun") != nullptr;
+			if (stun != scout)
+				continue;
+			grenade = wc;
+			int secondary = -1;
+			CClassInterface::getAmmoTypes(weapon, &ammoType, &secondary);
+		}
+	if (grenade == nullptr || ammoType < 0 || getAmmo(ammoType) <= 0)
+	{
+		m_flGrenadeVehicleNext = now + 2.0f;
+		if (now >= m_flGrenadeVehicleLogAt)
+		{
+			m_flGrenadeVehicleLogAt = now + 60.0f;
+			RCBOT_DIAG("[RCBOT2] vehicle-grenade skip userid=%d scout=%d reason=%s dist=-1\n",
+				engine->GetPlayerUserId(m_pEdict), scout ? 1 : 0, grenade == nullptr ? "no-weapon" : "no-ammo");
+		}
+		return false;
+	}
+
+	EmpiresSkirmishLogic::VehicleGrenadeInput base;
+	base.scout = scout;
+	const int maxHealth = m_pPlayerInfo != nullptr ? m_pPlayerInfo->GetMaxHealth() : 100;
+	base.healthFraction = m_pPlayerInfo != nullptr && maxHealth > 0 ?
+		static_cast<float>(m_pPlayerInfo->GetHealth()) / static_cast<float>(maxHealth) : 1.0f;
+	if (m_pEnemy.get() != nullptr && hasSomeConditions(CONDITION_SEE_CUR_ENEMY))
+		base.enemyInfantryDist = distanceFrom(m_pEnemy.get());
+	const Vector origin = getOrigin();
+	const Vector eye = getEyePosition();
+	edict_t* best = nullptr;
+	float bestDist = scout ? EmpiresSkirmishLogic::kScoutVehicleApproach : EmpiresSkirmishLogic::kRiflemanVehicleApproach;
+	const char* blocked = nullptr;
+	float blockedDist = 0.0f;
+	for (int index = gpGlobals->maxClients + 1; index < gpGlobals->maxEntities; ++index)
+	{
+		edict_t* e = INDEXENT(index);
+		const char* cls = e != nullptr && !e->IsFree() && e->GetUnknown() != nullptr ? e->GetClassName() : nullptr;
+		if (cls == nullptr)
+			continue;
+		const bool isCv = std::strcmp(cls, enemyTeam == EMP_TEAM_NF ? "emp_nf_commander" : "emp_imp_commander") == 0;
+		if (!isCv && std::strcmp(cls, "emp_vehicle") != 0)
+			continue;
+		int vTeam = -1;
+		if (!isCv && (!readEmpiresEntityIntProperty(e, "m_iTeamNum", vTeam) || vTeam != enemyTeam))
+			continue;
+		const Vector at = CBotGlobals::entityOrigin(e);
+		const float dist = empiresNavGoalDistance2D(origin, at);
+		if (dist >= bestDist || !EmpiresVehicleAlive(this, e) ||
+			(strictHumanOrder && humanOrderTargetEnt != index))
+			continue;
+		QAngle aim;
+		if (!empiresTurretRocketAim(eye, m_pEdict, e, aim, true))
+		{
+			if (blocked == nullptr)
+			{
+				blocked = "no-sight";
+				blockedDist = dist;
+			}
+			continue;
+		}
+
+		EmpiresSkirmishLogic::VehicleGrenadeInput in = base;
+		in.dist = dist;
+		in.vehicleSpeed = EmpiresVehicleExceedsSpeed(e, EmpiresSkirmishLogic::kVehicleChaseMaxSpeed) ?
+			EmpiresSkirmishLogic::kVehicleChaseMaxSpeed + 1.0f : 0.0f;
+		in.alreadyStunned = scout && EmpiresVehicleStunLeft(e) > 0.0f;
+		bool manned = false;
+		for (int i = 1; i <= gpGlobals->maxClients; ++i)
+		{
+			edict_t* p = INDEXENT(i);
+			IPlayerInfo* info = p != nullptr && !p->IsFree() && p != m_pEdict && playerinfomanager != nullptr ?
+				playerinfomanager->GetPlayerInfo(p) : nullptr;
+			if (info == nullptr || !info->IsConnected() || info->IsDead())
+				continue;
+			if (info->GetTeamIndex() == enemyTeam)
+			{
+				manned = manned || EmpiresVehiclePlayerVehicle(this, p) == index;
+				continue;
+			}
+			if (info->GetTeamIndex() != team)
+				continue;
+			if (empiresNavGoalDistance2D(origin, CBotGlobals::entityOrigin(p)) < 700.0f)
+				in.allyNear = true;
+			CBot* mate = CBots::getBotPointer(p);
+			if (mate != nullptr && mate->inUse())
+			{
+				CBotEmpires* emp = static_cast<CBotEmpires*>(mate);
+				if (emp->m_bGrenadeVehicleActive && emp->m_hEmpiresBuildingActionTarget.get() == e)
+					++in.othersOnTarget;
+			}
+		}
+		if (manned)
+		{
+			int turretIndex = -1;
+			edict_t* turret = readEmpiresEntityHandleProperty(e, "m_hTurret", 0, turretIndex) && turretIndex > 0 ?
+				INDEXENT(turretIndex) : nullptr;
+			ICollideable* gun = turret != nullptr && !turret->IsFree() ? turret->GetCollideable() : e->GetCollideable();
+			if (gun != nullptr)
+			{
+				const float toMe = RAD2DEG(std::atan2(origin.y - at.y, origin.x - at.x));
+				in.gunOnBot = std::fabs(AngleNormalize(gun->GetCollisionAngles().y - toMe)) < 40.0f;
+			}
+		}
+		if (const char* reason = EmpiresSkirmishLogic::VehicleGrenadeBlock(in))
+		{
+			blocked = reason;
+			blockedDist = dist;
+			continue;
+		}
+		best = e;
+		bestDist = dist;
+	}
+	if (best == nullptr)
+	{
+		if (blocked != nullptr && now >= m_flGrenadeVehicleLogAt)
+		{
+			m_flGrenadeVehicleLogAt = now + 10.0f;
+			RCBOT_DIAG("[RCBOT2] vehicle-grenade skip userid=%d scout=%d reason=%s dist=%.0f\n",
+				engine->GetPlayerUserId(m_pEdict), scout ? 1 : 0, blocked, blockedDist);
+		}
+		return false;
+	}
+
+	if (m_bEmpiresCommanderMoveRouteIssued && !m_bEmpiresCommanderMoveFinished && !m_bEmpiresCommanderMoveFailed)
+	{
+		// Keep the order: marked stuck, the existing retry plans it again from here after the throw.
+		cancelNavigationAttempt("vehicle-grenade");
+		m_bEmpiresCommanderMoveFailed = true;
+		m_bEmpiresCommanderMoveStuck = true;
+		m_fEmpiresCommanderMoveRetryAt = engine->Time() + 3.0f;
+	}
+	if (m_bSkirmishActive)
+		endEmpiresSkirmish("vehicle-grenade");
+	takeEmpiresMovement("vehicle-grenade");
+	if (m_bEmpiresNavGoalActive)
+		endEmpiresNavmeshGoal("drop", "vehicle-grenade", 0.0f);
+	// Walk up with the grenade out (mode 3), throw inside the class distance (mode 1).
+	m_hEmpiresBuildingActionTarget = best;
+	m_iEmpiresBuildingActionMode = 3;
+	m_flEmpiresBuildingActionUntil = now + 8.0f;
+	m_flEmpiresBuildingActionPressUntil = 0.0f;
+	m_bEmpiresBuildingActionThrown = false;
+	m_bGrenadeVehicleActive = true;
+	m_flGrenadeVehicleProgressAt = now;
+	m_flGrenadeVehicleProgressDist = bestDist;
+	selectWeaponName(grenade);
+	RCBOT_DIAG("[RCBOT2] vehicle-grenade start userid=%d scout=%d target=%d dist=%.0f ammo=%d order=%d\n",
+		engine->GetPlayerUserId(m_pEdict), scout ? 1 : 0, engine->IndexOfEdict(best), bestDist, getAmmo(ammoType),
+		m_bEmpiresCommanderMoveStuck ? 1 : 0);
+	return true;
+}
+
+// Result 7.5 s after the throw (fuse 6 s): vehicle hull and stun, so a log shows hits without a recorder.
+void CBotEmpires::trackEmpiresGrenadeVehicle(float now)
+{
+	if (m_flGrenadeVehicleHitAt <= 0.0f || now < m_flGrenadeVehicleHitAt)
+		return;
+	m_flGrenadeVehicleHitAt = 0.0f;
+	edict_t* e = m_hGrenadeVehicleHit.get();
+	const bool same = e != nullptr && !e->IsFree();
+	const int index = same ? engine->IndexOfEdict(e) : -1;
+	float hp = 0.0f;
+	if (same)
+		EmpiresVehicleDamageTotal(e, hp);
+	RCBOT_DIAG("[RCBOT2] vehicle-grenade result userid=%d target=%d gone=%d hp=%.0f->%.0f stun_left=%.1f\n",
+		engine->GetPlayerUserId(m_pEdict), index, same ? 0 : 1, m_flGrenadeVehicleHpBefore, hp,
+		same ? EmpiresVehicleStunLeft(e) : 0.0f);
+}
+
 bool CBotEmpires::handleEmpiresBuildingAttack()
 {
 	if (gpGlobals == nullptr || engine == nullptr || m_pSchedules == nullptr ||
@@ -2020,7 +2246,29 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 			}
 			setLookAtTask(LOOK_VECTOR, 0.25f);
 			setLookVector(targetCenter);
-			if (dist > kScoutStunThrow)
+			int closingClass = -1;
+			bool closingDesired = false, closingKnown = false;
+			const char* closingProp = nullptr;
+			const float throwDist = readEmpiresClass(m_pEdict, closingClass, closingDesired, closingKnown, closingProp) &&
+				closingClass == EMP_CLASS_RIFLEMAN ? EmpiresSkirmishLogic::kRiflemanStickyThrowDist : kScoutStunThrow;
+			if (m_bGrenadeVehicleActive && dist > throwDist)
+			{
+				// The walk is a straight line: no progress for 1.5 s (wall, ledge, vehicle drives off) ends it.
+				if (dist < m_flGrenadeVehicleProgressDist - 60.0f)
+				{
+					m_flGrenadeVehicleProgressDist = dist;
+					m_flGrenadeVehicleProgressAt = now;
+				}
+				else if (now - m_flGrenadeVehicleProgressAt > 1.5f)
+				{
+					RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle-grenade stage=1 reason=no-progress userid=%d target=%d dist=%.0f\n",
+						userId, engine->IndexOfEdict(target), dist);
+					abortEmpiresBuildingAction("no-progress");
+					m_flEmpiresBuildingAttackNext = now + 10.0f;
+					return false;
+				}
+			}
+			if (dist > throwDist)
 			{
 				if (now >= m_flKillSpawnNextBlockLog)
 				{
@@ -2213,6 +2461,11 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 				}
 				RCBOT_DIAG("[RCBOT2] building-sticky thrown userid=%d target=%d class=%s dist=%.0f health=%d\n",
 					userId, engine->IndexOfEdict(target), targetClass, dist, health);
+				if (isVehicleTarget && m_flGrenadeVehicleHitAt <= 0.0f && EmpiresVehicleDamageTotal(target, m_flGrenadeVehicleHpBefore))
+				{
+					m_hGrenadeVehicleHit = target;
+					m_flGrenadeVehicleHitAt = now + 7.5f;
+				}
 				const edict_t* thrownWep = CClassInterface::getCurrentWeapon(m_pEdict);
 				const char* thrownCls = thrownWep != nullptr && !thrownWep->IsFree() ? thrownWep->GetClassName() : nullptr;
 				bool isStunWep = false;
@@ -2305,6 +2558,10 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 	const Vector eye = getEyePosition();
 
 	// Rifleman sticky grenade attack on close enemy vehicles and the enemy CV (not buildings, user 27.11.).
+	// handleEmpiresGrenadeVehicle chooses vehicle targets for both grenade classes.
+	const bool vehicleGrenadesElsewhere = rcbot_empires_infantry_vehicle_grenades.GetBool();
+	if (classId == EMP_CLASS_RIFLEMAN && vehicleGrenadesElsewhere)
+		return false;
 	if (classId == EMP_CLASS_RIFLEMAN)
 	{
 		const char* stickyName = team == EMP_TEAM_BE ? "weapon_emp_imp_sticky_grenade" : "weapon_emp_nf_sticky_grenade";
@@ -2434,7 +2691,7 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 				CClassInterface::getAmmoTypes(stunWeapon, &stunAmmoType, &secondary);
 			}
 		}
-		const bool stunReady = stunWeapon != nullptr && stunAmmoType >= 0 && getAmmo(stunAmmoType) > 0;
+		const bool stunReady = !vehicleGrenadesElsewhere && stunWeapon != nullptr && stunAmmoType >= 0 && getAmmo(stunAmmoType) > 0;
 		{
 			edict_t* bestVehicle = nullptr;
 			float bestVehicleDist = kScoutStunApproach;
@@ -2468,7 +2725,7 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 				bestVehicleDist = dist;
 			}
 			// Why a scout near an enemy vehicle does not go for it (every 10 s at most).
-			if ((bestVehicle == nullptr || !stunReady) && nearestAny < 1500.0f && now >= m_flKillSpawnNextBlockLog)
+			if (!vehicleGrenadesElsewhere && (bestVehicle == nullptr || !stunReady) && nearestAny < 1500.0f && now >= m_flKillSpawnNextBlockLog)
 			{
 				m_flKillSpawnNextBlockLog = now + 10.0f;
 				RCBOT_DIAG("[RCBOT2] scout-stun skip userid=%d reason=%s nearest=%.0f seen=%.0f\n", userId,

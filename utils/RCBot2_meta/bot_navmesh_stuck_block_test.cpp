@@ -35,6 +35,10 @@ int main()
 		IsEmbeddingVehicleClass("emp_vehicle"), "CVs and vehicles embed");
 	Expect(!IsEmbeddingVehicleClass("emp_building_nf_barracks") && !IsEmbeddingVehicleClass("worldspawn") &&
 		!IsEmbeddingVehicleClass(nullptr), "buildings and world do not");
+	Expect(HullSharesBoxHeight(-212.0f, -160.0f, -2.0f), "NF Commander vehicle 64 above the ground blocks the head");
+	Expect(HullSharesBoxHeight(-212.0f, -212.0f, -65.0f), "BE Commander vehicle down to the ground");
+	Expect(!HullSharesBoxHeight(-212.0f, -130.0f, 0.0f), "box above the head: walk under it");
+	Expect(!HullSharesBoxHeight(-212.0f, -400.0f, -220.0f), "box below the feet");
 	Expect(IsVehicleEmbedded(true, true, true), "start solid in the vehicle at both heights on foot");
 	Expect(!IsVehicleEmbedded(true, false, true), "only the feet: a lip, not embedded");
 	Expect(!IsVehicleEmbedded(true, true, false), "seated in a vehicle: not embedded");
@@ -47,18 +51,18 @@ int main()
 	// Wave 2: 4-Stage Engineer Wall Handler.
 	Expect(IsEngineerWallClass("emp_eng_walls") && IsEngineerWallClass("emp_eng_wall"), "wall class match");
 	Expect(!IsEngineerWallClass("emp_building_refinery") && !IsEngineerWallClass(nullptr), "non-wall rejected");
-	// Stage 1: height classification (<=18 step, 19..52 crouch-jump, >52 solid detour).
+	// Stage 1: height classification (<=18 step, 19..66 crouch-jump, >66 solid detour).
 	Expect(ClassifyWallHeight(12.0f) == WallObstacleClass::NONE, "12 HU wall is normal step-up");
 	Expect(ClassifyWallHeight(18.0f) == WallObstacleClass::NONE, "18 HU wall is normal step-up");
 	Expect(ClassifyWallHeight(19.0f) == WallObstacleClass::CROUCH_JUMP, "19 HU unbuilt wall triggers crouch-jump");
 	Expect(ClassifyWallHeight(36.0f) == WallObstacleClass::CROUCH_JUMP, "36 HU unbuilt wall triggers crouch-jump");
-	Expect(ClassifyWallHeight(52.0f) == WallObstacleClass::CROUCH_JUMP, "52 HU wall still crouch-jumpable");
-	Expect(ClassifyWallHeight(53.0f) == WallObstacleClass::SOLID_DETOUR, "53 HU solid wall requires detour");
+	Expect(ClassifyWallHeight(58.0f) == WallObstacleClass::CROUCH_JUMP, "58 HU freshly placed wall is crouch-jumpable");
+	Expect(ClassifyWallHeight(69.0f) == WallObstacleClass::SOLID_DETOUR, "69 HU solid wall requires detour");
 	Expect(ClassifyWallHeight(96.0f) == WallObstacleClass::SOLID_DETOUR, "96 HU finished wall requires detour");
-	// Stage 2: detour all solid walls > 52 HU (finished or unfinished), exempt active builder.
-	Expect(ShouldDetourEngineerWall(true, true, 72.0f, false, false), "infantry detours solid wall > 52 HU");
+	// Stage 2: detour all solid walls > 64 HU (finished or unfinished), exempt active builder.
+	Expect(ShouldDetourEngineerWall(true, true, 72.0f, false, false), "infantry detours solid wall > 64 HU");
 	Expect(!ShouldDetourEngineerWall(true, true, 72.0f, true, false), "active builder exempt from own wall detour");
-	Expect(!ShouldDetourEngineerWall(true, true, 40.0f, false, false), "infantry crouch-jumps <= 52 HU instead of detouring");
+	Expect(!ShouldDetourEngineerWall(true, true, 58.0f, false, false), "infantry crouch-jumps <= 64 HU instead of detouring");
 	Expect(ShouldDetourEngineerWall(true, true, 40.0f, false, true), "vehicle detours solid wall > 18 HU");
 	Expect(!ShouldDetourEngineerWall(false, true, 96.0f, false, false), "cvar off disables wall detour");
 	Expect(!ShouldDetourEngineerWall(true, false, 96.0f, false, false), "non-solid wall not detoured");

@@ -667,8 +667,8 @@ bool CBotEmpires::tickEmpiresEngineerQuota(int team, float now)
 		if (info == nullptr || !info->IsConnected() || info->IsHLTV() || info->GetTeamIndex() != team || EmpiresIsEngibot(e))
 			continue;
 		++players;
-		int commander = 0;
-		if (readEmpiresEntityIntProperty(e, "m_bCommander", commander) && commander != 0)
+		bool commander = false;
+		if (CEmpiresMod::readCommanderFlag(e, commander) && commander)
 			continue;
 		int classId = -1;
 		bool desired = false, desiredKnown = false;
@@ -718,6 +718,9 @@ bool CBotEmpires::tickEmpiresEngineerQuota(int team, float now)
 	for (const Candidate& c : candidates)
 		anyShort = anyShort || squadShort(c.squad);
 	const int quota = setting > 0 ? setting : (std::max)(1, (players + 2) / 4);
+	const int cap = setting < 0 ? EngineerCap(players, quota, rcbot_empires_engineer_max_share.GetInt()) : 1000;
+	if (field >= cap)
+		return false;
 	if ((field >= quota && !anyShort) || candidates.empty())
 		return false;
 	Candidate* best = nullptr;
@@ -790,14 +793,16 @@ void CBotEmpires::tickEmpiresDynamicClasses(int team, float now, int enemyVehicl
 	input.unfinishedOwn = unfinishedOwn;
 	int squadEngineers[kMaxClients] = {};
 	int squadMembers[kMaxClients] = {};
+	int teamPlayers = 0;
 	for (int i = 1; i <= gpGlobals->maxClients && i < kMaxClients; ++i)
 	{
 		edict_t* e = engine->PEntityOfEntIndex(i);
 		IPlayerInfo* info = e != nullptr && !e->IsFree() ? playerinfomanager->GetPlayerInfo(e) : nullptr;
 		if (info == nullptr || !info->IsConnected() || info->IsHLTV() || info->GetTeamIndex() != team || EmpiresIsEngibot(e))
 			continue;
-		int commander = 0;
-		if (readEmpiresEntityIntProperty(e, "m_bCommander", commander) && commander != 0)
+		++teamPlayers;
+		bool commander = false;
+		if (CEmpiresMod::readCommanderFlag(e, commander) && commander)
 			continue;
 		int classId = -1;
 		bool desired = false, desiredKnown = false;
@@ -834,6 +839,11 @@ void CBotEmpires::tickEmpiresDynamicClasses(int team, float now, int enemyVehicl
 	const int engSetting = rcbot_empires_engineer_quota.GetInt();
 	input.engineerQuota = engSetting > 0 ? engSetting : (std::max)(1, (players + 2) / 4);
 	const int perSquad = engSetting < 0 ? (std::max)(0, rcbot_empires_squad_engineers.GetInt()) : 0;
+	// The seated commander counts like in tickEmpiresEngineerQuota: 9 against 10 players gave caps of 3 and 4 and both
+	// rules switched the same bots back and forth (20-bot match 20261204-133132: 66 requests instead of 13).
+	if (engSetting < 0)
+		input.engineerCap = EngineerCap(teamPlayers, (std::max)(1, (teamPlayers + 2) / 4), rcbot_empires_engineer_max_share.GetInt());
+	const bool overCap = input.counts[3] > input.engineerCap;
 	const DynamicClassDecision decision = DecideDynamicClassSwitch(input);
 	if (decision.toClass < EMP_CLASS_SCOUT || decision.toClass > EMP_CLASS_ENGINEER || decision.fromClass < 0)
 		return;
@@ -843,7 +853,7 @@ void CBotEmpires::tickEmpiresDynamicClasses(int team, float now, int enemyVehicl
 	{
 		if (c.classId != decision.fromClass)
 			continue;
-		if (c.classId == EMP_CLASS_ENGINEER && perSquad > 0 && c.squad > 0)
+		if (c.classId == EMP_CLASS_ENGINEER && perSquad > 0 && c.squad > 0 && !overCap)
 		{
 			const int squadWant = (std::min)(perSquad, (squadMembers[c.squad] + 1) / 2);
 			if (squadEngineers[c.squad] <= squadWant)

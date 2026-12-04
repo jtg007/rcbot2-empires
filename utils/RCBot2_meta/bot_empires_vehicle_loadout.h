@@ -256,6 +256,25 @@ inline bool IsRefittableTankChassis(int chassis)
 		chassis == 10 || chassis == 11 || chassis == 13;
 }
 
+// m_iMaxArmorHealth is the strength of one armor level: 70 plain, 100 composite.
+constexpr int kPlainPlateHealth = 70;
+
+// An ammo trip stays on the free base loadout, but a vehicle with better plates keeps them: the base loadout
+// took the composite armor off (heavy 600/400/500/500 -> 420/280/350/350, 20261204-150000).
+inline bool RefitAllowsUpgrades(bool ammoTrip, int plateHealth)
+{
+	return !ammoTrip || plateHealth > kPlainPlateHealth;
+}
+
+// Highest armor a side can have once a refit changed the plate strength. The old maximum made a full side count as
+// 70 %, so the tank stood on the pad until retreat-timeout. levels < 0: unknown, keep the number of levels.
+inline int ArmorMaxAfterPlateChange(int seenMax, int oldPlate, int newPlate, int levels)
+{
+	if (oldPlate <= 0 || newPlate <= 0 || oldPlate == newPlate)
+		return seenMax;
+	return levels >= 0 ? levels * newPlate : (seenMax * newPlate + oldPlate / 2) / oldPlate;
+}
+
 // Choose a refit loadout for an existing vehicle on a repair pad (chassis cannot change).
 // When allowUpgrades is false (e.g. ammo-only trip or tight funds), stays on plain/standard
 // so the refit costs 0 difference against a base vehicle. withMissile keeps (or adds) the missile

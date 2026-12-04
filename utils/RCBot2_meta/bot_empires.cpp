@@ -1460,12 +1460,12 @@ bool CBotEmpires::isEnemy(edict_t* pEdict, const bool bCheckWeapons)
 	}
 	// A seated commander's player position is the top-down camera: enemy bots aimed into the sky
 	// at it (human test 15.11.). The CV itself stays a target.
-	int commander = 0;
-	if (readEmpiresEntityIntProperty(pEdict, "m_bCommander", commander) && commander != 0)
+	bool commander = false;
+	if (CEmpiresMod::readCommanderFlag(pEdict, commander) && commander)
 		return false;
 	// Rifles and SMGs do nothing to a vehicle: only the Grenadier fights its crew (human test
-	// 15.11.: enemy infantry fired at tanks). Scout stun grenade and Rifleman sticky grenade
-	// against vehicles are not built yet (TODO).
+	// 15.11.: enemy infantry fired at tanks). Scout stun and Rifleman sticky grenades have their own
+	// target choice (handleEmpiresGrenadeVehicle).
 	if (m_pEdict != pEdict && EmpiresVehiclePlayerVehicle(this, pEdict) >= 0)
 	{
 		int classId = -1;
@@ -3256,6 +3256,8 @@ void CBotEmpires::killed(edict_t* pVictim, char* weapon)
 		EmpiresAnalysis::RecordBotEvent(this, "KILL", pVictim, weapon);
 }
 
+void EmpiresWallWalkTick(CBotEmpires* bot); // bot_empires_deployables.cpp
+
 void CBotEmpires::requestEmpiresClassSwitch(int classId, int field, int quota, int players)
 {
 	if (engine == nullptr || m_pEdict == nullptr)
@@ -4104,6 +4106,7 @@ void processEmpiresScoutPriorityFixture(CBotEmpires* pCaller)
 
 void CBotEmpires::alterOutgoingUserCmd(CBotCmd& command)
 {
+	trackEmpiresWalkView(command);
 	// Diagnostic: count jump presses that reach the game (user 29.11.: "bots jump around all the time").
 	struct JumpCount { int presses = 0; bool last = false; float logAt = 0.0f; bool duckLast = false; int duck[6] = {}; };
 	static JumpCount s_jumps[RCBOT_MAXPLAYERS];
@@ -6337,8 +6340,10 @@ bool CBotEmpires::handleEmpiresCommanderMoveProviderNeutral()
 		++m_iEmpiresCommanderMoveGeneration;
 		clearEmpiresMoveAnchor("new-commander-order");
 		const bool fromSquadLeader = !synthetic && EmpiresOrderIsFromSquadLeader(m_pEdict);
-		const bool ownBotOrder = !synthetic && !fromSquadLeader && engine != nullptr && m_pEdict != nullptr &&
-			EmpiresCommanderOrderIsOurs(getTeam(), engine->IndexOfEdict(m_pEdict));
+		// Synthetic moves are the plugin's own (refinery escort, test command), never a human's: they counted as
+		// strict and ended the engineer's fights (bot-only matches 04.12.: 11-50 "strict=1" per match).
+		const bool ownBotOrder = synthetic || (!fromSquadLeader && engine != nullptr && m_pEdict != nullptr &&
+			EmpiresCommanderOrderIsOurs(getTeam(), engine->IndexOfEdict(m_pEdict)));
 		const bool strictHumanOrder = EmpiresPriority::IsStrictHumanOrder(
 			rcbot_empires_human_order_strict.GetBool(), commandType, ownBotOrder, false, fromSquadLeader);
 		if (strictHumanOrder)
@@ -6427,6 +6432,8 @@ void CBotEmpires::getTasks(const unsigned iIgnore)
 	// owns the objective until provider-neutral navigation reaches it, replaces
 	// it, or reports a terminal failure. Normal bot navigation remains unchanged.
 	if (handleEmpiresRocketVehicle())
+		return;
+	if (handleEmpiresGrenadeVehicle())
 		return;
 	// TODO 18 / Wave 2: while walking under a bot-commander sector order, let skirmish pause
 	// the route when a visible enemy enters the engagement band. Under a strict human commander
@@ -7893,8 +7900,8 @@ void CBotEmpires::tickEmpiresSprint()
 	const float stamina = *reinterpret_cast<const float*>(raw + 0x1148);
 	if (!std::isfinite(stamina) || stamina < 0.0f || stamina > 100.5f)
 		return;
-	int commander = 0;
-	if (readEmpiresEntityIntProperty(m_pEdict, "m_bCommander", commander) && commander != 0)
+	bool commander = false;
+	if (CEmpiresMod::readCommanderFlag(m_pEdict, commander) && commander)
 	{
 		if (m_bEmpiresSprinting)
 			m_pButtons->letGo(IN_SPEED);
@@ -8090,6 +8097,7 @@ void CBotEmpires::modThink()
 	tickEmpiresLawliet();
 	if (!repairingBarracks)
 		tickEmpiresVehicle();
+	EmpiresWallWalkTick(this); // test only
 	tickEmpiresVoidSuicide();
 	if (!repairingBarracks)
 		tickEmpiresKillSpawn();
@@ -10198,21 +10206,25 @@ void CBotEmpires::handleCommanderVehicleEntry()
 	}
 
 	bool commander = false;
+	bool commanderFlag = false;
 	if (m_iCommanderEntryStage == 3)
 	{
 		if (readCommanderMode(commander) && commander)
 		{
 			m_iCommanderEntryStage = 4;
 			stopMoving();
-			RCBOT_DIAG("[RCBOT2] commander-entry result=COMPLETE userid=%d vehicle=%d native_commander=1\n",
-				m_iCommanderEntryUserId, engine->IndexOfEdict(vehicle));
+			RCBOT_DIAG("[RCBOT2] commander-entry result=COMPLETE userid=%d vehicle=%d team=%d commander=1 m_bCommander=%d\n",
+				m_iCommanderEntryUserId, engine->IndexOfEdict(vehicle), getTeam(),
+				CEmpiresMod::readCommanderFlag(m_pEdict, commanderFlag) ? int(commanderFlag) : -1);
 		}
 		return;
 	}
 
 	if (readCommanderMode(commander) && !commander)
 	{
-		RCBOT_DIAG("[RCBOT2] commander-entry result=LEFT_SEAT userid=%d\n", m_iCommanderEntryUserId);
+		RCBOT_DIAG("[RCBOT2] commander-entry result=LEFT_SEAT userid=%d team=%d commander=0 m_bCommander=%d\n",
+			m_iCommanderEntryUserId, getTeam(),
+			CEmpiresMod::readCommanderFlag(m_pEdict, commanderFlag) ? int(commanderFlag) : -1);
 		m_iCommanderEntryStage = 0;
 	}
 }
@@ -13889,8 +13901,8 @@ bool CBotEmpires::isFollowingHumanSquadLeader() const
 
 	const bool leaderAlive = !leaderInfo->IsDead() && leaderInfo->GetHealth() > 0 &&
 		!EmpiresPlayerLifeStateDead(leader);
-	int commanderFlag = 0;
-	bool leaderInCv = readEmpiresEntityIntProperty(leader, "m_bCommander", commanderFlag) && commanderFlag != 0;
+	bool commanderFlag = false;
+	bool leaderInCv = CEmpiresMod::readCommanderFlag(leader, commanderFlag) && commanderFlag;
 	if (!leaderInCv)
 	{
 		const int vehIdx = EmpiresVehiclePlayerVehicle(this, leader);

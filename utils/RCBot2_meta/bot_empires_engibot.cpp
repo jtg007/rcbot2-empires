@@ -820,9 +820,9 @@ bool CBotEmpires::tickEngibotTurretOrder(EngibotTurretJob& job, const int team, 
 		{
 			edict_t* p = engine->PEntityOfEntIndex(i);
 			IPlayerInfo* info = p != nullptr && !p->IsFree() && playerinfomanager != nullptr ? playerinfomanager->GetPlayerInfo(p) : nullptr;
-			int commander = 0;
+			bool commander = false;
 			if (info != nullptr && info->IsConnected() && !info->IsFakeClient() && CClassInterface::getTeam(p) == team &&
-				readEmpiresEntityIntProperty(p, "m_bCommander", commander) && commander != 0)
+				CEmpiresMod::readCommanderFlag(p, commander) && commander)
 				RCBotPluginMeta::HudTextMessage(p, message);
 		}
 	};
@@ -1128,10 +1128,10 @@ void CBotEmpires::empiresHelpHumanCommander()
 		{
 			edict_t* p = engine->PEntityOfEntIndex(i);
 			IPlayerInfo* info = p != nullptr && !p->IsFree() && playerinfomanager != nullptr ? playerinfomanager->GetPlayerInfo(p) : nullptr;
-			int commander = 0;
+			bool commander = false;
 			human = info != nullptr && info->IsConnected() && (!info->IsFakeClient() || g_empiresTestHumanCommanderTeam == team) &&
 				CClassInterface::getTeam(p) == team &&
-				reader->readEmpiresEntityIntProperty(p, "m_bCommander", commander) && commander != 0;
+				CEmpiresMod::readCommanderFlag(p, commander) && commander;
 		}
 		if (!human)
 			continue;
@@ -1151,10 +1151,10 @@ void CBotEmpires::empiresHelpHumanCommander()
 		for (CBotEmpires* e : engineers)
 		{
 			int order = 0;
-			int seated = 0;
+			bool seated = false;
 			if (e->m_iBuildAssignStage != 0 || e->m_iTurretRefinery != 0)
 				++busy;
-			else if ((e->readEmpiresEntityIntProperty(e->getEdict(), "m_bCommander", seated) && seated != 0) ||
+			else if ((CEmpiresMod::readCommanderFlag(e->getEdict(), seated) && seated) ||
 				e->empiresVehicleOwnsBot() || e->isEmpiresVehicleActionActive())
 				continue; // the seated commander, drivers and passengers stay where they are
 			else if (!e->readEmpiresIntProperty(e->getEdict(), "m_iCommandType", order) || order == 0)

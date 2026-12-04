@@ -1080,9 +1080,9 @@ void CBotEmpires::tickCommanderEconomy()
 			continue;
 		// In the Commander view the player is not in the vehicle (m_hVehicle 4095); the
 		// office is m_bCommander (player+0x1438, reverse-engineering/notes/commander.md).
-		int isCommander = 0;
+		bool isCommander = false;
 		int inVehicle = -1;
-		if (readEmpiresEntityIntProperty(player, "m_bCommander", isCommander) && isCommander != 0)
+		if (CEmpiresMod::readCommanderFlag(player, isCommander) && isCommander)
 			humanReason = "human-commander";
 		else if (readEmpiresWeaponHandleProperty(player, "m_hVehicle", inVehicle) &&
 			inVehicle == engine->IndexOfEdict(teamVehicle))
@@ -1119,8 +1119,8 @@ void CBotEmpires::tickCommanderEconomy()
 		bool yieldCommander = false;
 		const bool captured = EmpiresNativePlacement::CaptureContext(engine->IndexOfEdict(m_pEdict), yieldContext);
 		const bool modeRead = captured && EmpiresNativePlacement::ReadCommanderMode(yieldContext, yieldCommander);
-		int commanderProp = -1; // same reader as the human check above
-		readEmpiresEntityIntProperty(m_pEdict, "m_bCommander", commanderProp);
+		bool commanderFlag = false;
+		const int commanderProp = CEmpiresMod::readCommanderFlag(m_pEdict, commanderFlag) ? int(commanderFlag) : -1;
 		RCBOT_DIAG("[RCBOT2] commander-econ yield userid=%d team=%d stage=%d mode_read=%d commander=%d m_bCommander=%d vehicle=%d reason=%s\n",
 			engine->GetPlayerUserId(m_pEdict), team, m_iCommanderEntryStage, modeRead ? 1 : 0,
 			yieldCommander ? 1 : 0, commanderProp, seatVehicle,
@@ -2955,6 +2955,14 @@ void CBotEmpires::tickCommanderEconomy()
 		int gapFallbackRing = -1;
 		Vector boxMins, boxMaxs;
 		Footprint(int(type), team, boxMins, boxMaxs);
+		// The pad's final yaw is only known after planning its routes: test the drive lanes at four yaws.
+		const auto padBlocksLane = [&](const Vector& spot)
+		{
+			for (float yaw = 0.0f; yaw < 180.0f; yaw += 45.0f)
+				if (BlocksLane(spot, yaw, boxMins, boxMaxs, lanes))
+					return true;
+			return false;
+		};
 		auto yawAt = [&](const Vector& spot, bool quiet) {
 			return type == VehicleFactory ? EmpiresFactoryExitYaw(spot, team, quiet) :
 				(type == Repair ? RepairPadYaw(spot, team, quiet) : 0.0f);
@@ -3083,7 +3091,8 @@ void CBotEmpires::tickCommanderEconomy()
 					if (roughGap < -150.0f)
 					{
 						++gapSkipped;
-						if (!haveGapFallback || roughGap > gapFallbackGap)
+						// Not across a factory exit: BE's second pad stood on it and BE bought no vehicle (20-bot match 20261204-134708).
+						if ((!haveGapFallback || roughGap > gapFallbackGap) && !padBlocksLane(spot))
 						{
 							gapFallback = candidate.origin;
 							gapFallbackGap = roughGap;
@@ -3237,6 +3246,15 @@ void CBotEmpires::tickCommanderEconomy()
 			state.blockedUntil[type] = now + BackoffSeconds(failures);
 			RCBOT_DIAG("[RCBOT2] commander-econ result=NO_SPOT type=%d reason=factory-reserve skipped=%d site=(%.0f %.0f %.0f) failures=%d\n",
 				int(type), reserveSkipped, state.site.x, state.site.y, state.site.z, failures);
+			return;
+		}
+		if (!laneFree && type == Repair &&
+			padBlocksLane(Vector(first.selected.origin.x, first.selected.origin.y, first.selected.origin.z)))
+		{
+			const int failures = ++state.failures[type];
+			state.blockedUntil[type] = now + BackoffSeconds(failures);
+			RCBOT_DIAG("[RCBOT2] commander-econ result=NO_SPOT type=%d reason=drive-lane gap_skipped=%d failures=%d\n",
+				int(type), gapSkipped, failures);
 			return;
 		}
 		if (!laneFree)

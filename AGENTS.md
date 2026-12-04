@@ -143,13 +143,16 @@ The log reports `vehicle obstacle placed|passed|timeout|abort` with time, minimu
 stopped near the obstacle, stall events and maneuver time. `vehicle maneuver-perf` reports planner
 calls, traces and microseconds every 10 seconds; `vehicle maneuver-block` shows what blocks the regular arc (class, distance, `normal_z`). `rcbot_empires_vehicle_maneuver_budget` (default 2)
 caps planner evaluations per server tick across all vehicles.
+With model `emp_eng_walls` it places a fresh engineer wall piece instead (the piece is 256 units long).
+A bot on foot across such walls: `scripts/dev_wallwalk.sh [walls] [spacing] [lift] [yaw_step] [map] [nf|be]`.
+Bots on foot round the Commander vehicle after it has driven: `scripts/dev_cvwalk.sh [nf|be]`.
 For a clear-road turn diagnostic after an in-place debug purchase, run
 `scripts/dev_turn.sh <1|2|3|4> [map] [nf|be]` with an NF Light (default) or a BE AFV.
 Mode 1 uses steering alone, and mode 2
 adds a 0.2-second handbrake pulse. Modes 3 and 4 measure straight-line coasting
 and braking from at least 500 HU/s. Filter the server log for `vehicle turn-test`.
 Damaged tank to pad and refit (~40 s): `scripts/dev_pad.sh [map] [timescale]` disables
-refinery turret jobs for this run. `dev_check.sh` covers turrets in a separate test.
+refinery turret jobs for this run (`PAD_MEDIUM=1` buys the Medium Tank, `PAD_TEAM=be` runs BE). `dev_check.sh` covers turrets in a separate test.
 Turret upgrade 1 -> 3 (~1.5 min): `DEV_TURRET_UPGRADE=1 scripts/dev_turret.sh [map]` (ranks the engineer up with cheats).
 Refinery wall, then a camera behind it (~3 min): `scripts/dev_deploy.sh [map] [timescale]` (`DEPLOY_MODE=1` camera/radar only, `2` walls only; `DEPLOY_RANK=1` ranks the engineer up: two turrets, camera and radar). Runs without the auto commander (otherwise the only engineer takes the CV seat); `DEPLOY_PRE`/`DEPLOY_CMDS` add cvars or commands.
 Engineer heals a hurt teammate (~1 min): `scripts/dev_heal.sh [map] [timescale]`. Engineer throws seismics at the NF barracks (~1 min, 1x): `[DEV_SEISMIC_POS="x y z"] scripts/dev_seismic.sh [map] [timescale]`.

@@ -19,10 +19,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 bool EmpiresTeamResources(int team, float& resources); // bot_empires_commander_economy.cpp
 extern IServerGameEnts* servergameents;
+extern IServerTools* servertools;
 
 namespace
 {
@@ -1278,7 +1280,7 @@ void EmpiresDeployablesLevelReset()
 
 // Wave 2 (Stufe 2): exempt ONLY the specific emp_eng_walls entity(s) that this engineer is
 // actively building or repairing so dev_deploy.sh reliably completes all 3 refinery wall pieces
-// while every other bot (and unrelated walls) detour around solid walls > 52 HU.
+// while every other bot (and unrelated walls) detour around solid walls > 64 HU.
 bool CBotEmpires::isActivelyBuildingWall(const edict_t* wall) const
 {
 	if (wall == nullptr || wall->IsFree() || engine == nullptr || m_pEdict == nullptr || m_pEdict->IsFree())
@@ -1288,6 +1290,13 @@ bool CBotEmpires::isActivelyBuildingWall(const edict_t* wall) const
 		return false;
 	const int wallIndex = engine->IndexOfEdict(const_cast<edict_t*>(wall));
 	if (wallIndex <= 0)
+		return false;
+	// A finished wall is an obstacle for its builder as well (20-bot match 20261204-133132: #9, #12 and #17 walked
+	// against their own finished refinery walls).
+	int health = 0, maxHealth = 0;
+	if (EmpiresPropCache::ReadEntityInt(const_cast<edict_t*>(wall), "m_iHealth", health) &&
+		EmpiresPropCache::ReadEntityInt(const_cast<edict_t*>(wall), "m_iMaxHealth", maxHealth) &&
+		maxHealth > 0 && health >= maxHealth)
 		return false;
 
 	if (m_iBuildAssignStage > 0 && const_cast<MyEHandle&>(m_hBuildAssignBuilding).get() == wall)
@@ -1321,4 +1330,154 @@ bool EmpiresBotIsBuildingWall(const CBot* bot, const edict_t* wallEdict)
 		CBotGlobals::getCurrentMod()->getBotType() != BOTTYPE_EMPIRES)
 		return false;
 	return static_cast<const CBotEmpires*>(bot)->isActivelyBuildingWall(wallEdict);
+}
+
+// Test only (rcbotd empires_test_wall_walk): engineer walls across a straight walk, then a MOVE to the far side.
+// Reports how the bot got there: over the walls (lateral small) or round them.
+namespace
+{
+struct WallWalkTest
+{
+	bool active = false;
+	CBotEmpires* bot = nullptr;
+	Vector from, to, dir;
+	float startedAt = 0.0f, crossedAt = -1.0f, crossLateral = 0.0f, crossZ = 0.0f, peak = -1.0e9f;
+} g_wallWalk;
+}
+
+bool EmpiresTestWallWalk(CBotEmpires* bot, int count, float spacing, float lift, float yawStep)
+{
+	if (bot == nullptr || bot->getEdict() == nullptr || servertools == nullptr || enginetrace == nullptr)
+		return false;
+	constexpr float kHalf = 260.0f;
+	CTraceFilterWorldOnly world;
+	int noMesh = 0, bad = 0;
+	for (int step = 0; step < 24 * 16; ++step)
+	{
+		const float ring = 300.0f + 100.0f * static_cast<float>(step / 16), a = DEG2RAD(22.5f * static_cast<float>(step % 16));
+		Vector mid;
+		if (!RCBotNavMesh::ClosestPointOnMesh(bot->getOrigin() + Vector(std::cos(a) * ring, std::sin(a) * ring, 0), 200.0f, mid))
+			continue;
+		for (int k = 0; k < 4; ++k)
+		{
+			const float b = DEG2RAD(45.0f * static_cast<float>(k));
+			const Vector dir(std::cos(b), std::sin(b), 0.0f), sideways(-dir.y, dir.x, 0.0f);
+			Vector from, to;
+			if (!RCBotNavMesh::ClosestPointOnMesh(mid - dir * kHalf, 40.0f, from) ||
+				!RCBotNavMesh::ClosestPointOnMesh(mid + dir * kHalf, 40.0f, to))
+			{
+				++noMesh;
+				continue;
+			}
+			// Flat and free, with room beside the walls.
+			bool ok = true;
+			for (int s = -2; s <= 2 && ok; ++s)
+				for (int d = -4; d <= 4 && ok; ++d)
+				{
+					const Vector p = mid + dir * (65.0f * static_cast<float>(d)) + sideways * (110.0f * static_cast<float>(s));
+					Ray_t down;
+					down.Init(p + Vector(0, 0, 90), p - Vector(0, 0, 60), Vector(-16, -16, 0), Vector(16, 16, 60));
+					trace_t hit;
+					CTraceFilterSimpleLocal all(bot->getEdict()->GetIServerEntity());
+					enginetrace->TraceRay(down, MASK_PLAYERSOLID, &all, &hit);
+					ok = !hit.startsolid && hit.fraction < 1.0f && std::fabs(hit.endpos.z - mid.z) < (d == 0 ? 12.0f : 40.0f);
+					bad += ok ? 0 : 1;
+				}
+			if (!ok)
+				continue;
+			for (int w = 0; w < count; ++w)
+			{
+				CBaseEntity* entity = servertools->CreateEntityByName("emp_eng_walls");
+				if (entity == nullptr)
+					return false;
+				// Negative spacing: a chain beside each other, all of them lifted.
+				const float place = std::fabs(spacing) * (static_cast<float>(w) - 0.5f * static_cast<float>(count - 1));
+				const bool lifted = w == count - 1 || spacing < 0.0f;
+				Vector at = mid + (spacing < 0.0f ? sideways : dir) * place;
+				if (lifted)
+					at.z += lift; // the last one stands higher (as if built further)
+				Ray_t down;
+				down.Init(at + Vector(0, 0, 60), at - Vector(0, 0, 200));
+				trace_t hit;
+				enginetrace->TraceRay(down, MASK_PLAYERSOLID_BRUSHONLY, &world, &hit);
+				at.z = hit.endpos.z + (lifted ? lift : 0.0f);
+				char angles[64];
+				snprintf(angles, sizeof(angles), "0 %.1f 0", 45.0f * static_cast<float>(k) + yawStep * static_cast<float>(w));
+				servertools->SetKeyValue(entity, "angles", angles);
+				const float wallYaw = DEG2RAD(45.0f * static_cast<float>(k) + yawStep * static_cast<float>(w));
+				const Vector corner = at - Vector(-std::sin(wallYaw), std::cos(wallYaw), 0.0f) * 128.0f; // origin = one end
+				servertools->SetKeyValue(entity, "origin", corner);
+				// Spawn() gives the two building names their team (and model); bots know the kit's class name.
+				servertools->SetKeyValue(entity, "classname", bot->getTeam() == EMP_TEAM_NF ? "emp_building_nf_wall" : "emp_building_imp_wall");
+				servertools->DispatchSpawn(entity);
+				servertools->SetKeyValue(entity, "classname", "emp_eng_walls");
+				edict_t* e = servergameents->BaseEntityToEdict(entity);
+				RCBOT_DIAG("[RCBOT2] wall-walk wall=%d at=(%.0f %.0f %.0f) measured=%.1f\n",
+					e != nullptr ? engine->IndexOfEdict(e) : -1, at.x, at.y, at.z, RCBotNavMesh::EngineerWallHeight(e));
+				// Profile along the walk (height above the ground every 40 units).
+				std::string profile;
+				for (int d = -6; d <= 6 && e != nullptr; ++d)
+				{
+					Ray_t probe;
+					const Vector p = at + dir * (40.0f * static_cast<float>(d));
+					probe.Init(Vector(p.x, p.y, mid.z + 400.0f), Vector(p.x, p.y, mid.z - 50.0f));
+					trace_t top;
+					enginetrace->ClipRayToEntity(probe, MASK_PLAYERSOLID, e->GetIServerEntity(), &top);
+					profile += top.fraction < 1.0f ? " " + std::to_string(static_cast<int>(top.endpos.z - mid.z)) : " -";
+				}
+				const ICollideable* col = e != nullptr ? e->GetCollideable() : nullptr;
+				if (col != nullptr)
+					RCBOT_DIAG("[RCBOT2] wall-walk profile%s origin_z=%.0f mins=(%.0f %.0f %.0f) maxs=(%.0f %.0f %.0f)\n", profile.c_str(),
+						col->GetCollisionOrigin().z - mid.z, col->OBBMins().x, col->OBBMins().y, col->OBBMins().z,
+						col->OBBMaxs().x, col->OBBMaxs().y, col->OBBMaxs().z);
+			}
+			char command[128];
+			snprintf(command, sizeof(command), "setpos %.0f %.0f %.0f\n", from.x, from.y, from.z + 8.0f);
+			helpers->ClientCommand(bot->getEdict(), command);
+			g_wallWalk = WallWalkTest();
+			g_wallWalk.active = true;
+			g_wallWalk.bot = bot;
+			g_wallWalk.from = from;
+			g_wallWalk.to = to;
+			g_wallWalk.dir = dir;
+			g_wallWalk.startedAt = engine->Time();
+			bot->requestEmpiresCommanderMoveTest(to);
+			RCBOT_DIAG("[RCBOT2] wall-walk start userid=%d walls=%d spacing=%.0f lift=%.0f from=(%.0f %.0f %.0f) to=(%.0f %.0f %.0f)\n",
+				engine->GetPlayerUserId(bot->getEdict()), count, spacing, lift, from.x, from.y, from.z, to.x, to.y, to.z);
+			return true;
+		}
+	}
+	RCBOT_DIAG("[RCBOT2] wall-walk no-spot no_mesh=%d uneven=%d\n", noMesh, bad);
+	return false;
+}
+
+void EmpiresWallWalkTick(CBotEmpires* bot)
+{
+	WallWalkTest& t = g_wallWalk;
+	if (!t.active || t.bot != bot)
+		return;
+	const Vector at = bot->getOrigin();
+	const Vector offset = at - (t.from + t.to) * 0.5f;
+	const float along = DotProduct(offset, t.dir);
+	const float lateral = std::fabs(offset.x * t.dir.y - offset.y * t.dir.x);
+	const float seconds = engine->Time() - t.startedAt;
+	if (std::fabs(along) < 150.0f && lateral < 150.0f)
+		t.peak = (std::max)(t.peak, at.z - t.from.z);
+	if (t.crossedAt < 0.0f && along > 0.0f && seconds > 0.3f)
+	{
+		t.crossedAt = seconds;
+		t.crossLateral = lateral;
+	}
+	if ((at - t.to).Length2D() < 120.0f && seconds > 0.3f)
+	{
+		t.active = false;
+		RCBOT_DIAG("[RCBOT2] wall-walk passed userid=%d seconds=%.1f over=%d lateral=%.0f peak=%.0f\n",
+			engine->GetPlayerUserId(bot->getEdict()), seconds, t.crossLateral < 130.0f ? 1 : 0, t.crossLateral, t.peak);
+	}
+	else if (seconds > 25.0f)
+	{
+		t.active = false;
+		RCBOT_DIAG("[RCBOT2] wall-walk timeout userid=%d pos=(%.0f %.0f %.0f) along=%.0f lateral=%.0f peak=%.0f\n",
+			engine->GetPlayerUserId(bot->getEdict()), at.x, at.y, at.z, along, lateral, t.peak);
+	}
 }

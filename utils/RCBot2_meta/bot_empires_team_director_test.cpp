@@ -468,6 +468,19 @@ int main()
 		d = DecideDynamicClassSwitch(excessEng);
 		Check(d.fromClass == 3 && d.toClass == 1, "excess engineers rebalanced to rifleman once construction done");
 
+		Check(EngineerCap(10, 3, 40) == 4 && EngineerCap(15, 4, 40) == 6, "40 % cap: 10 players 4, 15 players 6");
+		Check(EngineerCap(3, 1, 40) == 1 && EngineerCap(2, 1, 40) == 1 && EngineerCap(10, 3, 20) == 3, "cap never below the quota");
+		Check(EngineerCap(10, 3, 0) >= 1000, "0 = no cap");
+		DynamicClassInput capped;
+		capped.counts[0] = 1; capped.counts[1] = 1; capped.counts[2] = 2; capped.counts[3] = 6;
+		capped.engineerQuota = 3; capped.unfinishedOwn = 2;
+		Check(DecideDynamicClassSwitch(capped).toClass == -1, "6 of 10 engineers kept without a cap while something is unbuilt");
+		capped.engineerCap = 4;
+		d = DecideDynamicClassSwitch(capped);
+		Check(d.fromClass == 3 && d.toClass == 1, "6 of 10 engineers over the cap of 4: one back to rifleman");
+		capped.counts[1] = 3; capped.counts[3] = 4;
+		Check(DecideDynamicClassSwitch(capped).toClass == -1, "at the cap: no switch");
+
 		DynamicClassInput noRifle;
 		noRifle.counts[0] = 0; noRifle.counts[1] = 0; noRifle.counts[2] = 3; noRifle.counts[3] = 1;
 		noRifle.engineerQuota = 1; noRifle.enemyVehicles = 0; noRifle.unfinishedOwn = 0;

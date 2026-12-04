@@ -19,6 +19,7 @@
 #include "bot_globals.h"
 #include "bot_navmesh_api.h"
 #include "bot_navmesh_stuck_block.h"
+#include "in_buttons.h"
 #include "bot_cvars.h"
 #include "iplayerinfo.h"
 
@@ -187,13 +188,14 @@ bool ReadWallStats(edict_t* wall, int& outHp, int& outMaxHp, int& outTeam, float
 		Vector mins(0, 0, 0), maxs(0, 0, 0);
 		col->WorldSpaceSurroundingBounds(&mins, &maxs);
 		outTopZ = maxs.z;
-		outHeight = (std::max)(maxs.z - mins.z, maxs.z - CBotGlobals::entityOrigin(wall).z);
+		const float measured = RCBotNavMesh::EngineerWallHeight(wall);
+		outHeight = measured >= 0.0f ? measured : (std::max)(maxs.z - mins.z, maxs.z - CBotGlobals::entityOrigin(wall).z);
 	}
 	return true;
 }
 
 // Wave 2 (Stufe 1): detect an unbuilt/low emp_eng_wall* right ahead whose real top edge is
-// ~19-52 HU above the bot's feet, so the follower executes a targeted crouch-jump (+jump + +duck).
+// 19-66 HU above the bot's feet, so the follower executes a targeted crouch-jump (+jump + +duck).
 bool LowEngineerWallAhead(CBot* bot, const Vector& point, edict_t*& outWall, float& outTopDz)
 {
 	outWall = nullptr;
@@ -220,23 +222,7 @@ bool LowEngineerWallAhead(CBot* bot, const Vector& point, edict_t*& outWall, flo
 		!RCBotNavStuckBlock::IsEngineerWallClass(wall->GetClassName()) ||
 		EmpiresBotIsBuildingWall(bot, wall))
 		return false;
-	ICollideable* col = wall->GetCollideable();
-	if (col == nullptr)
-		return false;
-	Vector mins(0, 0, 0), maxs(0, 0, 0);
-	col->WorldSpaceSurroundingBounds(&mins, &maxs);
-	float topZ = maxs.z;
-	if (IServerEntity* se = wall->GetIServerEntity())
-	{
-		Ray_t downRay;
-		downRay.Init(Vector(hit.endpos.x, hit.endpos.y, maxs.z + 16.0f),
-			Vector(hit.endpos.x, hit.endpos.y, mins.z - 4.0f));
-		trace_t topHit;
-		enginetrace->ClipRayToEntity(downRay, MASK_PLAYERSOLID, se, &topHit);
-		if (!topHit.startsolid && topHit.fraction < 1.0f)
-			topZ = topHit.endpos.z;
-	}
-	outTopDz = topZ - origin.z;
+	outTopDz = RCBotNavMesh::EngineerWallTopAhead(hit.endpos, dir, origin.z) - origin.z;
 	if (RCBotNavStuckBlock::ClassifyWallHeight(outTopDz) !=
 		RCBotNavStuckBlock::WallObstacleClass::CROUCH_JUMP)
 		return false;
@@ -912,8 +898,11 @@ void Frame()
 			// Intermediate waypoint buried under a freshly placed low building (e.g. ML-turret
 			// built on an active route while the bot jumped onto it, coast 20261128-164103 #16):
 			// advance past it so the bot walks off the building toward the next point.
-			return !climbingLadder && dist2d <= 24.0f && bo.z > pt.z && bo.z - pt.z <= 96.0f &&
-				RCBotNavMesh::PointNearBuilding(pt, 16.0f);
+			if (climbingLadder || dist2d > 24.0f || bo.z <= pt.z || bo.z - pt.z > 96.0f)
+				return false;
+			// The same on top of an engineer wall the bot jumped onto.
+			return RCBotNavMesh::PointNearBuilding(pt, 16.0f) ||
+				std::fabs(RCBotNavMesh::EngineerWallTopAhead(bo, vec3_origin, bo.z - 20.0f) - bo.z) < 6.0f;
 		};
 		while (route.point < route.path.points.size() && pointReached())
 		{
@@ -1152,7 +1141,7 @@ void Frame()
 							buildingBlocked = true;
 							blockingBuilding = downEdict;
 						}
-						else
+						else if (!RCBotNavStuckBlock::IsEngineerWallClass(downName))
 						{
 							worldBlocked = true;
 							// The roof edge carries several such links side by side (as_escort
@@ -1671,19 +1660,31 @@ void Frame()
 				ladderTarget = ladderTarget || (ladderPoint - route.path.points[route.point]).LengthSqr() < 1.0f;
 			// A jump at a ladder throws the bot off it again.
 			const bool onGroundNow = (CClassInterface::getPlayerFlags(bot->getEdict()) & FL_ONGROUND) != 0;
+			// Stand up as soon as it lands: a jump out of a crouch lifts the feet by 42 only, so a bot between two
+			// walls bounced against the second one for good.
 			if (engine->Time() < route.crouchJumpUntil)
-				bot->duck(true);
+			{
+				if (onGroundNow && engine->Time() - route.lastJump > 0.3f)
+				{
+					route.crouchJumpUntil = 0.0f;
+					bot->letGoOfButton(IN_DUCK);
+				}
+				else
+					bot->duck(true);
+			}
 			edict_t* lowWall = nullptr;
 			float lowWallDz = 0.0f;
 			const bool lowWallJump = !ladderTarget && onGroundNow &&
 				engine->Time() - route.lastJump > 0.7f &&
 				LowEngineerWallAhead(bot, route.path.points[route.point], lowWall, lowWallDz);
-			if (lowWallJump)
+			if (lowWallJump && (CClassInterface::getPlayerFlags(bot->getEdict()) & FL_DUCKING) != 0)
+				bot->letGoOfButton(IN_DUCK);
+			else if (lowWallJump)
 			{
 				bot->jump();
 				bot->duck(true);
 				route.lastJump = engine->Time();
-				route.crouchJumpUntil = engine->Time() + 0.55f;
+				route.crouchJumpUntil = engine->Time() + 0.7f;
 				++route.jumps;
 				int wHp = -1, wMax = -1, wTeam = -1;
 				float wTopZ = 0.0f, wHeight = 0.0f;

@@ -1321,6 +1321,12 @@ bool CBotEmpires::handleEmpiresScoutBinoculars()
 // hold, waiting) kept whipping their view around (user 23.11.: "sinnlos hin und her schauen").
 void CBotEmpires::getLookAtVector()
 {
+	pickEmpiresLookVector();
+	faceEmpiresWalkDirection();
+}
+
+void CBotEmpires::pickEmpiresLookVector()
+{
 	if (resolveEmpiresRealisticLookVector())
 		return;
 	// A walking bot (LOOK_WAYPOINT) looked 5 s toward every enemy a teammate reported, so in a

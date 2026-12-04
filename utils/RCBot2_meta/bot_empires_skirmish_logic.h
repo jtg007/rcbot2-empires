@@ -26,6 +26,50 @@ constexpr float kHurtCoverWaitMax = 3.5f;
 constexpr float kHurtCoverMaxDuration = 6.0f;
 constexpr float kSkirmishCoverMaxDuration = 3.5f;
 
+// Scout sticky stun / rifleman sticky on an enemy vehicle, also under a bot order (user 04.12.: "only when
+// the opportunity allows"). Inside throw range almost always; walking up to it only with a real chance.
+constexpr float kScoutStunThrowDist = 250.0f;
+constexpr float kRiflemanStickyThrowDist = 350.0f;
+constexpr float kScoutVehicleApproach = 1200.0f;
+constexpr float kRiflemanVehicleApproach = 900.0f;
+constexpr float kVehicleChaseMaxSpeed = 150.0f;
+
+struct VehicleGrenadeInput
+{
+	bool scout = false;
+	float dist = 0.0f;
+	float vehicleSpeed = 0.0f;
+	float healthFraction = 1.0f;
+	float enemyInfantryDist = -1.0f; // nearest enemy soldier in view, < 0 = none
+	bool gunOnBot = false;           // manned and its turret (or hull) points at the bot
+	bool allyNear = false;           // a teammate shares the attention
+	int othersOnTarget = 0;          // teammates already closing on this vehicle
+	bool alreadyStunned = false;
+};
+
+// nullptr = go, otherwise the reason against it.
+inline const char* VehicleGrenadeBlock(const VehicleGrenadeInput& in)
+{
+	const float throwDist = in.scout ? kScoutStunThrowDist : kRiflemanStickyThrowDist;
+	if (in.dist > (in.scout ? kScoutVehicleApproach : kRiflemanVehicleApproach))
+		return "far";
+	if (in.scout && in.alreadyStunned)
+		return "stunned";
+	if (in.enemyInfantryDist >= 0.0f && in.enemyInfantryDist < (in.dist <= throwDist ? 400.0f : 1000.0f))
+		return "infantry";
+	if (in.dist <= throwDist)
+		return nullptr;
+	if (in.vehicleSpeed > kVehicleChaseMaxSpeed)
+		return "moving";
+	if (in.healthFraction < 0.5f)
+		return "hurt";
+	if (in.othersOnTarget >= 2)
+		return "crowded";
+	if (in.gunOnBot && !in.allyNear && in.dist > throwDist + 200.0f)
+		return "gun-on-me";
+	return nullptr;
+}
+
 struct SkirmishBandInput
 {
 	float weaponMaxRange = 0.0f;

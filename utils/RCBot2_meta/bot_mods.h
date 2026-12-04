@@ -893,6 +893,7 @@ public:
 	void clientCommand(edict_t* pEntity, int argc, const char* pcmd,
 		const char* arg1, const char* arg2) override;
 	void logVehicleInventory() const;
+	static bool readCommanderFlag(edict_t* player, bool& commander);
 
 	const std::vector<CapturePointObservation>& getCapturePoints() const
 	{

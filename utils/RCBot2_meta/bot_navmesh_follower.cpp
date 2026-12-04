@@ -62,7 +62,7 @@ void TracePlayerHull(CBot *bot, const Vector &from, const Vector &to,
 		COLLISION_GROUP_PLAYER_MOVEMENT, trace);
 }
 
-// Wave 2 (Stufe 1): detect a low/unbuilt emp_eng_wall* (~19-52 HU above bot feet) right ahead
+// Wave 2 (Stufe 1): detect a low/unbuilt emp_eng_wall* (19-66 HU above bot feet) right ahead
 // and trigger a targeted crouch-jump (+jump + +duck) instead of stalling against it.
 bool LowEngineerWallAhead(CBot *bot, const Vector &feet, const Vector &moveGoal)
 {
@@ -87,23 +87,7 @@ bool LowEngineerWallAhead(CBot *bot, const Vector &feet, const Vector &moveGoal)
 		!RCBotNavStuckBlock::IsEngineerWallClass(wall->GetClassName()) ||
 		EmpiresBotIsBuildingWall(bot, wall))
 		return false;
-	ICollideable *col = wall->GetCollideable();
-	if (col == nullptr)
-		return false;
-	Vector mins(0, 0, 0), maxs(0, 0, 0);
-	col->WorldSpaceSurroundingBounds(&mins, &maxs);
-	float topZ = maxs.z;
-	if (IServerEntity *se = wall->GetIServerEntity())
-	{
-		Ray_t downRay;
-		downRay.Init(Vector(hit.endpos.x, hit.endpos.y, maxs.z + 16.0f),
-			Vector(hit.endpos.x, hit.endpos.y, mins.z - 4.0f));
-		trace_t topHit;
-		enginetrace->ClipRayToEntity(downRay, MASK_PLAYERSOLID, se, &topHit);
-		if (!topHit.startsolid && topHit.fraction < 1.0f)
-			topZ = topHit.endpos.z;
-	}
-	return RCBotNavStuckBlock::ClassifyWallHeight(topZ - feet.z) ==
+	return RCBotNavStuckBlock::ClassifyWallHeight(RCBotNavMesh::EngineerWallTopAhead(hit.endpos, dir, feet.z) - feet.z) ==
 		RCBotNavStuckBlock::WallObstacleClass::CROUCH_JUMP;
 }
 }

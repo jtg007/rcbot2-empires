@@ -365,6 +365,12 @@ void RefreshWorldSnapshot(const int currentTick)
 				col->WorldSpaceSurroundingBounds(&w.worldMins, &w.worldMaxs);
 				const Vector colOrg = col->GetCollisionOrigin();
 				w.height = (std::max)(w.worldMaxs.z - w.worldMins.z, w.worldMaxs.z - colOrg.z);
+				if (!w.isMapWall)
+				{
+					const float measured = RCBotNavMesh::EngineerWallHeight(e);
+					if (measured >= 0.0f)
+						w.height = measured;
+				}
 			}
 			g_snapshot.walls.push_back(w);
 			break;

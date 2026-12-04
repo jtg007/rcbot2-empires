@@ -71,7 +71,9 @@ Each takes `[map] [timescale]` unless noted and ends at the observable result. P
 | `dev_vf_drive.sh [0\|1\|place] [map] [nf\|be] ["x y z"]` | Regular purchase, VF exit, drive; `place` stops at first factory placement; `DEV_VF_APPROACH` | - |
 | `dev_turn.sh <1-4> [map] [nf\|be]` | Steering, handbrake pulse, coast, brake at 1x | - |
 | `dev_vehicle_obstacle.sh [0\|1] [map] [nf\|be] [ahead] [lateral] [model]` | Prop placed on the driver's route; ends at `vehicle obstacle passed\|timeout\|abort` | - |
-| `dev_pad.sh`, `dev_mixed.sh` | Damaged tank to repair pad and refit; mixed loadout refit | 40-60 s |
+| `dev_wallwalk.sh [walls] [spacing] [lift] [yaw_step] [map] [nf\|be]` | Bot on foot crosses unfinished engineer walls (single, behind/inside each other, higher, chain with negative spacing) | 30 s |
+| `dev_cvwalk.sh [nf\|be]` | Four bots on foot go round the Commander vehicle after it has driven once | 1 min |
+| `dev_pad.sh`, `dev_mixed.sh` | Damaged tank to repair pad and refit (`PAD_MEDIUM=1` Medium Tank, `PAD_TEAM=be`); mixed loadout refit | 40-60 s |
 | `dev_ammo.sh`, `dev_crate.sh`, `dev_ammocall.sh` | Empty cannon to pad refit; to nearer ammo crate; ammo call and engineer crate (`DEV_AMMO_TANKS=2`) | 1-3 min |
 | `dev_orders.sh`, `dev_cmdorders.sh` | Commander orders like the game UI (move, attack target, guard); bot commander's own orders (`DEV_CMDORDERS_OFF=1` compares) | 3-4 min |
 | `dev_engibot.sh` | `/buildengibot` purchase/limit/money; `DEV_ENGIBOT_MODE=build\|level` | 1-1.5 min |

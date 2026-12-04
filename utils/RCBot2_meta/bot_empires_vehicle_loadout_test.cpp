@@ -126,6 +126,14 @@ int main()
 			"VL-15 BE heavy upgraded refit");
 	}
 
+	// 4a. Ammo trips keep better plates; the armor maximum follows the plates.
+	Require(!RefitAllowsUpgrades(true, 70) && RefitAllowsUpgrades(true, 100) && RefitAllowsUpgrades(false, 70),
+		"VL-15a ammo trip: free base loadout for plain plates, composite kept");
+	Require(ArmorMaxAfterPlateChange(600, 100, 70, 6) == 420 && ArmorMaxAfterPlateChange(600, 100, 70, -1) == 420,
+		"VL-15b composite to plain: 420 is full");
+	Require(ArmorMaxAfterPlateChange(280, 70, 100, 4) == 400 && ArmorMaxAfterPlateChange(280, 70, 70, 5) == 280 &&
+		ArmorMaxAfterPlateChange(280, 0, 70, 5) == 280, "VL-15c plain to composite, unchanged, first read");
+
 	// 4b. 3.10f missile launcher: slot 2 (BE heavy slot 3), weight kept, budget respected.
 	{
 		const Loadout nfLight = ChoosePurchaseLoadout(true, false, none, -1.0f, false, true);

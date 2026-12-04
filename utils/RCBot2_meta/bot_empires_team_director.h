@@ -891,12 +891,23 @@ inline bool AllowClassSwitchSuicide(bool spawnOnly, float sinceSpawn, float spaw
 	return sinceSpawn < 65.0f && spawnDist < 120.0f;
 }
 
+// Most field engineers a team should have (rcbot_empires_engineer_max_share, percent of the players): squads short
+// of engineers fill up to it only, and more than that go back to a fighting class. Never below the team quota.
+inline int EngineerCap(int players, int quota, int sharePercent)
+{
+	if (sharePercent <= 0)
+		return 1000;
+	const int share = players * sharePercent / 100;
+	return share > quota ? share : quota;
+}
+
 // Dynamic class switching based on team needs (rcbot_empires_dynamic_classes).
 // Counts all non-commander, non-EngiBot team players (humans + bots, including pending switches).
 struct DynamicClassInput
 {
 	int counts[4] = {};        // 0=Scout, 1=Rifleman, 2=Grenadier, 3=Engineer
 	int engineerQuota = 1;     // minimum field engineers wanted for the team
+	int engineerCap = 1000;    // EngineerCap: more are switched back even while something is unbuilt
 	int enemyVehicles = 0;     // known active enemy vehicles/APCs
 	int unfinishedOwn = 0;     // own buildings currently under construction
 };
@@ -964,11 +975,12 @@ inline DynamicClassDecision DecideDynamicClassSwitch(const DynamicClassInput& in
 	}
 
 	// 3. Too many Engineers once construction is caught up (e.g. several humans went Engineer).
-	if (players >= 4 && in.unfinishedOwn == 0 && engineers > maxEngineers)
+	const bool overCap = engineers > in.engineerCap;
+	if (players >= 4 && (overCap || (in.unfinishedOwn == 0 && engineers > maxEngineers)))
 	{
 		out.fromClass = 3;
 		out.toClass = (grenadiers < wantGrenadiers || (in.enemyVehicles > 0 && grenadiers < riflemen)) ? 2 : 1;
-		out.reason = "excess-engineer";
+		out.reason = overCap ? "engineer-cap" : "excess-engineer";
 		return out;
 	}
 

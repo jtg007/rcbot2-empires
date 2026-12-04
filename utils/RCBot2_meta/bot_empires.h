@@ -400,6 +400,8 @@ struct EmpiresVehicleBrain
 	std::size_t preciseIndex = static_cast<std::size_t>(-1);
 	std::vector<unsigned int> routeAreas;
 	std::size_t routeIndex = 0;
+	float wallBrakeUntil = 0.0f;
+	float nextWallCheck = 0.0f; // rcbot_empires_vehicle_wall_ahead
 	Vector routeGoal = Vector(0, 0, 0);
 	float nextReplan = 0.0f;
 	float nextAdvanceLog = 0.0f;
@@ -455,6 +457,7 @@ struct EmpiresVehicleBrain
 	// Damage: retreat to a repair station or the base and call engineers.
 	float maxHealth = 0.0f;
 	int armorMaxSeen[4] = {0, 0, 0, 0};
+	int armorPlate = 0; // m_iMaxArmorHealth the maxima above belong to
 	int worstSide = -1;
 	float nextFaceLog = 0.0f;
 	// Engineer: side of the vehicle being worked on and when it last improved.
@@ -728,6 +731,8 @@ public:
 	void getTasks(unsigned iIgnore = 0) override;
 	void handleWeapons() override;
 	void getLookAtVector() override;
+	void pickEmpiresLookVector();
+	void faceEmpiresWalkDirection(); // rcbot_empires_walk_face_route
 	bool handleCustomLookAtTask(eLookTask lookTask, float fTime) override;
 	bool applyCustomLookAngles(const QAngle& requiredAngles, QAngle& viewAngles) override;
 	void freeMapMemory() override;
@@ -1095,6 +1100,7 @@ private:
 	// Infantry realistic look & combat polish (bot_empires_look.cpp).
 	static constexpr int kEmpiresMaxTrackedWeapons = 64;
 	void resetEmpiresLookState();
+	void trackEmpiresWalkView(const CBotCmd& command);
 	bool empiresInfantryLookContext() const;
 	bool resolveEmpiresRealisticLookVector();
 	void tickEmpiresTacticalReload();
@@ -1109,6 +1115,7 @@ private:
 	float m_flLookContentExpireAt = 0.0f;
 	float m_flVerticalLookHoldUntil = 0.0f;
 	float m_flNavLookLogAt = 0.0f;
+	EmpiresLookLogic::WalkFaceState m_walkFace;
 	float m_flSmartIdleLogAt = 0.0f;
 	int m_iSmartIdleWallPicks = 0;
 	int m_iSmartIdleOpenPicks = 0;
@@ -1404,6 +1411,17 @@ private:
 		const char* rpgName);
 	bool m_bEmpiresRocketVehicleActive = false;
 	float m_flEmpiresRocketVehicleNext = 0.0f;
+	// Scout stun / rifleman sticky on enemy vehicles, also under bot orders (rcbot_empires_infantry_vehicle_grenades).
+	bool handleEmpiresGrenadeVehicle();
+	void trackEmpiresGrenadeVehicle(float now);
+	bool m_bGrenadeVehicleActive = false;
+	float m_flGrenadeVehicleNext = 0.0f;
+	float m_flGrenadeVehicleLogAt = 0.0f;
+	float m_flGrenadeVehicleProgressAt = 0.0f;
+	float m_flGrenadeVehicleProgressDist = 0.0f;
+	MyEHandle m_hGrenadeVehicleHit;
+	float m_flGrenadeVehicleHitAt = 0.0f;
+	float m_flGrenadeVehicleHpBefore = 0.0f;
 	void abortEmpiresBuildingAction(const char* reason);
 	bool armEmpiresSeismicThrow(float now, int userId, int team);
 	void tickEmpiresSeismicTrack();
@@ -2235,6 +2253,7 @@ private:
 edict_t* EmpiresCarriedWeapon(const CBaseHandle& handle);
 bool EmpiresPlayerLifeStateDead(const edict_t* pEdict);
 bool EmpiresVehicleExceedsSpeed(edict_t* vehicle, float limit);
+float EmpiresVehicleStunLeft(edict_t* vehicle); // seconds of a scout stun left, 0 = none
 bool EmpiresReadTeamResearch(int team, bool done[EmpiresCommanderEconomy::kResearchItemCount]);
 
 // 3.20 fair team intel (bot_empires_team_director.cpp). With rcbot_empires_fair_intel off for the

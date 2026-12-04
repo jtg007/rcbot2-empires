@@ -317,6 +317,48 @@ inline bool ShouldHoldLastEnemyLook(bool selfSighted, float now, float lastSeenT
 	return age >= 0.0f && age <= holdDuration;
 }
 
+// A bot on foot faces where it walks unless something current keeps its view behind it
+// (rcbot_empires_walk_face_route). Match 20261204-114613: 8 % of all walking was backwards, mostly with
+// the view parked on a stale target (LOOK_ENEMY 40 s after the last contact, 18 s in one go).
+constexpr float kWalkFaceAwayDeg = 90.0f;    // view target farther than this off the walking direction
+constexpr float kWalkFaceReleaseDeg = 60.0f; // the task's own view target is usable again
+constexpr float kWalkFaceGraceStale = 0.35f;
+constexpr float kWalkFaceGraceFight = 1.5f;  // far enemy under fire, just lost, or a fresh hit
+constexpr float kWalkFaceGraceAction = 1.0f; // explicit target or an enemy in view the bot cannot shoot
+
+struct WalkFaceInput
+{
+	bool walking = false;       // on foot, really moving, not on a ladder
+	bool holdView = false;      // close fight, fall-back: walking backwards is intended
+	bool fightTarget = false;   // short look back, then run on (match 20261204-120752: 8 s backwards, enemy 2700 away)
+	bool actionTarget = false;  // longer grace
+	float lookOffMoveDeg = 0.0f; // view target yaw - walking yaw
+};
+
+struct WalkFaceState
+{
+	float awaySince = -1.0f;
+	bool active = false;
+};
+
+// True while the view must follow the walking direction instead of the look task.
+inline bool StepWalkFace(WalkFaceState& state, const WalkFaceInput& in, float now)
+{
+	const float off = std::fabs(NormalizeAngle(in.lookOffMoveDeg));
+	if (!in.walking || in.holdView || off <= (state.active ? kWalkFaceReleaseDeg : kWalkFaceAwayDeg))
+	{
+		state = WalkFaceState();
+		return false;
+	}
+	if (state.active)
+		return true;
+	if (state.awaySince < 0.0f || now < state.awaySince)
+		state.awaySince = now;
+	state.active = now - state.awaySince >= (in.fightTarget ? kWalkFaceGraceFight :
+		(in.actionTarget ? kWalkFaceGraceAction : kWalkFaceGraceStale));
+	return state.active;
+}
+
 // Bounds CFindLastEnemy velocity extrapolation (legacy used vLast + vVel * 10 s).
 inline Vec3 ClampLastEnemyExtrapolation(const Vec3& lastPos, const Vec3& vel,
 	float maxSeconds = 1.2f, float maxDist2D = 240.0f)

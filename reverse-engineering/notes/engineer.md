@@ -210,3 +210,16 @@ Static analysis; not measured. Also covers camera/radar (items 4/5).
 - Effect (coast 20261128-164103, engineer 13): wall chain leaves the counter at 1, a camera job ends with `engSelect 0`,
   the next wall job's right-click reset does nothing and stage 2 waited for a zero counter until the 360 s job limit.
 - Bot fix: select item 6 (`engSelect 6`) before the right click when the item is 0 and the counter > 0; escalate after 3 resets.
+
+## Wall height and jumping over it (static + measured, 2026-12-04)
+
+- Jump: `CGameMovement::CheckJumpButton` 0x3f56a0 uses 259.23 at gravity 800 (0x977410), else sqrt(84 * gravity) = 42 HU.
+  Hulls (`g_EmpiresViewVectors` 0xbfc9a0, set at 0x2b137a): 72 standing, 46 ducked. Ducking in the air lifts the feet by
+  26, so a crouch jump reaches 68 HU (measured peak 68-70). A jump out of a held crouch only reaches 42.
+- Wall height: `CEngineerWalls::SetHealth(int)` 0x639060 moves the whole model. Rise over full build =
+  0.25 * maxs.z - mins.z, linear from 25 HP to max HP; BE (team 3) stands 7 lower.
+  A new piece starts at 25/100 HP: NF 55.5, BE 57.5 HU above the ground, then about 1.5 HU per HP, so it can be jumped
+  up to about 31 HP. Finished pieces are 160-170 HU high.
+- Collision (local): origin at one end, long side along local Y (0..256). `mins/maxs` for `team=2` in the test server:
+  (-38 0 -64)-(40 259 207); `team=3`: (-16 0 -64)-(16 256 172).
+- `Spawn()` 0x638d60 assigns team 2/3 only for the class names `emp_building_nf_wall` / `emp_building_imp_wall`.

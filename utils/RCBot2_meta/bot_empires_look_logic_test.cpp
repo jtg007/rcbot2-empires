@@ -222,10 +222,43 @@ void TestCombatPolish()
 		"next burst resumes after 0.73 s");
 }
 
+void TestWalkFace()
+{
+	WalkFaceState s;
+	WalkFaceInput in;
+	in.walking = true;
+	in.lookOffMoveDeg = 170.0f;
+	Expect(!StepWalkFace(s, in, 10.0f), "stale view: grace first");
+	Expect(!StepWalkFace(s, in, 10.3f), "stale view: still in grace");
+	Expect(StepWalkFace(s, in, 10.4f), "stale view: face the route after 0.35 s");
+	in.lookOffMoveDeg = -80.0f;
+	Expect(StepWalkFace(s, in, 10.5f), "hysteresis keeps the route view at 80 deg");
+	in.lookOffMoveDeg = 320.0f; // = -40
+	Expect(!StepWalkFace(s, in, 10.6f), "released once the task looks ahead");
+	in.lookOffMoveDeg = 80.0f;
+	Expect(!StepWalkFace(s, in, 20.0f) && !StepWalkFace(s, in, 25.0f), "a sideways glance is allowed");
+	in.lookOffMoveDeg = 180.0f;
+	in.actionTarget = true;
+	Expect(!StepWalkFace(s, in, 30.0f) && !StepWalkFace(s, in, 30.9f), "action target: 1 s grace");
+	Expect(StepWalkFace(s, in, 31.0f), "action target: then face the route");
+	s = WalkFaceState();
+	in.fightTarget = true;
+	Expect(!StepWalkFace(s, in, 31.0f) && !StepWalkFace(s, in, 32.4f), "far fight: 1.5 s look back");
+	Expect(StepWalkFace(s, in, 32.5f), "far fight: then run on");
+	in.fightTarget = false;
+	in.holdView = true;
+	Expect(!StepWalkFace(s, in, 31.1f), "a fight keeps the view at once");
+	in.holdView = false;
+	Expect(!StepWalkFace(s, in, 31.2f), "grace restarts after the fight");
+	in.walking = false;
+	Expect(!StepWalkFace(s, in, 40.0f), "standing bots look where they want");
+}
+
 } // namespace
 
 int main()
 {
+	TestWalkFace();
 	TestSpringDecouplingAndConvergence();
 	TestLookPrioritiesAndHeadSteady();
 	TestNavLookaheadAndSlopes();

@@ -102,6 +102,10 @@ int BlockEdgesThroughBox(const Vector &mins, const Vector &maxs, float seconds, 
 int BlockEdgesBehindBox(const Vector &from, const Vector &mins, const Vector &maxs, float seconds);
 // True iff edict is a built, solid emp_eng_map_brush or emp_eng_map_model (unbuilt holograms return false).
 bool IsBuiltEmpiresMapObject(edict_t *edict);
+// Highest engineer wall top where a player hull stopped at hullAt lands after a jump along dir; -1e9 = none.
+float EngineerWallTopAhead(const Vector &hullAt, const Vector &dir, float feetZ);
+float EngineerWallHeight(edict_t *edict); // collision top above the ground, < 0 unknown
+bool IsSolidTallEngineerWall(edict_t *edict, bool forVehicle = false); // rcbot_empires_nav_wall_detour
 // Directionally blocks ground links that hit a steep face of a built map brush (e.g. outer face
 // of a built Crossroads one-way base ramp), leaving gentle exit ramps and bridges open.
 int BlockSteepBrushEdges(edict_t *brush, const Vector &mins, const Vector &maxs, float seconds, bool learned = false);
