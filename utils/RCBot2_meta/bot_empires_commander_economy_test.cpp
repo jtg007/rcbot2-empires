@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 
 using namespace EmpiresCommanderEconomy;
@@ -314,6 +315,29 @@ int main()
 		}
 		Require(maxDelay >= 3.0f && maxDelay <= 4.0f, "STAG-3 spread stays within 3-4 s window");
 		Require(distinct >= 12, "STAG-4 spreads 22-31 bots across many buckets");
+	}
+
+	// Wave 6-9: Research doctrines (Legacy, Bio+Chem, Elec+Rail, Phys+Plasma).
+	{
+		Require(ResolveResearchDoctrine(0, 123) == 0, "DOC-1 explicit legacy 0");
+		Require(ResolveResearchDoctrine(2, 123) == 2, "DOC-2 explicit elec-rail 2");
+		const int rnd = ResolveResearchDoctrine(-1, 777);
+		Require(rnd >= 1 && rnd <= 3, "DOC-3 random doctrine picks 1..3");
+		Require(std::strcmp(ResearchDoctrineName(1), "bio-chem") == 0, "DOC-4 name 1");
+		Require(std::strcmp(ResearchDoctrineName(2), "elec-rail") == 0, "DOC-5 name 2");
+		Require(std::strcmp(ResearchDoctrineName(3), "phys-plasma") == 0, "DOC-6 name 3");
+		bool baseDone[kResearchItemCount] = {};
+		baseDone[kResearchStructural] = true;
+		baseDone[kResearchVehicleFactory] = true;
+		const int firstBio = NextResearch(baseDone, true, 1000.0f, 1);
+		const int firstElec = NextResearch(baseDone, true, 1000.0f, 2);
+		const int firstPhys = NextResearch(baseDone, true, 1000.0f, 3);
+		Require(firstBio == kResearchMechanical, "DOC-7 bio starts with Mech");
+		Require(firstElec == kResearchMechanical, "DOC-8 elec starts with Mech");
+		Require(firstPhys == kResearchMechanical, "DOC-9 phys starts with Mech");
+		Require(ResearchTotalCost(kResearchBioDieselEngine) > 0.0f, "DOC-10 bio diesel has cost");
+		Require(ResearchTotalCost(kResearchRailgun) > 0.0f, "DOC-11 railgun has cost");
+		Require(ResearchTotalCost(kResearchPlasmaCannon) > 0.0f, "DOC-12 plasma cannon has cost");
 	}
 
 	std::cout << "PASS commander economy policy\n";

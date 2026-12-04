@@ -37,7 +37,14 @@ public:
 		: m_skip0(skip0), m_skip1(skip1), m_skip2(skip2) {}
 	bool ShouldHitEntity(IHandleEntity* entity, int) override
 	{
-		return entity != m_skip0 && entity != m_skip1 && entity != m_skip2;
+		if (entity == m_skip0 || entity == m_skip1 || entity == m_skip2)
+			return false;
+		IServerUnknown* unknown = static_cast<IServerUnknown*>(entity);
+		IServerNetworkable* net = unknown != nullptr ? unknown->GetNetworkable() : nullptr;
+		edict_t* edict = net != nullptr ? net->GetEdict() : nullptr;
+		const char* name = edict != nullptr && !edict->IsFree() ? edict->GetClassName() : nullptr;
+		return name == nullptr || (std::strcmp(name, "emp_building_vehicle_physbox") != 0 &&
+			std::strcmp(name, "emp_resource_point") != 0);
 	}
 private:
 	const IHandleEntity* m_skip0;

@@ -402,6 +402,19 @@ namespace RCBotEmpiresLeadActuation
 		return cvarEnabled && leaderIsHuman && leaderConnected && leaderAlive &&
 			!leaderInCommandVehicle && !botHasDirectCommanderOrder;
 	}
+
+	// Wave 9: Pure gate for pure-bot squad cohesion (followers stay in formation around their
+	// living bot squadleader inside the 3000-HU Squad-XP aura without following a rear-base builder).
+	inline bool ShouldFollowBotSquadLeader(bool cvarEnabled,
+		bool squadHasHumanLeader, bool isSelfLeader, bool leaderConnected, bool leaderAlive,
+		bool leaderInCommandVehicle, bool leaderBuyingVehicle, bool leaderBuildingInRearBase,
+		bool botHasDirectHumanOrder, bool botBusyWithClassJob)
+	{
+		return cvarEnabled && !squadHasHumanLeader && !isSelfLeader &&
+			leaderConnected && leaderAlive && !leaderInCommandVehicle &&
+			!leaderBuyingVehicle && !leaderBuildingInRearBase &&
+			!botHasDirectHumanOrder && !botBusyWithClassJob;
+	}
 }
 
 #endif // __RCBOT_EMPIRES_LEADER_ACTUATION_H__

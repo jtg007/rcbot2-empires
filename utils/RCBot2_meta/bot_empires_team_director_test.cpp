@@ -513,6 +513,25 @@ int main()
 		Check(EngibotBuildDutyActive(10.05f, 0.01f) && !EngibotBuildDutyActive(10.50f, 0.01f),
 			"very low build_rate clamps cleanly to minimum 0.1");
 	}
+	// Wave 6: Allowed classes mask & minimum per-class floor protection.
+	{
+		bool mask[4] = {};
+		ParseAllowedClassesMask("1,3", mask);
+		Check(!mask[0] && mask[1] && !mask[2] && mask[3], "ParseAllowedClassesMask 1,3 enables rifle+engi only");
+		ParseAllowedClassesMask("invalid", mask);
+		Check(mask[0] && mask[1] && mask[2] && mask[3], "ParseAllowedClassesMask invalid falls back to all allowed");
+
+		DynamicClassInput in;
+		in.counts[0] = 0; in.counts[1] = 2; in.counts[2] = 0; in.counts[3] = 2;
+		in.minCounts[3] = 2; // Floor = 2 engineers
+		in.enemyVehicles = 3; // Normally wants Grenadier
+		const DynamicClassDecision d1 = DecideDynamicClassSwitch(in);
+		Check(d1.fromClass != 3, "minCounts floor protects Engineer from switching away");
+
+		in.allowed[2] = false; // Grenadier disallowed
+		const DynamicClassDecision d2 = DecideDynamicClassSwitch(in);
+		Check(d2.toClass != 2, "disallowed Grenadier is never selected");
+	}
 	if (g_failures == 0)
 		std::printf("team director tests PASS\n");
 	return g_failures == 0 ? 0 : 1;

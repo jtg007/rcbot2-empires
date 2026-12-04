@@ -194,6 +194,20 @@ inline bool ShouldCrouchPause(bool stage1Blocked, bool strafing, float dist, int
 	return roll01 >= 0.0f && roll01 < effectiveChance;
 }
 
+// Wave 8: Rifleman & LMG/HMG crouch-to-fire rule. In Empires, crouching halves rifle/LMG recoil
+// and cone spread; LMGs are nearly unusable standing beyond close quarters.
+inline bool ShouldRifleCrouchFire(bool enabled, int classId, bool isLmg, float dist,
+	bool stationaryFirePhase, bool retreating)
+{
+	if (!enabled || retreating)
+		return false;
+	if (isLmg)
+		return dist >= 220.0f;
+	if (classId == kClassRifleman)
+		return dist >= 420.0f && stationaryFirePhase;
+	return false;
+}
+
 // Empires hurt-cover trigger (3.25b). The generic CBot::hurt hides only after more than
 // MaxHealth x braveness (0.7 -> 70 HP) inside one 0.5 s window, which a bot in Empires hardly ever
 // survives: 0 hurt covers in 10-bot matches. Here: >= 35 % of max health within 2 s, then a

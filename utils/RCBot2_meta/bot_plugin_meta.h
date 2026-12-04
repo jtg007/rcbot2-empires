@@ -118,8 +118,10 @@ public:
 	void Hook_ClientCommand(edict_t *pEntity, const CCommand &args);
 	void Hook_SetCommandClient(int index);
 	void Hook_SayTeamDispatch(const CCommand &args);
+	void Hook_SayDispatch(const CCommand &args);
 	void HookSayTeam(bool add);
 	ConCommand *m_pSayTeam = nullptr; // hooked game command
+	ConCommand *m_pSay = nullptr;     // hooked game command (Wave 6: !sl, drive/out, revive, ammo)
 #else
 	void Hook_ClientCommand(edict_t *pEntity);
 #endif

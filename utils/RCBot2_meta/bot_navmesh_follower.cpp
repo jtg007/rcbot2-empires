@@ -5,6 +5,7 @@
 #include <cmath>
 
 #include "bot.h"
+#include "bot_cvars.h"
 #include "bot_getprop.h"
 #include "bot_globals.h"
 #include "bot_navmesh_api.h"
@@ -25,7 +26,7 @@ constexpr float kGoalLookAhead = 50.0f;
 constexpr float kPlayerStepHeight = 18.0f;
 constexpr float kProgressDistance = 8.0f;
 constexpr float kStuckSeconds = 3.0f;
-constexpr float kAvoidRange = 50.0f;
+constexpr float kAvoidRange = 72.0f;
 constexpr float kAvoidGoalDistance = 100.0f;
 
 float Now()
@@ -244,7 +245,7 @@ Vector PathFollower::Avoid(CBot *bot, const Vector &goal) const
 
 	const float halfWidth = 0.5f * (hullMaxs.x - hullMins.x);
 	const float sensorHalf = (std::max)(4.0f, halfWidth * 0.25f);
-	const float sensorOffset = halfWidth + 2.0f;
+	const float sensorOffset = halfWidth + 6.0f;
 	Vector sensorMins(-sensorHalf, -sensorHalf,
 		(std::max)(hullMins.z, kPlayerStepHeight + 0.1f));
 	Vector sensorMaxs(sensorHalf, sensorHalf,
@@ -344,13 +345,17 @@ FollowStatus PathFollower::Update(CBot *bot)
 		return FollowStatus::COMPLETE;
 	}
 
-	// Keep the spike on Valve's area-path geometry. Local side-steering is
-	// intentionally disabled until the raw area crossing is proven on its own.
-	const Vector moveGoal = m_path.points[m_goalIndex];
-	if (LowEngineerWallAhead(bot, feet, moveGoal))
+	Vector moveGoal = m_path.points[m_goalIndex];
+	const bool lowWall = LowEngineerWallAhead(bot, feet, moveGoal);
+	if (lowWall)
 	{
 		bot->jump();
 		bot->duck(true);
+	}
+	else if (rcbot_empires_nav_prop_avoid.GetBool() &&
+		(m_goalIndex + 1 < m_path.points.size() || (moveGoal - feet).Length2D() > 65.0f))
+	{
+		moveGoal = Avoid(bot, moveGoal);
 	}
 	bot->setMoveLookPriority(MOVELOOK_OVERRIDE);
 	bot->setMoveTo(moveGoal);

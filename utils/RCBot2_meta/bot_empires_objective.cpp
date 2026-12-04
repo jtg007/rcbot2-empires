@@ -1182,7 +1182,7 @@ bool CBotEmpires::handleEmpiresTurretRocketFallback(edict_t* turret, const float
 	const float distance = empiresNavGoalDistance2D(origin, target);
 	const int userId = engine->GetPlayerUserId(m_pEdict);
 	const int turretIndex = engine->IndexOfEdict(turret);
-	constexpr float kRocketMargin = 1100.0f;
+	constexpr float kRocketMargin = 1200.0f;
 	if (distance >= range + 5.0f && distance <= range + kRocketMargin &&
 		empiresTurretRocketAim(getEyePosition(), m_pEdict, turret, m_qEmpiresTurretRocketAim))
 	{
@@ -1979,6 +1979,31 @@ bool CBotEmpires::handleEmpiresGrenadeVehicle()
 		const char* thrownProp = nullptr;
 		const bool stunThrown = m_flGrenadeVehicleHitAt > now + 5.0f &&
 			readEmpiresClass(m_pEdict, thrownClass, thrownDesired, thrownKnown, thrownProp) && thrownClass == EMP_CLASS_SCOUT;
+		// Rifleman sticky grenade backoff: step back to >= 420 HU so we don't blow ourselves up on the tank.
+		if (!stunThrown)
+		{
+			const Vector myPos = getOrigin();
+			const int enemyTeam = getTeam() == EMP_TEAM_NF ? EMP_TEAM_BE : EMP_TEAM_NF;
+			for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+			{
+				edict_t* ve = INDEXENT(i);
+				const char* vcls = ve != nullptr && !ve->IsFree() ? ve->GetClassName() : nullptr;
+				if (vcls == nullptr ||
+					(std::strcmp(vcls, "emp_vehicle") != 0 &&
+					 std::strcmp(vcls, enemyTeam == EMP_TEAM_NF ? "emp_nf_commander" : "emp_imp_commander") != 0))
+					continue;
+				const Vector vpos = CBotGlobals::entityOrigin(ve);
+				Vector away = myPos - vpos;
+				away.z = 0.0f;
+				const float d = away.Length2D();
+				if (d < 420.0f && d > 1.0f)
+				{
+					away /= d;
+					setMoveTo(vpos + away * 450.0f);
+					break;
+				}
+			}
+		}
 		m_flGrenadeVehicleNext = now + (stunThrown ? 14.0f : 1.5f);
 		return false;
 	}
@@ -2919,8 +2944,8 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 			continue;
 		const Vector at = CBotGlobals::entityOrigin(e);
 		const float dist = empiresNavGoalDistance2D(origin, at);
-		const float minDist = (isOrderedTarget || isBreachWall) ? 60.0f : 220.0f;
-		if (dist < minDist || dist > 3400.0f)
+		const float minDist = (isOrderedTarget || isBreachWall) ? 350.0f : 220.0f;
+		if (dist < minDist || dist > 4800.0f)
 			continue;
 		float bonus = 0.0f;
 		if (isOrderedTarget)
@@ -2941,20 +2966,16 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 		candidates.push_back({ e, className, at, dist, dist - bonus, health, isCv, isApc, chassis,
 			isOrderedTarget || isBreachWall });
 	}
-	if (candidates.empty())
-	{
-		m_flEmpiresBuildingAttackNext = now + 1.0f;
-		return false;
-	}
-	std::sort(candidates.begin(), candidates.end(),
-		[](const TargetCandidate& a, const TargetCandidate& b) { return a.score < b.score; });
+	if (!candidates.empty())
+		std::sort(candidates.begin(), candidates.end(),
+			[](const TargetCandidate& a, const TargetCandidate& b) { return a.score < b.score; });
 
-	// 1. RPG on direct line of sight (160..2600 HU for ordered/breach targets, else 220..2600 HU).
-	if (hasRpgAmmo)
+	// 1. RPG on direct line of sight (350..4800 HU for ordered/breach targets, else 220..4800 HU).
+	if (hasRpgAmmo && !candidates.empty())
 	{
 		for (const TargetCandidate& c : candidates)
 		{
-			if (c.dist > 2600.0f || c.dist < (c.priorityTarget ? 160.0f : 220.0f))
+			if (c.dist > 4800.0f || c.dist < (c.priorityTarget ? 350.0f : 220.0f))
 				continue;
 			QAngle aim;
 			if (!empiresTurretRocketAim(eye, m_pEdict, c.edict, aim, true))
@@ -3014,7 +3035,7 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 		};
 		for (const TargetCandidate& c : candidates)
 		{
-			if (c.dist < 600.0f || c.dist > 3400.0f)
+			if (c.dist < 600.0f || c.dist > 4800.0f)
 				continue;
 			// 3.20: no blind mortar. With fair intel only at a target on the team board (at the remembered
 			// spot) or in the grenadier's own sight; without it an APC still needs a teammate's sight.
@@ -3060,6 +3081,66 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 				return true;
 			}
 			break;
+		}
+		// 2b. Grenadier mortar against clustered or mid-range enemy infantry (1x timescale only).
+		const bool closeInfantryThreat = m_pEnemy.get() != nullptr &&
+			hasSomeConditions(CONDITION_SEE_CUR_ENEMY) && distanceFrom(m_pEnemy.get()) < 650.0f;
+		if (!closeInfantryThreat && playerinfomanager != nullptr)
+		{
+			struct EnemyInf { Vector pos; float dist; };
+			std::vector<EnemyInf> enemyInfs;
+			for (int p = 1; p <= gpGlobals->maxClients; ++p)
+			{
+				edict_t* ep = engine->PEntityOfEntIndex(p);
+				IPlayerInfo* epi = ep != nullptr && !ep->IsFree() ? playerinfomanager->GetPlayerInfo(ep) : nullptr;
+				if (epi == nullptr || !epi->IsConnected() || epi->IsDead() || epi->GetHealth() <= 0 ||
+					epi->IsObserver() || epi->GetTeamIndex() != enemyTeam || EmpiresPlayerLifeStateDead(ep) ||
+					EmpiresVehiclePlayerVehicle(this, ep) >= 0)
+					continue;
+				const Vector epos = CBotGlobals::entityOrigin(ep);
+				const float d = empiresNavGoalDistance2D(origin, epos);
+				if (d < 700.0f || d > 2600.0f)
+					continue;
+				if (!apcSpottedByTeam(epos))
+					continue;
+				enemyInfs.push_back({ epos, d });
+			}
+			Vector bestInfTarget = vec3_origin;
+			int bestScore = 0;
+			for (size_t a = 0; a < enemyInfs.size(); ++a)
+			{
+				int cluster = 1;
+				for (size_t b = 0; b < enemyInfs.size(); ++b)
+					if (a != b && empiresNavGoalDistance2D(enemyInfs[a].pos, enemyInfs[b].pos) <= 350.0f)
+						++cluster;
+				const int score = cluster >= 2 ? (cluster * 10) : (enemyInfs[a].dist >= 900.0f && enemyInfs[a].dist <= 2400.0f ? 5 : 0);
+				if (score > bestScore)
+				{
+					bestScore = score;
+					bestInfTarget = enemyInfs[a].pos;
+				}
+			}
+			if (bestScore > 0)
+			{
+				const Vector targetPoint(bestInfTarget.x, bestInfTarget.y, bestInfTarget.z + 18.0f);
+				QAngle angles;
+				Vector launchOrigin, hitPoint;
+				if (findEmpiresMortarAim(origin + Vector(0, 0, 44), targetPoint, true, angles, launchOrigin, hitPoint))
+				{
+					cancelNavigationAttempt("infantry-mortar");
+					m_pSchedules->freeMemory();
+					if (m_bEmpiresNavGoalActive)
+						endEmpiresNavmeshGoal("drop", "infantry-mortar", 0.0f);
+					stopMoving();
+					if (requestEmpiresMortarAtPointOnce(targetPoint, true))
+					{
+						m_flEmpiresBuildingAttackNext = now + 2.2f;
+						RCBOT_DIAG("[RCBOT2] infantry-mortar fire userid=%d score=%d dist=%.0f\n",
+							userId, bestScore, empiresNavGoalDistance2D(origin, bestInfTarget));
+						return true;
+					}
+				}
+			}
 		}
 	}
 
@@ -3509,6 +3590,63 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 
 	if (!m_pSchedules->isEmpty() || now < m_flEmpiresNavGoalNextPick)
 		return false;
+
+	// Wave 9: Combined-arms tank support — pushing infantry without a conflicting human order
+	// stage 220-400 HU beside/behind a nearby advancing friendly combat tank (within 850 HU).
+	if (!isEmpiresEngineerClass() && !hasActiveHumanCommanderOrder() && !hasActiveEmpiresMoveAnchor() &&
+		!commanderDutyBlocksSideTasks() && EmpiresVehiclePlayerVehicle(this, m_pEdict) < 0 &&
+		rcbot_empires_bot_squad_cohesion.GetBool())
+	{
+		const int selfClient = engine->IndexOfEdict(m_pEdict);
+		const EmpiresTeamDirector::Board* board = EmpiresTeamDirectorBoard(team);
+		if (board != nullptr && selfClient > 0 && selfClient < EmpiresTeamDirector::kMaxClients &&
+			board->role[selfClient] == EmpiresTeamDirector::ROLE_PUSH)
+		{
+			const Vector myPos = getOrigin();
+			edict_t* bestTank = nullptr;
+			float bestTankDist = 850.0f;
+			for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+			{
+				edict_t* ve = INDEXENT(i);
+				const char* vcls = ve != nullptr && !ve->IsFree() ? ve->GetClassName() : nullptr;
+				if (vcls == nullptr || std::strcmp(vcls, "emp_vehicle") != 0 || !EmpiresVehicleAlive(this, ve))
+					continue;
+				int vTeam = -1;
+				if (!readEmpiresEntityIntProperty(ve, "m_iTeamNum", vTeam) || vTeam != team)
+					continue;
+				int chassis = -1;
+				if (!readEmpiresEntityIntProperty(ve, "m_iChassis", chassis) ||
+					chassis == 0 || chassis == 1 || chassis == 4 || chassis == 8 || chassis == 9 || chassis == 12)
+					continue; // skip Jeep, APC, Artillery
+				const float d = empiresNavGoalDistance2D(myPos, CBotGlobals::entityOrigin(ve));
+				if (d > 420.0f && d < bestTankDist)
+				{
+					bestTankDist = d;
+					bestTank = ve;
+				}
+			}
+			if (bestTank != nullptr)
+			{
+				const Vector tPos = CBotGlobals::entityOrigin(bestTank);
+				const float sideAng = static_cast<float>((selfClient % 2 == 0) ? 135 : -135) * 0.01745329f;
+				Vector toMe = myPos - tPos;
+				toMe.z = 0.0f;
+				if (toMe.Length2D() > 1.0f)
+					toMe.NormalizeInPlace();
+				else
+					toMe = Vector(std::cos(sideAng), std::sin(sideAng), 0.0f);
+				const Vector stageSpot = tPos + toMe * 300.0f;
+				m_flEmpiresNavGoalNextPick = now + 2.5f;
+				if (RCBotNavMesh::IsLoaded() &&
+					requestNavigation(stageSpot, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
+				{
+					RCBOT_DIAG("[RCBOT2] combined-arms tank-support userid=%d tank=%d dist=%.0f\n",
+						engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(bestTank), bestTankDist);
+					return true;
+				}
+			}
+		}
+	}
 
 	// Wave 1 rollout lag stagger: spread the very first route planning across ~3.6 s by bot index
 	// so 22-31 bots do not spike A* pathfinding on the same frame after round start.

@@ -218,7 +218,7 @@ Servers running SourceMod (`1.11` or `1.12`) get [`rcbot2_empires.smx`](scriptin
 - `sm_addbot [class] [team] [name]` · `sm_addbots <count> [team] [class]` (paced bulk add; raises `max_bots` automatically when needed so auto-fill keeps added bots)
 - `sm_kickbot [nf|be]` · `sm_kickbots [all|nf|be|engibots|<count>]`
 - `sm_bots <on|off|toggle|status>` · `sm_botfill <total|off>` · `sm_botquota <on|off|seconds>`
-- `sm_botcmd`, `sm_botveh`, `sm_botengi`, `sm_botdynclass` (`[on|off|toggle]`) · `sm_forcevotebots [on|off]`
+- `sm_botcmd`, `sm_botveh`, `sm_bottanks <auto|0..16>`, `sm_botminclass <scout|rifle|gren|engi> <0..16>`, `sm_botengi`, `sm_botdynclass` (`[on|off|toggle]`) · `sm_forcevotebots [on|off]`
 
 <details>
 <summary><strong>SourceMod plugin cvars (<code>cfg/sourcemod/rcbot2_empires.cfg</code>)</strong></summary>
@@ -312,9 +312,21 @@ These are the core switches you can set in `addons/rcbot2/config/config.ini`, `s
 
 | Cvar | Default | Description |
 |---|---:|---|
+| `rcbot_empires_allowed_classes` | `0,1,2,3` | Comma-separated allowed infantry classes for normal bots (`0`=Scout, `1`=Rifleman, `2`=Grenadier, `3`=Engineer) |
 | `rcbot_empires_billnye` | `-1` | Bill Nye jeep ramming mode (`-1` NF on rainbowroad, `0` off, `2` NF, `3` BE) |
+| `rcbot_empires_bot_squad_cohesion` | `1` | Pure-bot squads stick together with unified team-director role/objective and bounded follower regrouping (`520 HU`) |
+| `rcbot_empires_bot_squad_powers` | `1` | Bot squad leaders autonomously trigger authentic class squad powers (Revive, Instant Heal, Armor, Charge, Damage, Recon) while keeping a 4-point reserve for human squadmates |
+| `rcbot_empires_chat_revive` | `1` | Saying `revive` / `!revive` in chat prompts a living Engineer bot in your squad to fire Squad Revive (or report points still needed and retry for up to 20 s) |
 | `rcbot_empires_debug_log` | `0` | `1` = verbose bot diagnostics in the server log, including `match-flow` status lines |
-| `rcbot_empires_dynamic_classes` | `1` | Normal bots dynamically switch classes on their next death based on team needs (anti-armor Grenadiers against enemy vehicles, trimming excess Scouts/Engineers into Riflemen/Grenadiers, factoring in human teammates; `0` = off) |
+| `rcbot_empires_dynamic_classes` | `1` | Normal bots dynamically switch classes on their next death based on team needs (anti-armor Grenadiers against enemy vehicles, trimming excess Scouts/Engineers into Riflemen/Grenadiers, factoring in human teammates, respecting `rcbot_empires_allowed_classes` and `rcbot_empires_min_*`; `0` = off) |
+| `rcbot_empires_guard_drive_empty_tank` | `1` | Ordering a bot to **Guard** an empty friendly combat tank makes it accept vocally (`Roger that!`), enter as driver, and preserve the commander's custom loadout |
+| `rcbot_empires_max_chassis_tier` | `3` | Highest vehicle chassis tier bots may purchase (`0`=Jeep/APC, `1`=Light/AFV, `2`=Medium, `3`=Heavy); respects native VF restrictions and falls back cleanly on chassis privilege blocks |
+| `rcbot_empires_min_scouts` / `min_riflemen` / `min_grenadiers` / `min_engineers` | `0` | Minimum per-team bot floor for each infantry class (`0` = automatic) |
+| `rcbot_empires_nav_prop_avoid` | `1` | Enable local hull-sensor prop/tree steering (`72 HU` lookahead) in the navmesh path follower |
+| `rcbot_empires_research_doctrine` | `-1` | Commander research tech doctrine (`-1` random per match among `1..3`, `0` legacy, `1` Bio+Chem, `2` Electrical+Rail/Homing, `3` Physics+Plasma/Fission); bots build custom tank weapon/armor/engine loadouts matching unlocked tech |
+| `rcbot_empires_rifle_crouch_fire` | `1` | Riflemen crouch to stabilize LMG (`>= 220 HU`) and mid/long-range rifle bursts (`>= 420 HU`) |
+| `rcbot_empires_vehicle_human_handover` | `1` | Bot drivers leave their tank for a human passenger automatically after 5 s in unarmed 2nd-seat combat tanks, or immediately in any non-CV vehicle when the human types `drive`/`get out`/`swap` in chat |
+| `rcbot_empires_vote_follow_humans` | `1` | Bots follow human `emp_vote` commander-kick majorities (`>= 50%` of connected humans on the team) and hold off re-entering the CV for 90 s |
 | `rcbot_empires_engibot_cost` | `100` | Team resources per EngiBot |
 | `rcbot_empires_engibot_leash` | `2500` | EngiBot operating radius around the team CV |
 | `rcbot_empires_engibot_limit` | `2` | Maximum EngiBots per team (`0`–`8`) |

@@ -499,15 +499,7 @@ bool CBotEmpires::tickEngibotRecycleOrder(const int team, const int order, const
 	if (targetTeam != 2 && targetTeam != 3)
 		readEmpiresEntityIntProperty(target, "m_iTeamNum", targetTeam);
 
-	// 1. Enemy structure/wall: use the standard Engineer deconstruct handler.
-	if (targetTeam == enemyTeam)
-	{
-		if (handleEmpiresWallDeconstruct())
-			return true;
-		return false;
-	}
-
-	// 2. Vehicle carcass / wreck: deconstruct with kit PrimaryAttack.
+	// 1. Vehicle carcass / wreck (friendly OR enemy): deconstruct with kit PrimaryAttack.
 	int carcassHp = 0;
 	if (std::strcmp(cls, "emp_vehicle") == 0 && !EmpiresVehicleAlive(this, target) &&
 		readEmpiresEntityIntProperty(target, "m_iCarcassHealth", carcassHp) && carcassHp > 0)
@@ -517,6 +509,9 @@ bool CBotEmpires::tickEngibotRecycleOrder(const int team, const int order, const
 		const bool inReach = findEmpiresKitAim(target, eye, kitAim, false);
 		if (!inReach)
 		{
+			const float dist2D = (CBotGlobals::entityOrigin(target) - getOrigin()).Length2D();
+			if (dist2D >= 220.0f)
+				return false; // let navmesh walk around buildings/obstacles to the wreck
 			setMoveTo(CBotGlobals::entityOrigin(target));
 			return true;
 		}
@@ -539,6 +534,14 @@ bool CBotEmpires::tickEngibotRecycleOrder(const int team, const int order, const
 			m_bWreckClearAttacking = true;
 		}
 		return true;
+	}
+
+	// 2. Enemy structure/wall: use the standard Engineer deconstruct handler.
+	if (targetTeam == enemyTeam)
+	{
+		if (handleEmpiresWallDeconstruct())
+			return true;
+		return false;
 	}
 
 	// 3. Friendly deployable / structure ordered to recycle (own turret, wall, crate, camera, radar).

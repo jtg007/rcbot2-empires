@@ -353,6 +353,15 @@ void TestUnifiedLeadershipHierarchy()
 		"LAA-U8 direct commander order overrides following human squadleader");
 	Require(!ShouldFollowHumanSquadLeader(false, true, true, true, false, false),
 		"LAA-U8 cvar off disables following human squadleader");
+	// Wave 9: Pure-bot squad cohesion follow helper.
+	Require(ShouldFollowBotSquadLeader(true, false, false, true, true, false, false, false, false, false),
+		"LAA-U9 pure-bot squad follower regroups to live bot SL");
+	Require(!ShouldFollowBotSquadLeader(true, false, false, true, true, true, false, false, false, false),
+		"LAA-U9 do not follow bot SL seated in CV");
+	Require(!ShouldFollowBotSquadLeader(true, true, false, true, true, false, false, false, false, false),
+		"LAA-U9 human-led squad uses human follow instead of bot SL follow");
+	Require(!ShouldFollowBotSquadLeader(true, false, false, true, true, false, false, false, false, true),
+		"LAA-U9 busy follower does not drop task to follow bot SL");
 	std::cout << "LAA-U8 PASS\n";
 }
 

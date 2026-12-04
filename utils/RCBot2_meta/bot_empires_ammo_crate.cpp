@@ -164,9 +164,14 @@ EmpiresAmmoRequest* OpenRequest(CBotEmpires* bot, int team, int userId, const Ve
 		edict_t* e = RequestTarget(bot, &r);
 		if (e == nullptr || (r.engineerUserId >= 0 && r.engineerUserId != userId && gpGlobals->curtime <= r.claimUntil))
 			continue;
-		if (servable && (bot->commanderOrderHoldsFrom(e) ||
-				(EmpiresIsEngibot(bot->getEdict()) && !EmpiresEngibotWithinLeash(bot->getEdict(), CBotGlobals::entityOrigin(e)))))
-			continue;
+		if (servable)
+		{
+			const bool isHumanReq = r.infantry || EmpiresIsHumanUserId(r.driverUserId);
+			const bool heldByOrder = isHumanReq ? bot->hasActiveHumanCommanderOrder() : bot->commanderOrderHoldsFrom(e);
+			if (heldByOrder ||
+				(EmpiresIsEngibot(bot->getEdict()) && !EmpiresEngibotWithinLeash(bot->getEdict(), CBotGlobals::entityOrigin(e))))
+				continue;
+		}
 		const float d = Dist2D(from, CBotGlobals::entityOrigin(e));
 		// TODO 8.3: humans first; dist stays the real distance for the caller.
 		const bool human = rcbot_empires_humans_first.GetBool() && (r.infantry || EmpiresIsHumanUserId(r.driverUserId));
@@ -187,13 +192,38 @@ void EmpiresRecordInfantryAmmoCall(edict_t* player)
 	if (player == nullptr || player->IsFree() || engine == nullptr || gpGlobals == nullptr)
 		return;
 	IPlayerInfo* info = playerinfomanager ? playerinfomanager->GetPlayerInfo(player) : nullptr;
-	if (!info || info->IsFakeClient() || info->IsDead() || info->IsInAVehicle() ||
+	if (!info || info->IsFakeClient() || info->IsDead() ||
 		(info->GetTeamIndex() != 2 && info->GetTeamIndex() != 3))
 		return;
-	EmpiresAmmoRequest* call = EmpiresAmmoRequestForVehicle(info->GetTeamIndex(), engine->IndexOfEdict(player), true);
+	const int team = info->GetTeamIndex();
+	const int uid = engine->GetPlayerUserId(player);
+	// Wave 6: humans seated in a vehicle pressing V->Ammo (emp_menu_command 29) or F->Resupply (14)
+	// previously returned early here and got zero engineer response. Record a vehicle ammo call!
+	if (info->IsInAVehicle())
+	{
+		const int vehIdx = EmpiresVehiclePlayerVehicle(nullptr, player);
+		if (vehIdx <= 0 || vehIdx >= gpGlobals->maxEntities)
+			return;
+		edict_t* veh = engine->PEntityOfEntIndex(vehIdx);
+		if (veh == nullptr || veh->IsFree() || veh->GetClassName() == nullptr ||
+			std::strcmp(veh->GetClassName(), "emp_vehicle") != 0)
+			return;
+		EmpiresAmmoRequest* call = EmpiresAmmoRequestForVehicle(team, vehIdx, true);
+		if (!call)
+			return;
+		if (call->infantry || call->driverUserId != uid)
+		{
+			call->engineerUserId = -1;
+			call->infantry = false;
+			call->driverUserId = uid;
+		}
+		call->until = gpGlobals->curtime + 45.0f;
+		RCBOT_DIAG("[RCBOT2] ammo-call human-vehicle userid=%d veh=%d team=%d\n", uid, vehIdx, team);
+		return;
+	}
+	EmpiresAmmoRequest* call = EmpiresAmmoRequestForVehicle(team, engine->IndexOfEdict(player), true);
 	if (!call)
 		return;
-	const int uid = engine->GetPlayerUserId(player);
 	if (!call->infantry || call->driverUserId != uid)
 	{
 		call->engineerUserId = -1;
@@ -305,7 +335,8 @@ bool CBotEmpires::handleEmpiresAmmoRequest()
 	edict_t* vehicle = RequestTarget(this, req);
 	if (vehicle == nullptr)
 		return stop("call-gone", 3.0f);
-	if (commanderOrderHoldsFrom(vehicle))
+	const bool isHumanReq = req != nullptr && (req->infantry || EmpiresIsHumanUserId(req->driverUserId));
+	if (isHumanReq ? hasActiveHumanCommanderOrder() : commanderOrderHoldsFrom(vehicle))
 		return stop("order", 5.0f);
 	EmpiresAmmoRequest& r = *req;
 	if (r.infantry && (r.engineerUserId == userId || r.engineerUserId < 0))

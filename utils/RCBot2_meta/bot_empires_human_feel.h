@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 namespace EmpiresHumanFeel
 {
@@ -667,6 +668,49 @@ inline bool RoadMinePlacementAllowed(bool enabled, int liveOwnMines, float neare
 	if (nearestOwnBuildingDist < kRoadMineOwnBuildingClear)
 		return false;
 	return true;
+}
+
+// =============================================================================
+// Wave 6: Smart vehicle handover to human passengers
+// =============================================================================
+
+constexpr float kHumanVehicleAutoHandoverSeconds = 5.0f;
+constexpr float kHumanVehicleHandoverIgnoreSeconds = 30.0f;
+
+// 2-seat combat tanks where seat 2 has no weapon (NF Light 2, NF Med 3, NF Heavy 5,
+// BE Med 11, BE Heavy 13). Excludes Jeeps (0/8), APCs (1/9), and 4-seat BE AFV (10)
+// where humans routinely ride as passengers/spawners.
+inline bool IsUnarmedSecondSeatTankChassis(int chassis)
+{
+	return chassis == 2 || chassis == 3 || chassis == 5 || chassis == 11 || chassis == 13;
+}
+
+inline bool ShouldHandoverVehicleToHuman(bool enabled, bool isCommanderCV, int chassis,
+	float humanInSeatSeconds, bool explicitChatRequest)
+{
+	if (!enabled || isCommanderCV)
+		return false;
+	if (explicitChatRequest)
+		return true;
+	return IsUnarmedSecondSeatTankChassis(chassis) &&
+		humanInSeatSeconds >= kHumanVehicleAutoHandoverSeconds;
+}
+
+inline bool IsVehicleHandoverChatCommand(const char* rawText)
+{
+	if (rawText == nullptr)
+		return false;
+	std::string s(rawText);
+	while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '"'))
+		s.erase(s.begin());
+	while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '"' || s.back() == '\r' || s.back() == '\n'))
+		s.pop_back();
+	for (char& ch : s)
+		if (ch >= 'A' && ch <= 'Z')
+			ch = static_cast<char>(ch - 'A' + 'a');
+	return s == "drive" || s == "!drive" || s == "/drive" ||
+		s == "mine" || s == "out" || s == "get out" ||
+		s == "exit" || s == "let me drive" || s == "swap";
 }
 
 } // namespace EmpiresHumanFeel

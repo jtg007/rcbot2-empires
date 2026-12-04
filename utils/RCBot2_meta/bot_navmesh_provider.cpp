@@ -337,15 +337,41 @@ void UpdateInputOnlyDoorBlocks()
 				closed ? "closed" : "open", links);
 		s_closed[index] = closed ? 1 : 0;
 	}
-	// Sliding gates (func_movelinear, opened by map logic only): block the links their box covers
-	// right now. An open gate has moved up or aside and covers no walkway, so no state is needed.
+	// Sliding gates (func_movelinear, opened by map logic only) and solid lock/gate func_brush
+	// barriers (e.g. emp_dmz tunnel1_lock_*/tunnel2_lock_*): block the links their box covers
+	// right now. An open gate has moved aside or disabled solidity and covers no walkway.
+	auto isLockGateBrushName = [](const char* tn) -> bool {
+		if (tn == nullptr || tn[0] == '\0')
+			return false;
+		char buf[128] = {};
+		size_t n = 0;
+		for (; tn[n] != '\0' && n + 1 < sizeof(buf); ++n)
+			buf[n] = static_cast<char>(std::tolower(static_cast<unsigned char>(tn[n])));
+		buf[n] = '\0';
+		return std::strstr(buf, "lock") != nullptr || std::strstr(buf, "gate") != nullptr ||
+			std::strstr(buf, "door") != nullptr || std::strstr(buf, "block") != nullptr;
+	};
 	for (int index = gpGlobals->maxClients + 1; index < gpGlobals->maxEntities; ++index)
 	{
 		edict_t* gate = INDEXENT(index);
 		const char* name = gate != nullptr && !gate->IsFree() ? gate->GetClassName() : nullptr;
-		ICollideable* collide = name != nullptr && std::strcmp(name, "func_movelinear") == 0 ?
-			gate->GetCollideable() : nullptr;
-		if (collide == nullptr || collide->GetSolid() == SOLID_NONE)
+		if (name == nullptr)
+			continue;
+		const bool isLinear = std::strcmp(name, "func_movelinear") == 0;
+		bool isLockBrush = false;
+		if (!isLinear && std::strcmp(name, "func_brush") == 0)
+		{
+			CBaseEntity* base = gate->GetUnknown() != nullptr ? gate->GetUnknown()->GetBaseEntity() : nullptr;
+			const datamap_t* map = base != nullptr ? CBaseEntity_GetDataDescMap(base) : nullptr;
+			const unsigned offset = map != nullptr ? UTIL_FindInDataMap(map, "m_iName") : 0;
+			const char* tn = offset != 0 ? *reinterpret_cast<const char* const*>(reinterpret_cast<char*>(base) + offset) : nullptr;
+			isLockBrush = isLockGateBrushName(tn);
+		}
+		if (!isLinear && !isLockBrush)
+			continue;
+		ICollideable* collide = gate->GetCollideable();
+		if (collide == nullptr || collide->GetSolid() == SOLID_NONE ||
+			(collide->GetSolidFlags() & FSOLID_NOT_SOLID) != 0)
 			continue;
 		Vector mins, maxs;
 		collide->WorldSpaceSurroundingBounds(&mins, &maxs);
@@ -353,8 +379,8 @@ void UpdateInputOnlyDoorBlocks()
 			false);
 		const bool closed = links > 0;
 		if (s_closed[index] != (closed ? 1 : 0))
-			RCBOT_DIAG("[RCBOT2] navmesh-gate gate=%d state=%s links=%d box=(%.0f %.0f %.0f)-(%.0f %.0f %.0f)\n", index,
-				closed ? "closed" : "open", links, mins.x, mins.y, mins.z, maxs.x, maxs.y, maxs.z);
+			RCBOT_DIAG("[RCBOT2] navmesh-gate gate=%d class=%s state=%s links=%d box=(%.0f %.0f %.0f)-(%.0f %.0f %.0f)\n",
+				index, name, closed ? "closed" : "open", links, mins.x, mins.y, mins.z, maxs.x, maxs.y, maxs.z);
 		s_closed[index] = closed ? 1 : 0;
 	}
 	// Built engineer map brushes (e.g. Crossroads one-way base ramps): directionally block

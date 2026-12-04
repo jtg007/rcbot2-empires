@@ -70,7 +70,13 @@ ConVar g_CvarEngiBotMaxHumans;
 ConVar g_CvarEngiBotNames;
 ConVar g_CvarAutoCommander;
 ConVar g_CvarVehicles;
+ConVar g_CvarVehicleDrivers;
 ConVar g_CvarDynamicClasses;
+ConVar g_CvarAllowedClasses;
+ConVar g_CvarMinScouts;
+ConVar g_CvarMinRiflemen;
+ConVar g_CvarMinGrenadiers;
+ConVar g_CvarMinEngineers;
 ConVar g_CvarWaitForHumanTeam;
 ConVar g_CvarQuotaInterval;
 ConVar g_CvarIgnoreSpectators;
@@ -171,6 +177,8 @@ public void OnPluginStart()
 	RegAdminCmd("sm_botfill", Command_BotFill, ADMFLAG_CONFIG, "Set auto-fill total player target: sm_botfill <total|off>.");
 	RegAdminCmd("sm_botcmd", Command_BotCommander, ADMFLAG_CONFIG, "Toggle bot Auto-Commander: sm_botcmd [on|off|toggle].");
 	RegAdminCmd("sm_botveh", Command_BotVehicles, ADMFLAG_CONFIG, "Toggle bot vehicles: sm_botveh [on|off|toggle].");
+	RegAdminCmd("sm_bottanks", Command_BotTanks, ADMFLAG_CONFIG, "Set max bot tank drivers per team: sm_bottanks <auto|0..16>.");
+	RegAdminCmd("sm_botminclass", Command_BotMinClass, ADMFLAG_CONFIG, "Set minimum bots per class: sm_botminclass <scout|rifle|gren|engi> <0..16>.");
 	RegAdminCmd("sm_botengi", Command_BotEngiBot, ADMFLAG_CONFIG, "Toggle buyable EngiBots: sm_botengi [on|off|toggle].");
 	RegAdminCmd("sm_botdynclass", Command_BotDynClass, ADMFLAG_CONFIG, "Toggle dynamic bot class switching: sm_botdynclass [on|off|toggle].");
 	RegAdminCmd("sm_botquota", Command_BotQuota, ADMFLAG_CONFIG, "Toggle or set bot_quota.ini interval: sm_botquota [on|off|<seconds>].");
@@ -329,8 +337,20 @@ bool CacheRCBotConVars()
 		g_CvarAutoCommander = FindConVar("rcbot_empires_auto_commander");
 	if (g_CvarVehicles == null)
 		g_CvarVehicles = FindConVar("rcbot_empires_vehicles");
+	if (g_CvarVehicleDrivers == null)
+		g_CvarVehicleDrivers = FindConVar("rcbot_empires_vehicle_drivers");
 	if (g_CvarDynamicClasses == null)
 		g_CvarDynamicClasses = FindConVar("rcbot_empires_dynamic_classes");
+	if (g_CvarAllowedClasses == null)
+		g_CvarAllowedClasses = FindConVar("rcbot_empires_allowed_classes");
+	if (g_CvarMinScouts == null)
+		g_CvarMinScouts = FindConVar("rcbot_empires_min_scouts");
+	if (g_CvarMinRiflemen == null)
+		g_CvarMinRiflemen = FindConVar("rcbot_empires_min_riflemen");
+	if (g_CvarMinGrenadiers == null)
+		g_CvarMinGrenadiers = FindConVar("rcbot_empires_min_grenadiers");
+	if (g_CvarMinEngineers == null)
+		g_CvarMinEngineers = FindConVar("rcbot_empires_min_engineers");
 	if (g_CvarWaitForHumanTeam == null)
 		g_CvarWaitForHumanTeam = FindConVar("rcbot_wait_for_human_team");
 	if (g_CvarQuotaInterval == null)
@@ -1678,6 +1698,89 @@ public Action Command_BotCommander(int client, int args)
 public Action Command_BotVehicles(int client, int args)
 {
 	return HandleFeatureToggleCommand(client, args, g_CvarVehicles, "bot vehicles", "sm_botveh [on|off|toggle]");
+}
+
+public Action Command_BotTanks(int client, int args)
+{
+	if (!EnsureRCBotLoaded(client))
+		return Plugin_Handled;
+	if (g_CvarVehicleDrivers == null)
+	{
+		ReplyPrefix(client, "ConVar rcbot_empires_vehicle_drivers not found.");
+		return Plugin_Handled;
+	}
+	if (args < 1)
+	{
+		int cur = g_CvarVehicleDrivers.IntValue;
+		if (cur < 0)
+			ReplyPrefix(client, "Bot tank drivers per team: auto. Usage: sm_bottanks <auto|0..16>");
+		else
+			ReplyPrefix(client, "Bot tank drivers per team: %d. Usage: sm_bottanks <auto|0..16>", cur);
+		return Plugin_Handled;
+	}
+	char arg[32];
+	GetCmdArg(1, arg, sizeof(arg));
+	if (StrEqual(arg, "auto", false) || StrEqual(arg, "default", false))
+	{
+		g_CvarVehicleDrivers.SetInt(-1);
+		ReplyPrefix(client, "Bot tank drivers per team set to auto.");
+		return Plugin_Handled;
+	}
+	int count = StringToInt(arg);
+	if (count < 0) count = 0;
+	if (count > 16) count = 16;
+	g_CvarVehicleDrivers.SetInt(count);
+	ReplyPrefix(client, "Bot tank drivers per team set to %d.", count);
+	return Plugin_Handled;
+}
+
+public Action Command_BotMinClass(int client, int args)
+{
+	if (!EnsureRCBotLoaded(client))
+		return Plugin_Handled;
+	if (args < 2)
+	{
+		ReplyPrefix(client, "Usage: sm_botminclass <scout|rifle|gren|engi> <0..16> (allowed=%s)",
+			g_CvarAllowedClasses != null ? "configured" : "default");
+		return Plugin_Handled;
+	}
+	char clsArg[32], numArg[16];
+	GetCmdArg(1, clsArg, sizeof(clsArg));
+	GetCmdArg(2, numArg, sizeof(numArg));
+	int count = StringToInt(numArg);
+	if (count < 0) count = 0;
+	if (count > 16) count = 16;
+
+	ConVar target = null;
+	char label[24];
+	if (StrEqual(clsArg, "scout", false) || StrEqual(clsArg, "scouts", false))
+	{
+		target = g_CvarMinScouts;
+		strcopy(label, sizeof(label), "Scouts");
+	}
+	else if (StrEqual(clsArg, "rifle", false) || StrEqual(clsArg, "rifleman", false) || StrEqual(clsArg, "riflemen", false))
+	{
+		target = g_CvarMinRiflemen;
+		strcopy(label, sizeof(label), "Riflemen");
+	}
+	else if (StrEqual(clsArg, "gren", false) || StrEqual(clsArg, "grenadier", false) || StrEqual(clsArg, "grenadiers", false))
+	{
+		target = g_CvarMinGrenadiers;
+		strcopy(label, sizeof(label), "Grenadiers");
+	}
+	else if (StrEqual(clsArg, "engi", false) || StrEqual(clsArg, "engineer", false) || StrEqual(clsArg, "engineers", false))
+	{
+		target = g_CvarMinEngineers;
+		strcopy(label, sizeof(label), "Engineers");
+	}
+	if (target == null)
+	{
+		ReplyPrefix(client, "Unknown class '%s' or ConVar missing. Use scout, rifle, gren, or engi.", clsArg);
+		return Plugin_Handled;
+	}
+	target.SetInt(count);
+	ReplyPrefix(client, "Minimum %s per team set to %d.", label, count);
+	return Plugin_Handled;
 }
 
 public Action Command_BotEngiBot(int client, int args)

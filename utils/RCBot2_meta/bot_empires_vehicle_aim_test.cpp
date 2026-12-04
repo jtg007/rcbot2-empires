@@ -309,6 +309,19 @@ int main()
 			"real HP loss suppresses no-damage escalation");
 		Expect(EvaluateStructureNoDamage(9.0f, 200, 200, true, 1) == 0,
 			"active enemy repair suppresses no-damage escalation");
+
+		// Wave 7: Weapon-specific ballistics lookup.
+		float railSpeed = 0.0f, railGrav = 1.0f;
+		CannonBallisticsForWeapon(20, railSpeed, railGrav);
+		Expect(railSpeed >= 3600.0f && railGrav <= 0.1f, "railgun has high speed & flat arc");
+		float plasmaSpeed = 0.0f, plasmaGrav = 1.0f;
+		CannonBallisticsForWeapon(18, plasmaSpeed, plasmaGrav);
+		Expect(plasmaSpeed >= 3000.0f && plasmaSpeed < 3600.0f, "plasma cannon ballistics valid");
+		Expect(MissileSpeedForWeapon(36) >= 1000.0f, "homing missile speed lookup valid");
+		const BallisticsResult chosenRail = ChooseBallistics(2000.0f, false, true, false, 20, 27);
+		const BallisticsResult chosenStd = ChooseBallistics(2000.0f, false, true, false, 12, 27);
+		Expect(chosenRail.flightTime < chosenStd.flightTime && chosenRail.gravityDropZ < chosenStd.gravityDropZ,
+			"ChooseBallistics uses cannonWeaponId for faster flatter railgun arc");
 	}
 
 	if (g_failures != 0)

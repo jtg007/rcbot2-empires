@@ -360,6 +360,20 @@ int main()
 		const SkirmishBandResult rsh = ComputeSkirmishBand(shotgun);
 		Expect(Near(rsh.nearDist, 110.0f) && Near(rsh.farDist, 380.0f),
 			"Wave 2: shotgun is exempt from minDistOverride");
+
+		// Wave 8: Rifleman / LMG crouch-fire helper.
+		Expect(ShouldRifleCrouchFire(true, kClassRifleman, true, 300.0f, false, false),
+			"LMG crouches at >= 220 HU even while strafing");
+		Expect(!ShouldRifleCrouchFire(true, kClassRifleman, true, 150.0f, true, false),
+			"LMG does not crouch at point-blank < 220 HU");
+		Expect(ShouldRifleCrouchFire(true, kClassRifleman, false, 500.0f, true, false),
+			"Assault rifle crouches at >= 420 HU when stationary");
+		Expect(!ShouldRifleCrouchFire(true, kClassRifleman, false, 300.0f, true, false),
+			"Assault rifle does not force crouch below 420 HU");
+		Expect(!ShouldRifleCrouchFire(true, kClassEngineer, false, 600.0f, true, false),
+			"Non-rifleman SMG does not trigger rifle crouch-fire");
+		Expect(!ShouldRifleCrouchFire(true, kClassRifleman, true, 500.0f, true, true),
+			"Retreating/reloading suppresses crouch-fire");
 	}
 
 	if (g_failures != 0)

@@ -212,6 +212,28 @@ int main()
 		Check(zeroVehBypass.allowed && zeroVehBypass.bypassed, "first match vehicle (0 bought) bypasses random skip");
 	}
 
+	// Wave 6: Hybrid human vehicle handover (5 s unarmed 2nd seat + instant chat command).
+	{
+		Check(IsUnarmedSecondSeatTankChassis(2) && IsUnarmedSecondSeatTankChassis(3) &&
+			IsUnarmedSecondSeatTankChassis(5) && IsUnarmedSecondSeatTankChassis(11) &&
+			IsUnarmedSecondSeatTankChassis(13), "unarmed 2nd-seat combat tanks detected");
+		Check(!IsUnarmedSecondSeatTankChassis(1) && !IsUnarmedSecondSeatTankChassis(9) &&
+			!IsUnarmedSecondSeatTankChassis(10), "APC and BE AFV are not unarmed 2nd-seat tanks");
+		Check(!ShouldHandoverVehicleToHuman(true, false, 3, 4.5f, false),
+			"4.5 s in NF Med passenger seat does not trigger 5 s handover yet");
+		Check(ShouldHandoverVehicleToHuman(true, false, 3, 5.1f, false),
+			"5.1 s in NF Med passenger seat triggers 5 s handover");
+		Check(!ShouldHandoverVehicleToHuman(true, false, 1, 10.0f, false),
+			"APC passenger seat never triggers 5 s auto-handover");
+		Check(ShouldHandoverVehicleToHuman(true, false, 1, 0.2f, true),
+			"chat handover works immediately in APC");
+		Check(!ShouldHandoverVehicleToHuman(true, true, 3, 10.0f, true),
+			"CV never hands over via tank handover helper");
+		Check(IsVehicleHandoverChatCommand("drive") && IsVehicleHandoverChatCommand("get out") &&
+			IsVehicleHandoverChatCommand("let me drive") && !IsVehicleHandoverChatCommand("hello"),
+			"vehicle handover chat command matching");
+	}
+
 	if (g_failures == 0)
 		std::printf("human feel tests PASS\n");
 	return g_failures == 0 ? 0 : 1;

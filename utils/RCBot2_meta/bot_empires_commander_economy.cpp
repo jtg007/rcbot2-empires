@@ -788,8 +788,10 @@ std::vector<Lane> ReservedLanes(const Vector& cv)
 		const Vector mins = c->OBBMins(), maxs = c->OBBMaxs();
 		if (pad)
 		{
-			lanes.push_back({centre + y * maxs.y, centre + y * (maxs.y + 600.0f), EmpiresCommanderEconomy::kPadLaneHalfWidth});
-			lanes.push_back({centre + y * mins.y, centre + y * (mins.y - 600.0f), EmpiresCommanderEconomy::kPadLaneHalfWidth});
+			// Wave 8: keep 900 HU x 160 HU half-width clear off both repair-pad drive-through ends
+			// so turrets/buildings never block pad approaches (Crossroads 175839 ML turret 617).
+			lanes.push_back({centre + y * maxs.y, centre + y * (maxs.y + 900.0f), 160.0f});
+			lanes.push_back({centre + y * mins.y, centre + y * (mins.y - 900.0f), 160.0f});
 		}
 		else
 			lanes.push_back({centre + x * maxs.x, centre + x * EmpiresCommanderEconomy::FactoryExitLaneEnd(maxs.x),
@@ -1118,6 +1120,7 @@ bool CBotEmpires::commanderDutyBlocksSideTasks()
 		return false;
 	const int team = getTeam();
 	if ((team != 2 && team != 3) || engine->Time() < s_humanCommanderUntil[team] ||
+		EmpiresIsCommVoteOutHoldoff(team, engine->Time()) ||
 		m_commanderEconomy.entryAttempts >= 4)
 		return false;
 	return commanderSeatCandidate(team) == this;
@@ -1175,6 +1178,8 @@ void CBotEmpires::tickCommanderEconomy()
 	const char* humanReason = nullptr;
 	if (s_testYieldRequest[team])
 		humanReason = "test";
+	else if (EmpiresIsCommVoteOutHoldoff(team, now))
+		humanReason = "comm-vote-out";
 	for (int i = 1; teamVehicle != nullptr && humanReason == nullptr && i <= gpGlobals->maxClients; ++i)
 	{
 		edict_t* player = engine->PEntityOfEntIndex(i);
@@ -1565,7 +1570,31 @@ void CBotEmpires::tickCommanderEconomy()
 			bool factoryPlaced = false;
 			for (const BuildingInfo& info : buildings)
 				factoryPlaced = factoryPlaced || info.type == VehicleFactory;
-			const int next = NextResearch(research.done, factoryPlaced, resources);
+			static int s_teamDoctrine[4] = { -1, -1, -1, -1 };
+			const int cvarDoc = rcbot_empires_research_doctrine.GetInt();
+			int doctrine = 0;
+			if (cvarDoc >= 0 && cvarDoc <= 3)
+			{
+				doctrine = cvarDoc;
+				s_teamDoctrine[team] = doctrine;
+			}
+			else
+			{
+				if (s_teamDoctrine[team] < 1 || s_teamDoctrine[team] > 3)
+				{
+					unsigned int seed = static_cast<unsigned int>(team * 2654435761u) ^
+						static_cast<unsigned int>(gpGlobals != nullptr ? gpGlobals->tickcount : 0) ^
+						static_cast<unsigned int>(std::rand());
+					if (gpGlobals != nullptr && STRING(gpGlobals->mapname) != nullptr)
+						for (const char* p = STRING(gpGlobals->mapname); *p != '\0'; ++p)
+							seed = (seed ^ static_cast<unsigned char>(*p)) * 16777619u;
+					s_teamDoctrine[team] = ResolveResearchDoctrine(-1, seed);
+					RCBOT_DIAG("[RCBOT2] commander-econ doctrine team=%d doctrine=%d name=%s\n",
+						team, s_teamDoctrine[team], ResearchDoctrineName(s_teamDoctrine[team]));
+				}
+				doctrine = s_teamDoctrine[team];
+			}
+			const int next = NextResearch(research.done, factoryPlaced, resources, doctrine);
 			const bool postFactory = researchUnlocked;
 			// A player asked: start without the usual reserve.
 			const bool affordResearch = !postFactory || resources >= 350.0f || wantsResearch;
@@ -3779,7 +3808,9 @@ bool EmpiresReadResearchState(int team, int& active, bool& paused, bool& buildin
 	paused = research.paused;
 	building = research.building;
 	vfDone = research.done[kResearchVehicleFactory];
-	allDone = NextResearch(research.done, true, 1.0e9f) == 0;
+	const int cvarDoc = rcbot_empires_research_doctrine.GetInt();
+	const int checkDoc = (cvarDoc >= 0 && cvarDoc <= 3) ? cvarDoc : 1;
+	allDone = NextResearch(research.done, true, 1.0e9f, checkDoc) == 0;
 	return true;
 }
 

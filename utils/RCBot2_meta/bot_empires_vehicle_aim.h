@@ -216,10 +216,35 @@ struct BallisticsResult
 	float gravityDropZ = 0.0f;
 };
 
-// Selects hitscan (no lead) for MG vs infantry, straight 2300 u/s when only missiles are loaded,
-// and 3300 u/s with 0.5x gravity drop for tank cannons.
+// Exact cannon ballistics from scripts/vehicle_weapons.txt (Wave 7).
+inline void CannonBallisticsForWeapon(int weaponId, float& outSpeed, float& outGravityScale)
+{
+	switch (weaponId)
+	{
+	case 13: outSpeed = 3600.0f; outGravityScale = 0.15f; return; // Ranged Cannon
+	case 15: outSpeed = 3000.0f; outGravityScale = 0.40f; return; // High-Explosive Cannon
+	case 18: outSpeed = 3300.0f; outGravityScale = 0.30f; return; // Plasma Cannon
+	case 20: outSpeed = 3800.0f; outGravityScale = 0.05f; return; // Railgun
+	case 22: outSpeed = 3100.0f; outGravityScale = 0.325f; return; // Biological Cannon
+	default: outSpeed = kCannonSpeed; outGravityScale = kCannonGravityScale; return; // 12 Standard Cannon
+	}
+}
+
+inline float MissileSpeedForWeapon(int weaponId)
+{
+	switch (weaponId)
+	{
+	case 28: return 2800.0f; // Upgraded Missile Launcher
+	case 30: return 2400.0f; // Biological Missile Launcher
+	case 33: return 2100.0f; // Salvo Missile Launcher
+	default: return kMissileSpeed; // 27 Std, 36 TOW, 37 Homing, 39 Salvo Homing (2300 u/s)
+	}
+}
+
+// Selects hitscan (no lead) for MG vs infantry, straight missile lead when only missiles are loaded,
+// and exact per-weapon speed + gravity drop for tank cannons.
 inline BallisticsResult ChooseBallistics(float range, bool infantryTarget,
-	bool cannonLoaded, bool missileLoaded)
+	bool cannonLoaded, bool missileLoaded, int cannonWeaponId = 12, int missileWeaponId = 27)
 {
 	BallisticsResult out;
 	if (infantryTarget || !(range > 0.0f))
@@ -230,13 +255,16 @@ inline BallisticsResult ChooseBallistics(float range, bool infantryTarget,
 	if (!cannonLoaded && missileLoaded)
 	{
 		out.mode = BALLISTICS_MISSILE;
-		out.flightTime = range / kMissileSpeed;
+		out.flightTime = range / MissileSpeedForWeapon(missileWeaponId);
 		out.gravityDropZ = 0.0f;
 		return out;
 	}
+	float speed = kCannonSpeed;
+	float gravScale = kCannonGravityScale;
+	CannonBallisticsForWeapon(cannonWeaponId, speed, gravScale);
 	out.mode = BALLISTICS_CANNON;
-	out.flightTime = range / kCannonSpeed;
-	out.gravityDropZ = 0.5f * kCannonGravityScale * kWorldGravity * out.flightTime * out.flightTime;
+	out.flightTime = range / speed;
+	out.gravityDropZ = 0.5f * gravScale * kWorldGravity * out.flightTime * out.flightTime;
 	return out;
 }
 
@@ -313,6 +341,8 @@ struct TurretWeaponSummary
 	bool heavyLeft = false;
 	int heavyTotal = 0;
 	bool anyMgLeft = false;
+	int activeCannonWeaponId = 12;
+	int activeMissileWeaponId = 27;
 };
 
 inline bool IsMgWeaponId(int id)
@@ -417,9 +447,15 @@ inline TurretWeaponSummary SummarizeTurretWeapons(const std::int32_t weapons[8],
 		}
 
 		if (loaded && IsCannonWeaponId(id))
+		{
 			out.activeCannonLoaded = true;
+			out.activeCannonWeaponId = id;
+		}
 		if (loaded && IsMissileWeaponId(id))
+		{
 			out.activeMissileLoaded = true;
+			out.activeMissileWeaponId = id;
+		}
 		if (loaded && (IsCannonWeaponId(id) || IsGrenadeLauncherWeaponId(id)))
 			out.heavyInf |= button;
 		if (loaded && (IsCannonWeaponId(id) || IsMissileWeaponId(id) || IsArmourPiercingMgId(id)))

@@ -1224,6 +1224,39 @@ struct BuildingBox
 	std::vector<IHandleEntity*> parts; // joined engineer walls (JoinedWallBox): all pieces, the box spans them
 };
 
+bool IsSolidMovableGateForVehicle(edict_t* edict, const char* name)
+{
+	if (edict == nullptr || edict->IsFree() || name == nullptr)
+		return false;
+	const bool isGateDoor = std::strcmp(name, "func_movelinear") == 0 ||
+		std::strcmp(name, "func_door") == 0 ||
+		std::strcmp(name, "func_door_rotating") == 0;
+	bool isLockBrush = false;
+	if (!isGateDoor && std::strcmp(name, "func_brush") == 0)
+	{
+		CBaseEntity* base = edict->GetUnknown() != nullptr ? edict->GetUnknown()->GetBaseEntity() : nullptr;
+		const datamap_t* map = base != nullptr ? CBaseEntity_GetDataDescMap(base) : nullptr;
+		const unsigned offset = map != nullptr ? UTIL_FindInDataMap(map, "m_iName") : 0;
+		const char* tn = offset != 0 ? *reinterpret_cast<const char* const*>(reinterpret_cast<char*>(base) + offset) : nullptr;
+		if (tn != nullptr && tn[0] != '\0')
+		{
+			char buf[128] = {};
+			size_t n = 0;
+			for (; tn[n] != '\0' && n + 1 < sizeof(buf); ++n)
+				buf[n] = static_cast<char>(std::tolower(static_cast<unsigned char>(tn[n])));
+			buf[n] = '\0';
+			isLockBrush = std::strstr(buf, "lock") != nullptr || std::strstr(buf, "gate") != nullptr ||
+				std::strstr(buf, "door") != nullptr || std::strstr(buf, "block") != nullptr;
+		}
+	}
+	if (!isGateDoor && !isLockBrush)
+		return false;
+	ICollideable* col = edict->GetCollideable();
+	if (col == nullptr || col->GetSolid() == SOLID_NONE || (col->GetSolidFlags() & FSOLID_NOT_SOLID) != 0)
+		return false;
+	return true;
+}
+
 std::vector<BuildingBox> CollectSolidBuildings(const edict_t* drivenVehicle = nullptr,
 	const CBot* observer = nullptr)
 {
@@ -1283,7 +1316,8 @@ std::vector<BuildingBox> CollectSolidBuildings(const edict_t* drivenVehicle = nu
 				continue;
 			const bool isCvClass = std::strcmp(v.className, "emp_nf_commander") == 0 ||
 				std::strcmp(v.className, "emp_imp_commander") == 0;
-			const bool isWreck = wreckDetourOn && v.isWreck;
+			const bool isWreck = wreckDetourOn && v.isWreck &&
+				(forVehicle || !EmpiresBotIsClearingWreck(observer, v.edict));
 			if (!isCvClass && !isWreck)
 				continue;
 			if (isWreck && (v.solidFlags & FSOLID_NOT_SOLID) != 0)
@@ -1329,6 +1363,28 @@ std::vector<BuildingBox> CollectSolidBuildings(const edict_t* drivenVehicle = nu
 				boxes.push_back(box);
 				++props;
 			}
+			// Movable map gates/doors/lock brushes (e.g. emp_dmz) for vehicle pathing.
+			for (int index = gpGlobals->maxClients + 1; index < gpGlobals->maxEntities; ++index)
+			{
+				edict_t* ge = engine->PEntityOfEntIndex(index);
+				if (ge == nullptr || ge->IsFree() || ge == drivenVehicle)
+					continue;
+				const char* gname = ge->GetClassName();
+				if (!IsSolidMovableGateForVehicle(ge, gname))
+					continue;
+				ICollideable* col = ge->GetCollideable();
+				IServerEntity* se = ge->GetIServerEntity();
+				if (col == nullptr || se == nullptr)
+					continue;
+				BuildingBox box;
+				box.handle = se;
+				box.className = gname;
+				box.entIndex = index;
+				box.serial = static_cast<int>(ge->m_NetworkSerialNumber);
+				box.solidFlags = col->GetSolidFlags();
+				col->WorldSpaceSurroundingBounds(&box.mins, &box.maxs);
+				boxes.push_back(box);
+			}
 		}
 		static int s_loggedPropsSnap = -1;
 		if (forVehicle && props != s_loggedPropsSnap)
@@ -1362,8 +1418,10 @@ std::vector<BuildingBox> CollectSolidBuildings(const edict_t* drivenVehicle = nu
 		const bool engineerWall = RCBotNavStuckBlock::IsEngineerWallClass(name) &&
 			IsSolidTallEngineerWall(edict, drivenVehicle != nullptr) &&
 			(drivenVehicle != nullptr || !EmpiresBotIsBuildingWall(observer, edict));
-		const bool wreck = rcbot_empires_nav_wreck_detour.GetBool() && EmpiresVehicleIsWreck(edict);
-		if (name == nullptr || (!commanderVehicle && !vehicleProp && !builtMapWall && !engineerWall && !wreck &&
+		const bool wreck = rcbot_empires_nav_wreck_detour.GetBool() && EmpiresVehicleIsWreck(edict) &&
+			(drivenVehicle != nullptr || !EmpiresBotIsClearingWreck(observer, edict));
+		const bool movableGate = drivenVehicle != nullptr && IsSolidMovableGateForVehicle(edict, name);
+		if (name == nullptr || (!commanderVehicle && !vehicleProp && !builtMapWall && !engineerWall && !wreck && !movableGate &&
 			(std::strncmp(name, "emp_building_", 13) != 0 || (drivenVehicle == nullptr && isPhysbox))))
 			continue;
 		ICollideable* collideable = edict->GetCollideable();

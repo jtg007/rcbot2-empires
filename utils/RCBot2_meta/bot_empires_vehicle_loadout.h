@@ -10,27 +10,166 @@
 namespace EmpiresVehicleLoadout
 {
 // Armor indices (scripts/vehicle_armor.txt).
-constexpr int kArmorPlain = 0;     // cost 8/plate, wt 15/plate, no research
-constexpr int kArmorComposite = 1; // cost 40/plate, wt 15/plate, Composite_Armor (34)
+constexpr int kArmorPlain = 0;        // cost 8/plate, wt 15/plate, hp 70, no research
+constexpr int kArmorComposite = 1;    // cost 40/plate, wt 15/plate, hp 100, Composite_Armor (34)
+constexpr int kArmorReactive = 2;     // cost 16/plate, wt 18/plate, hp 110, Reactive_Armor (44)
+constexpr int kArmorDeflective = 3;   // cost 15/plate, wt 15/plate, hp 80, Deflective_Armor (12)
+constexpr int kArmorRegenerative = 4; // cost 11/plate, wt 13/plate, hp 80, Regenerative_Armor (52)
+constexpr int kArmorCapacitive = 8;   // cost 18/plate, wt 18/plate, hp 110, Capacitive_Armor (45)
+constexpr int kArmorAblative = 9;     // cost 14/plate, wt 15/plate, hp 100, Ablative_Armor (25)
+
+inline int PlateHealthForArmorType(int armorType)
+{
+	switch (armorType)
+	{
+	case kArmorComposite: return 100;
+	case kArmorReactive: return 110;
+	case kArmorDeflective: return 80;
+	case kArmorRegenerative: return 80;
+	case kArmorCapacitive: return 110;
+	case kArmorAblative: return 100;
+	default: return 70;
+	}
+}
+
+inline void ArmorSpecs(int armorType, int& outCostPerPlate, int& outWeightPerPlate)
+{
+	switch (armorType)
+	{
+	case kArmorComposite: outCostPerPlate = 40; outWeightPerPlate = 15; return;
+	case kArmorReactive: outCostPerPlate = 16; outWeightPerPlate = 18; return;
+	case kArmorDeflective: outCostPerPlate = 15; outWeightPerPlate = 15; return;
+	case kArmorRegenerative: outCostPerPlate = 11; outWeightPerPlate = 13; return;
+	case kArmorCapacitive: outCostPerPlate = 18; outWeightPerPlate = 18; return;
+	case kArmorAblative: outCostPerPlate = 14; outWeightPerPlate = 15; return;
+	default: outCostPerPlate = 8; outWeightPerPlate = 15; return;
+	}
+}
 
 // Weapon indices (scripts/vehicle_weapons.txt).
-constexpr int kWeaponStdMg = 0;        // type 0, size 1, cost 30, wt 30, no research
-constexpr int kWeaponMedChainGun = 7;  // type 0, size 2, cost 60, wt 50, no research
-constexpr int kWeaponStdCannon = 12;   // type 1, size 1, cost 50, wt 50, no research
-constexpr int kWeaponStdMissile = 27;  // type 3, size 1, cost 40, wt 40, no research (dumb, 2300 u/s)
+constexpr int kWeaponStdMg = 0;         // type 0, size 1, cost 30, wt 30, no research
+constexpr int kWeaponBioMg = 1;         // type 0, size 2, cost 60, wt 40, Biological_Projectile (58)
+constexpr int kWeapon50CalMg = 2;       // type 0, size 2, cost 70, wt 45, High_Caliber_Rounds (50)
+constexpr int kWeaponDuMg = 4;          // type 0, size 2, cost 50, wt 40, Depleted_Uranium_Rounds (8)
+constexpr int kWeaponChainGun = 6;      // type 0, size 1, cost 45, wt 40, no research
+constexpr int kWeaponMedChainGun = 7;   // type 0, size 2, cost 60, wt 50, no research
+constexpr int kWeaponPlasmaHmg = 9;     // type 0, size 3, cost 120, wt 60, Plasma_Tipped_Rounds (4)
+constexpr int kWeaponHeMg = 10;         // type 0, size 2, cost 60, wt 40, Explosive_Tipped_Bullets (15)
+constexpr int kWeaponStdCannon = 12;    // type 1, size 1, cost 50, wt 50, no research
+constexpr int kWeaponRangedCannon = 13; // type 1, size 2, cost 80, wt 70, Extended_Range_Cannon (6)
+constexpr int kWeaponHeCannon = 15;     // type 1, size 2, cost 90, wt 70, High_Explosive_Shells (18)
+constexpr int kWeaponPlasmaCannon = 18; // type 1, size 3, cost 140, wt 90, Plasma_Cannon (3)
+constexpr int kWeaponRailgun = 20;      // type 1, size 3, cost 150, wt 90, Railgun (42)
+constexpr int kWeaponBioCannon = 22;    // type 1, size 3, cost 180, wt 100, Biological_Cannon (59)
+constexpr int kWeaponStdMissile = 27;   // type 3, size 1, cost 40, wt 40, no research (dumb, 2300 u/s)
+constexpr int kWeaponUpgradedMissile = 28; // type 3, size 2, cost 80, wt 60, Upgraded_Missile_Warhead (21)
+constexpr int kWeaponSalvoMissile = 33; // type 3, size 2, cost 75, wt 55, Salvo_Missile_Launcher (22)
+constexpr int kWeaponTowMissile = 36;   // type 3, size 3, cost 150, wt 80, TOW_Guided_Missiles (48)
+constexpr int kWeaponHomingMissile = 37;// type 3, size 2, cost 95, wt 60, Homing_Missiles (47)
+constexpr int kWeaponSalvoHoming = 39;  // type 3, size 3, cost 150, wt 80, Salvo_Homing_Missiles (49)
 constexpr int kMissileCost = 40;
 constexpr int kMissileWeight = 40;
 
 // Engine indices (scripts/vehicle_engines.txt).
-constexpr int kEngineImpJeep = 0;     // type 4, team IMP, cost 10, wt 10
-constexpr int kEngineNfJeep = 1;      // type 4, team NF,  cost 10, wt 10
-constexpr int kEngineApcStd = 7;      // type 3, APC Standard, cost 20, wt 30
-constexpr int kEngineLightStd = 13;   // type 5, cost 20, wt 30
-constexpr int kEngineLightGas = 14;   // type 5, cost 75, wt 20, Gas_Turbine_Engine (35)
-constexpr int kEngineMedStd = 19;     // type 6, cost 30, wt 30
-constexpr int kEngineMedGas = 20;     // type 6, cost 90, wt 20, Gas_Turbine_Engine (35)
-constexpr int kEngineHeavyStd = 25;   // type 7, cost 40, wt 30
-constexpr int kEngineHeavyGas = 26;   // type 7, cost 150, wt 20, Gas_Turbine_Engine (35)
+constexpr int kEngineImpJeep = 0;       // type 4, team IMP, cost 10, wt 10
+constexpr int kEngineNfJeep = 1;        // type 4, team NF,  cost 10, wt 10
+constexpr int kEngineApcStd = 7;        // type 9, cost 10, wt 15
+constexpr int kEngineApcGas = 8;        // type 9, cost 60, wt 10, Gas_Turbine_Engine (35)
+constexpr int kEngineApc3Phase = 9;     // type 9, cost 30, wt 15, 3_Phase_Electric_Motor (43)
+constexpr int kEngineApcFission = 10;   // type 9, cost 20, wt 15, Fission_Reactor (10)
+constexpr int kEngineApcBioDiesel = 11; // type 9, cost 20, wt 10, Bio_Diesel_Engine (53)
+constexpr int kEngineLightStd = 13;     // type 5, cost 20, wt 30
+constexpr int kEngineLightGas = 14;     // type 5, cost 75, wt 20, Gas_Turbine_Engine (35)
+constexpr int kEngineLight3Phase = 15;  // type 5, cost 40, wt 30, 3_Phase_Electric_Motor (43)
+constexpr int kEngineLightFission = 16; // type 5, cost 30, wt 30, Fission_Reactor (10)
+constexpr int kEngineLightBioDiesel = 17;// type 5, cost 25, wt 20, Bio_Diesel_Engine (53)
+constexpr int kEngineMedStd = 19;       // type 6, cost 30, wt 30
+constexpr int kEngineMedGas = 20;       // type 6, cost 90, wt 20, Gas_Turbine_Engine (35)
+constexpr int kEngineMed3Phase = 21;    // type 6, cost 50, wt 30, 3_Phase_Electric_Motor (43)
+constexpr int kEngineMedFission = 22;   // type 6, cost 40, wt 30, Fission_Reactor (10)
+constexpr int kEngineMedBioDiesel = 23; // type 6, cost 35, wt 20, Bio_Diesel_Engine (53)
+constexpr int kEngineHeavyStd = 25;     // type 7, cost 40, wt 30
+constexpr int kEngineHeavyGas = 26;     // type 7, cost 150, wt 20, Gas_Turbine_Engine (35)
+constexpr int kEngineHeavy3Phase = 27;  // type 7, cost 80, wt 30, 3_Phase_Electric_Motor (43)
+constexpr int kEngineHeavyFission = 28; // type 7, cost 60, wt 30, Fission_Reactor (10)
+constexpr int kEngineHeavyBioDiesel = 29;// type 7, cost 50, wt 20, Bio_Diesel_Engine (53)
+
+inline bool IsArtilleryChassis(int chassis)
+{
+	return chassis == 4 || chassis == 12;
+}
+
+inline int ChassisTier(int chassis)
+{
+	if (chassis == 0 || chassis == 8) return 0; // Jeep
+	if (chassis == 1 || chassis == 9 || chassis == 2 || chassis == 10) return 1; // APC / Light / AFV
+	if (chassis == 3 || chassis == 11) return 2; // Medium
+	if (chassis == 5 || chassis == 13 || chassis == 4 || chassis == 12) return 3; // Heavy / Arty
+	return 1;
+}
+
+inline int SlotSizeForChassis(int chassis)
+{
+	if (chassis == 5 || chassis == 13) return 3;
+	if (chassis == 3 || chassis == 11) return 2;
+	return 1;
+}
+
+inline void EngineSpecs(int engineId, int& outCost, int& outWeight)
+{
+	switch (engineId)
+	{
+	case kEngineApcStd: outCost = 10; outWeight = 15; return;
+	case kEngineApcGas: outCost = 60; outWeight = 10; return;
+	case kEngineApc3Phase: outCost = 30; outWeight = 15; return;
+	case kEngineApcFission: outCost = 20; outWeight = 15; return;
+	case kEngineApcBioDiesel: outCost = 20; outWeight = 10; return;
+	case kEngineLightStd: outCost = 20; outWeight = 30; return;
+	case kEngineLightGas: outCost = 75; outWeight = 20; return;
+	case kEngineLight3Phase: outCost = 40; outWeight = 30; return;
+	case kEngineLightFission: outCost = 30; outWeight = 30; return;
+	case kEngineLightBioDiesel: outCost = 25; outWeight = 20; return;
+	case kEngineMedStd: outCost = 30; outWeight = 30; return;
+	case kEngineMedGas: outCost = 90; outWeight = 20; return;
+	case kEngineMed3Phase: outCost = 50; outWeight = 30; return;
+	case kEngineMedFission: outCost = 40; outWeight = 30; return;
+	case kEngineMedBioDiesel: outCost = 35; outWeight = 20; return;
+	case kEngineHeavyStd: outCost = 40; outWeight = 30; return;
+	case kEngineHeavyGas: outCost = 150; outWeight = 20; return;
+	case kEngineHeavy3Phase: outCost = 80; outWeight = 30; return;
+	case kEngineHeavyFission: outCost = 60; outWeight = 30; return;
+	case kEngineHeavyBioDiesel: outCost = 50; outWeight = 20; return;
+	default: outCost = 20; outWeight = 30; return;
+	}
+}
+
+inline void WeaponSpecs(int weaponId, int& outCost, int& outWeight)
+{
+	switch (weaponId)
+	{
+	case kWeaponStdMg: outCost = 30; outWeight = 30; return;
+	case kWeaponBioMg: outCost = 60; outWeight = 40; return;
+	case kWeapon50CalMg: outCost = 70; outWeight = 45; return;
+	case kWeaponDuMg: outCost = 50; outWeight = 40; return;
+	case kWeaponChainGun: outCost = 45; outWeight = 40; return;
+	case kWeaponMedChainGun: outCost = 60; outWeight = 50; return;
+	case kWeaponPlasmaHmg: outCost = 120; outWeight = 60; return;
+	case kWeaponHeMg: outCost = 60; outWeight = 40; return;
+	case kWeaponStdCannon: outCost = 50; outWeight = 50; return;
+	case kWeaponRangedCannon: outCost = 80; outWeight = 70; return;
+	case kWeaponHeCannon: outCost = 90; outWeight = 70; return;
+	case kWeaponPlasmaCannon: outCost = 140; outWeight = 90; return;
+	case kWeaponRailgun: outCost = 150; outWeight = 90; return;
+	case kWeaponBioCannon: outCost = 180; outWeight = 100; return;
+	case kWeaponStdMissile: outCost = 40; outWeight = 40; return;
+	case kWeaponUpgradedMissile: outCost = 80; outWeight = 60; return;
+	case kWeaponSalvoMissile: outCost = 75; outWeight = 55; return;
+	case kWeaponTowMissile: outCost = 150; outWeight = 80; return;
+	case kWeaponHomingMissile: outCost = 95; outWeight = 60; return;
+	case kWeaponSalvoHoming: outCost = 150; outWeight = 80; return;
+	default: outCost = 50; outWeight = 50; return;
+	}
+}
 
 struct Loadout
 {
@@ -175,79 +314,332 @@ inline Loadout BuildTankLoadout(const ChassisProfile& p, bool useGasEngine, bool
 	return out;
 }
 
+// Wave 7: Build a tank loadout with explicit weapon/engine/armor selections and automatic
+// weight-trimming so totalWeight never exceeds maxWeight.
+inline Loadout BuildCustomTankLoadout(const ChassisProfile& p, int cannonWeapon, int mgWeapon,
+	int missileWeapon, int engineId, int armorType)
+{
+	Loadout out;
+	out.chassis = p.chassis;
+	out.cannonSlot = p.cannonSlot;
+	out.cannonWeapon = cannonWeapon;
+	out.mgSlot = p.mgSlot;
+	out.mgWeapon = mgWeapon;
+	out.missileSlot = (missileWeapon >= 0 && p.missileSlot >= 0) ? p.missileSlot : -1;
+	out.missileWeapon = out.missileSlot >= 0 ? missileWeapon : -1;
+	out.armorType = armorType;
+	out.engine = engineId;
+	out.maxWeight = p.maxWeight;
+	int plates = 0;
+	for (int i = 0; i < 4; ++i)
+	{
+		out.armorLevels[i] = p.armorLevels[i];
+		plates += p.armorLevels[i];
+	}
+	int cannonCost = 0, cannonWt = 0, mgCost = 0, mgWt = 0, misCost = 0, misWt = 0;
+	int engCost = 0, engWt = 0, plateCost = 0, plateWt = 0;
+	WeaponSpecs(out.cannonWeapon, cannonCost, cannonWt);
+	WeaponSpecs(out.mgWeapon, mgCost, mgWt);
+	if (out.missileSlot >= 0)
+		WeaponSpecs(out.missileWeapon, misCost, misWt);
+	EngineSpecs(out.engine, engCost, engWt);
+	ArmorSpecs(out.armorType, plateCost, plateWt);
+	out.estimatedCost = p.chassisCost + cannonCost + mgCost + misCost + engCost + plates * plateCost;
+	out.totalWeight = cannonWt + mgWt + misWt + engWt + plates * plateWt;
+
+	// Trim rear plates first, then left/right sides (down to 1 plate min) if overweight.
+	const int trimOrder[3] = { 1, 2, 3 };
+	for (int pass = 0; pass < 4 && out.totalWeight > out.maxWeight; ++pass)
+	{
+		for (int side : trimOrder)
+		{
+			if (out.totalWeight > out.maxWeight && out.armorLevels[side] > 1)
+			{
+				--out.armorLevels[side];
+				out.totalWeight -= plateWt;
+				out.estimatedCost -= plateCost;
+			}
+		}
+	}
+	// If still overweight with a missile pod, drop the missile pod and restore plates.
+	if (out.totalWeight > out.maxWeight && out.missileSlot >= 0)
+		return BuildCustomTankLoadout(p, cannonWeapon, mgWeapon, -1, engineId, armorType);
+	return out;
+}
+
+inline int SelectBestEngineForChassis(int chassis,
+	const bool researchDone[EmpiresCommanderEconomy::kResearchItemCount])
+{
+	const bool isApc = chassis == 1 || chassis == 9;
+	const bool isLight = chassis == 2 || chassis == 10;
+	const bool isMed = chassis == 3 || chassis == 11;
+	const int stdEng = isApc ? kEngineApcStd : (isLight ? kEngineLightStd : (isMed ? kEngineMedStd : kEngineHeavyStd));
+	if (researchDone == nullptr)
+		return stdEng;
+	// Prefer Gas Turbine (when legacy/phys), Fission (cooling), Bio-Diesel (high stall + light), 3-Phase (speed/torque).
+	if (researchDone[EmpiresCommanderEconomy::kResearchGasTurbineEngine])
+		return isApc ? kEngineApcGas : (isLight ? kEngineLightGas : (isMed ? kEngineMedGas : kEngineHeavyGas));
+	if (researchDone[EmpiresCommanderEconomy::kResearchBioDieselEngine])
+		return isApc ? kEngineApcBioDiesel : (isLight ? kEngineLightBioDiesel : (isMed ? kEngineMedBioDiesel : kEngineHeavyBioDiesel));
+	if (researchDone[EmpiresCommanderEconomy::kResearchFissionReactor])
+		return isApc ? kEngineApcFission : (isLight ? kEngineLightFission : (isMed ? kEngineMedFission : kEngineHeavyFission));
+	if (researchDone[EmpiresCommanderEconomy::kResearchThreePhaseMotor])
+		return isApc ? kEngineApc3Phase : (isLight ? kEngineLight3Phase : (isMed ? kEngineMed3Phase : kEngineHeavy3Phase));
+	return stdEng;
+}
+
+inline int SelectBestArmor(const bool researchDone[EmpiresCommanderEconomy::kResearchItemCount])
+{
+	if (researchDone == nullptr)
+		return kArmorPlain;
+	if (researchDone[EmpiresCommanderEconomy::kResearchCompositeArmor])
+		return kArmorComposite;
+	if (researchDone[EmpiresCommanderEconomy::kResearchReactiveArmor])
+		return kArmorReactive;
+	if (researchDone[EmpiresCommanderEconomy::kResearchRegenerativeArmor])
+		return kArmorRegenerative;
+	if (researchDone[EmpiresCommanderEconomy::kResearchCapacitiveArmor])
+		return kArmorCapacitive;
+	if (researchDone[EmpiresCommanderEconomy::kResearchAblativeArmor])
+		return kArmorAblative;
+	if (researchDone[EmpiresCommanderEconomy::kResearchDeflectiveArmor])
+		return kArmorDeflective;
+	return kArmorPlain;
+}
+
+inline int SelectBestCannonForChassis(int chassis,
+	const bool researchDone[EmpiresCommanderEconomy::kResearchItemCount])
+{
+	if (researchDone == nullptr)
+		return kWeaponStdCannon;
+	const int slotSize = SlotSizeForChassis(chassis);
+	if (slotSize >= 3)
+	{
+		if (researchDone[EmpiresCommanderEconomy::kResearchRailgun])
+			return kWeaponRailgun;
+		if (researchDone[EmpiresCommanderEconomy::kResearchPlasmaCannon])
+			return kWeaponPlasmaCannon;
+		if (researchDone[EmpiresCommanderEconomy::kResearchBiologicalCannon])
+			return kWeaponBioCannon;
+	}
+	if (slotSize >= 2)
+	{
+		if (researchDone[EmpiresCommanderEconomy::kResearchHighExplosiveShells])
+			return kWeaponHeCannon;
+		if (researchDone[EmpiresCommanderEconomy::kResearchExtendedRangeCannon])
+			return kWeaponRangedCannon;
+	}
+	return kWeaponStdCannon;
+}
+
+inline int SelectBestMissileForChassis(int chassis,
+	const bool researchDone[EmpiresCommanderEconomy::kResearchItemCount])
+{
+	if (researchDone == nullptr)
+		return kWeaponStdMissile;
+	const int slotSize = SlotSizeForChassis(chassis);
+	if (slotSize >= 3)
+	{
+		if (researchDone[EmpiresCommanderEconomy::kResearchSalvoHomingMissiles])
+			return kWeaponSalvoHoming;
+		if (researchDone[EmpiresCommanderEconomy::kResearchTowGuidedMissiles])
+			return kWeaponTowMissile;
+	}
+	if (slotSize >= 2)
+	{
+		if (researchDone[EmpiresCommanderEconomy::kResearchHomingMissiles])
+			return kWeaponHomingMissile;
+		if (researchDone[EmpiresCommanderEconomy::kResearchUpgradedMissileWarhead])
+			return kWeaponUpgradedMissile;
+		if (researchDone[EmpiresCommanderEconomy::kResearchSalvoMissileLauncher])
+			return kWeaponSalvoMissile;
+	}
+	return kWeaponStdMissile;
+}
+
+inline int SelectBestMgForChassis(const ChassisProfile& p,
+	const bool researchDone[EmpiresCommanderEconomy::kResearchItemCount])
+{
+	if (researchDone == nullptr)
+		return p.mgWeapon;
+	const int slotSize = SlotSizeForChassis(p.chassis);
+	if (slotSize >= 3 && researchDone[EmpiresCommanderEconomy::kResearchPlasmaTippedRounds])
+		return kWeaponPlasmaHmg;
+	if (slotSize >= 2)
+	{
+		if (researchDone[EmpiresCommanderEconomy::kResearchDepletedUraniumRounds])
+			return kWeaponDuMg;
+		if (researchDone[EmpiresCommanderEconomy::kResearchExplosiveTippedBullets])
+			return kWeaponHeMg;
+		if (researchDone[EmpiresCommanderEconomy::kResearchHighCaliberRounds])
+			return kWeapon50CalMg;
+		if (researchDone[EmpiresCommanderEconomy::kResearchBiologicalProjectile])
+			return kWeaponBioMg;
+	}
+	return p.mgWeapon;
+}
+
+inline Loadout ApplyTechUpgrades(const ChassisProfile& p,
+	const bool researchDone[EmpiresCommanderEconomy::kResearchItemCount],
+	float availableBudget, bool wantMissile, bool budgetIsDelta = false)
+{
+	const bool unlimited = availableBudget < 0.0f;
+	const Loadout base = BuildTankLoadout(p, false, false, false);
+	const int baseCost = budgetIsDelta ? base.estimatedCost : 0;
+	auto affordable = [&](const Loadout& cand) -> bool {
+		return cand.totalWeight <= cand.maxWeight &&
+			(unlimited || static_cast<float>(cand.estimatedCost - baseCost) <= availableBudget);
+	};
+
+	int cannon = kWeaponStdCannon;
+	int mg = p.mgWeapon;
+	int missile = -1;
+	int engine = p.stdEngine;
+	int armor = kArmorPlain;
+
+	// 1. Missile launcher (standard first, then tech upgrade).
+	if (wantMissile && p.missileSlot >= 0)
+	{
+		const Loadout candStd = BuildCustomTankLoadout(p, cannon, mg, kWeaponStdMissile, engine, armor);
+		if (candStd.missileSlot >= 0 && affordable(candStd))
+			missile = kWeaponStdMissile;
+		const int bestMis = SelectBestMissileForChassis(p.chassis, researchDone);
+		if (bestMis != kWeaponStdMissile)
+		{
+			const Loadout candMis = BuildCustomTankLoadout(p, cannon, mg, bestMis, engine, armor);
+			if (candMis.missileSlot >= 0 && affordable(candMis))
+				missile = bestMis;
+		}
+	}
+	// 2. Upgraded cannon (highest combat impact per resource).
+	const int bestCannon = SelectBestCannonForChassis(p.chassis, researchDone);
+	if (bestCannon != cannon)
+	{
+		const Loadout cand = BuildCustomTankLoadout(p, bestCannon, mg, missile, engine, armor);
+		if (affordable(cand))
+			cannon = bestCannon;
+	}
+	// 3. Upgraded MG (DU / HE / .50cal / Plasma).
+	const int bestMg = SelectBestMgForChassis(p, researchDone);
+	if (bestMg != mg)
+	{
+		const Loadout cand = BuildCustomTankLoadout(p, cannon, bestMg, missile, engine, armor);
+		if (affordable(cand))
+			mg = bestMg;
+	}
+	// 4. Researched engine (cooling / torque / speed).
+	const int bestEng = SelectBestEngineForChassis(p.chassis, researchDone);
+	if (bestEng != engine)
+	{
+		const Loadout cand = BuildCustomTankLoadout(p, cannon, mg, missile, bestEng, armor);
+		if (affordable(cand))
+			engine = bestEng;
+	}
+	// 5. Researched armor (Composite / Reactive / Regenerative / etc.).
+	const int bestArm = SelectBestArmor(researchDone);
+	if (bestArm != armor)
+	{
+		const Loadout cand = BuildCustomTankLoadout(p, cannon, mg, missile, engine, bestArm);
+		if (affordable(cand))
+			armor = bestArm;
+	}
+	return BuildCustomTankLoadout(p, cannon, mg, missile, engine, armor);
+}
+
 // Choose the best affordable chassis and parts for a new purchase.
 // researchDone may be nullptr (treated as no research unlocked).
 // availableBudget < 0 means unlimited (e.g. debug buy or unknown team pool).
 // wantMissile (3.10f) adds the missile launcher when the base build with it is affordable,
 // before engine and armour upgrades.
+// maxChassisTier (Wave 6): 0=Jeep, 1=Light/AFV/APC, 2=Medium, 3=Heavy.
+// blockedChassisMask (Wave 6): bit (1 << chassis) set when server plugin rejected that chassis.
 inline Loadout ChoosePurchaseLoadout(bool nf, bool wantJeep,
 	const bool researchDone[EmpiresCommanderEconomy::kResearchItemCount], float availableBudget,
-	bool wantApc = false, bool wantMissile = false, bool allowHeavyTier = true)
+	bool wantApc = false, bool wantMissile = false, bool allowHeavyTier = true,
+	int maxChassisTier = 3, unsigned int blockedChassisMask = 0U)
 {
-	if (wantJeep)
+	auto chassisOk = [&](int ch) -> bool {
+		return ChassisTier(ch) <= maxChassisTier &&
+			(ch < 0 || ch >= 32 || (blockedChassisMask & (1U << ch)) == 0U);
+	};
+	if (wantJeep || maxChassisTier <= 0)
 		return MakeJeepLoadout(nf);
 	if (wantApc)
 	{
-		const Loadout apc = MakeApcLoadout(nf);
-		if (availableBudget < 0.0f || static_cast<float>(apc.estimatedCost) <= availableBudget)
-			return apc;
+		const int apcCh = nf ? 1 : 9;
+		if (chassisOk(apcCh))
+		{
+			Loadout apc = MakeApcLoadout(nf);
+			const bool unlimited = availableBudget < 0.0f;
+			if (unlimited || static_cast<float>(apc.estimatedCost) <= availableBudget)
+			{
+				if (researchDone != nullptr && (unlimited || availableBudget >= 550.0f))
+				{
+					const int bestEng = SelectBestEngineForChassis(apcCh, researchDone);
+					int eCost = 0, eWt = 0, stdCost = 0, stdWt = 0;
+					EngineSpecs(bestEng, eCost, eWt);
+					EngineSpecs(kEngineApcStd, stdCost, stdWt);
+					if (bestEng != kEngineApcStd && apc.totalWeight - stdWt + eWt <= apc.maxWeight &&
+						(unlimited || static_cast<float>(apc.estimatedCost - stdCost + eCost) <= availableBudget))
+					{
+						apc.engine = bestEng;
+						apc.estimatedCost = apc.estimatedCost - stdCost + eCost;
+						apc.totalWeight = apc.totalWeight - stdWt + eWt;
+					}
+					const int bestArm = SelectBestArmor(researchDone);
+					if (bestArm != kArmorPlain)
+					{
+						int pCost = 0, pWt = 0;
+						ArmorSpecs(bestArm, pCost, pWt);
+						const int newCost = apc.estimatedCost + 8 * (pCost - 8);
+						const int newWt = apc.totalWeight + 8 * (pWt - 15);
+						if (newWt <= apc.maxWeight && (unlimited || static_cast<float>(newCost) <= availableBudget))
+						{
+							apc.armorType = bestArm;
+							apc.estimatedCost = newCost;
+							apc.totalWeight = newWt;
+						}
+					}
+				}
+				return apc;
+			}
+		}
 	}
 
 	const bool hasMed = researchDone != nullptr && researchDone[EmpiresCommanderEconomy::kResearchMediumTank];
 	const bool hasHeavy = researchDone != nullptr && researchDone[EmpiresCommanderEconomy::kResearchHeavyTank];
-	const bool hasComp = researchDone != nullptr && researchDone[EmpiresCommanderEconomy::kResearchCompositeArmor];
-	const bool hasGas = researchDone != nullptr && researchDone[EmpiresCommanderEconomy::kResearchGasTurbineEngine];
 	const bool unlimited = availableBudget < 0.0f;
 
-	// Pick the highest researched chassis whose base build fits the budget.
-	// Wave 4b: When allowHeavyTier is false (pool below rcbot_empires_vehicle_heavy_min_res),
-	// stay on Light Tank / AFV instead of pulling expensive Medium/Heavy chassis.
-	ChassisProfile chosen = ProfileForChassis(nf, nf ? 2 : 10);
-	if (allowHeavyTier && hasHeavy)
+	// Pick the highest researched, allowed, unblocked chassis whose base build fits the budget.
+	const int lightCh = nf ? 2 : 10;
+	const int medCh = nf ? 3 : 11;
+	const int heavyCh = nf ? 5 : 13;
+	ChassisProfile chosen = ProfileForChassis(nf, lightCh);
+	bool chosenValid = chassisOk(lightCh);
+	if (allowHeavyTier && hasHeavy && chassisOk(heavyCh))
 	{
-		const ChassisProfile heavy = ProfileForChassis(nf, nf ? 5 : 13);
+		const ChassisProfile heavy = ProfileForChassis(nf, heavyCh);
 		const Loadout baseHeavy = BuildTankLoadout(heavy, false, false);
 		if (unlimited || static_cast<float>(baseHeavy.estimatedCost) <= availableBudget)
+		{
 			chosen = heavy;
+			chosenValid = true;
+		}
 	}
-	if (allowHeavyTier && chosen.chassis != (nf ? 5 : 13) && hasMed)
+	if (allowHeavyTier && chosen.chassis != heavyCh && hasMed && chassisOk(medCh))
 	{
-		const ChassisProfile med = ProfileForChassis(nf, nf ? 3 : 11);
+		const ChassisProfile med = ProfileForChassis(nf, medCh);
 		const Loadout baseMed = BuildTankLoadout(med, false, false);
 		if (unlimited || static_cast<float>(baseMed.estimatedCost) <= availableBudget)
+		{
 			chosen = med;
+			chosenValid = true;
+		}
 	}
+	if (!chosenValid)
+		return MakeJeepLoadout(nf);
 
-	// Layer the missile launcher, then researched engine and armor upgrades when affordable.
-	Loadout current = BuildTankLoadout(chosen, false, false);
-	bool missile = false;
-	if (wantMissile)
-	{
-		const Loadout withMissile = BuildTankLoadout(chosen, false, false, true);
-		if (withMissile.missileSlot >= 0 &&
-			(unlimited || static_cast<float>(withMissile.estimatedCost) <= availableBudget))
-		{
-			missile = true;
-			current = withMissile;
-		}
-	}
-	bool useGas = false;
-	if (hasGas)
-	{
-		const Loadout withGas = BuildTankLoadout(chosen, true, false, missile);
-		if (unlimited || static_cast<float>(withGas.estimatedCost) <= availableBudget)
-		{
-			useGas = true;
-			current = withGas;
-		}
-	}
-	if (hasComp)
-	{
-		const Loadout withComp = BuildTankLoadout(chosen, useGas, true, missile);
-		if (unlimited || static_cast<float>(withComp.estimatedCost) <= availableBudget)
-			current = withComp;
-	}
-	return current;
+	return ApplyTechUpgrades(chosen, researchDone, availableBudget, wantMissile, false);
 }
 
 inline bool IsRefittableTankChassis(int chassis)
@@ -256,7 +648,7 @@ inline bool IsRefittableTankChassis(int chassis)
 		chassis == 10 || chassis == 11 || chassis == 13;
 }
 
-// m_iMaxArmorHealth is the strength of one armor level: 70 plain, 100 composite.
+// m_iMaxArmorHealth is the strength of one armor level: 70 plain, 100 composite, 110 reactive, 80 regen.
 constexpr int kPlainPlateHealth = 70;
 
 // An ammo trip stays on the free base loadout, but a vehicle with better plates keeps them: the base loadout
@@ -293,27 +685,7 @@ inline Loadout ChooseRefitLoadout(bool nf, int currentChassis,
 	if (!allowUpgrades || researchDone == nullptr)
 		return base;
 
-	const bool hasComp = researchDone[EmpiresCommanderEconomy::kResearchCompositeArmor];
-	const bool hasGas = researchDone[EmpiresCommanderEconomy::kResearchGasTurbineEngine];
-	const bool unlimited = availableBudget < 0.0f;
-
-	bool useGas = false;
-	bool useComp = false;
-	if (hasGas)
-	{
-		const Loadout withGas = BuildTankLoadout(p, true, false, withMissile);
-		const int delta = withGas.estimatedCost - base.estimatedCost;
-		if (unlimited || static_cast<float>(delta) <= availableBudget)
-			useGas = true;
-	}
-	if (hasComp)
-	{
-		const Loadout withComp = BuildTankLoadout(p, useGas, true, withMissile);
-		const int delta = withComp.estimatedCost - base.estimatedCost;
-		if (unlimited || static_cast<float>(delta) <= availableBudget)
-			useComp = true;
-	}
-	return BuildTankLoadout(p, useGas, useComp, withMissile);
+	return ApplyTechUpgrades(p, researchDone, availableBudget, withMissile, true);
 }
 
 inline const char* ChassisTypeName(int chassis)

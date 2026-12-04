@@ -17,6 +17,30 @@ enum BuildType {
 // Costs from scripts_000.vpk (buildings).
 // Research item indexes (scripts/research_items.txt order, server_srv.so GetResearch 0x3a8440).
 constexpr int kResearchItemCount = 128;
+// Physics (1..12)
+constexpr int kResearchPhysics = 1;
+constexpr int kResearchSuperheatedPhysics = 2;
+constexpr int kResearchPlasmaCannon = 3;
+constexpr int kResearchPlasmaTippedRounds = 4;
+constexpr int kResearchProjectilePhysics = 5;
+constexpr int kResearchExtendedRangeCannon = 6;
+constexpr int kResearchDepletedUraniumRounds = 8;
+constexpr int kResearchNuclearFission = 9;
+constexpr int kResearchFissionReactor = 10;
+constexpr int kResearchDeflectiveArmor = 12;
+// Chemistry (13..26)
+constexpr int kResearchChemistry = 13;
+constexpr int kResearchFlagrationCompounds = 14;
+constexpr int kResearchExplosiveTippedBullets = 15;
+constexpr int kResearchDetonationCompounds = 16;
+constexpr int kResearchHighExplosiveShells = 18;
+constexpr int kResearchWarheadCompounds = 20;
+constexpr int kResearchUpgradedMissileWarhead = 21;
+constexpr int kResearchSalvoMissileLauncher = 22;
+constexpr int kResearchHeatTransferFluids = 23;
+constexpr int kResearchAdvancedCoolantEngine = 24;
+constexpr int kResearchAblativeArmor = 25;
+// Mechanical (27..39)
 constexpr int kResearchMechanical = 27;       // Mechanical_Engineering
 constexpr int kResearchUpgradedChassis = 28;  // Upgraded_Chassis, needs 27
 constexpr int kResearchMediumTank = 29;       // Medium_Tank_Chassis, needs 28
@@ -26,6 +50,28 @@ constexpr int kResearchAdvancedMachining = 33;// Advanced_Machining, needs 27
 constexpr int kResearchCompositeArmor = 34;   // Composite_Armor, needs 33
 constexpr int kResearchGasTurbineEngine = 35; // Gas_Turbine_Engine, needs 33
 constexpr int kResearchApcSpawn = 39;         // APC_Spawn_Point, needs 38 (Start_Researched)
+// Electrical (40..50)
+constexpr int kResearchElectrical = 40;
+constexpr int kResearchAdvancedMagnet = 41;
+constexpr int kResearchRailgun = 42;
+constexpr int kResearchThreePhaseMotor = 43;
+constexpr int kResearchReactiveArmor = 44;
+constexpr int kResearchCapacitiveArmor = 45;
+constexpr int kResearchTrackingSystems = 46;
+constexpr int kResearchHomingMissiles = 47;
+constexpr int kResearchTowGuidedMissiles = 48;
+constexpr int kResearchSalvoHomingMissiles = 49;
+constexpr int kResearchHighCaliberRounds = 50;
+// Biology (51..59)
+constexpr int kResearchBiology = 51;
+constexpr int kResearchRegenerativeArmor = 52;
+constexpr int kResearchBioDieselEngine = 53;
+constexpr int kResearchChemicalDispersion = 54;
+constexpr int kResearchBiologicalWarhead = 55;
+constexpr int kResearchProjectileCoating = 57;
+constexpr int kResearchBiologicalProjectile = 58;
+constexpr int kResearchBiologicalCannon = 59;
+// Structural (60..65)
 constexpr int kResearchStructural = 60;       // Structural_Engineering
 constexpr int kResearchVehicleFactory = 61;   // Vehicle_Factory, needs 60
 constexpr int kResearchMgTurret2 = 62;        // Upgraded_Machine_Gun_Turrets_Lvl_2, needs 60
@@ -33,10 +79,7 @@ constexpr int kResearchMgTurret3 = 63;        // Upgraded_Machine_Gun_Turrets_Lv
 constexpr int kResearchMlTurret2 = 64;        // Upgraded_Missile_Launcher_Turrets_Lvl_2, needs 60
 constexpr int kResearchMlTurret3 = 65;        // Upgraded_Missile_Launcher_Turrets_Lvl_3, needs 64
 
-// Ordered tech path (TODO 5.1): core VF unlock first, then APC spawn and Medium Tank
-// progression before turret upgrades (coast 20261128-164103: turret lvl 2 delayed Medium Tank
-// past 15:30 while BE hoarded 3968 resources buying only AFVs), then armor/engine, Heavy Tank,
-// and level-3 turrets.
+// Doctrine 0 (legacy): core VF unlock first, then APC spawn and Medium Tank, turrets, composite/gas, Heavy.
 constexpr int kResearchOrder[] = {
 	kResearchStructural,
 	kResearchVehicleFactory,
@@ -55,6 +98,103 @@ constexpr int kResearchOrder[] = {
 	kResearchMlTurret3,
 };
 
+// Wave 7 Doctrine 1: Bio + Chemistry ("Regen Brawler" — Regen Armor + Bio-Diesel + HE Cannon + UML + HE MG).
+constexpr int kResearchOrderBioChem[] = {
+	kResearchStructural,
+	kResearchVehicleFactory,
+	kResearchMechanical,
+	kResearchApcSpawn,
+	kResearchUpgradedChassis,
+	kResearchMediumTank,
+	kResearchBiology,
+	kResearchRegenerativeArmor,
+	kResearchBioDieselEngine,
+	kResearchChemistry,
+	kResearchDetonationCompounds,
+	kResearchHighExplosiveShells,
+	kResearchWarheadCompounds,
+	kResearchUpgradedMissileWarhead,
+	kResearchMgTurret2,
+	kResearchMlTurret2,
+	kResearchFlagrationCompounds,
+	kResearchExplosiveTippedBullets,
+	kResearchAdvancedChassis,
+	kResearchHeavyTank,
+	kResearchMgTurret3,
+	kResearchMlTurret3,
+};
+
+// Wave 7 Doctrine 2: Electrical + Railgun/Homing ("Interceptor/Sniper" — Reactive + 3-Phase + Homing + Railgun + Salvo Homing).
+constexpr int kResearchOrderElecRail[] = {
+	kResearchStructural,
+	kResearchVehicleFactory,
+	kResearchMechanical,
+	kResearchApcSpawn,
+	kResearchUpgradedChassis,
+	kResearchMediumTank,
+	kResearchElectrical,
+	kResearchReactiveArmor,
+	kResearchTrackingSystems,
+	kResearchHomingMissiles,
+	kResearchAdvancedMagnet,
+	kResearchThreePhaseMotor,
+	kResearchHighCaliberRounds,
+	kResearchMgTurret2,
+	kResearchMlTurret2,
+	kResearchAdvancedChassis,
+	kResearchHeavyTank,
+	kResearchRailgun,
+	kResearchSalvoHomingMissiles,
+	kResearchMgTurret3,
+	kResearchMlTurret3,
+};
+
+// Wave 7 Doctrine 3: Physics + Composite/Plasma ("Apex Heavy" — Ranged Cannon + DU MG + Fission + Composite + Plasma).
+constexpr int kResearchOrderPhysPlasma[] = {
+	kResearchStructural,
+	kResearchVehicleFactory,
+	kResearchMechanical,
+	kResearchApcSpawn,
+	kResearchUpgradedChassis,
+	kResearchMediumTank,
+	kResearchPhysics,
+	kResearchProjectilePhysics,
+	kResearchExtendedRangeCannon,
+	kResearchDepletedUraniumRounds,
+	kResearchNuclearFission,
+	kResearchFissionReactor,
+	kResearchAdvancedMachining,
+	kResearchCompositeArmor,
+	kResearchGasTurbineEngine,
+	kResearchMgTurret2,
+	kResearchMlTurret2,
+	kResearchAdvancedChassis,
+	kResearchHeavyTank,
+	kResearchSuperheatedPhysics,
+	kResearchPlasmaCannon,
+	kResearchPlasmaTippedRounds,
+	kResearchMgTurret3,
+	kResearchMlTurret3,
+};
+
+inline int ResolveResearchDoctrine(int cvarValue, unsigned int seed)
+{
+	if (cvarValue >= 0 && cvarValue <= 3)
+		return cvarValue;
+	return 1 + static_cast<int>(seed % 3U);
+}
+
+inline const char* ResearchDoctrineName(int doctrine)
+{
+	switch (doctrine)
+	{
+	case 1: return "bio-chem";
+	case 2: return "elec-rail";
+	case 3: return "phys-plasma";
+	default: return "legacy";
+	}
+}
+
 constexpr float kCost[TypeCount] = {100.0f, 300.0f, 400.0f, 100.0f, 150.0f, 500.0f, 0.0f, 0.0f, 75.0f, 75.0f};
 
 // Whole price of one research item: Cost (per second) x Time, scripts/research_items.txt in
@@ -63,6 +203,27 @@ inline float ResearchTotalCost(int item)
 {
 	switch (item)
 	{
+	case kResearchPhysics: return 4.0f * 60.0f;
+	case kResearchSuperheatedPhysics: return 2.0f * 60.0f;
+	case kResearchPlasmaCannon: return 5.0f * 120.0f;
+	case kResearchPlasmaTippedRounds: return 5.0f * 90.0f;
+	case kResearchProjectilePhysics: return 2.0f * 60.0f;
+	case kResearchExtendedRangeCannon: return 4.0f * 60.0f;
+	case kResearchDepletedUraniumRounds: return 4.0f * 60.0f;
+	case kResearchNuclearFission: return 2.0f * 60.0f;
+	case kResearchFissionReactor: return 4.0f * 60.0f;
+	case kResearchDeflectiveArmor: return 4.0f * 90.0f;
+	case kResearchChemistry: return 4.0f * 60.0f;
+	case kResearchFlagrationCompounds: return 2.0f * 30.0f;
+	case kResearchExplosiveTippedBullets: return 4.0f * 60.0f;
+	case kResearchDetonationCompounds: return 2.0f * 60.0f;
+	case kResearchHighExplosiveShells: return 4.0f * 60.0f;
+	case kResearchWarheadCompounds: return 2.0f * 60.0f;
+	case kResearchUpgradedMissileWarhead: return 4.0f * 60.0f;
+	case kResearchSalvoMissileLauncher: return 4.0f * 45.0f;
+	case kResearchHeatTransferFluids: return 2.0f * 60.0f;
+	case kResearchAdvancedCoolantEngine: return 4.0f * 60.0f;
+	case kResearchAblativeArmor: return 4.0f * 60.0f;
 	case kResearchMechanical: return 4.0f * 60.0f;
 	case kResearchUpgradedChassis: return 3.0f * 300.0f;
 	case kResearchMediumTank: return 5.0f * 120.0f;
@@ -72,6 +233,25 @@ inline float ResearchTotalCost(int item)
 	case kResearchCompositeArmor: return 5.0f * 120.0f;
 	case kResearchGasTurbineEngine: return 5.0f * 120.0f;
 	case kResearchApcSpawn: return 4.0f * 120.0f;
+	case kResearchElectrical: return 4.0f * 60.0f;
+	case kResearchAdvancedMagnet: return 2.0f * 60.0f;
+	case kResearchRailgun: return 5.0f * 120.0f;
+	case kResearchThreePhaseMotor: return 4.0f * 60.0f;
+	case kResearchReactiveArmor: return 4.0f * 90.0f;
+	case kResearchCapacitiveArmor: return 4.0f * 90.0f;
+	case kResearchTrackingSystems: return 2.0f * 60.0f;
+	case kResearchHomingMissiles: return 4.0f * 60.0f;
+	case kResearchTowGuidedMissiles: return 5.0f * 120.0f;
+	case kResearchSalvoHomingMissiles: return 5.0f * 120.0f;
+	case kResearchHighCaliberRounds: return 4.0f * 60.0f;
+	case kResearchBiology: return 4.0f * 60.0f;
+	case kResearchRegenerativeArmor: return 4.0f * 90.0f;
+	case kResearchBioDieselEngine: return 4.0f * 60.0f;
+	case kResearchChemicalDispersion: return 2.0f * 60.0f;
+	case kResearchBiologicalWarhead: return 4.0f * 60.0f;
+	case kResearchProjectileCoating: return 2.0f * 60.0f;
+	case kResearchBiologicalProjectile: return 4.0f * 60.0f;
+	case kResearchBiologicalCannon: return 5.0f * 120.0f;
 	case kResearchStructural: return 4.0f * 60.0f;
 	case kResearchVehicleFactory: return 4.0f * 60.0f;
 	case kResearchMgTurret2: return 4.0f * 120.0f;
@@ -86,14 +266,32 @@ inline float ResearchTotalCost(int item)
 // Post-VF items (TODO 9.7): once a Vehicle Factory is placed its price is paid, so research goes on;
 // before that only while the pool covers the factory and the whole item (Palmbay 20261125-154912:
 // 150-181 s idle research with 5000+ resources between the VF research and the finished factory).
-inline int NextResearch(const bool done[kResearchItemCount], bool factoryPlaced, float resources)
+inline int NextResearch(const bool done[kResearchItemCount], bool factoryPlaced, float resources, int doctrine = 0)
 {
 	if (!done[kResearchStructural])
 		return kResearchStructural;
 	if (!done[kResearchVehicleFactory])
 		return kResearchVehicleFactory;
-	for (const int item : kResearchOrder)
+	const int* order = kResearchOrder;
+	int count = static_cast<int>(sizeof(kResearchOrder) / sizeof(kResearchOrder[0]));
+	if (doctrine == 1)
 	{
+		order = kResearchOrderBioChem;
+		count = static_cast<int>(sizeof(kResearchOrderBioChem) / sizeof(kResearchOrderBioChem[0]));
+	}
+	else if (doctrine == 2)
+	{
+		order = kResearchOrderElecRail;
+		count = static_cast<int>(sizeof(kResearchOrderElecRail) / sizeof(kResearchOrderElecRail[0]));
+	}
+	else if (doctrine == 3)
+	{
+		order = kResearchOrderPhysPlasma;
+		count = static_cast<int>(sizeof(kResearchOrderPhysPlasma) / sizeof(kResearchOrderPhysPlasma[0]));
+	}
+	for (int i = 0; i < count; ++i)
+	{
+		const int item = order[i];
 		if (item < 0 || item >= kResearchItemCount || done[item])
 			continue;
 		if (!factoryPlaced && resources < kCost[VehicleFactory] + ResearchTotalCost(item))
@@ -108,6 +306,27 @@ inline const char* ResearchName(int item)
 {
 	switch (item)
 	{
+	case kResearchPhysics: return "Physics";
+	case kResearchSuperheatedPhysics: return "Superheated Material Physics";
+	case kResearchPlasmaCannon: return "Plasma Cannon";
+	case kResearchPlasmaTippedRounds: return "Plasma Tipped Rounds";
+	case kResearchProjectilePhysics: return "Projectile Physics";
+	case kResearchExtendedRangeCannon: return "Extended Range Cannon";
+	case kResearchDepletedUraniumRounds: return "Depleted Uranium Rounds";
+	case kResearchNuclearFission: return "Nuclear Fission";
+	case kResearchFissionReactor: return "Fission Reactor";
+	case kResearchDeflectiveArmor: return "Deflective Armor";
+	case kResearchChemistry: return "Chemistry";
+	case kResearchFlagrationCompounds: return "Improved Flagration Compounds";
+	case kResearchExplosiveTippedBullets: return "Explosive Tipped Bullets";
+	case kResearchDetonationCompounds: return "Improved Detonation Compounds";
+	case kResearchHighExplosiveShells: return "High Explosive Shells";
+	case kResearchWarheadCompounds: return "Improved Warhead Compounds";
+	case kResearchUpgradedMissileWarhead: return "Upgraded Missile Warhead";
+	case kResearchSalvoMissileLauncher: return "Salvo Missile Launcher";
+	case kResearchHeatTransferFluids: return "Improved Heat Transfer Fluids";
+	case kResearchAdvancedCoolantEngine: return "Advanced Coolant Engine";
+	case kResearchAblativeArmor: return "Ablative Armor";
 	case kResearchStructural: return "Structural Engineering";
 	case kResearchVehicleFactory: return "Vehicle Factory";
 	case kResearchMechanical: return "Mechanical Engineering";
@@ -123,6 +342,25 @@ inline const char* ResearchName(int item)
 	case kResearchGasTurbineEngine: return "Gas Turbine Engine";
 	case kResearchAdvancedChassis: return "Advanced Chassis";
 	case kResearchHeavyTank: return "Heavy Tank";
+	case kResearchElectrical: return "Electrical Engineering";
+	case kResearchAdvancedMagnet: return "Advanced Magnet Research";
+	case kResearchRailgun: return "Railgun";
+	case kResearchThreePhaseMotor: return "3 Phase Electric Motor";
+	case kResearchReactiveArmor: return "Reactive Armor";
+	case kResearchCapacitiveArmor: return "Capacitive Armor";
+	case kResearchTrackingSystems: return "Tracking Systems";
+	case kResearchHomingMissiles: return "Homing Missiles";
+	case kResearchTowGuidedMissiles: return "TOW Guided Missiles";
+	case kResearchSalvoHomingMissiles: return "Salvo Homing Missiles";
+	case kResearchHighCaliberRounds: return "High Caliber Rounds";
+	case kResearchBiology: return "Biology";
+	case kResearchRegenerativeArmor: return "Regenerative Armor";
+	case kResearchBioDieselEngine: return "Bio Diesel Engine";
+	case kResearchChemicalDispersion: return "Chemical Dispersion";
+	case kResearchBiologicalWarhead: return "Biological Warhead";
+	case kResearchProjectileCoating: return "Projectile Coating";
+	case kResearchBiologicalProjectile: return "Biological Projectile";
+	case kResearchBiologicalCannon: return "Biological Cannon";
 	default: return "something else";
 	}
 }

@@ -902,6 +902,27 @@ inline int EngineerCap(int players, int quota, int sharePercent)
 	return share > quota ? share : quota;
 }
 
+// Wave 6: Parse rcbot_empires_allowed_classes (e.g. "0,1,2,3" or "1,2,3") into a 4-bool mask.
+// Falls back to all-true if the string is empty or contains no valid class index 0..3.
+inline void ParseAllowedClassesMask(const char* spec, bool out[4])
+{
+	out[0] = out[1] = out[2] = out[3] = false;
+	bool any = false;
+	if (spec != nullptr)
+	{
+		for (const char* p = spec; *p != '\0'; ++p)
+		{
+			if (*p >= '0' && *p <= '3')
+			{
+				out[*p - '0'] = true;
+				any = true;
+			}
+		}
+	}
+	if (!any)
+		out[0] = out[1] = out[2] = out[3] = true;
+}
+
 // Dynamic class switching based on team needs (rcbot_empires_dynamic_classes).
 // Counts all non-commander, non-EngiBot team players (humans + bots, including pending switches).
 struct DynamicClassInput
@@ -911,6 +932,8 @@ struct DynamicClassInput
 	int engineerCap = 1000;    // EngineerCap: more are switched back even while something is unbuilt
 	int enemyVehicles = 0;     // known active enemy vehicles/APCs
 	int unfinishedOwn = 0;     // own buildings currently under construction
+	bool allowed[4] = { true, true, true, true }; // Wave 6: rcbot_empires_allowed_classes
+	int minCounts[4] = { 0, 0, 0, 0 };            // Wave 6: rcbot_empires_min_*
 };
 
 struct DynamicClassDecision
@@ -928,27 +951,92 @@ inline DynamicClassDecision DecideDynamicClassSwitch(const DynamicClassInput& in
 	const int grenadiers = in.counts[2];
 	const int engineers = in.counts[3];
 	const int players = scouts + riflemen + grenadiers + engineers;
+
+	auto canPullFrom = [&](int cls) -> bool {
+		if (cls < 0 || cls > 3 || in.counts[cls] <= 0)
+			return false;
+		if (!in.allowed[cls])
+			return true;
+		return in.counts[cls] > in.minCounts[cls];
+	};
+
+	// Wave 6 (0a): Move bots off any disallowed class immediately.
+	for (int c = 0; c < 4; ++c)
+	{
+		if (!in.allowed[c] && in.counts[c] > 0)
+		{
+			// Pick an allowed class that needs players most (unmet min first, else Rifleman/Grenadier/Engineer/Scout).
+			int target = -1;
+			for (int t = 0; t < 4; ++t)
+				if (in.allowed[t] && in.counts[t] < in.minCounts[t])
+				{
+					target = t;
+					break;
+				}
+			if (target < 0)
+			{
+				static const int kOrder[4] = { 1, 2, 3, 0 };
+				for (int t : kOrder)
+					if (in.allowed[t]) { target = t; break; }
+			}
+			if (target >= 0)
+			{
+				out.fromClass = c;
+				out.toClass = target;
+				out.reason = "class-disallowed";
+				return out;
+			}
+		}
+	}
+
+	// Wave 6 (0b): Enforce configured per-class minimums (rcbot_empires_min_*).
+	for (int t = 0; t < 4; ++t)
+	{
+		if (!in.allowed[t] || in.minCounts[t] <= 0 || in.counts[t] >= in.minCounts[t])
+			continue;
+		int bestDonor = -1;
+		int bestSurplus = 0;
+		for (int d = 0; d < 4; ++d)
+		{
+			if (d == t || !canPullFrom(d))
+				continue;
+			const int surplus = in.counts[d] - in.minCounts[d];
+			if (surplus > bestSurplus)
+			{
+				bestSurplus = surplus;
+				bestDonor = d;
+			}
+		}
+		if (bestDonor >= 0)
+		{
+			out.fromClass = bestDonor;
+			out.toClass = t;
+			out.reason = "class-min";
+			return out;
+		}
+	}
+
 	if (players < 3)
 		return out;
 
-	const int engQuota = in.engineerQuota > 0 ? in.engineerQuota : 1;
-	const int maxScouts = players <= 4 ? 1 : (players / 4 > 1 ? players / 4 : 1);
-	const int wantGrenadiers = EmpiresAntiVehicle::WantedGrenadiers(players, in.enemyVehicles);
-	const int maxEngineers = (engQuota + 1) > (players / 2) ? (engQuota + 1) : (players / 2);
-	const bool canPullEngineer = in.unfinishedOwn == 0 && engineers > engQuota + 1;
+	const int engQuota = (std::max)(in.engineerQuota > 0 ? in.engineerQuota : 1, in.minCounts[3]);
+	const int maxScouts = (std::max)(in.minCounts[0], players <= 4 ? 1 : (players / 4 > 1 ? players / 4 : 1));
+	const int wantGrenadiers = (std::max)(in.minCounts[2], EmpiresAntiVehicle::WantedGrenadiers(players, in.enemyVehicles));
+	const int maxEngineers = (std::max)(in.minCounts[3], (engQuota + 1) > (players / 2) ? (engQuota + 1) : (players / 2));
+	const bool canPullEngineer = in.unfinishedOwn == 0 && engineers > engQuota + 1 && canPullFrom(3);
 
 	// 1. Need anti-armor / anti-building Grenadier.
-	if (grenadiers < wantGrenadiers)
+	if (in.allowed[2] && grenadiers < wantGrenadiers)
 	{
-		if (scouts > maxScouts)
+		if (scouts > maxScouts && canPullFrom(0))
 			out.fromClass = 0;
 		else if (canPullEngineer)
 			out.fromClass = 3;
-		else if (riflemen > 1)
+		else if (riflemen > 1 && canPullFrom(1))
 			out.fromClass = 1;
-		else if (scouts > 0)
+		else if (scouts > 0 && canPullFrom(0))
 			out.fromClass = 0;
-		else if (riflemen > 0)
+		else if (riflemen > 0 && canPullFrom(1))
 			out.fromClass = 1;
 		if (out.fromClass >= 0)
 		{
@@ -958,31 +1046,36 @@ inline DynamicClassDecision DecideDynamicClassSwitch(const DynamicClassInput& in
 		}
 	}
 
-	// 2. Too many Scouts: shift an extra Scout to frontline Rifleman.
-	if (scouts > maxScouts)
+	// 2. Too many Scouts: shift an extra Scout to frontline Rifleman (or Grenadier if Rifleman disallowed).
+	if (scouts > maxScouts && canPullFrom(0) && (in.allowed[1] || in.allowed[2]))
 	{
 		out.fromClass = 0;
-		out.toClass = 1;
+		out.toClass = in.allowed[1] ? 1 : 2;
 		out.reason = "excess-scout";
 		return out;
 	}
 
 	// 3. Too many Engineers once construction is caught up (e.g. several humans went Engineer).
 	const bool overCap = engineers > in.engineerCap;
-	if (players >= 4 && (overCap || (in.unfinishedOwn == 0 && engineers > maxEngineers)))
+	if (players >= 4 && canPullFrom(3) && (overCap || (in.unfinishedOwn == 0 && engineers > maxEngineers)))
 	{
-		out.fromClass = 3;
-		out.toClass = (grenadiers < wantGrenadiers || (in.enemyVehicles > 0 && grenadiers < riflemen)) ? 2 : 1;
-		out.reason = overCap ? "engineer-cap" : "excess-engineer";
-		return out;
+		const bool preferGren = in.allowed[2] && (grenadiers < wantGrenadiers || (in.enemyVehicles > 0 && grenadiers < riflemen));
+		const int dest = preferGren ? 2 : (in.allowed[1] ? 1 : (in.allowed[2] ? 2 : -1));
+		if (dest >= 0)
+		{
+			out.fromClass = 3;
+			out.toClass = dest;
+			out.reason = overCap ? "engineer-cap" : "excess-engineer";
+			return out;
+		}
 	}
 
 	// 4. Zero Riflemen in a 4+ player team: rebalance a surplus Grenadier or Scout.
-	if (players >= 4 && riflemen == 0)
+	if (in.allowed[1] && players >= 4 && riflemen == 0)
 	{
-		if (grenadiers > wantGrenadiers + 1)
+		if (grenadiers > wantGrenadiers + 1 && canPullFrom(2))
 			out.fromClass = 2;
-		else if (scouts > 1)
+		else if (scouts > 1 && canPullFrom(0))
 			out.fromClass = 0;
 		if (out.fromClass >= 0)
 		{

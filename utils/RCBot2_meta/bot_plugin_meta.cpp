@@ -86,6 +86,8 @@
 #include <sourcehook.h>
 
 void EmpiresRecordInfantryAmmoCall(edict_t* player);
+void EmpiresHandleHumanChatCommand(edict_t* speaker, const char* text, bool teamOnly); // bot_empires.cpp
+void EmpiresRecordHumanCommKickVote(edict_t* voter); // bot_empires.cpp
 void EmpiresRecordHumanMedicCall(edict_t* player);
 void EmpiresRecordHumanRepairCall(edict_t* player);
 void EmpiresEngibotFrame(); // bot_empires_engibot.cpp
@@ -1028,27 +1030,56 @@ void RCBotPluginMeta::Hook_SetCommandClient(int index)
 // chat word (SquadControl Plus) also keeps player_say from firing; SourceHook still calls every pre hook.
 void RCBotPluginMeta::HookSayTeam(const bool add)
 {
-	if (add == (m_pSayTeam != nullptr) || (add && (CBotGlobals::getCurrentMod() == nullptr ||
-		CBotGlobals::getCurrentMod()->getBotType() != BOTTYPE_EMPIRES)))
+	if (add && (CBotGlobals::getCurrentMod() == nullptr ||
+		CBotGlobals::getCurrentMod()->getBotType() != BOTTYPE_EMPIRES))
 		return;
 	if (add)
 	{
-		m_pSayTeam = icvar->FindCommand("say_team");
-		if (m_pSayTeam != nullptr)
-			SH_ADD_HOOK_MEMFUNC(ConCommand, Dispatch, m_pSayTeam, this, &RCBotPluginMeta::Hook_SayTeamDispatch, false);
+		if (m_pSayTeam == nullptr)
+		{
+			m_pSayTeam = icvar->FindCommand("say_team");
+			if (m_pSayTeam != nullptr)
+				SH_ADD_HOOK_MEMFUNC(ConCommand, Dispatch, m_pSayTeam, this, &RCBotPluginMeta::Hook_SayTeamDispatch, false);
+		}
+		if (m_pSay == nullptr)
+		{
+			m_pSay = icvar->FindCommand("say");
+			if (m_pSay != nullptr)
+				SH_ADD_HOOK_MEMFUNC(ConCommand, Dispatch, m_pSay, this, &RCBotPluginMeta::Hook_SayDispatch, false);
+		}
 	}
 	else
 	{
-		if (icvar->FindCommand("say_team") == m_pSayTeam)
-			SH_REMOVE_HOOK_MEMFUNC(ConCommand, Dispatch, m_pSayTeam, this, &RCBotPluginMeta::Hook_SayTeamDispatch, false);
-		m_pSayTeam = nullptr;
+		if (m_pSayTeam != nullptr)
+		{
+			if (icvar->FindCommand("say_team") == m_pSayTeam)
+				SH_REMOVE_HOOK_MEMFUNC(ConCommand, Dispatch, m_pSayTeam, this, &RCBotPluginMeta::Hook_SayTeamDispatch, false);
+			m_pSayTeam = nullptr;
+		}
+		if (m_pSay != nullptr)
+		{
+			if (icvar->FindCommand("say") == m_pSay)
+				SH_REMOVE_HOOK_MEMFUNC(ConCommand, Dispatch, m_pSay, this, &RCBotPluginMeta::Hook_SayDispatch, false);
+			m_pSay = nullptr;
+		}
 	}
 }
 
 void RCBotPluginMeta::Hook_SayTeamDispatch(const CCommand &args)
 {
 	if (args.ArgC() >= 2 && m_iClientCommandIndex > 0 && gpGlobals != nullptr && m_iClientCommandIndex <= gpGlobals->maxClients)
-		EmpiresHandleTeamChat(engine->PEntityOfEntIndex(m_iClientCommandIndex), args.ArgS());
+	{
+		edict_t* speaker = engine->PEntityOfEntIndex(m_iClientCommandIndex);
+		EmpiresHandleTeamChat(speaker, args.ArgS());
+		EmpiresHandleHumanChatCommand(speaker, args.ArgS(), true);
+	}
+	RETURN_META(MRES_IGNORED);
+}
+
+void RCBotPluginMeta::Hook_SayDispatch(const CCommand &args)
+{
+	if (args.ArgC() >= 2 && m_iClientCommandIndex > 0 && gpGlobals != nullptr && m_iClientCommandIndex <= gpGlobals->maxClients)
+		EmpiresHandleHumanChatCommand(engine->PEntityOfEntIndex(m_iClientCommandIndex), args.ArgS(), false);
 	RETURN_META(MRES_IGNORED);
 }
 #endif
@@ -1081,7 +1112,7 @@ void RCBotPluginMeta::Hook_ClientCommand(edict_t *pEntity)
 		CBotGlobals::getCurrentMod()->getBotType() == BOTTYPE_EMPIRES)
 	{
 		const char* menuId = args.Arg(1);
-		if (std::strcmp(menuId, "29") == 0)
+		if (std::strcmp(menuId, "29") == 0 || std::strcmp(menuId, "14") == 0)
 			EmpiresRecordInfantryAmmoCall(pEntity);
 		else if (std::strcmp(menuId, "31") == 0)
 			EmpiresRecordHumanMedicCall(pEntity);
@@ -1090,6 +1121,14 @@ void RCBotPluginMeta::Hook_ClientCommand(edict_t *pEntity)
 			EmpiresRecordHumanRepairCall(pEntity);
 			EmpiresRecordHumanMedicCall(pEntity);
 		}
+	}
+
+	// Wave 6: track human commander kick votes so bots follow human majority instead of blocking quorum.
+	if (pcmd && std::strcmp(pcmd, "emp_vote") == 0 &&
+		CBotGlobals::getCurrentMod() &&
+		CBotGlobals::getCurrentMod()->getBotType() == BOTTYPE_EMPIRES)
+	{
+		EmpiresRecordHumanCommKickVote(pEntity);
 	}
 
 	// Request menu of the SquadControl Plus plugin.

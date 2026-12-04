@@ -574,8 +574,22 @@ bool CBotEmpires::handleEmpiresSkirmish()
 			++m_iSkirmishRearHolds;
 		}
 
-		bool pause = EmpiresSkirmishLogic::ShouldCrouchPause(m_iSkirmishStage >= 1, mode[0] == 's', dist,
-			m_iSkirmishPhase, band.crouchChance, randomFloat(0.0f, 1.0f));
+		const char* heldWepName = (weapon != nullptr && weapon->getWeaponInfo() != nullptr) ?
+			weapon->getWeaponInfo()->getWeaponName() : nullptr;
+		const bool rifleCrouchEnable = rcbot_empires_rifle_crouch_fire.GetBool();
+		const bool isRifleman = (classId == EMP_CLASS_RIFLEMAN);
+		const bool isLmg = heldWepName != nullptr &&
+			(std::strcmp(heldWepName, "emp_nf_50cal") == 0 ||
+			 std::strcmp(heldWepName, "emp_imp_hmachinegun") == 0);
+		const float effCrouchChance = (rifleCrouchEnable && isRifleman)
+			? (std::max)(band.crouchChance, isLmg ? 0.85f : 0.65f)
+			: band.crouchChance;
+		const bool wantRifleCrouch = EmpiresSkirmishLogic::ShouldRifleCrouchFire(
+			rifleCrouchEnable, classId, isLmg, dist,
+			mode[0] == 's' || isLmg, reloading || hurtBadly || outnumbered);
+		bool pause = (wantRifleCrouch && isLmg) ||
+			EmpiresSkirmishLogic::ShouldCrouchPause(m_iSkirmishStage >= 1, mode[0] == 's', dist,
+				m_iSkirmishPhase, effCrouchChance, randomFloat(0.0f, 1.0f));
 
 		Vector target;
 		bool found = false;
@@ -709,7 +723,9 @@ bool CBotEmpires::handleEmpiresSkirmish()
 			m_flSkirmishPhaseStarted = now;
 			m_iSkirmishPhase = 2;
 			++m_iSkirmishPauses;
-			m_flSkirmishPhaseUntil = now + (pause ? randomFloat(0.4f, 0.7f) : randomFloat(0.8f, 1.2f));
+			const float pauseDur = (pause && isLmg) ? randomFloat(0.9f, 1.5f) :
+				(pause ? randomFloat(0.45f, 0.85f) : randomFloat(0.8f, 1.2f));
+			m_flSkirmishPhaseUntil = now + pauseDur;
 		}
 	}
 
@@ -735,8 +751,16 @@ bool CBotEmpires::handleEmpiresSkirmish()
 	else
 	{
 		stopMoving();
-		if (m_iSkirmishPhase == 2 && dist > kCrouchRange && m_pButtons != nullptr)
-			m_pButtons->duck(0.1f);
+		const CBotWeapon* curWep = getCurrentWeapon();
+		const char* curWepName = (curWep != nullptr && curWep->getWeaponInfo() != nullptr) ?
+			curWep->getWeaponInfo()->getWeaponName() : nullptr;
+		const bool curIsLmg = curWepName != nullptr &&
+			(std::strcmp(curWepName, "emp_nf_50cal") == 0 ||
+			 std::strcmp(curWepName, "emp_imp_hmachinegun") == 0);
+		const bool crouchForRifle = EmpiresSkirmishLogic::ShouldRifleCrouchFire(
+			rcbot_empires_rifle_crouch_fire.GetBool(), classId, curIsLmg, dist, true, false);
+		if (((m_iSkirmishPhase == 2 && dist > kCrouchRange) || crouchForRifle) && m_pButtons != nullptr)
+			m_pButtons->duck(0.15f);
 	}
 	setLookAtTask(LOOK_ENEMY);
 	setMoveLookPriority(saved);

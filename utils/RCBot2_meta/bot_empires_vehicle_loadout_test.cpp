@@ -328,6 +328,33 @@ int main()
 			"VL-W4B-14 admin heavy_min_res=2000 locks Medium/Heavy at 1950");
 	}
 
+	// Wave 6-8: Artillery exclusion, armor plate HP, custom weapon loadouts, tier/privilege caps.
+	{
+		Require(IsArtilleryChassis(4) && IsArtilleryChassis(12), "VL-W6-1 artillery chassis detected");
+		Require(!IsArtilleryChassis(3) && !IsArtilleryChassis(13), "VL-W6-2 combat tanks are not artillery");
+		Require(PlateHealthForArmorType(kArmorPlain) == 70, "VL-W6-3 plain armor plate HP");
+		Require(PlateHealthForArmorType(kArmorComposite) == 100, "VL-W6-4 composite armor plate HP");
+		Require(PlateHealthForArmorType(kArmorReactive) == 110, "VL-W6-5 reactive armor plate HP");
+		Require(PlateHealthForArmorType(kArmorRegenerative) == 80, "VL-W6-6 regenerative armor plate HP");
+		Require(PlateHealthForArmorType(kArmorAblative) == 100, "VL-W6-6b ablative armor plate HP");
+		Require(ChassisTier(2) == 1 && ChassisTier(3) == 2 && ChassisTier(5) == 3, "VL-W6-7 NF chassis tiers");
+		Require(ChassisTier(10) == 1 && ChassisTier(11) == 2 && ChassisTier(13) == 3, "VL-W6-8 BE chassis tiers");
+
+		bool allTech[EmpiresCommanderEconomy::kResearchItemCount] = {};
+		for (int i = 0; i < EmpiresCommanderEconomy::kResearchItemCount; ++i) allTech[i] = true;
+		const Loadout customHeavy = ChoosePurchaseLoadout(false, false, allTech, 2500.0f, false, false, true, 3, 0U);
+		Require(customHeavy.chassis == 13 && customHeavy.cannonWeapon >= 0, "VL-W6-9 custom BE heavy loadout built");
+		Require(customHeavy.armorType != kArmorPlain, "VL-W6-10 custom loadout uses researched armor");
+
+		// Tier cap & privilege fallback mask.
+		const Loadout capped = ChoosePurchaseLoadout(true, false, allTech, 2000.0f, false, false, true, 1, 0U);
+		Require(ChassisTier(capped.chassis) <= 1, "VL-W6-11 maxChassisTier=1 caps to Light/AFV");
+		const unsigned int blockHeavy = (1U << 5);
+		const Loadout unblocked = ChoosePurchaseLoadout(true, false, allTech, 2000.0f, false, false, true, 3, blockHeavy);
+		Require(unblocked.chassis != 5 && !IsArtilleryChassis(unblocked.chassis),
+			"VL-W6-12 blocked chassis mask falls back cleanly without picking artillery");
+	}
+
 	std::cout << "PASS vehicle loadout policy\n";
 	return 0;
 }

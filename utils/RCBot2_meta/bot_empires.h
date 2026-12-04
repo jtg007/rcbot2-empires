@@ -307,6 +307,15 @@ void EmpiresInjectNearDeath(int team, const Vector& at, const Vector& threat);
 void EmpiresCommanderOrdersLevelReset(); // bot_empires_commander_orders.cpp
 bool EmpiresCommanderOrderIsOurs(int team, int client); // bot_empires_commander_orders.cpp
 bool EmpiresOrderIsFromSquadLeader(edict_t* e);         // bot_empires_commander_orders.cpp (+0x152d)
+// Wave 6: unified human chat commands (!sl, revive, ammo, vehicle handover) & comm kick vote.
+void EmpiresHandleHumanChatCommand(edict_t* speaker, const char* text, bool teamOnly);
+void EmpiresRecordHumanCommKickVote(edict_t* voter);
+bool EmpiresIsCommVoteOutHoldoff(int team, float now);
+void EmpiresRequestVehicleHandover(int vehicleEntIndex, int humanUserId, float now);
+bool EmpiresConsumeVehicleHandoverRequest(int vehicleEntIndex, float now);
+bool EmpiresVehicleHandoverIgnored(int vehicleEntIndex, float now);
+void EmpiresMarkVehicleHandoverIgnored(int vehicleEntIndex, float now);
+bool EmpiresBotIsClearingWreck(const class CBot* bot, const edict_t* vehicle);
 
 // 3.10b step 3: a vehicle's "I need ammo" call (emp_menu_command 29), one slot per vehicle (up to
 // kEmpiresAmmoRequestSlots per team); an engineer walks over and places a supply crate
@@ -345,6 +354,15 @@ struct EmpiresVehicleBrain
 	int factoryIndex = -1;
 	bool buyInPlace = false;
 	bool wantJeep = false;
+	bool preserveCustomLoadout = false; // Wave 6: human Guard-assigned empty tank keeps custom weapons/armor/engine
+	int guardDriveAckVeh = -1;          // Wave 6: last vehicle entity index acknowledged with vocal Roger
+	float humanPassengerSince = 0.0f;   // Wave 6: when a human first entered passenger seat 1..7
+	int activeCannonWeaponId = 12;      // Wave 7: active cannon weapon ID for exact ballistics
+	int activeMissileWeaponId = 27;     // Wave 7: active missile weapon ID for exact ballistics
+	int targetBuildingEnt = -1;         // Wave 8: building/turret zero-damage reposition guard
+	int targetBuildingLastHp = -1;
+	float targetBuildingFireAt = 0.0f;
+	int targetBuildingNoDmgStalls = 0;
 	int purchaseStep = 0;
 	EmpiresVehicleLoadout::Loadout purchaseLoadout;
 	EmpiresVehicleLoadout::Loadout refitLoadout;
@@ -1053,6 +1071,10 @@ public:
 	EmpiresPriority::GuardTargetKind classifyEmpiresGuardTarget(int targetEnt) const;
 	Vector computeEmpiresGuardFollowSpot(edict_t* targetEdict, EmpiresPriority::GuardTargetKind kind) const;
 	bool getEmpiresFollowHumanSquadLeaderAnchor(Vector& outAnchor, EmpiresPriority::GuardTargetKind& outKind) const;
+	bool isFollowingBotSquadLeader() const;
+	bool handleEmpiresFollowBotSquadLeader(bool regroupOnly = false);
+	void tickEmpiresBotSquadLeaderPowers();
+	int getWreckClearTarget() const { return m_iWreckClearTarget; }
 	bool isActivelyBuildingWall(const edict_t* wall) const;
 	void noteEmpiresBlockedEnemyWall(edict_t* wall);
 
