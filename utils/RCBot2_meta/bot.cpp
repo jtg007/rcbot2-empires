@@ -95,6 +95,7 @@
 #include "bot_getprop.h"
 #include "bot_profiling.h"
 #include "bot_mods.h"
+#include "bot_empires_build_request.h"
 
 #include "rcbot/logging.h"
 #include "rcbot/entprops.h"
@@ -4668,12 +4669,29 @@ int EmpiresBotNameTeam(const char* name)
 	return 0;
 }
 
+// Set by ApplyDistinctBotName: the name came from a list, not from a profile, addbot or rename.
+static bool s_generatedBotName[RCBOT_MAXPLAYERS + 1] = {};
+// Names given this way; the player info shows a new name only frames later (two bots became "Alpha" at once).
+static std::string s_givenBotName[RCBOT_MAXPLAYERS + 1];
+const char* EmpiresGivenBotName(const edict_t* e)
+{
+	const int index = e != nullptr && engine != nullptr ? engine->IndexOfEdict(e) : 0;
+	return index > 0 && index <= RCBOT_MAXPLAYERS ? s_givenBotName[index].c_str() : "";
+}
+bool EmpiresBotNameGenerated(const edict_t* e)
+{
+	const int index = e != nullptr && engine != nullptr ? engine->IndexOfEdict(e) : 0;
+	return index > 0 && index <= RCBOT_MAXPLAYERS && s_generatedBotName[index];
+}
+
 void ApplyDistinctBotName(edict_t* pEdict, const char* szName, int team, int botClass)
 {
 	(void)botClass;
 	if (pEdict == nullptr || engine == nullptr || playerinfomanager == nullptr)
 		return;
 	char name[48];
+	if (const int index = engine->IndexOfEdict(pEdict); index > 0 && index <= RCBOT_MAXPLAYERS)
+		s_generatedBotName[index] = szName == nullptr || *szName == '\0';
 	// Another connected player has this exact name (whole=true) or this generated surname.
 	auto taken = [pEdict](const char* candidate, bool whole) {
 		for (int i = 1; i <= gpGlobals->maxClients; ++i)
@@ -4683,6 +4701,8 @@ void ApplyDistinctBotName(edict_t* pEdict, const char* szName, int team, int bot
 			const char* other = info != nullptr && info->IsConnected() ? info->GetName() : nullptr;
 			if (other == nullptr)
 				continue;
+			if (i <= RCBOT_MAXPLAYERS && !s_givenBotName[i].empty() && CBots::getBotPointer(e) != nullptr)
+				other = s_givenBotName[i].c_str();
 			const char* compare = whole ? other : GeneratedSurname(other);
 			if (compare != nullptr && std::strcmp(compare, candidate) == 0)
 				return true;
@@ -4695,7 +4715,13 @@ void ApplyDistinctBotName(edict_t* pEdict, const char* szName, int team, int bot
 	{
 		snprintf(name, sizeof(name), "%s", szName);
 		for (int n = 2; n < 100 && taken(name, true); ++n)
-			snprintf(name, sizeof(name), "%s (%d)", szName, n);
+		{
+			// Player names hold 31 bytes: shorten the name, not the number.
+			char suffix[8];
+			snprintf(suffix, sizeof(suffix), " (%d)", n);
+			snprintf(name, sizeof(name), "%s%s", EmpiresBuildRequest::CleanName(szName,
+				EmpiresBuildRequest::kMaxNameBytes - std::strlen(suffix)).c_str(), suffix);
+		}
 	}
 	else if (empires && (team == 2 || team == 3))
 	{
@@ -4764,6 +4790,8 @@ void ApplyDistinctBotName(edict_t* pEdict, const char* szName, int team, int bot
 		}
 	}
 	engine->SetFakeClientConVarValue(pEdict, "name", name);
+	if (const int index = engine->IndexOfEdict(pEdict); index > 0 && index <= RCBOT_MAXPLAYERS)
+		s_givenBotName[index] = name;
 }
 
 bool CBots :: createBot (const char *szClass, const char *szTeam, const char *szName, int *outSlot)

@@ -3,6 +3,7 @@
 // bot_empires_commander_economy.h; the rules the game enforces are in
 // reverse-engineering/notes/buildings.md ("Commander building via `emp_build`").
 #include "bot_empires.h"
+#include "bot_empires_build_request.h"
 #include "bot_empires_binary.h"
 #include "bot_empires_team_economy.h"
 #include "in_buttons.h"
@@ -10,6 +11,7 @@
 #include "bot_cvars.h"
 #include "bot_getprop.h"
 #include "bot_globals.h"
+#include "bot_schedule.h"
 #include "bot_empires_native_placement.h"
 
 #include <chrono>
@@ -35,6 +37,9 @@ extern IServerPluginHelpers* helpers;
 extern IServerGameEnts* servergameents;
 
 int EmpiresVehiclePlayerVehicle(const CBotEmpires* bot, const edict_t* player);
+EmpiresBuildRequest::Queue& EmpiresBuildRequests(int team); // bot_empires_build_request.cpp
+void EmpiresBuildRequestReply(edict_t* commander, const EmpiresBuildRequest::Request& request, const char* result,
+	const char* text); // bot_empires_build_request.cpp
 bool CGameRulesShouldCollide(int collisionGroup0, int collisionGroup1);
 
 namespace
@@ -67,6 +72,11 @@ constexpr int kMaxAssignTries = 6;
 constexpr float kCommanderZoneMin = 4000.0f; // run 155132: 3023 lost prey standing at the base edge (4031)
 constexpr float kCommanderZoneMax = 6000.0f;
 constexpr float kCommanderZoneMargin = 1500.0f;
+// Unfinished own buildings at which player requests wait; higher than the own plan's limit, because the
+// asking player often builds it himself.
+constexpr int kWishMaxUnfinished = 6;
+constexpr float kWishRadius = 1800.0f;
+constexpr float kWishedSeconds = 240.0f; // engineers prefer a requested building this long
 // Farther than rcbot_empires_commander_drive_from: drive the CV first, stop this far
 // before the building (at most half the way).
 constexpr float kCommanderDriveStop = 700.0f;
@@ -200,6 +210,31 @@ bool ExitLaneClear(const Vector& at, float yaw)
 			return false;
 	}
 	return true;
+}
+
+int CountWalls(const Vector& at)
+{
+	int count = 0;
+	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+	{
+		edict_t* e = engine->PEntityOfEntIndex(i);
+		if (e != nullptr && !e->IsFree() && e->GetClassName() != nullptr && !MarkedForDeletion(e) &&
+			std::strncmp(e->GetClassName(), "emp_", 4) == 0 && std::strstr(e->GetClassName(), "wall") != nullptr &&
+			(CBotGlobals::entityOrigin(e) - at).Length2D() < 600.0f)
+			++count;
+	}
+	return count;
+}
+
+// Ground height at (x, y) near z.
+float GroundAt(const float x, const float y, const float z)
+{
+	CTraceFilterWorldOnly filter;
+	Ray_t ray;
+	trace_t hit;
+	ray.Init(Vector(x, y, z + 120.0f), Vector(x, y, z - 300.0f));
+	enginetrace->TraceRay(ray, MASK_PLAYERSOLID_BRUSHONLY, &filter, &hit);
+	return !hit.startsolid && hit.fraction < 1.0f ? hit.endpos.z : z;
 }
 
 class FactoryLaneBuildingFilter : public CTraceFilter
@@ -417,6 +452,61 @@ bool FindRemoteFactorySite(const EmpiresNativePlacement::ContextIdentity& contex
 }
 
 // 3.20: where the team knows an enemy is (fair intel); with rcbot_empires_fair_intel off the live position.
+// Valid spots around an asking player, nearest first, on rings 200 apart. The navmesh candidates of the base
+// search are too sparse for one place: no pad, radar or factory spot in 13-37 of them (20261204-185200).
+static EmpiresSpatial::SearchResult FindWishSpots(const EmpiresNativePlacement::ContextIdentity& context, const Vector& at,
+	const int type)
+{
+	EmpiresSpatial::SearchResult result;
+	if (enginetrace == nullptr)
+		return result;
+	CTraceFilterWorldOnly filter;
+	Vector atMesh;
+	const bool mesh = RCBotNavMesh::ClosestPointOnMesh(at, 400.0f, atMesh);
+	for (float radius = 200.0f; radius <= kWishRadius && result.accepted.size() < EmpiresSpatial::MaxAccepted; radius += 200.0f)
+	{
+		const int steps = int(6.2831853f * radius / 250.0f) + 1;
+		for (int i = 0; i < steps && result.accepted.size() < EmpiresSpatial::MaxAccepted; ++i)
+		{
+			const float angle = 6.2831853f * float(i) / float(steps);
+			const Vector top(at.x + std::cos(angle) * radius, at.y + std::sin(angle) * radius, at.z + 250.0f);
+			Ray_t ray;
+			ray.Init(top, top - Vector(0, 0, 900.0f));
+			trace_t hit;
+			enginetrace->TraceRay(ray, MASK_PLAYERSOLID_BRUSHONLY, &filter, &hit);
+			if (hit.startsolid || hit.fraction >= 1.0f)
+				continue;
+			const Vector spot = hit.endpos + Vector(0, 0, 1.0f);
+			// Same level as the player, not the trench beside him (turret 335 below, 20261204-185622).
+			if (std::fabs(spot.z - at.z) > (std::max)(120.0f, radius * 0.35f))
+				continue;
+			++result.nativeQueries;
+			if (EmpiresNativePlacement::CanPlaceNative(context, spot, type) != EmpiresNativePlacement::Result::Valid)
+			{
+				++result.invalid;
+				continue;
+			}
+			Vector spotMesh;
+			if (mesh && (!RCBotNavMesh::ClosestPointOnMesh(spot, 150.0f, spotMesh) || std::fabs(spotMesh.z - spot.z) > 64.0f ||
+				!RCBotNavMesh::CanReachComponent(atMesh, spotMesh)))
+				continue;
+			EmpiresSpatial::BarracksPlacementCandidate candidate;
+			candidate.origin = {spot.x, spot.y, spot.z};
+			candidate.distanceSquared = double(radius) * radius;
+			candidate.nativeValidity = EmpiresNativePlacement::Result::Valid;
+			result.accepted.push_back(candidate);
+		}
+	}
+	result.valid = unsigned(result.accepted.size());
+	result.hasSelected = !result.accepted.empty();
+	if (result.hasSelected)
+	{
+		result.selected = result.accepted.front();
+		result.status = EmpiresSpatial::Status::Found;
+	}
+	return result;
+}
+
 static bool EnemyKnownAt(int team, edict_t* enemy, Vector& at)
 {
 	return EmpiresTeamIntelKnownPos(team, enemy, at);
@@ -1002,6 +1092,21 @@ CBotEmpires* CBotEmpires::commanderSeatCandidate(int team)
 
 // Run 121241 (production values): both seat candidates spent 20 min on refinery turrets
 // (15 failed) and NF never got a commander (4 seat attempts lost to turret restarts).
+CBotEmpires* CBotEmpires::empiresBotCommander(int team)
+{
+	for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
+	{
+		CBot* bot = CBots::getBot(slot);
+		if (bot == nullptr || !bot->inUse() || bot->getEdict() == nullptr || !bot->isAlive() || bot->isControlledTestOnly() ||
+			CClassInterface::getTeam(bot->getEdict()) != team)
+			continue;
+		CBotEmpires* empires = static_cast<CBotEmpires*>(bot);
+		if (empires->m_iCommanderEntryStage != 0 || empires->m_iCommanderBuildStage != 0)
+			return empires;
+	}
+	return nullptr;
+}
+
 bool CBotEmpires::commanderDutyBlocksSideTasks()
 {
 	// Stage 5 is the commander's own turret trip: block all OTHER side tasks (revive/heal/squad/
@@ -1294,7 +1399,22 @@ void CBotEmpires::tickCommanderEconomy()
 	if (m_iCommanderBuildStage == 2)
 	{
 		if (m_iBuildAssignStage != 0)
-			return;
+		{
+			if (!EmpiresBuildRequests(team).HasBuilding())
+				return;
+			// A player waits for a building: back into the seat first (a factory took him over 130 s, 20261204-190342).
+			RCBOT_DIAG("[RCBOT2] build-assign result=PREEMPTED userid=%d building=%d reason=build-request\n",
+				engine->GetPlayerUserId(m_pEdict), m_hBuildAssignBuilding.get() != nullptr ?
+				engine->IndexOfEdict(m_hBuildAssignBuilding.get()) : -1);
+			if (isEmpiresEngineerRepairActionActive())
+				failEmpiresEngineerRepairAction("build-request");
+			cancelNavigationAttempt("build-request");
+			if (m_pSchedules != nullptr)
+				m_pSchedules->freeMemory();
+			m_iBuildAssignStage = 0;
+			state.nextEntryTry = 0.0f;
+			state.entryAttempts = 0;
+		}
 		RCBOT_DIAG("[RCBOT2] commander-build result=DONE userid=%d\n", engine->GetPlayerUserId(m_pEdict));
 		m_iCommanderBuildStage = 0;
 	}
@@ -1355,6 +1475,64 @@ void CBotEmpires::tickCommanderEconomy()
 	float resources = 0.0f;
 	const bool haveResources = ReadTeamResources(team, resources);
 
+	// --- Result of a building request from team chat. Before the drives and self-builds below, which return: the
+	// commander drove off to the barracks he had just placed and the player got no answer (20261204-185912). ---
+	EmpiresBuildRequest::Queue& wishes = EmpiresBuildRequests(team);
+	if (state.wishVerify && now >= state.verifyAt)
+	{
+		state.wishVerify = false;
+		state.verifyPending = false;
+		int created = -1;
+		for (const BuildingInfo& info : buildings)
+			if (info.type == state.verifyType &&
+				std::find(state.verifyBefore.begin(), state.verifyBefore.end(), info.entity) == state.verifyBefore.end())
+				created = info.entity;
+		if (created > 0)
+		{
+			const Vector at = CBotGlobals::entityOrigin(engine->PEntityOfEntIndex(created));
+			const Vector asked(state.wish.at[0], state.wish.at[1], state.wish.at[2]);
+			RCBOT_DIAG("[RCBOT2] build-request created type=%d entity=%d pos=(%.0f %.0f %.0f) distance=%.0f resources=%.0f->%.0f\n",
+				state.verifyType, created, at.x, at.y, at.z, (at - asked).Length2D(), state.verifyResources, resources);
+			EmpiresBuildRequestReply(m_pEdict, state.wish, "built", state.verifyType == MgTurret ? "MG turret placed, needs an engineer" :
+				state.verifyType == MlTurret ? "ML turret placed, needs an engineer" : "placed, needs an engineer");
+			if (rcbot_empires_build_request_priority.GetBool())
+				state.wished.push_back({created, int(engine->PEntityOfEntIndex(created)->m_NetworkSerialNumber), now + kWishedSeconds});
+		}
+		else
+			EmpiresBuildRequestReply(m_pEdict, state.wish, "rejected", "can't build it here");
+	}
+	if (state.wishWallVerifyAt > 0.0f && now >= state.wishWallVerifyAt)
+	{
+		state.wishWallVerifyAt = 0.0f;
+		const int pieces = CountWalls(Vector(state.wish.at[0], state.wish.at[1], state.wish.at[2])) - state.wishWallsBefore;
+		RCBOT_DIAG("[RCBOT2] build-request walls pieces=%d try=%d\n", pieces, state.wish.tries);
+		if (pieces > 0)
+		{
+			EmpiresBuildRequestReply(m_pEdict, state.wish, "built", "placed, needs an engineer");
+			for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities && rcbot_empires_build_request_priority.GetBool(); ++i)
+			{
+				edict_t* w = engine->PEntityOfEntIndex(i);
+				int hp = 0, maxHp = 0;
+				if (IsClass(w, "emp_eng_walls") && !MarkedForDeletion(w) && CClassInterface::getTeam(w) == team &&
+					(CBotGlobals::entityOrigin(w) - Vector(state.wish.at[0], state.wish.at[1], state.wish.at[2])).Length2D() < 600.0f &&
+					readEmpiresEntityIntProperty(w, "m_iHealth", hp) && readEmpiresEntityIntProperty(w, "m_iMaxHealth", maxHp) && hp < maxHp)
+					state.wished.push_back({i, int(w->m_NetworkSerialNumber), now + kWishedSeconds});
+			}
+		}
+		else if (state.wish.tries >= 2)
+			EmpiresBuildRequestReply(m_pEdict, state.wish, "rejected", "no room for a wall in front of you");
+		if (pieces > 0 || state.wish.tries >= 2)
+			wishes.Remove(state.wish.userId);
+		else
+			wishes.Postpone(state.wish.userId, now);
+	}
+
+	tickPlayerRequests(team);
+	EmpiresBuildRequest::Request researchWish;
+	const bool wantsResearch = wishes.Take(EmpiresBuildRequest::Kind::Research, researchWish);
+	const char* researchAnswer = "everything is researched on this server";
+	char researchText[96];
+
 	// --- Research (TODO 5.1): unlock Vehicle Factory first, then continue with turret,
 	// APC-spawn and Mechanical tank upgrades once a factory is placed or the pool covers it and the item.
 	// With emp_sv_research_complete 1 (test server) everything is unlocked and this is skipped. ---
@@ -1389,7 +1567,23 @@ void CBotEmpires::tickCommanderEconomy()
 				factoryPlaced = factoryPlaced || info.type == VehicleFactory;
 			const int next = NextResearch(research.done, factoryPlaced, resources);
 			const bool postFactory = researchUnlocked;
-			const bool affordResearch = !postFactory || resources >= 350.0f;
+			// A player asked: start without the usual reserve.
+			const bool affordResearch = !postFactory || resources >= 350.0f || wantsResearch;
+			if (wantsResearch)
+			{
+				const int item = research.active != 0 ? research.active : next;
+				if (!research.building)
+					researchAnswer = "we need a finished radar first";
+				else if (item == 0)
+					researchAnswer = "nothing useful left right now";
+				else
+				{
+					snprintf(researchText, sizeof(researchText), "%s %s", research.active == 0 ? "starting" :
+						research.paused ? "resuming" : "already running:", ResearchName(item));
+					researchAnswer = researchText;
+				}
+				state.nextResearch = (std::min)(state.nextResearch, now);
+			}
 			if (research.building && affordResearch && now >= state.nextResearch &&
 				((research.active != 0 && research.paused) || (research.active == 0 && next != 0)))
 			{
@@ -1427,6 +1621,9 @@ void CBotEmpires::tickCommanderEconomy()
 			}
 		}
 	}
+
+	if (wantsResearch)
+		EmpiresBuildRequestReply(m_pEdict, researchWish, "research", researchAnswer);
 
 	Inventory inventory;
 	int unfinished = 0;
@@ -1816,6 +2013,7 @@ void CBotEmpires::tickCommanderEconomy()
 	bool haveFinishedBarracks = false;
 	for (const BuildingInfo& info : buildings)
 		haveFinishedBarracks = haveFinishedBarracks || (info.type == Barracks && !info.underConstruction);
+	const bool selfBuild = commanderEngineer && !wishes.HasBuilding(); // stays in the seat for an open player request
 	std::vector<std::pair<int, const BuildingInfo*>> byTier;
 	for (const BuildingInfo& info : buildings)
 	{
@@ -1826,8 +2024,50 @@ void CBotEmpires::tickCommanderEconomy()
 		const bool damaged = readEmpiresEntityBoolProperty(e, "m_bFullyBuilt", fullyBuilt) && fullyBuilt;
 		byTier.push_back({EmpiresPriority::BuildingTier(e->GetClassName(), !haveFinishedBarracks, damaged), &info});
 	}
-	std::stable_sort(byTier.begin(), byTier.end(), [](const std::pair<int, const BuildingInfo*>& a,
-		const std::pair<int, const BuildingInfo*>& b) { return a.first < b.first; });
+	// What a player asked for comes before every other core building (rcbot_empires_build_request_priority).
+	state.wished.erase(std::remove_if(state.wished.begin(), state.wished.end(), [&](const CommanderEconomyState::Wished& w)
+	{
+		edict_t* e = engine->PEntityOfEntIndex(w.entity);
+		return e == nullptr || e->IsFree() || int(e->m_NetworkSerialNumber) != w.serial || now >= w.until ||
+			w.until - now > kWishedSeconds;
+	}), state.wished.end());
+	std::vector<BuildingInfo> wishedWalls;
+	wishedWalls.reserve(state.wished.size());
+	for (const auto& w : state.wished)
+	{
+		edict_t* e = engine->PEntityOfEntIndex(w.entity);
+		bool listed = false;
+		for (auto& entry : byTier)
+			if (entry.second->entity == w.entity)
+			{
+				entry.first = (std::min)(entry.first, int(EmpiresPriority::TIER_CORE));
+				listed = true;
+			}
+		BuildingInfo info;
+		info.entity = w.entity;
+		info.type = -1; // a wall piece: no building type
+		info.underConstruction = true;
+		if (!listed && IsClass(e, "emp_eng_walls") && readEmpiresEntityIntProperty(e, "m_iHealth", info.health) &&
+			readEmpiresEntityIntProperty(e, "m_iMaxHealth", info.maxHealth) && info.health < info.maxHealth)
+		{
+			wishedWalls.push_back(info);
+			byTier.push_back({EmpiresPriority::TIER_FRONT, &wishedWalls.back()});
+		}
+	}
+	const auto isWished = [&](int entity)
+	{
+		for (const auto& w : state.wished)
+			if (w.entity == entity)
+				return true;
+		return false;
+	};
+	std::stable_sort(byTier.begin(), byTier.end(), [&](const std::pair<int, const BuildingInfo*>& a,
+		const std::pair<int, const BuildingInfo*>& b)
+	{
+		if (a.first != b.first)
+			return a.first < b.first;
+		return isWished(a.second->entity) && !isWished(b.second->entity);
+	});
 	for (const auto& tiered : byTier)
 	{
 		const BuildingInfo& info = *tiered.second;
@@ -1836,7 +2076,7 @@ void CBotEmpires::tickCommanderEconomy()
 		for (CBotEmpires* engineer : engineers)
 			if (EmpiresPriority::Preempts(tier, engineer->empiresEngineerJob()))
 				candidates.push_back(engineer);
-		if (candidates.empty() && !commanderEngineer)
+		if (candidates.empty() && !selfBuild)
 			continue;
 		edict_t* building = engine->PEntityOfEntIndex(info.entity);
 		// An unfinished vehicle factory (350 HP, the team's vehicles wait for it) takes more than one builder.
@@ -1897,7 +2137,7 @@ void CBotEmpires::tickCommanderEconomy()
 		const bool scratch = info.health * 4 >= info.maxHealth * 3;
 		if (scratch && candidates.empty())
 			continue;
-		if (commanderEngineer && !scratch)
+		if (selfBuild && !scratch)
 		{
 			const Vector at = CBotGlobals::entityOrigin(building);
 			const float cvDistance = (at - vehicleOrigin).Length();
@@ -1992,7 +2232,7 @@ void CBotEmpires::tickCommanderEconomy()
 		// last held this order goes last when another one exists (a stalled walk is not repeated by him).
 		// The vehicle factory: the nearest preemptable engineer, whatever his job (the walk dominated:
 		// DMZ 27.11. an engineer 6500 HU away got it, the build started 30/82 s after placement).
-		const bool nearestFirst = factoryBuild && rcbot_empires_factory_builders.GetInt() > 1;
+		const bool nearestFirst = (factoryBuild && rcbot_empires_factory_builders.GetInt() > 1) || isWished(info.entity);
 		std::sort(candidates.begin(), candidates.end(), [&](CBotEmpires* a, CBotEmpires* b)
 		{
 			const bool aLast = engine->GetPlayerUserId(a->getEdict()) == tries->lastUserId;
@@ -2037,10 +2277,10 @@ void CBotEmpires::tickCommanderEconomy()
 		const bool assigned = chosen->requestEmpiresBuildAssignment(building, tier);
 		if (assigned)
 			tries->lastUserId = engine->GetPlayerUserId(chosen->getEdict());
-		RCBOT_DIAG("[RCBOT2] commander-econ assign building=%d class=%s health=%d/%d engineer_userid=%d requested=%d try=%d tier=%s job=%s builder=%d/%d dist=%.0f\n",
+		RCBOT_DIAG("[RCBOT2] commander-econ assign building=%d class=%s health=%d/%d engineer_userid=%d requested=%d try=%d tier=%s job=%s builder=%d/%d dist=%.0f wished=%d\n",
 			info.entity, building->GetClassName(), info.health, info.maxHealth,
 			engine->GetPlayerUserId(chosen->getEdict()), assigned ? 1 : 0, tries->tries, EmpiresPriority::TierName(tier),
-			EmpiresPriority::TierName(job.tier), builders + 1, maxBuilders, chosen->distanceFrom(building));
+			EmpiresPriority::TierName(job.tier), builders + 1, maxBuilders, chosen->distanceFrom(building), isWished(info.entity) ? 1 : 0);
 		if (assigned)
 			freeEngineers.erase(std::remove(freeEngineers.begin(), freeEngineers.end(), chosen), freeEngineers.end());
 		break; // one assignment per tick
@@ -2050,7 +2290,7 @@ void CBotEmpires::tickCommanderEconomy()
 	// Only when no field engineer is available to do it, and on real economy only after a radar
 	// is placed so the commander does not abandon the CV and stall research at match start
 	// (coast 20261128-154057: NF commander left CV at t=20s for a turret, never placed a radar).
-	if (commanderEngineer && rcbot_empires_engineer_turrets.GetBool() && unfinished == 0 &&
+	if (selfBuild && rcbot_empires_engineer_turrets.GetBool() && unfinished == 0 &&
 		freeEngineers.empty() && (researchUnlocked || inventory.count[Radar] > 0) &&
 		now >= state.nextTurretCheck)
 	{
@@ -2167,7 +2407,88 @@ void CBotEmpires::tickCommanderEconomy()
 		return;
 	}
 
-	if (unfinished >= MaxUnfinished(livingEngineers))
+	// --- Building request from team chat: goes before the own plan. ---
+	for (EmpiresBuildRequest::Request expired; wishes.PopExpired(now, expired);)
+		if (!expired.told)
+			EmpiresBuildRequestReply(m_pEdict, expired, "expired", "not possible right now");
+	EmpiresBuildRequest::Request wish;
+	bool wished = !state.wishVerify && state.wishWallVerifyAt <= 0.0f && unfinished < kWishMaxUnfinished && wishes.Next(now, wish);
+	const Vector wishAt(wish.at[0], wish.at[1], wish.at[2]);
+	BuildType wishType = Refinery;
+	const auto refuseWish = [&](const char* result, const char* text)
+	{
+		EmpiresBuildRequestReply(m_pEdict, wish, result, text);
+		wishes.Remove(wish.userId);
+		wished = false;
+	};
+	if (wished)
+	{
+		float cost = 0.0f;
+		switch (wish.kind)
+		{
+		case EmpiresBuildRequest::Kind::Barracks: wishType = Barracks; break;
+		case EmpiresBuildRequest::Kind::Armory: wishType = Armory; break;
+		case EmpiresBuildRequest::Kind::VehicleFactory: wishType = VehicleFactory; break;
+		case EmpiresBuildRequest::Kind::RepairPad: wishType = Repair; break;
+		case EmpiresBuildRequest::Kind::Radar: wishType = Radar; break;
+		case EmpiresBuildRequest::Kind::Turret:
+		{
+			// Missiles against vehicles the team knows of or beside an own MG turret, else the MG.
+			wishType = MgTurret;
+			for (const BuildingInfo& info : buildings)
+				if (info.type == MgTurret &&
+					(CBotGlobals::entityOrigin(engine->PEntityOfEntIndex(info.entity)) - wishAt).Length2D() < 900.0f)
+					wishType = MlTurret;
+			for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities && wishType == MgTurret; ++i)
+			{
+				edict_t* e = engine->PEntityOfEntIndex(i);
+				int eTeam = -1;
+				Vector at;
+				if (IsClass(e, "emp_vehicle") && readEmpiresIntProperty(e, "m_iTeamNum", eTeam) && eTeam == (team == 2 ? 3 : 2) &&
+					EmpiresVehicleAlive(this, e) && EnemyKnownAt(team, e, at) && (at - wishAt).Length2D() < 4000.0f)
+					wishType = MlTurret;
+			}
+			break;
+		}
+		case EmpiresBuildRequest::Kind::Wall: cost = 45.0f; break; // three pieces
+		default: break;
+		}
+		const bool wall = wish.kind == EmpiresBuildRequest::Kind::Wall;
+		if (!wall)
+			cost = kCost[wishType];
+		char text[96];
+		if (wishType == VehicleFactory && !researchUnlocked)
+			refuseWish("not-researched", "not researched yet");
+		else if (wishType == Radar && inventory.count[Radar] > 0)
+			refuseWish("exists", "we already have one");
+		else if (resources < cost)
+		{
+			snprintf(text, sizeof(text), "not enough resources (%.0f of %.0f)", resources, cost);
+			refuseWish("money", text);
+		}
+		else if (wall)
+		{
+			float yaw = 0.0f;
+			const char* source = "none";
+			if (!FrontYaw(wishAt, team, yaw, source))
+				yaw = RAD2DEG(std::atan2(wishAt.y - home.y, wishAt.x - home.x)); // away from the own base
+			// Straight across the front first, then turned by 45 degrees to either side.
+			yaw += wish.tries == 1 ? 45.0f : wish.tries >= 2 ? -45.0f : 0.0f;
+			float a[2], b[2];
+			EmpiresBuildRequest::WallLine(wishAt.x, wishAt.y, std::cos(DEG2RAD(yaw)), std::sin(DEG2RAD(yaw)), a, b);
+			char command[192];
+			snprintf(command, sizeof(command), "emp_build 7 %.1f %.1f %.1f %.1f %.1f %.1f\n", double(a[0]), double(a[1]),
+				double(GroundAt(a[0], a[1], wishAt.z)), double(b[0]), double(b[1]), double(GroundAt(b[0], b[1], wishAt.z)));
+			state.wish = wish;
+			state.wishWallsBefore = CountWalls(wishAt);
+			state.wishWallVerifyAt = now + kVerifyDelay;
+			RCBOT_DIAG("[RCBOT2] build-request submit kind=Wall try=%d yaw=%.0f source=%s cmd=%s", wish.tries, yaw, source, command);
+			helpers->ClientCommand(m_pEdict, command);
+			return;
+		}
+	}
+
+	if (unfinished >= MaxUnfinished(livingEngineers) && !wished)
 	{
 		// Waiting for Engineers to finish: the next building is still planned (run p49931: the
 		// reserve expired here and a tank was bought from the radar's money).
@@ -2181,6 +2502,9 @@ void CBotEmpires::tickCommanderEconomy()
 	const bool siteEnemyKnown = (siteEnemyCv - vehicleOrigin).Length2D() > 100.0f;
 	std::vector<Site> escortSites;
 	std::vector<Site> refinerySites;
+	Site wishSite{-1, Vector(0, 0, 0), 0.0f, 0.0f, false}; // free point nearest to the asking player
+	float wishSiteDistance = 4000.0f; // CanBuildAt: a living teammate within 4000
+	bool wishSiteBlocked = false;
 	std::vector<Vector> friends;
 	std::vector<Vector> engineersOnFoot;
 	bool escortStillWalking = false;
@@ -2244,6 +2568,12 @@ void CBotEmpires::tickCommanderEconomy()
 			continue;
 		const bool enemySide = siteEnemyKnown && (origin - siteEnemyCv).Length2D() < vehicleDistance;
 		const Site site{resIndex, origin, vehicleDistance, income, enemySide};
+		if (wished && wishType == Refinery && (origin - wishAt).Length() < wishSiteDistance)
+		{
+			wishSite = site;
+			wishSiteDistance = (origin - wishAt).Length();
+			wishSiteBlocked = nearestFriend < kHullClearance || vehicleDistance < kHullClearance;
+		}
 		const RefinerySiteStatus status = ClassifyRefinerySite(waitEngineer, vehicleDistance,
 			nearestFriend, nearestEngineer, livingEngineers, kNearVehicleRange, kHullClearance);
 		if (status == RefinerySiteStatus::OutOfReach || status == RefinerySiteStatus::NeedsEngineer)
@@ -2254,6 +2584,21 @@ void CBotEmpires::tickCommanderEconomy()
 	std::stable_sort(refinerySites.begin(), refinerySites.end(), [](const Site& a, const Site& b) {
 		return RefineryScore(a.income, a.distance, a.enemySide) > RefineryScore(b.income, b.distance, b.enemySide);
 	});
+
+	if (wished && wishType == Refinery)
+	{
+		if (wishSite.resIndex < 0)
+			refuseWish("no-point", "no free resource point near you");
+		else if (wishSiteBlocked)
+		{
+			if (!wish.told)
+				EmpiresBuildRequestReply(m_pEdict, wish, "blocked", "step back from the resource point");
+			wishes.Postpone(wish.userId, now, true);
+			wished = false;
+		}
+		else
+			refinerySites.insert(refinerySites.begin(), wishSite);
+	}
 
 	// TODO 25 lane build-out (user 29.11.): with squad lanes active, each lane's own engineer walks to the free
 	// resource point of that lane nearest the own CV, so refineries go up along every lane at once instead of
@@ -2409,7 +2754,7 @@ void CBotEmpires::tickCommanderEconomy()
 	// factory; the search then knows the factory box and keeps its exit lane free.
 	bool forwardBarracks = false;
 	Vector forwardCenter = vehicleOrigin;
-	if (inventory.count[VehicleFactory] > 0 && resources >= kCost[Barracks] && now >= state.forwardBarracksRetryAt)
+	if (!wished && inventory.count[VehicleFactory] > 0 && resources >= kCost[Barracks] && now >= state.forwardBarracksRetryAt)
 	{
 		float nearestFactory = 1.0e9f;
 		for (const BuildingInfo& info : buildings)
@@ -2443,7 +2788,7 @@ void CBotEmpires::tickCommanderEconomy()
 	// General forward barracks near the front (TODO 5.23): once the core base is up, drop a second
 	// barracks near an on-foot teammate (preferring an Engineer) who is far from every own barracks
 	// and has no nearby enemy, so infantry spawn near the front (TODO 5.24).
-	if (!forwardBarracks && !laneMode && inventory.count[VehicleFactory] > 0 && inventory.count[Barracks] < 2 &&
+	if (!wished && !forwardBarracks && !laneMode && inventory.count[VehicleFactory] > 0 && inventory.count[Barracks] < 2 &&
 		now >= state.forwardBarracksRetryAt)
 	{
 		const Vector enemyCv = EnemyCommanderOrigin(vehicleOrigin, team);
@@ -2533,7 +2878,7 @@ void CBotEmpires::tickCommanderEconomy()
 	// rcbot_empires_lane_barracks_vf_first). Built beside an own soldier standing there (prefer the lane's engineer); with
 	// nobody there the lane's engineer walks to the resource point of the lane nearest the 45 % mark first.
 	const bool refineryChosen = (decision == Decision::Build || decision == Decision::Saving) && type == Refinery;
-	if (!forwardBarracks && laneMode && !refineryChosen && inventory.count[Refinery] >= 2 &&
+	if (!wished && !forwardBarracks && laneMode && !refineryChosen && inventory.count[Refinery] >= 2 &&
 		!(state.verifyPending && state.verifyType == Barracks) &&
 		now >= state.laneBarracksRetryAt)
 	{
@@ -2711,7 +3056,7 @@ void CBotEmpires::tickCommanderEconomy()
 	bool forwardPad = false;
 	const bool coreStep = (decision == Decision::Build || decision == Decision::Saving) &&
 		(type == Refinery || type == Radar || type == VehicleFactory || type == Barracks);
-	if (!forwardBarracks && !coreStep && inventory.count[Repair] >= 1 && inventory.count[Repair] < 2 &&
+	if (!wished && !forwardBarracks && !coreStep && inventory.count[Repair] >= 1 && inventory.count[Repair] < 2 &&
 		inventory.count[VehicleFactory] >= 1 && resources >= kCost[Repair] && now >= state.forwardPadRetryAt &&
 		now >= state.blockedUntil[Repair])
 	{
@@ -2773,9 +3118,14 @@ void CBotEmpires::tickCommanderEconomy()
 	// TODO 20: Under known enemy vehicle attack in the base, hold comfort/forward builds and
 	// place an anti-tank ML turret near the threat instead (playtest 160813: BE placed armory #444
 	// while two NF Light Tanks were shooting inside the base).
+	if (wished)
+	{
+		type = wishType;
+		decision = Decision::Build;
+	}
 	bool defenseMlOverride = false;
 	Vector defenseMlCenter = vehicleOrigin;
-	if (rcbot_empires_commander_build_under_fire.GetBool() && rcbot_empires_commander_first.GetInt() < 0 &&
+	if (!wished && rcbot_empires_commander_build_under_fire.GetBool() && rcbot_empires_commander_first.GetInt() < 0 &&
 		decision == Decision::Build)
 	{
 		const int enemyTeam = team == 2 ? 3 : 2;
@@ -2926,7 +3276,7 @@ void CBotEmpires::tickCommanderEconomy()
 		// 20261112-125413: factory on the pad entrance). Only if no circle has
 		// one, the nearest valid spot (the base must grow).
 		// Lanes and the pad's "behind" test around the search centre (a forward pad: the anchor, else the CV).
-		const Vector searchOrigin = forwardPad ? forwardCenter : vehicleOrigin;
+		const Vector searchOrigin = wished ? wishAt : forwardPad ? forwardCenter : vehicleOrigin;
 		const std::vector<Lane> lanes = ReservedLanes(searchOrigin);
 		// Reserve the base factory spot before the first radar/barracks covers it (Palmbay BE: the radar at
 		// (-6694 -9388) took the only spot (-7444 -9281), so the CV drove 8500 away). The existing site
@@ -3000,7 +3350,7 @@ void CBotEmpires::tickCommanderEconomy()
 		std::vector<Vector> teammateCenters;
 		bool teammateStage = false;
 		auto extendToTeammates = [&]() {
-			if (teammateStage || haveFirst || (type != VehicleFactory && type != Repair))
+			if (wished || teammateStage || haveFirst || (type != VehicleFactory && type != Repair))
 				return false;
 			teammateStage = true;
 			if (type == Repair)
@@ -3034,10 +3384,10 @@ void CBotEmpires::tickCommanderEconomy()
 			RCBOT_DIAG("[RCBOT2] commander-econ factory-fallback team=%d teammate_centers=%zu\n", team, teammateCenters.size());
 			return !teammateCenters.empty();
 		};
-		for (int ring = 0; !laneFree && (ring < 5 || (ring == 5 && extendToTeammates()) ||
+		for (int ring = 0; !laneFree && (wished ? ring < 1 : ring < 5 || (ring == 5 && extendToTeammates()) ||
 			ring < 5 + int(teammateCenters.size())); ++ring)
 		{
-			Vector center = defenseMlOverride ? defenseMlCenter : (forwardBarracks || forwardPad ? forwardCenter : vehicleOrigin);
+			Vector center = wished ? wishAt : defenseMlOverride ? defenseMlCenter : (forwardBarracks || forwardPad ? forwardCenter : vehicleOrigin);
 			if (ring >= 5)
 				center = teammateCenters[ring - 5];
 			else if (ring > 0)
@@ -3050,7 +3400,7 @@ void CBotEmpires::tickCommanderEconomy()
 			request.radius = kSearchRadius;
 			request.buildingType = int(type);
 			request.invalidSkipRadius = kInvalidSkipRadius;
-			search = EmpiresSpatial::SearchBarracksCandidates(context, request);
+			search = wished ? FindWishSpots(context, wishAt, int(type)) : EmpiresSpatial::SearchBarracksCandidates(context, request);
 			if (type == VehicleFactory)
 				RCBOT_DIAG("[RCBOT2] commander-econ factory-search team=%d ring=%d cv=(%.1f %.1f %.1f) center=(%.1f %.1f %.1f) result=%s areas=%u generated=%u plausible=%u queries=%u invalid=%u can_build_pass=%u truncated=%d\n",
 					team, ring, vehicleOrigin.x, vehicleOrigin.y, vehicleOrigin.z, center.x, center.y, center.z,
@@ -3158,6 +3508,14 @@ void CBotEmpires::tickCommanderEconomy()
 				team, int(type), gapSkipped, (haveGapFallback && usedRing == gapFallbackRing &&
 				at.x == gapFallback.x && at.y == gapFallback.y) ? 1 : 0, haveGapFallback ? gapFallbackGap : -1.0f,
 				rcbot_empires_factory_gap.GetFloat());
+		if (wished && (!haveFirst || (!laneFree && (inReserve(first.selected.origin) ||
+			(type == Repair && padBlocksLane(Vector(first.selected.origin.x, first.selected.origin.y, first.selected.origin.z)))))))
+		{
+			RCBOT_DIAG("[RCBOT2] build-request no-spot type=%d search=%s queries=%u invalid=%u reserve=%d gap=%d\n", int(type),
+				EmpiresSpatial::Name(search.status), search.nativeQueries, search.invalid, reserveSkipped, gapSkipped);
+			refuseWish("no-spot", "no room near you, or enemies too close");
+			return;
+		}
 		if (!haveFirst && type == VehicleFactory && state.siteValid &&
 			(state.site - vehicleOrigin).Length2D() <= 3800.0f &&
 			EmpiresNativePlacement::CanPlaceNative(context, state.site, int(type)) == EmpiresNativePlacement::Result::Valid)
@@ -3277,7 +3635,7 @@ void CBotEmpires::tickCommanderEconomy()
 		// Only with room for two unfinished buildings (TODO 9.4b): with one Engineer the factory would wait
 		// for the half-built barracks (Palmbay BE 20261125-144235: +217 s); then the factory goes first and
 		// forward-barracks-after places the barracks beside it once the factory stands.
-		if (type == VehicleFactory && MaxUnfinished(livingEngineers) >= 2 && now >= state.forwardBarracksRetryAt &&
+		if (!wished && type == VehicleFactory && MaxUnfinished(livingEngineers) >= 2 && now >= state.forwardBarracksRetryAt &&
 			resources >= kCost[Barracks])
 		{
 			const Vector vf(at.x, at.y, at.z);
@@ -3373,6 +3731,12 @@ void CBotEmpires::tickCommanderEconomy()
 	state.verifyResources = resources;
 	state.verifyAt = now + kVerifyDelay;
 	state.verifyPending = true;
+	state.wishVerify = wished;
+	if (wished)
+	{
+		state.wish = wish;
+		wishes.Remove(wish.userId);
+	}
 	RCBOT_DIAG("[RCBOT2] commander-econ submit type=%d cmd=%s", int(type), command);
 	helpers->ClientCommand(m_pEdict, command);
 }

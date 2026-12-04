@@ -52,6 +52,8 @@ Numbers like `3.25` are stable item IDs used in commits, logs and [docs/OPEN_WOR
 | Turret upgrade (5.6) | Verified | Rank 30+ engineers raise own turrets 1 to 3 (`DEV_TURRET_UPGRADE=1 scripts/dev_turret.sh`); natural rank 0 → 30+ gain and level 1 → 2 → 3 upgrades confirmed in 21-/22-bot Crossroads matches (`20261124-202404`, `20261126-194313`, `20261126-203307`). |
 | Ammo crates (3.10b, 3.10c) | Built | Answers a vehicle "I need ammo" call and a human infantry ammo call by placing a supply crate (`engSelect 7`). Two simultaneous calls unreliable; autonomous infantry requests open. |
 | EngiBots (7.1) | Built | Buyable base-engineer bots for human commanders (`/buildengibot`); only tested with the bot commander. See below. |
+| Infantry against vehicles | Built | Cover, an engineer wall, an ML turret; grenadiers use the mortar on soldiers and rockets on vehicles. Scripted test and one 20-bot match; see README cvars. |
+| Building requests | Built | Team-chat words (`ref`, `rax`, …) make a bot commander place that building near the player; `targets`, `orders`, `research`, `rec` and the SquadControl Plus request menu work too. Only tested with bots. See README. |
 | Refinery walls, radar, cameras (5.9, 5.31.4) | Built | Three-part wall on the refinery side facing the enemy CV (kit item 6, one chained line of four clicks), then a camera behind it (item 4) and, with a second detection slot from rank, a radar (item 5), each built up to full health; walls are free for engineers; one refinery per engineer (`bot_empires_deployables.cpp`, `scripts/dev_deploy.sh`). |
 | ML turret (5.31.3) | Open | Not implemented. |
 

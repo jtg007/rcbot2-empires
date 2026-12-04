@@ -108,3 +108,21 @@ Measurements (emp_streetsoffire, NF CV at (-7548 -14179 -192), probe `empires_co
 
 - `CEmpBuilding::Use` (`0x61e438`, `!InSameTeam` branch): requires activator class `+0x11c0 == 0` (Scout) and calls vfunc `+0x3c4` (`CEmpBuilding::CanBeSabotaged`).
 - `CEmpBuilding::CanBeSabotaged` (`0x613360`): returns `false` if `m_bFullyBuilt` (`+0x492`, set in `CEmpBuilding::SetHealth` at `0x61b2d5`) is 0; otherwise returns `!m_bSabotaged` (`+0x5c0`). Unbuilt enemy buildings ignore sabotage completely.
+
+## Walls by the commander (static, 2026-12-04)
+
+- Building type names (`GetBuildingType` 0x38d310): 0 Refinery, 1 Barracks, 2 Radar, 3 Armory, 4 Repair, 5 VehicleFactory,
+  **7 Wall**, 8 MGTurret, 9 MLTurret, 10 EngyCamera, 11 EngyRadar. Type 6 is unused.
+- `emp_build 7 x1 y1 z1 x2 y2 z2` (argc 8): 0x651df8 tests type 7 before the jump table and goes to 0x652a51: `CanBuildAt`
+  on both end points, then `CompleteWalls(p0, p1, player)` (0x652a9c). The coordinate form with one point has no wall branch.
+- The commander path in `CompleteWalls` also calls `CanBuildAt` per piece and uses the team wall limit, not the engineer allotment.
+
+## Recycling (2026-12-04)
+
+- `emp_building_recycle <entindex>` (0x64ac50): commander only (vtable +0x72c), same team; `RecycleStart(player, true)`. **Sent again
+  while `m_bRecycling` (+0x498) is set it cancels.** Also takes `emp_eng_walls` placed by the commander (owner 0, measured 20261204-203630).
+- `emp_eng_recycle` (0x64d150): own turret, camera, radar or wall piece in view, trace 115 from the eye (0x9d5a48), owner only (+0x494
+  `m_iOwner`); a wall piece not before its time at +0x638.
+- `emp_eng_recycle_1..4` -> `RecycleTurret(0..3)` 0x6594a0: index into the player's turret list (CUtlVector of EHANDLE, data +0x1234,
+  count +0x1240), any distance. The slot is free in the same frame (measured `m_iEngineerTurretsBuilt` 1 -> 0, 20261204 `AV_TURRET=1`).
+- `emp_eng_recycle_walls` -> `RemoveAllWalls` 0x6613f0: every wall of the player (list +0x125c, count +0x1268), any distance.

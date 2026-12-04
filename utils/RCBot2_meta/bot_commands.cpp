@@ -35,6 +35,7 @@
 #include "bot_accessclient.h"
 #include "bot_client.h"
 #include "bot_cvars.h"
+#include "bot_empires_world_snapshot.h"
 #include "bot_empires.h"
 #include "bot_empires_team_director.h"
 #include "bot_empires_barracks_execution.h"
@@ -486,6 +487,61 @@ CBotCommandInline AddBotCommand("addbot", CMD_ACCESS_BOT | CMD_ACCESS_DEDICATED,
 
 	return COMMAND_ACCESSED;
 	});
+
+bool EmpiresRenameBot(CBot* bot, const char* rawName, std::string& applied); // bot_empires_build_request.cpp
+
+CBotCommandInline RenameBotCommand("rename", CMD_ACCESS_BOT | CMD_ACCESS_DEDICATED, [](const CClient* pClient,
+	const BotCommandArgs& args)
+{
+	edict_t* pEntity = pClient != nullptr ? pClient->getPlayer() : nullptr;
+	if (args.size() < 2 || args[0] == nullptr || *args[0] == '\0' || args[1] == nullptr || *args[1] == '\0')
+	{
+		CBotGlobals::botMessage(pEntity, 0, "usage: rcbotd rename <userid|\"name\"> <new name>");
+		return COMMAND_ACCESSED;
+	}
+	// A number is a userid, else the exact name, else the only bot whose name contains the text.
+	char* end = nullptr;
+	const long userId = std::strtol(args[0], &end, 10);
+	const bool byId = *end == '\0';
+	CBot* exact = nullptr;
+	CBot* part = nullptr;
+	int parts = 0;
+	for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
+	{
+		CBot* bot = CBots::getBot(slot);
+		edict_t* e = bot != nullptr && bot->inUse() ? bot->getEdict() : nullptr;
+		IPlayerInfo* info = e != nullptr ? playerinfomanager->GetPlayerInfo(e) : nullptr;
+		const char* name = info != nullptr ? info->GetName() : nullptr;
+		if (name == nullptr)
+			continue;
+		if (byId ? engine->GetPlayerUserId(e) == userId : std::strcmp(name, args[0]) == 0)
+			exact = bot;
+		else if (!byId && std::strstr(name, args[0]) != nullptr)
+		{
+			part = bot;
+			++parts;
+		}
+	}
+	CBot* bot = exact != nullptr ? exact : parts == 1 ? part : nullptr;
+	if (bot == nullptr)
+	{
+		CBotGlobals::botMessage(pEntity, 0, "error: %s bot matches '%s'", parts > 1 ? "more than one" : "no", args[0]);
+		return COMMAND_ACCESSED;
+	}
+	std::string newName;
+	for (std::size_t i = 1; i < args.size() && args[i] != nullptr && *args[i] != '\0'; ++i)
+	{
+		if (!newName.empty())
+			newName += ' ';
+		newName += args[i];
+	}
+	std::string applied;
+	if (EmpiresRenameBot(bot, newName.c_str(), applied))
+		CBotGlobals::botMessage(pEntity, 0, "bot %d is now '%s'", engine->GetPlayerUserId(bot->getEdict()), applied.c_str());
+	else
+		CBotGlobals::botMessage(pEntity, 0, "error: no valid name");
+	return COMMAND_ACCESSED;
+}, R"(usage "rename <userid|name> <new name>" : renames a bot (also an EngiBot) while the server runs)");
 
 CBotCommandInline KickBotCommand("kickbot", CMD_ACCESS_BOT | CMD_ACCESS_DEDICATED, [](CClient* pClient,
 	const BotCommandArgs& args)
@@ -1699,11 +1755,19 @@ CBotCommandInline EmpiresTestBringCommand("empires_test_bring", CMD_ACCESS_CONSO
 		edict_t* pEntity = pClient != nullptr ? pClient->getPlayer() : nullptr;
 		if (args.size() < 2 || args[0] == nullptr || args[1] == nullptr)
 		{
-			CBotGlobals::botMessage(pEntity, 0, "usage: rcbotd empires_test_bring <bot_userid> <target_userid> [dist]");
+			CBotGlobals::botMessage(pEntity, 0, "usage: rcbotd empires_test_bring <bot_userid> <target_userid|class part> [dist] [front]");
 			return COMMAND_ACCESSED;
 		}
 		edict_t* pBotEdict = CBotGlobals::playerByUserId(std::atoi(args[0]));
 		edict_t* target = CBotGlobals::playerByUserId(std::atoi(args[1]));
+		// "mgturret": the newest entity of that class.
+		if (std::atoi(args[1]) <= 0)
+			for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+			{
+				edict_t* e = INDEXENT(i);
+				if (e != nullptr && !e->IsFree() && e->GetClassName() != nullptr && std::strstr(e->GetClassName(), args[1]) != nullptr)
+					target = e;
+			}
 		CBot* pBaseBot = pBotEdict != nullptr ? CBots::getBotPointer(pBotEdict) : nullptr;
 		CBotMod* pMod = CBotGlobals::getCurrentMod();
 		if (pBaseBot == nullptr || target == nullptr || pMod == nullptr || pMod->getBotType() != BOTTYPE_EMPIRES)
@@ -1718,7 +1782,24 @@ CBotCommandInline EmpiresTestBringCommand("empires_test_bring", CMD_ACCESS_CONSO
 		// First of four sides whose nearest navmesh point stays clear of the target (a raw offset
 		// stood the engineer in a prop, run 20261127-143911: 47 blocked side switches).
 		Vector to(at.x + dist, at.y, at.z);
-		static const float kDirs[4][2] = { { 1.0f, 0.0f }, { -1.0f, 0.0f }, { 0.0f, 1.0f }, { 0.0f, -1.0f } };
+		float kDirs[4][2] = { { 1.0f, 0.0f }, { -1.0f, 0.0f }, { 0.0f, 1.0f }, { 0.0f, -1.0f } };
+		// "front": where the vehicle's gun points.
+		if (args.size() > 3 && args[3] != nullptr && std::strcmp(args[3], "front") == 0 && vehicleEdict != nullptr)
+		{
+			int gunIndex = -1;
+			edict_t* gun = EmpiresPropCache::ReadEntityHandle(vehicleEdict, "m_hTurret", 0, gunIndex) && gunIndex > 0 ?
+				INDEXENT(gunIndex) : vehicleEdict;
+			if (gun != nullptr && !gun->IsFree() && gun->GetCollideable() != nullptr)
+			{
+				const float yaw = DEG2RAD(gun->GetCollideable()->GetCollisionAngles().y);
+				for (int i = 0; i < 4; ++i)
+				{
+					const float a = yaw + (i == 0 ? 0.0f : i == 1 ? 0.3f : i == 2 ? -0.3f : 0.5f);
+					kDirs[i][0] = std::cos(a);
+					kDirs[i][1] = std::sin(a);
+				}
+			}
+		}
 		for (const auto& d : kDirs)
 		{
 			Vector p;
@@ -1735,7 +1816,7 @@ CBotCommandInline EmpiresTestBringCommand("empires_test_bring", CMD_ACCESS_CONSO
 		Msg("[RCBOT2] test-bring userid=%s target=%s veh=%d to=(%.0f %.0f %.0f)\n", args[0], args[1], vehicle,
 			to.x, to.y, to.z + 20.0f);
 		return COMMAND_ACCESSED;
-	}, R"(usage "empires_test_bring <bot_userid> <target_userid> [dist]" : test-only, puts the bot dist units (default 250) beside the target player or its vehicle)");
+	}, R"(usage "empires_test_bring <bot_userid> <target_userid|class part> [dist] [front]" : test-only, puts the bot dist units (default 250) beside the target player, its vehicle or the newest entity of a class; front = where the vehicle's gun points)");
 
 CBotCommandInline EmpiresKillZoneTestCommand("empires_test_kill_zone", CMD_ACCESS_CONSOLE_ONLY,
 	[](const CClient* pClient, const BotCommandArgs& args)
@@ -3728,6 +3809,7 @@ CBotCommandInline CTestCommand("test", 0, [](CClient* pClient, const BotCommandA
 CBotSubcommands* CBotGlobals::m_pCommands = new CBotSubcommands("rcbot", CMD_ACCESS_DEDICATED, {
 	&WaypointSubcommands,
 	&AddBotCommand,
+	&RenameBotCommand,
 	&ControlCommand,
 	&PathWaypointSubcommands,
 	&DebugSubcommands,

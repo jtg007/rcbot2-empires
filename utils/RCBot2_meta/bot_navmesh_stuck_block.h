@@ -47,6 +47,35 @@ inline LastExitAction DecideLastExit(int countAtSpot, bool escapeFound, bool res
 	return respawnAllowed ? LastExitAction::RESPAWN : LastExitAction::WAIT;
 }
 
+// Plans that keep failing with no-path from one spot (as_escort 20261204-163417: #10 at (2677 2880), three
+// learned blocks around area 1007, 3 min without a route while other exits still counted as open).
+// Returns true when the spot should be checked for a trap; the caller then plans to points nearby.
+constexpr int kNoPathTrapCount = 3;
+constexpr float kNoPathTrapSeconds = 15.0f;
+struct NoPathTrap
+{
+	float x = 0.0f, y = 0.0f;
+	float since = -1000.0f, last = -1000.0f;
+	int count = 0;
+
+	bool fail(float px, float py, float now)
+	{
+		const float dx = px - x, dy = py - y;
+		if (count == 0 || now < last || now - last > 60.0f ||
+			dx * dx + dy * dy > kLastExitSpotRadius * kLastExitSpotRadius)
+		{
+			x = px;
+			y = py;
+			since = now;
+			count = 0;
+		}
+		last = now;
+		++count;
+		return count >= kNoPathTrapCount && now - since >= kNoPathTrapSeconds;
+	}
+	void reset() { count = 0; }
+};
+
 // Does a hull standing at planeZ (feet) share height with an obstacle box? Comparing the feet alone skipped boxes
 // that start above them: after its first drive the NF Commander vehicle's bounds begin 64 above the ground, below
 // head height, so no detour was planned (crossroads 20261204-133132, 20261204-134708: 27 stalls each).

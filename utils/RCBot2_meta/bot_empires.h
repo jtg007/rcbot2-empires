@@ -7,8 +7,11 @@
 #include "bot_empires_skirmish_logic.h"
 #include "bot_empires_team_intel.h"
 #include "bot_empires_capture_retry.h"
+#include "bot_empires_anti_vehicle.h"
+#include "bot_empires_build_request.h"
 #include "bot_empires_commander_economy.h"
 #include "bot_empires_vehicle_loadout.h"
+#include "bot_empires_vehicle_context_steer.h"
 #include "bot_empires_human_feel.h"
 #include "bot_empires_combat_relevance.h"
 #include "bot_empires_combat_telemetry.h"
@@ -286,6 +289,7 @@ int EmpiresPlayerTurretRestrict(edict_t* player);
 void EmpiresReviveLevelReset();
 void EmpiresVehicleLevelReset();
 void EmpiresCommanderEconomyLevelReset();
+void EmpiresBuildRequestLevelReset(); // bot_empires_build_request.cpp
 void EmpiresObjectiveLevelReset();
 void EmpiresReleaseDoorButtonClaim(int userId);
 void EmpiresEngibotLevelReset(); // bot_empires_engibot.cpp
@@ -375,6 +379,14 @@ struct EmpiresVehicleBrain
 	float slowSince = 0.0f;
 	float reverseUntil = 0.0f;
 	float reverseSide = 0.0f;
+	// rcbot_empires_vehicle_push_free: longer throttle and longer reverse out of a stuck
+	float reverseAt = 0.0f;      // > 0: this reverse ends early once it gained kReverseFreeDist
+	Vector reverseOrigin = Vector(0, 0, 0);
+	float pushUntil = 0.0f;      // full throttle forward
+	float pushSide = 0.0f;
+	Vector pushOrigin = Vector(0, 0, 0);
+	EmpiresContextSteer::PivotWatch pivotWatch;
+	EmpiresContextSteer::BackTurnWatch backTurnWatch;
 	int stuckReverses = 0;
 	bool clearBeforeExit = false; // 3.26 (3b): backed clear once before giving up
 	int passengerSeat = -1;       // seated as passenger (APC spawn): sampled vehicle for the speed check
@@ -700,6 +712,12 @@ struct EmpiresVehicleBrain
 class CBotEmpires : public CBot
 {
 public:
+	// Repairing or building at the moment: standing still without a route is fine.
+	bool isEmpiresWorkingAtBuilding() const
+	{
+		return m_iUseBuildTarget != 0 || m_iEmpiresEngineerRepairActionBuildingIndex > 0 || m_deploy.stage > 0 ||
+			m_bEmpiresDeconstructAttacking || m_bHealAttacking;
+	}
 	CBotEmpires();
 	~CBotEmpires() override;
 
@@ -838,8 +856,12 @@ public:
 	// Automatic Commander (bot_empires_commander_economy.cpp, cvar rcbot_empires_auto_commander).
 	void tickCommanderEconomy();
 	void tickCommanderOrders(int team, float now, const Vector& home); // bot_empires_commander_orders.cpp
+	void tickPlayerRequests(int team); // "targets", "orders", "rec" (bot_empires_build_request.cpp)
 	void releaseCommanderOrders(int team, const char* reason); // bot_empires_commander_orders.cpp
 	static CBotEmpires* commanderSeatCandidate(int team);
+	// The bot that holds the commander seat or has left it to build (also while driving the CV).
+	static CBotEmpires* empiresBotCommander(int team);
+	bool empiresCommanderOut() const { return m_iCommanderEntryStage != 4 || m_iCommanderBuildStage != 0; }
 	// Seat candidate, approaching, seated or out building: no refinery turrets.
 	bool commanderDutyBlocksSideTasks();
 	// Test-only: act as if a human of the team wanted the Commander seat.
@@ -870,6 +892,13 @@ public:
 		float verifyAt = 0.0f;
 		float verifyResources = 0.0f;
 		std::vector<int> verifyBefore;
+		// Player's building request (bot_empires_build_request.h) behind the running emp_build check.
+		EmpiresBuildRequest::Request wish;
+		bool wishVerify = false;
+		int wishWallsBefore = 0;
+		float wishWallVerifyAt = 0.0f; // > 0: a wall was submitted
+		struct Wished { int entity = 0; int serial = 0; float until = 0.0f; };
+		std::vector<Wished> wished;    // placed on request: the engineers finish these first
 		std::vector<std::pair<int, float>> refineryPointBlocked; // res index, until
 		struct AssignTry { int entity = 0; int tries = 0; float next = 0.0f; int rounds = 0; int lastUserId = -1; };
 		std::vector<AssignTry> assignTries;
@@ -1383,7 +1412,41 @@ private:
 		float reachAt = 0.0f;
 		float healthAt = 0.0f;   // build-up: work from the far side of the piece
 		bool firstPoint = false; // walls: the next click starts a chain (creates no piece)
+		bool av = false;         // one piece against an enemy vehicle (bot_empires_anti_vehicle.cpp), refinery = the vehicle
 	} m_deploy;
+	// Enemy vehicle and nothing to hurt it with: cover, wall, ML turret (bot_empires_anti_vehicle.cpp).
+	bool handleEmpiresAntiVehicle();
+	bool startEmpiresAvTurret(edict_t* vehicle, const Vector& at, float dist);
+	bool startEmpiresAvWall(edict_t* vehicle, const Vector& at, float dist);
+	bool tickEmpiresAvWalls(float now);
+	bool m_bAvTurret = false;
+	bool m_bAvWall = false;
+	bool m_bAvWallsLeft = false;
+	bool m_bAvoidVehicleCover = false; // hurt() called for a seen vehicle, not for a hit
+	std::vector<std::pair<int, int>> m_avWalls; // entity, serial
+	EmpiresAntiVehicle::CoverBudget m_avCover;
+	int m_iAvVehicle = 0;
+	float m_flAvDist = 0.0f;
+	float m_flAvDistAt = 0.0f;
+	float m_flAvNext = 0.0f;
+	float m_flAvLogNext = 0.0f;
+	float m_flAvWallNext = 0.0f;
+	float m_flAvTurretNext = 0.0f;
+	float m_flAvRecycleNext = 0.0f;
+	float m_flAvSafeSince = 0.0f;
+	float m_flAvWallCommandNext = 0.0f;
+	// Grenadier: mortar against soldiers, rockets for vehicles (rcbot_empires_grenadier_mortar).
+	CBotWeapon* getBestWeapon(edict_t* pEnemy, bool bAllowMelee = true, bool bAllowMeleeFallback = true,
+		bool bMeleeOnly = false, bool bExplosivesOnly = false) const override;
+	bool handleEmpiresMortarSoldier();
+	bool empiresMortarUnusable() const;
+	bool empiresMortarSoldierPoint(edict_t* enemy, Vector& point) const;
+	MyEHandle m_hMortarSoldier;
+	int m_iMortarSoldierHp = 0;
+	int m_iMortarBlocked = 0;
+	float m_flMortarSoldierCheck = 0.0f;
+	float m_flMortarSoldierNext = 0.0f;
+	float m_flMortarBlockedUntil = 0.0f;
 	bool handleEmpiresGrenadierTurretAttack();
 	bool handleEmpiresBuildingAttack();
 	bool handleEmpiresWallDeconstruct();
@@ -2252,6 +2315,8 @@ private:
 
 edict_t* EmpiresCarriedWeapon(const CBaseHandle& handle);
 bool EmpiresPlayerLifeStateDead(const edict_t* pEdict);
+// A resource point without a refinery closer than radius: kept clear for the building (rcbot_empires_ref_standoff).
+bool EmpiresNearFreeResourcePoint(const Vector& at, float radius); // bot_empires_team_director.cpp
 bool EmpiresVehicleExceedsSpeed(edict_t* vehicle, float limit);
 float EmpiresVehicleStunLeft(edict_t* vehicle); // seconds of a scout stun left, 0 = none
 bool EmpiresReadTeamResearch(int team, bool done[EmpiresCommanderEconomy::kResearchItemCount]);

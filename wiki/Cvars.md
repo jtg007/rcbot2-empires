@@ -10,14 +10,15 @@ this page lists all of them, including test and development switches. Set them o
 
 | Cvar | Default | Meaning | Read in |
 |---|---:|---|---|
-| `rcbot_empires_bot_name_tag` | [AI] | Tag in front of generated names (`[AI] M. Berg`, initial + surname from the faction's list); empty = no tag. | `bot.cpp` |
-| `rcbot_empires_bot_names` | "" | Optional comma-separated custom name list for normal bots (prefixed with `rcbot_empires_bot_name_tag`); empty = built-in faction lists. | `bot.cpp` |
+| `rcbot_empires_bot_name_tag` | [AI] | Tag in front of generated names (`[AI] M. Berg`, initial + surname from the faction's list); empty = no tag. A change renames bots with generated names at once. | `bot.cpp` |
+| `rcbot_empires_bot_names` | "" | Optional comma-separated custom name list for normal bots (prefixed with `rcbot_empires_bot_name_tag`); empty = built-in faction lists. A change renames bots with generated names at once. | `bot.cpp` |
 
 ## Commander
 
 | Cvar | Default | Meaning | Read in |
 |---|---:|---|---|
 | `rcbot_empires_auto_commander` | 1 | One bot per team takes the Commander seat, builds the base and assigns engineers; yields the seat to a human who sits in or uses the CV. | `bot_empires_commander_economy.cpp`, `bot_empires.h` |
+| `rcbot_empires_build_requests` | 1 | Bot commander builds what a player of its team asks for with one word in team chat, near the player, and answers in team chat. | `bot_empires_build_request.cpp` |
 | `rcbot_empires_commander_engineer` | 1 | The auto-commander seat goes to the team's first Engineer bot (Repair role); it leaves the CV to finish nearby buildings when no other engineer is close and idle. | `bot_empires_commander_economy.cpp` |
 | `rcbot_empires_apc_retreat_hull` | 0.6 | Hull share below which the spawn APC retreats to a repair pad (tanks 0.4); it also leaves a park spot where it lost 15 % of hull and armor within 15 s. | `bot_empires_vehicle.cpp` |
 | `rcbot_empires_commander_orders` | 1 | Seated bot commander orders its free attackers (attack location) per team-director role. | `bot_empires_commander_orders.cpp` |
@@ -89,6 +90,14 @@ Added 2026-11-23 in `bot_empires_skirmish.cpp` (item 3.25). Measured in two pair
 | `rcbot_empires_grenadier_rpg_vehicle_priority` | 1 | A grenadier with rockets breaks off any task (commander orders included) for an RPG shot at an enemy vehicle in sight within 300-2600 units; only an enemy within 500 units interrupts the shot. 0 = orders first, any visible enemy interrupts. | `bot_empires_objective.cpp` |
 | `rcbot_empires_engineer_rear` | 1 | An engineer in a fight stays behind the teammate closest to the enemy (up to 1600 units). | `bot_empires_skirmish.cpp` |
 | `rcbot_empires_calm_look` | 1 | A bot standing without a route looks toward the last enemy it saw (20 s) or calmly around its facing (+-30 degrees, every 3-5 s) instead of at random points. | `bot_empires_skirmish.cpp` |
+| `rcbot_empires_build_request_priority` | 1 | Engineers finish a building or wall that was placed on request first (nearest engineer, for 240 s) | `bot_empires_commander_economy.cpp` |
+| `rcbot_empires_lmg` | 0 | `1` = every third rifleman carries the light machine gun; `0` = he gets the faction's rifle and keeps his sticky grenades | `bot_empires.cpp` |
+| `rcbot_empires_grenadier_mortar` | 1 | Grenadiers fire the mortar at soldiers on foot (450-1800 HU, no teammate within 300 HU of the impact, two rockets kept) and keep the RPG for vehicles, turrets and buildings; the sidearm up close. `0` = RPG against everything | `bot_empires_anti_vehicle.cpp` |
+| `rcbot_empires_ref_standoff` | 500 | Bots that guard or attack a resource point without a refinery stop this far from it, so the refinery can be placed; `0` = at the point | `bot_empires_objective.cpp` |
+| `rcbot_empires_infantry_avoid_vehicles` | 1 | A bot on foot that cannot hurt an enemy vehicle goes behind cover when the vehicle sees it within 900 HU, or aims at it within 1800 HU; not under a human order, at most four times in a row | `bot_empires_anti_vehicle.cpp` |
+| `rcbot_empires_engineer_vehicle_walls` | 1 | An engineer puts one wall piece between himself and an enemy vehicle (350-1200 HU) that comes or aims at him, and takes it down when no enemy vehicle was near for 15 s | `bot_empires_anti_vehicle.cpp` |
+| `rcbot_empires_engineer_vehicle_turrets` | 1 | An engineer near an own building puts up an ML turret against an enemy vehicle (700-2800 HU); with all slots used his farthest level 1 MG turret is recycled for it. Needs `rcbot_empires_engineer_turrets` | `bot_empires_anti_vehicle.cpp` |
+| `rcbot_empires_armor_memory` | 90 | Seconds the dynamic class switch remembers the most enemy vehicles known at once when it decides how many grenadiers the team wants; `0` = only what is known now | `bot_empires_team_director.cpp` |
 | `rcbot_empires_infantry_vehicle_grenades` | 1 | Scouts (sticky stun, ≤ 1200 HU) and riflemen (sticky, ≤ 900 HU) break off a bot order or goal for an enemy vehicle when there is an opportunity: inside throw range, or slow, not aiming at a lone bot, own health ≥ 50 %, no enemy infantry near, at most two teammates on it. Explicit human orders win. `0` = only without order or goal | `bot_empires_objective.cpp` |
 | `rcbot_empires_walk_face_route` | 1 | A walking bot faces its route instead of a stale target behind it. | `bot_empires_look.cpp` |
 | `rcbot_empires_move_look_own_sight` | 1 | A walking bot turns its view toward the last enemy only if it saw him itself; teammate reports still send it there. | `bot_empires_skirmish.cpp` |
@@ -115,6 +124,7 @@ Added 2026-11-23 in `bot_empires_skirmish.cpp` (item 3.25). Measured in two pair
 | `rcbot_empires_vehicle_ctx_ground_slopes` | 1 | Context steering and its passage scan treat level-trace hits on drivable ground (normal z >= 0.7) as free. | `bot_empires_vehicle.cpp` |
 | `rcbot_empires_vehicle_slope_ground` | 1 | The heading check accepts ground rising more than 80 HU within its look-ahead when a drivable surface (normal z >= 0.7, rise <= 0.7 x distance) is there; 0 = an uphill route reads as a drop. | `bot_empires_vehicle.cpp` |
 | `rcbot_empires_vehicle_route_stall` | 1 | Route drive without 150 HU less remaining route or goal distance (or 20° less heading error) in 10 s enters the stuck escalation (`reason=route-no-progress`); pauses during a planned stop at the destination; factory bays use their own stuck checks. | `bot_empires_vehicle.cpp` |
+| `rcbot_empires_vehicle_push_free` | 1 | Stuck vehicle: full throttle 3 s, then reverse up to 200 HU; detects blocked pivots (`reason=pivot-blocked`) and back-turn loops (`reason=back-turn-loop`). 0 = 1.5 s reverse. | `bot_empires_vehicle.cpp` |
 | `rcbot_empires_vehicle_hold_brake` | 1 | Holding at a stand: brake to 250 u/s on the approach, stop actively, handbrake below 120 u/s. | `bot_empires_vehicle.cpp` |
 | `rcbot_empires_vehicle_crate_reach` | 1 | Ammo trip skips a crate whose vehicle route ends more than 850 HU from it (`reason=crate-unreachable`). | `bot_empires_vehicle.cpp` |
 | `rcbot_empires_vehicle_deep_water` | 1 | Steering edge checks treat water deeper than the vehicle can ford as a drop. | `bot_empires_vehicle.cpp` |
@@ -134,6 +144,8 @@ Added 2026-11-23 in `bot_empires_skirmish.cpp` (item 3.25). Measured in two pair
 | `rcbot_empires_nav_wall_detour` | 1 | Infantry and vehicle routes detour around solid engineer walls (`emp_eng_walls`) taller than 64 HU (measured from the lower side) (finished or unfinished), exempting unfinished walls the planning engineer is building/repairing; wall chains and walls behind or inside each other count as one obstacle; lower ones (a freshly placed piece is 55–58 HU high) trigger crouch-jump (`0` = off). | `bot_navmesh_api.cpp`, `bot_empires.cpp` |
 | `rcbot_empires_vehicle_wall_ahead` | 1 | Driving vehicles check 5×/s for engineer walls across their route, replan at once and brake for close ones (`vehicle wall-ahead`); 0 = only at the route plan every 4 s. | `bot_empires_vehicle.cpp` |
 | `rcbot_empires_nav_keep_last_exit` | 1 | Stuck on world geometry blocks the hit link for the whole map, except the last open exit of the bot's current area (60 s only, avoiding a trap); 0 = legacy. | `bot_navmesh_api.cpp` |
+| `rcbot_empires_nav_trap_respawn` | 1 | Every plan from one spot fails for 15 s, also to points 250-500 HU away: respawn (60 s cooldown); 0 = off. | `bot_navmesh_provider.cpp` |
+| `rcbot_empires_defend_fallback` | 1 | Bot outside the defender share guards the threatened own flag when no other goal is left; 0 = off. | `bot_empires_objective.cpp` |
 | `rcbot_empires_nav_enemy_vehicle_block` | 1 | Infantry stuck against an enemy vehicle blocks the mesh links through its box for 60 s for every bot (own vehicles keep the soft 15 s penalty). | `bot_navmesh_api.cpp` |
 | `rcbot_empires_vehicle_wall_clearance` | 1 | Vehicle route points keep half a width off walls running along the route, are centred in lanes barely wider than the vehicle and get a straight approach point (axis over one vehicle width) before such a lane; the driver reaches these within 90 HU (8 s fallback). | `bot_navmesh_api.cpp`, `bot_empires_vehicle.cpp` |
 | `rcbot_empires_vehicle_context_steer` | 1 | At tight passages (free width under vehicle width + 400) the driver follows the passage axis as a line, slows until lined up, and scores 16 directions against front-corner traces; elsewhere unchanged. | `bot_empires_vehicle.cpp`, `bot_empires_vehicle_context_steer.h` |

@@ -534,4 +534,70 @@ inline float PadClimbThrottle(float padDist, float forwardSpeed, float currentTh
 		return (std::max)(currentThrottle, 0.85f); // strong climb torque up the pad ramp
 	return (std::min)((std::max)(currentThrottle, 0.55f), 0.75f);
 }
+
+// A tank turning on the spot uses no throttle, so the stuck check (throttle but no speed) never saw one that
+// was wedged: crossroads 20261204-122148, two BE tanks stood ~200 s in the base at full lock with 0 degrees gained.
+constexpr float kPivotStallSeconds = 2.5f;
+constexpr float kPivotStallDegrees = 10.0f;
+struct PivotWatch
+{
+	float since = -1.0f;
+	float yaw = 0.0f;
+	// true once when the hull turned less than kPivotStallDegrees in kPivotStallSeconds
+	bool update(bool pivoting, float heading, float now)
+	{
+		if (!pivoting)
+		{
+			since = -1.0f;
+			return false;
+		}
+		const float turned = std::fabs(std::remainder(heading - yaw, 360.0f));
+		if (since < 0.0f || now < since || turned >= kPivotStallDegrees)
+		{
+			since = now;
+			yaw = heading;
+			return false;
+		}
+		if (now - since < kPivotStallSeconds)
+			return false;
+		since = now;
+		return true;
+	}
+};
+
+// Back-turns started again and again at one place: "aligned" just under 60 degrees, forward, blocked, back
+// (crossroads 20261204-124741: ~4 min). From the third on turn further; the fifth counts as stuck.
+struct BackTurnWatch
+{
+	float x = 0.0f, y = 0.0f, last = -1000.0f;
+	int count = 0;
+	void start(float px, float py, float now)
+	{
+		if (now < last || now - last > 12.0f || std::hypot(px - x, py - y) > 200.0f)
+		{
+			x = px;
+			y = py;
+			count = 0;
+		}
+		last = now;
+		++count;
+	}
+	float alignedDegrees() const { return count >= 3 ? 25.0f : 60.0f; }
+	bool stalled() const { return count >= 5; }
+	void reset() { count = 0; }
+};
+
+// How to get free on the n-th stuck (1, 2, ...) at one place. A player first keeps the throttle down, then backs
+// up far enough to take another line; before, every stuck was 1.5 s of reverse (122 of 273 ended < 60 HU away).
+constexpr float kPushSeconds = 3.0f;
+constexpr float kReverseFreeSeconds = 3.5f;
+constexpr float kReverseFreeDist = 200.0f;
+enum class FreeMove { PUSH, REVERSE, NONE };
+inline FreeMove ChooseFreeMove(int n, bool pushUseful, bool frontSafe, bool rearSafe)
+{
+	const bool push = pushUseful && frontSafe;
+	if (push && (n % 2 == 1 || !rearSafe))
+		return FreeMove::PUSH;
+	return rearSafe ? FreeMove::REVERSE : FreeMove::NONE;
+}
 } // namespace EmpiresContextSteer

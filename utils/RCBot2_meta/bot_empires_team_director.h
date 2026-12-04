@@ -9,6 +9,7 @@
 #ifndef BOT_EMPIRES_TEAM_DIRECTOR_H
 #define BOT_EMPIRES_TEAM_DIRECTOR_H
 
+#include "bot_empires_anti_vehicle.h"
 #include <cmath>
 
 namespace EmpiresTeamDirector
@@ -932,15 +933,7 @@ inline DynamicClassDecision DecideDynamicClassSwitch(const DynamicClassInput& in
 
 	const int engQuota = in.engineerQuota > 0 ? in.engineerQuota : 1;
 	const int maxScouts = players <= 4 ? 1 : (players / 4 > 1 ? players / 4 : 1);
-	int wantGrenadiers = 1;
-	if (in.enemyVehicles >= 1)
-	{
-		const int scaled = (players + 2) / 4;
-		if (scaled > wantGrenadiers)
-			wantGrenadiers = scaled;
-		if (in.enemyVehicles >= 2 && players >= 4 && wantGrenadiers < 2)
-			wantGrenadiers = 2;
-	}
+	const int wantGrenadiers = EmpiresAntiVehicle::WantedGrenadiers(players, in.enemyVehicles);
 	const int maxEngineers = (engQuota + 1) > (players / 2) ? (engQuota + 1) : (players / 2);
 	const bool canPullEngineer = in.unfinishedOwn == 0 && engineers > engQuota + 1;
 

@@ -404,6 +404,7 @@ void CEmpiresMod::mapInit()
 	EmpiresReviveLevelReset();
 	EmpiresVehicleLevelReset();
 	EmpiresCommanderEconomyLevelReset();
+	EmpiresBuildRequestLevelReset();
 	EmpiresObjectiveLevelReset();
 	EmpiresEngibotLevelReset();
 	EmpiresCommanderOrdersLevelReset();

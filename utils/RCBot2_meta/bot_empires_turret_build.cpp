@@ -112,7 +112,7 @@ bool CBotEmpires::handleEmpiresRefineryTurret()
 {
 	const bool commanderTurret = m_iCommanderBuildStage == 5 && m_bCommanderBuildTurret && m_iCommanderEntryStage == 0;
 	if (gpGlobals == nullptr || engine == nullptr || !rcbot_empires_engineer_turrets.GetBool() ||
-		!isEmpiresEngineerClass() || !m_bEmpiresRepairRole || m_iReviveTarget != 0 ||
+		!isEmpiresEngineerClass() || (!m_bEmpiresRepairRole && !m_bAvTurret) || m_iReviveTarget != 0 ||
 		(m_iTurretRefinery == 0 && m_iTurretBuilding == 0 && !commanderTurret && commanderDutyBlocksSideTasks()))
 	{
 		m_iTurretRefinery = 0;

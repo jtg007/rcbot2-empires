@@ -103,6 +103,30 @@ inline int NextResearch(const bool done[kResearchItemCount], bool factoryPlaced,
 	return 0;
 }
 
+// Names for the answer in team chat.
+inline const char* ResearchName(int item)
+{
+	switch (item)
+	{
+	case kResearchStructural: return "Structural Engineering";
+	case kResearchVehicleFactory: return "Vehicle Factory";
+	case kResearchMechanical: return "Mechanical Engineering";
+	case kResearchApcSpawn: return "APC Spawn Point";
+	case kResearchUpgradedChassis: return "Upgraded Chassis";
+	case kResearchMediumTank: return "Medium Tank";
+	case kResearchMgTurret2: return "MG Turret level 2";
+	case kResearchMgTurret3: return "MG Turret level 3";
+	case kResearchMlTurret2: return "ML Turret level 2";
+	case kResearchMlTurret3: return "ML Turret level 3";
+	case kResearchAdvancedMachining: return "Advanced Machining";
+	case kResearchCompositeArmor: return "Composite Armor";
+	case kResearchGasTurbineEngine: return "Gas Turbine Engine";
+	case kResearchAdvancedChassis: return "Advanced Chassis";
+	case kResearchHeavyTank: return "Heavy Tank";
+	default: return "something else";
+	}
+}
+
 constexpr float kNearVehicleRange = 3800.0f; // CanBuildAt allows 4000, keep a margin
 
 // Discount map income by travel distance. One build radius halves the score.

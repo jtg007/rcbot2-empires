@@ -116,6 +116,10 @@ public:
 
 #if SOURCE_ENGINE >= SE_ORANGEBOX
 	void Hook_ClientCommand(edict_t *pEntity, const CCommand &args);
+	void Hook_SetCommandClient(int index);
+	void Hook_SayTeamDispatch(const CCommand &args);
+	void HookSayTeam(bool add);
+	ConCommand *m_pSayTeam = nullptr; // hooked game command
 #else
 	void Hook_ClientCommand(edict_t *pEntity);
 #endif

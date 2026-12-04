@@ -561,6 +561,14 @@ namespace
 		if (count == 0)
 			return nullptr;
 		const int idx = variantSeed >= 0 ? (variantSeed % count) : 0;
+		// Light machine guns only on request; the variant keeps its sticky grenades with the team's rifle.
+		if (!rcbot_empires_lmg.GetBool() && (matches[idx]->primary == 9 || matches[idx]->primary == 30))
+		{
+			static EmpiresLoadoutSpec s_rifle;
+			s_rifle = *matches[idx];
+			s_rifle.primary = team == EMP_TEAM_NF ? 6 : 28;
+			return &s_rifle;
+		}
 		return matches[idx];
 	}
 
@@ -1933,6 +1941,11 @@ void CBotEmpires::pollEmpiresHurt(int health, bool worldDamage, const Vector* da
 	m_bPolledHurtOriginValid = false;
 }
 
+namespace
+{
+constexpr float kAvoidVehicleCoverMax = 12.0f; // behind cover from an enemy vehicle (bot_empires_anti_vehicle.cpp)
+}
+
 bool CBotEmpires::hurt(edict_t* pAttacker, const int iHealthNow,
 	const bool bDontHide)
 {
@@ -1953,7 +1966,7 @@ bool CBotEmpires::hurt(edict_t* pAttacker, const int iHealthNow,
 			failEmpiresEngineerRepairAction("hurt-under-fire");
 		if (m_bEmpiresEngineerSupportTaskIssued)
 			interruptEmpiresEngineerSupportForCombat("hurt-under-fire");
-		if (m_deploy.stage >= 2)
+		if (m_deploy.stage >= 2 && (!m_deploy.av || iHealthNow < 45)) // the wall is the cover
 		{
 			RCBOT_DIAG("[RCBOT2] deploy interrupt userid=%d reason=hurt-under-fire hp=%d\n",
 				engine->GetPlayerUserId(m_pEdict), iHealthNow);
@@ -2057,8 +2070,8 @@ bool CBotEmpires::hurt(edict_t* pAttacker, const int iHealthNow,
 			interruptEmpiresEngineerSupportForCombat("damage-interrupt");
 		const float maxHealth = m_pPlayerInfo != nullptr ? static_cast<float>(m_pPlayerInfo->GetMaxHealth()) : 100.0f;
 		const EmpiresHumanFeel::PersonalityWeights pw = getEmpiresPersonalityWeights();
-		const bool longRangeCoverNow = forceLongRangeCover && gpGlobals != nullptr &&
-			gpGlobals->curtime >= m_hurtWindow.cooldownUntil;
+		const bool longRangeCoverNow = m_bAvoidVehicleCover || (forceLongRangeCover && gpGlobals != nullptr &&
+			gpGlobals->curtime >= m_hurtWindow.cooldownUntil);
 		if (longRangeCoverNow)
 		{
 			m_hurtWindow.cooldownUntil = gpGlobals->curtime + EmpiresSkirmishLogic::kHurtCoverCooldown;
@@ -2217,7 +2230,7 @@ bool CBotEmpires::hurt(edict_t* pAttacker, const int iHealthNow,
 					// Pause the sector order for the cover: its route would steer the bot straight back.
 					// The stuck-retry path re-plans the same order from the cover spot once the cover is
 					// over; the rearm leash waits as long (else it re-issues the route mid-cover).
-					const float coverSeconds = EmpiresSkirmishLogic::kHurtCoverMaxDuration;
+					const float coverSeconds = m_bAvoidVehicleCover ? kAvoidVehicleCoverMax : EmpiresSkirmishLogic::kHurtCoverMaxDuration;
 					cancelNavigationAttempt("hurt-cover");
 					m_bEmpiresCommanderMoveFailed = true;
 					m_bEmpiresCommanderMoveStuck = true;
@@ -2231,7 +2244,8 @@ bool CBotEmpires::hurt(edict_t* pAttacker, const int iHealthNow,
 					endEmpiresSkirmish("hurt-cover");
 				m_pSchedules->removeSchedule(SCHED_GOOD_HIDE_SPOT);
 				m_flMeshCoverUntil = gpGlobals->curtime +
-					(navmeshHurtCover ? EmpiresSkirmishLogic::kHurtCoverMaxDuration : 12.0f);
+					(m_bAvoidVehicleCover ? kAvoidVehicleCoverMax :
+						navmeshHurtCover ? EmpiresSkirmishLogic::kHurtCoverMaxDuration : 12.0f);
 				auto* task = new CFindPathTask(cover);
 				pHideSchedule = new CBotSchedule(task);
 				task->setNavigationPolicy(RCBotNavigation::NavigationPolicy::NAVMESH_ONLY);
@@ -2249,7 +2263,7 @@ bool CBotEmpires::hurt(edict_t* pAttacker, const int iHealthNow,
 			threatDistance, rejectMesh, rejectVisible, rejectPath, iHealthNow, mapThreatHere);
 		return false;
 	}
-	const float waitSeconds = navmeshHurtCover ?
+	const float waitSeconds = m_bAvoidVehicleCover ? randomFloat(4.0f, 7.0f) : navmeshHurtCover ?
 		randomFloat(EmpiresSkirmishLogic::kHurtCoverWaitMin, EmpiresSkirmishLogic::kHurtCoverWaitMax) :
 		randomFloat(4.0f, 7.0f);
 	pHideSchedule->addTask(new CBotWaitTask(waitSeconds));
@@ -6434,6 +6448,10 @@ void CBotEmpires::getTasks(const unsigned iIgnore)
 	if (handleEmpiresRocketVehicle())
 		return;
 	if (handleEmpiresGrenadeVehicle())
+		return;
+	if (handleEmpiresAntiVehicle())
+		return;
+	if (handleEmpiresMortarSoldier())
 		return;
 	// TODO 18 / Wave 2: while walking under a bot-commander sector order, let skirmish pause
 	// the route when a visible enemy enters the engagement band. Under a strict human commander

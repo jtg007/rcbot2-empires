@@ -77,6 +77,8 @@ ConVar rcbot_empires_vehicle_ctx_ground_slopes("rcbot_empires_vehicle_ctx_ground
 	"9.8: context steering and its passage scan treat level-trace hits on drivable ground (normal z >= 0.7) as free; 0 = a rising slope counts as a wall");
 ConVar rcbot_empires_vehicle_slope_ground("rcbot_empires_vehicle_slope_ground", "1", 0,
 	"Heading check: ground rising more than 80 HU within the look-ahead counts as ground when a drivable surface (normal z >= 0.7, rise <= 0.7 x distance) is found; 0 = rising slope reads as a drop");
+ConVar rcbot_empires_vehicle_push_free("rcbot_empires_vehicle_push_free", "1", 0,
+	"Stuck vehicle keeps full throttle for 3 s first, then reverses up to 200 HU; also detects a blocked turn on the spot and endless back-turns. 0 = legacy 1.5 s reverse");
 ConVar rcbot_empires_vehicle_route_stall("rcbot_empires_vehicle_route_stall", "1", 0,
 	"Route drive without 150 HU less remaining route or goal distance (or 20 deg less heading error) in 10 s counts as stuck (reverse, block edge, replan, escalate) even while the vehicle rocks or turns above the stuck speed");
 ConVar rcbot_empires_vehicle_crate_reach("rcbot_empires_vehicle_crate_reach", "1", 0,
@@ -1611,12 +1613,13 @@ private:
 
 // Sample the forward hull during the straight exit for diagnostics. The
 // normal exit checks only ground and world clearance and keeps its controls.
-void LogFactoryExitHull(int userId, edict_t* driver, edict_t* vehicle, const Vector& origin, float heading, float look,
+// Returns the class of what the hull touches ahead ("" = nothing).
+const char* LogFactoryExitHull(int userId, edict_t* driver, edict_t* vehicle, const Vector& origin, float heading, float look,
 	const char* label = "factory-exit")
 {
 	const ICollideable* hull = vehicle->GetCollideable();
 	if (hull == nullptr || enginetrace == nullptr || servergameents == nullptr)
-		return;
+		return "";
 	const Vector mins = hull->OBBMins();
 	const Vector maxs = hull->OBBMaxs();
 	Ray_t ray;
@@ -1625,10 +1628,10 @@ void LogFactoryExitHull(int userId, edict_t* driver, edict_t* vehicle, const Vec
 	trace_t floor;
 	enginetrace->TraceRay(ray, MASK_PLAYERSOLID_BRUSHONLY, &world, &floor);
 	if (floor.startsolid || floor.fraction >= 1.0f)
-		return;
+		return "";
 	const float bottom = (std::max)(mins.z, floor.endpos.z - origin.z + 30.0f);
 	if (bottom >= maxs.z)
-		return;
+		return "";
 	// Use the same cross-section as the maneuver sweep. The hull faces local +Y.
 	const Vector axis = YawDir(heading);
 	const Vector side(axis.y, -axis.x, 0);
@@ -1650,6 +1653,7 @@ void LogFactoryExitHull(int userId, edict_t* driver, edict_t* vehicle, const Vec
 		classname != nullptr ? classname : (hit.DidHit() ? "geometry" : "none"), at.x, at.y, at.z,
 		hit.fraction, hit.startsolid ? 1 : 0, hit.startsolid ? -2.0f : hit.plane.normal.z,
 		hit.surface.name != nullptr ? hit.surface.name : "-");
+	return classname != nullptr ? classname : (hit.DidHit() ? "geometry" : "");
 }
 
 // Planner cost, summed over all vehicles and logged every 10 s as
@@ -4414,6 +4418,8 @@ void CBotEmpires::tickEmpiresVehicle()
 			const bool haveResearch = EmpiresReadTeamResearch(team, researchDone);
 			if (rcbot_empires_vehicle_debug_medium.GetBool())
 				researchDone[EmpiresCommanderEconomy::kResearchHeavyTank] = false;
+			if (rcbot_empires_vehicle_debug_medium.GetInt() == 2)
+				researchDone[EmpiresCommanderEconomy::kResearchMediumTank] = false;
 			float budget = -1.0f;
 			float poolNow = -1.0f;
 			float wagesNow = 0.0f;
@@ -8746,6 +8752,7 @@ void CBotEmpires::tickEmpiresVehicle()
 		{
 			v.cvBackUntil = now + 3.0f;
 			v.cvBackStart = origin;
+			v.backTurnWatch.start(origin.x, origin.y, now);
 			if (precisionBraking)
 				v.ctxHasPrev = false;
 			RCBOT_DIAG("[RCBOT2] vehicle back-turn start userid=%d err=%.0f speed=%.0f ahead_safe=%d\n", userId, err,
@@ -8753,12 +8760,20 @@ void CBotEmpires::tickEmpiresVehicle()
 		}
 		if (v.cvBackUntil > 0.0f)
 		{
-			const bool aligned = std::fabs(err) < 60.0f && headingSafe;
+			const bool pushFree = rcbot_empires_vehicle_push_free.GetBool() && !v.commanderCV;
+			const bool aligned = std::fabs(err) < (pushFree ? v.backTurnWatch.alignedDegrees() : 60.0f) && headingSafe;
 			if (aligned || now > v.cvBackUntil || !rearSafe)
 			{
 				// A blocked reverse can expire without ever reaching the forward stuck check.
 				backTurnStalled = mayBack && onRoute && target == nullptr && !aligned && rearSafe &&
 					Dist2D(origin, v.cvBackStart) < 40.0f;
+				if (pushFree && mayBack && v.backTurnWatch.stalled())
+				{
+					backTurnStalled = true;
+					v.backTurnWatch.reset();
+					RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle stage=1 reason=back-turn-loop userid=%d veh=%d pos=(%.0f %.0f) err=%.0f\n",
+						userId, v.vehicleIndex, origin.x, origin.y, err);
+				}
 				RCBOT_DIAG("[RCBOT2] vehicle back-turn end userid=%d err=%.0f reason=%s\n", userId, err,
 					aligned ? "aligned" : !rearSafe ? "rear" : backTurnStalled ? "stalled" : "time");
 				v.cvBackUntil = 0.0f;
@@ -9075,16 +9090,49 @@ void CBotEmpires::tickEmpiresVehicle()
 		}
 	}
 
+	const bool pushFree = rcbot_empires_vehicle_push_free.GetBool() && !v.commanderCV && !applyManeuver;
+	bool pivotStalled = false;
+	if (pushFree)
+	{
+		pivotStalled = v.pivotWatch.update(pivots && forward == 0.0f && std::fabs(side) > 0.9f * kMaxMove && speed < 40.0f &&
+			!holdBrake && !lawlietHold && !retreatReversing && now >= v.reverseUntil && now >= v.pushUntil, heading, now);
+		if (pivotStalled)
+			RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle stage=1 reason=pivot-blocked userid=%d veh=%d pos=(%.0f %.0f %.0f) err=%.0f\n",
+				userId, v.vehicleIndex, origin.x, origin.y, origin.z, err);
+	}
+
 	// Stuck while throttling: back off with the wheels turned the other way.
 	if (holdBrake)
 	{
 		// The stand may be reached while a route is still active. Cancel any pending recovery.
 		v.reverseUntil = 0.0f;
+		v.pushUntil = 0.0f;
 		v.cvBackUntil = 0.0f;
+		v.slowSince = 0.0f;
+	}
+	else if (pushFree && now < v.pushUntil)
+	{
+		const float gained = Dist2D(origin, v.pushOrigin);
+		if (!headingSafe || !found || gained >= 150.0f)
+		{
+			RCBOT_DIAG("[RCBOT2] vehicle push-free end userid=%d veh=%d reason=%s gained=%.0f\n", userId, v.vehicleIndex,
+				gained >= 150.0f ? "free" : "edge", gained);
+			v.pushUntil = 0.0f;
+		}
+		else
+		{
+			forward = kMaxMove;
+			side = v.pushSide;
+		}
 		v.slowSince = 0.0f;
 	}
 	else if (!applyManeuver && now < v.reverseUntil)
 	{
+		if (pushFree && v.reverseAt > 0.0f && Dist2D(origin, v.reverseOrigin) >= EmpiresContextSteer::kReverseFreeDist)
+		{
+			v.reverseUntil = now; // enough room for another line
+			v.reverseAt = 0.0f;
+		}
 		if (precisionBraking)
 			v.ctxHasPrev = false;
 		if (rearSafe)
@@ -9098,12 +9146,12 @@ void CBotEmpires::tickEmpiresVehicle()
 			forward = 0.0f;
 		}
 	}
-	else if (!lawlietHold && !retreatReversing && (padStalled || backTurnStalled || routeStalled || (speed < 40.0f &&
+	else if (!lawlietHold && !retreatReversing && (padStalled || backTurnStalled || routeStalled || pivotStalled || (speed < 40.0f &&
 		(applyManeuver || ((forward > 0.0f || haltedByEdge) && !facing && !(v.billNye && v.ramming))))))
 	{
-		if (!padStalled && !backTurnStalled && !routeStalled && v.slowSince == 0.0f)
+		if (!padStalled && !backTurnStalled && !routeStalled && !pivotStalled && v.slowSince == 0.0f)
 			v.slowSince = now;
-		else if (padStalled || backTurnStalled || routeStalled || now - v.slowSince > 2.5f)
+		else if (padStalled || backTurnStalled || routeStalled || pivotStalled || now - v.slowSince > 2.5f)
 		{
 			v.slowSince = 0.0f;
 			++v.stuckReverses;
@@ -9145,6 +9193,7 @@ void CBotEmpires::tickEmpiresVehicle()
 					if (rearSafe)
 					{
 						v.reverseUntil = now + 3.0f;
+						v.reverseAt = 0.0f;
 						v.reverseSide = side >= 0.0f ? -kMaxMove : kMaxMove;
 						forward = -kMaxMove;
 						side = v.reverseSide;
@@ -9216,14 +9265,44 @@ void CBotEmpires::tickEmpiresVehicle()
 			}
 			else if (!clearedForExit)
 			{
-				if (onRoute)
+				// The first try with more throttle says nothing about the route yet.
+				const char* ahead = pushFree ? LogFactoryExitHull(userId, m_pEdict, vehicle, origin, heading, 80.0f, "stuck-front") : "";
+				const bool pushUseful = pushFree && std::strcmp(ahead, "emp_vehicle") != 0 && (std::strncmp(ahead, "emp_building_", 13) != 0 ||
+					std::strstr(ahead, "repairstation") != nullptr || std::strstr(ahead, "physbox") != nullptr);
+				const EmpiresContextSteer::FreeMove freeMove = !pushFree ? EmpiresContextSteer::FreeMove::NONE :
+					EmpiresContextSteer::ChooseFreeMove(v.stuckReverses, pushUseful, headingSafe && found, rearSafe);
+				if (onRoute && !(freeMove == EmpiresContextSteer::FreeMove::PUSH && v.stuckReverses == 1))
 				{
 					const int edge = RCBotNavMesh::BlockVehicleEdgeAt(origin, v.routeAreas, 90.0f);
 					RCBOT_DIAG("[RCBOT2] vehicle route-block userid=%d pos=(%.0f %.0f %.0f) edge=%d areas=%zu\n", userId,
 						origin.x, origin.y, origin.z, edge, v.routeAreas.size());
 					v.nextReplan = backTurnStalled ? now : now + 1.5f;
 				}
-				if (backTurnStalled)
+				if (freeMove == EmpiresContextSteer::FreeMove::PUSH)
+				{
+					v.pushUntil = now + EmpiresContextSteer::kPushSeconds;
+					v.pushOrigin = origin;
+					v.pushSide = pivotStalled ? 0.0f : 0.5f * side; // full lock costs grip
+					v.cvBackUntil = 0.0f;
+					RCBOT_DIAG("[RCBOT2] vehicle push-free start userid=%d veh=%d pos=(%.0f %.0f %.0f) n=%d pivot=%d ahead=%s\n", userId,
+						v.vehicleIndex, origin.x, origin.y, origin.z, v.stuckReverses, pivotStalled ? 1 : 0, ahead[0] != 0 ? ahead : "none");
+				}
+				else if (freeMove == EmpiresContextSteer::FreeMove::REVERSE)
+				{
+					v.reverseUntil = now + EmpiresContextSteer::kReverseFreeSeconds;
+					v.reverseAt = now;
+					v.reverseOrigin = origin;
+					v.reverseSide = pivotStalled ? 0.0f : side >= 0.0f ? -kMaxMove : kMaxMove;
+					v.cvBackUntil = 0.0f;
+					v.nextReplan = (std::max)(v.nextReplan, v.reverseUntil);
+					if (precisionBraking)
+						v.ctxHasPrev = false;
+					if (v.fightMove)
+						v.fightSwitch = now;
+					RCBOT_DIAG("[RCBOT2] vehicle stuck-reverse userid=%d pos=(%.0f %.0f %.0f) n=%d tick=%d\n", userId,
+						origin.x, origin.y, origin.z, v.stuckReverses, gpGlobals->tickcount);
+				}
+				else if (backTurnStalled)
 					RCBOT_DIAG("[RCBOT2] vehicle stuck-back-turn userid=%d pos=(%.0f %.0f %.0f) n=%d\n", userId,
 						origin.x, origin.y, origin.z, v.stuckReverses);
 				else if (rearSafe)

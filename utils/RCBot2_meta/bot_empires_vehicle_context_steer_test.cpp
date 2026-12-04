@@ -214,6 +214,29 @@ void TestTwoStageBrakingAndHeadingCap()
 	const float tightBrake = RegulateCurveThrottle(1.0f, 425.0f, 400.0f, true);
 	Expect(tightBrake < -0.29f && tightBrake > -0.40f, "tight passage actively brakes at +25 HU/s where open road coasts");
 
+	{
+		PivotWatch w;
+		Expect(!w.update(true, 170.0f, 10.0f), "pivot watch starts");
+		Expect(!w.update(true, 172.0f, 12.0f), "pivot 2 s: wait");
+		Expect(w.update(true, -188.0f, 12.6f), "pivot 2 degrees in 2.6 s: stalled");
+		Expect(!w.update(true, 172.0f, 13.0f), "pivot reported once");
+		Expect(!w.update(true, -175.0f, 15.6f), "pivot turned 13 degrees over the 180 seam: fine");
+		Expect(!w.update(false, -175.0f, 30.0f) && !w.update(true, -175.0f, 31.0f), "pivot end resets");
+		BackTurnWatch b;
+		b.start(0, 0, 10); b.start(20, 0, 13);
+		Expect(b.alignedDegrees() == 60.0f && !b.stalled(), "two back-turns: normal");
+		b.start(0, 10, 16);
+		Expect(b.alignedDegrees() == 25.0f && !b.stalled(), "third back-turn: turn further");
+		b.start(0, 0, 19); b.start(0, 0, 22);
+		Expect(b.stalled(), "fifth back-turn: stuck");
+		b.start(500, 0, 25);
+		Expect(b.count == 1, "elsewhere: starts over");
+		Expect(ChooseFreeMove(1, true, true, true) == FreeMove::PUSH, "first stuck: keep the throttle down");
+		Expect(ChooseFreeMove(2, true, true, true) == FreeMove::REVERSE, "second stuck: back up");
+		Expect(ChooseFreeMove(1, false, true, true) == FreeMove::REVERSE, "vehicle or building ahead: back up");
+		Expect(ChooseFreeMove(2, true, true, false) == FreeMove::PUSH, "nothing behind: push");
+		Expect(ChooseFreeMove(1, true, false, false) == FreeMove::NONE, "edges both ways: stay");
+	}
 	// Safety check for stuck detection (slowSince): near-standstill (< 80 u/s) NEVER coasts or brakes!
 	Expect(RegulateCurveThrottle(1.0f, 0.0f, 160.0f, false) == 1.0f, "standstill keeps full throttle for slowSince");
 	Expect(RegulateCurveThrottle(0.5f, 35.0f, 160.0f, true) == 0.5f, "stuck speed (< 40) never drops throttle to 0 even at tight passage");

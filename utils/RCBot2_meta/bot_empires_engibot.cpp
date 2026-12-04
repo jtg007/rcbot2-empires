@@ -27,6 +27,7 @@ void SetEmpiresRespawnGate(edict_t* e, float until); // bot_empires.cpp
 bool EmpiresPlayerLifeStateDead(const edict_t* e); // bot_empires.cpp
 void ApplyDistinctBotName(edict_t* pEdict, const char* szName, int team, int botClass); // bot.cpp
 int EmpiresBotNameTeam(const char* name); // bot.cpp
+bool EmpiresBotNameGenerated(const edict_t* e); // bot.cpp
 
 // Note on EngiBot minimap/unit color (Wave 3 Task 6 RE check against server_srv.so):
 // Neither DT_SDKPlayer, DT_PlayerResource, nor DT_PlayerTeamResource exposes any minimap or
@@ -1073,6 +1074,8 @@ void CBotEmpires::applyEmpiresTeamClassName()
 	IPlayerInfo* info = playerinfomanager->GetPlayerInfo(m_pEdict);
 	if (info == nullptr || !info->IsConnected() || info->IsDead() || !isAlive())
 		return;
+	if (!EmpiresBotNameGenerated(m_pEdict))
+		return; // name from a profile, addbot or rename
 	// Only generic names ("Bot <n>", older "<Class> <n>") and generated names of the other faction.
 	const char* name = info->GetName();
 	static const char* const kPrefixes[] = {"Bot ", "Scout ", "Rifleman ", "Grenadier ", "Engineer "};

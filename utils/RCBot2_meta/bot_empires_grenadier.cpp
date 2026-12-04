@@ -1029,6 +1029,11 @@ void CBotEmpires::handleEmpiresMortarAction()
 			if (m_bEmpiresMortarAimRequested && !m_bEmpiresMortarAimComputed)
 			{
 				Vector hitPoint;
+				// A soldier walked on while the mortar came up: lead him again.
+				edict_t* soldier = m_hMortarSoldier.get();
+				Vector lead;
+				if (soldier != nullptr && m_flMortarSoldierCheck > 0.0f && empiresMortarSoldierPoint(soldier, lead))
+					m_vEmpiresMortarAimTarget = lead;
 				if (!findEmpiresMortarAim(getEyePosition(), m_vEmpiresMortarAimTarget,
 					m_bEmpiresMortarAimCheckArc, m_qEmpiresMortarAimAngles,
 					m_vEmpiresMortarAimLaunchOrigin, hitPoint))
@@ -1114,6 +1119,9 @@ void CBotEmpires::handleEmpiresMortarAction()
 		m_pButtons->letGo(IN_ATTACK);
 		m_pButtons->duck(true);
 
+		// Against a soldier there is no time to watch the shell land.
+		if (m_flMortarSoldierCheck > 0.0f)
+			m_flEmpiresMortarActionShellDeadline = now;
 		edict_t* pShell = m_iEmpiresMortarActionShellIndex > 0
 			? engine->PEntityOfEntIndex(m_iEmpiresMortarActionShellIndex) : nullptr;
 		if (pShell != nullptr && !pShell->IsFree() &&

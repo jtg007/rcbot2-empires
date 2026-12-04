@@ -14,11 +14,14 @@ User IDs: the first bot normally has userid 2 in a fresh test server.
 |---|---|
 | `rcbotd addbot <class> <team> <name>` | Add a bot. Classes: 0 Scout, 1 Rifleman, 2 Grenadier, 3 Engineer. Teams: 2 NF, 3 BE. |
 | `rcbotd kickbot [team]` | Kick a random bot or one of that team. |
+| `rcbotd rename <userid\|name> <new name>` | Rename a bot (also an EngiBot) while the server runs. |
 | `rcbotd control <name> ...` | Turn an existing client into a controlled bot (`CBots::controlBot`; inherited framework command). |
 | `rcbotd printcommands` | List all registered bot commands. |
 | `rcbotd analysis_start`, `analysis_stop`, `analysis_mark <text>`, `analysis_status` | Recorder (also as `rcbot_analysis_*` console commands). See [Build and test](Build-and-Test.md#recorder-and-run-evaluation). |
 | `sv_cheats 1; p_nav_generate` | Generate a navmesh for the loaded map (engine/library command; takes up to a minute; use `scripts/dev_navgen.sh` on big maps). |
 | `buildengibot` (client console) / `/buildengibot`, `!buildengibot` (chat) | EngiBot purchase by a commander. |
+| `ref`, `rax`, `armory`, `vf`, `rep pad`, `rturrets`, `rwalls`, `rradar` (team chat, whole message) | Ask a bot commander for that building near you. The lines of the SquadControl Plus request menu work too. |
+| `targets`, `orders`, `research`, `rec` (team chat, whole message) | Ask a bot commander for a marked target, an order, research, or to recycle the own structure you look at. |
 
 Bot quota: `rcbot_bot_quota_interval`, `config/bot_quota.ini`, `min_bots`/`max_bots` ([Cvars](Cvars.md#related-cvars-not-rcbot_empires_)).
 

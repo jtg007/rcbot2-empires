@@ -146,6 +146,8 @@ caps planner evaluations per server tick across all vehicles.
 With model `emp_eng_walls` it places a fresh engineer wall piece instead (the piece is 256 units long).
 A bot on foot across such walls: `scripts/dev_wallwalk.sh [walls] [spacing] [lift] [yaw_step] [map] [nf|be]`.
 Bots on foot round the Commander vehicle after it has driven: `scripts/dev_cvwalk.sh [nf|be]`.
+Team-chat requests to a bot commander: `scripts/dev_request.sh` (`REQUEST_REAL_ECON=1` for the refusals).
+Infantry against a tank (cover, engineer wall, ML turret): `scripts/dev_anti_vehicle.sh`, `AV_TURRET=1`.
 For a clear-road turn diagnostic after an in-place debug purchase, run
 `scripts/dev_turn.sh <1|2|3|4> [map] [nf|be]` with an NF Light (default) or a BE AFV.
 Mode 1 uses steering alone, and mode 2

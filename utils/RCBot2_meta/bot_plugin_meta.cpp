@@ -89,6 +89,10 @@ void EmpiresRecordInfantryAmmoCall(edict_t* player);
 void EmpiresRecordHumanMedicCall(edict_t* player);
 void EmpiresRecordHumanRepairCall(edict_t* player);
 void EmpiresEngibotFrame(); // bot_empires_engibot.cpp
+void EmpiresBotNamesFrame(); // bot_empires_build_request.cpp
+void EmpiresBuildRequestFrame(); // bot_empires_build_request.cpp
+void EmpiresHandleTeamChat(edict_t* speaker, const char* text); // bot_empires_build_request.cpp
+void EmpiresHandleRequestMenu(edict_t* speaker, int item); // bot_empires_build_request.cpp
 bool EmpiresIsEngibot(const edict_t* player);
 void EmpiresHandleEngibotChat(edict_t* speaker, const char* text); // bot_empires_engibot.cpp
 
@@ -117,6 +121,7 @@ SH_DECL_HOOK0_void(IVEngineServer, MessageEnd, SH_NOATTRIB, 0);
 #if SOURCE_ENGINE >= SE_ORANGEBOX
 SH_DECL_HOOK2_void(IServerGameClients, NetworkIDValidated, SH_NOATTRIB, 0, const char *, const char *);
 SH_DECL_HOOK2_void(IServerGameClients, ClientCommand, SH_NOATTRIB, 0, edict_t *, const CCommand &);
+SH_DECL_HOOK1_void(ConCommand, Dispatch, SH_NOATTRIB, false, const CCommand &);
 #else
 SH_DECL_HOOK1_void(IServerGameClients, ClientCommand, SH_NOATTRIB, 0, edict_t *);
 #endif
@@ -653,6 +658,9 @@ bool RCBotPluginMeta::Load(PluginId id, ISmmAPI *ismm, char *error, std::size_t 
 	SH_ADD_HOOK_MEMFUNC(IServerGameClients, ClientPutInServer, gameclients, this, &RCBotPluginMeta::Hook_ClientPutInServer, true);
 	SH_ADD_HOOK_MEMFUNC(IServerGameClients, ClientConnect, gameclients, this, &RCBotPluginMeta::Hook_ClientConnect, false);
 	SH_ADD_HOOK_MEMFUNC(IServerGameClients, ClientCommand, gameclients, this, &RCBotPluginMeta::Hook_ClientCommand, false);
+#if SOURCE_ENGINE >= SE_ORANGEBOX
+	SH_ADD_HOOK_MEMFUNC(IServerGameClients, SetCommandClient, gameclients, this, &RCBotPluginMeta::Hook_SetCommandClient, false);
+#endif
 	//Hook FireEvent to our function - unstable for TF2? [APG]RoboCop[CL]
 	SH_ADD_HOOK_MEMFUNC(IGameEventManager2, FireEvent, gameevents, this, &RCBotPluginMeta::FireGameEvent, false);
 	SH_ADD_HOOK_MEMFUNC(IVEngineServer, UserMessageBegin, engine, this, &RCBotPluginMeta::Hook_UserMessageBegin, true);
@@ -917,6 +925,10 @@ bool RCBotPluginMeta::Unload(char *error, std::size_t maxlen)
 	SH_REMOVE_HOOK_MEMFUNC(IServerGameClients, ClientPutInServer, gameclients, this, &RCBotPluginMeta::Hook_ClientPutInServer, true);
 	SH_REMOVE_HOOK_MEMFUNC(IServerGameClients, ClientConnect, gameclients, this, &RCBotPluginMeta::Hook_ClientConnect, false);
 	SH_REMOVE_HOOK_MEMFUNC(IServerGameClients, ClientCommand, gameclients, this, &RCBotPluginMeta::Hook_ClientCommand, false);
+#if SOURCE_ENGINE >= SE_ORANGEBOX
+	SH_REMOVE_HOOK_MEMFUNC(IServerGameClients, SetCommandClient, gameclients, this, &RCBotPluginMeta::Hook_SetCommandClient, false);
+	HookSayTeam(false);
+#endif
 	// Unhook the FireEvent hook to avoid potential crashes during plugin unload and for dod_broadcast_audio? [APG]RoboCop[CL]
 	SH_REMOVE_HOOK_MEMFUNC(IGameEventManager2, FireEvent, gameevents, this, &RCBotPluginMeta::FireGameEvent, false);
 	SH_REMOVE_HOOK_MEMFUNC(IVEngineServer, UserMessageBegin, engine, this, &RCBotPluginMeta::Hook_UserMessageBegin, true);
@@ -1006,6 +1018,42 @@ void RCBotPluginMeta::Hook_ClientActive(edict_t *pEntity, const bool bLoadGame)
 }
 
 #if SOURCE_ENGINE >= SE_ORANGEBOX
+void RCBotPluginMeta::Hook_SetCommandClient(int index)
+{
+	m_iClientCommandIndex = index + 1; // player slot -> entity index, 0 = server console
+	RETURN_META(MRES_IGNORED);
+}
+
+// say_team is a command of the game DLL and never reaches Hook_ClientCommand. A SourceMod plugin that swallows the
+// chat word (SquadControl Plus) also keeps player_say from firing; SourceHook still calls every pre hook.
+void RCBotPluginMeta::HookSayTeam(const bool add)
+{
+	if (add == (m_pSayTeam != nullptr) || (add && (CBotGlobals::getCurrentMod() == nullptr ||
+		CBotGlobals::getCurrentMod()->getBotType() != BOTTYPE_EMPIRES)))
+		return;
+	if (add)
+	{
+		m_pSayTeam = icvar->FindCommand("say_team");
+		if (m_pSayTeam != nullptr)
+			SH_ADD_HOOK_MEMFUNC(ConCommand, Dispatch, m_pSayTeam, this, &RCBotPluginMeta::Hook_SayTeamDispatch, false);
+	}
+	else
+	{
+		if (icvar->FindCommand("say_team") == m_pSayTeam)
+			SH_REMOVE_HOOK_MEMFUNC(ConCommand, Dispatch, m_pSayTeam, this, &RCBotPluginMeta::Hook_SayTeamDispatch, false);
+		m_pSayTeam = nullptr;
+	}
+}
+
+void RCBotPluginMeta::Hook_SayTeamDispatch(const CCommand &args)
+{
+	if (args.ArgC() >= 2 && m_iClientCommandIndex > 0 && gpGlobals != nullptr && m_iClientCommandIndex <= gpGlobals->maxClients)
+		EmpiresHandleTeamChat(engine->PEntityOfEntIndex(m_iClientCommandIndex), args.ArgS());
+	RETURN_META(MRES_IGNORED);
+}
+#endif
+
+#if SOURCE_ENGINE >= SE_ORANGEBOX
 void RCBotPluginMeta::Hook_ClientCommand(edict_t *pEntity, const CCommand &args)
 #else
 void RCBotPluginMeta::Hook_ClientCommand(edict_t *pEntity)
@@ -1043,6 +1091,10 @@ void RCBotPluginMeta::Hook_ClientCommand(edict_t *pEntity)
 			EmpiresRecordHumanMedicCall(pEntity);
 		}
 	}
+
+	// Request menu of the SquadControl Plus plugin.
+	if (pcmd && std::strcmp(pcmd, "sc_requestmenu") == 0 && args.ArgC() >= 2)
+		EmpiresHandleRequestMenu(pEntity, atoi(args.Arg(1)));
 
 	CClient *pClient = CClients::get(pEntity);
 
@@ -1267,6 +1319,8 @@ void RCBotPluginMeta::Hook_GameFrame(const bool simulating)
 		}
 
 		EmpiresEngibotFrame();
+		EmpiresBotNamesFrame();
+		EmpiresBuildRequestFrame();
 
 		// Bot Quota
 		if (rcbot_bot_quota_interval.GetFloat() > 0.0) {
@@ -1408,6 +1462,9 @@ bool RCBotPluginMeta::Hook_LevelInit(const char *pMapName,
 								bool background)
 {
 	META_LOG(g_PLAPI, "Hook_LevelInit(%s)", pMapName);
+#if SOURCE_ENGINE >= SE_ORANGEBOX
+	HookSayTeam(true);
+#endif
 	RCBotNavMesh::LevelInit();
 
 		//CClients::initall();

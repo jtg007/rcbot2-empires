@@ -71,6 +71,8 @@ struct TeamState
 	float nextUpdate = 0.0f;
 	float nextLog = 0.0f;
 	float dynamicClassNext = 0.0f;
+	int armorSeen = 0; // most enemy vehicles known within rcbot_empires_armor_memory
+	float armorSeenAt = -1.0e9f;
 	std::string lastSignature;
 	float alertUntil = -1.0f;
 	float allDefendUntil = -1.0f; // TODO 32 all-in base defense
@@ -365,6 +367,22 @@ bool EmpiresFairIntelEnabled(int team)
 {
 	return (team == EMP_TEAM_NF || team == EMP_TEAM_BE) &&
 		EmpiresTeamIntel::FairIntelEnabledForTeam(rcbot_empires_fair_intel.GetInt(), team);
+}
+
+bool EmpiresNearFreeResourcePoint(const Vector& at, const float radius)
+{
+	const EmpiresWorldSnapshot& snap = GetEmpiresWorldSnapshot();
+	for (const EmpiresSnapshotPoint& r : snap.resources)
+	{
+		if ((r.origin - at).Length2D() >= radius)
+			continue;
+		bool taken = false;
+		for (const EmpiresSnapshotBuilding& b : snap.buildings)
+			taken = taken || (b.isRefinery && (b.origin - r.origin).Length2D() < 300.0f);
+		if (!taken)
+			return true;
+	}
+	return false;
 }
 
 const EmpiresTeamIntel::Board* EmpiresTeamIntelBoard(int team)
@@ -777,9 +795,20 @@ void CBotEmpires::tickEmpiresDynamicClasses(int team, float now, int enemyVehicl
 		engine == nullptr || gpGlobals == nullptr || playerinfomanager == nullptr)
 		return;
 	TeamState& state = s_team[team];
+	// A vehicle leaves the team's view after 20 s but is still around: remember the count, or the grenadier
+	// never comes (two 20-bot matches of 04.12.: 3 switches for armor, vehicles known in 3 of 23 checks).
+	if (now < state.armorSeenAt)
+		state.armorSeen = 0; // new map
+	if (enemyVehicles >= state.armorSeen || now - state.armorSeenAt > rcbot_empires_armor_memory.GetFloat())
+	{
+		state.armorSeen = enemyVehicles;
+		state.armorSeenAt = now;
+	}
+	enemyVehicles = (std::max)(enemyVehicles, state.armorSeen);
 	if (now < state.dynamicClassNext)
 		return;
-	state.dynamicClassNext = now + 15.0f;
+	// Switches take effect at the next death: look more often while vehicles are about, dead bots go first.
+	state.dynamicClassNext = now + (enemyVehicles > 0 ? 6.0f : 15.0f);
 	struct Candidate
 	{
 		CBotEmpires* bot;
@@ -1749,7 +1778,8 @@ void CBotEmpires::tickTeamDirector()
 			const float score = front ? ResourcePushScore(Dist2D(r.spot, home), Dist2D(r.spot, enemyCv)) :
 				(homeKnown ? Dist2D(r.spot, home) : 0.0f);
 			Vector spot;
-			if (!taken && score >= 0.0f && ApproachSpot(r.spot, homeKnown, home, 250.0f, spot) && reachable(spot))
+			const float standoff = (std::max)(250.0f, rcbot_empires_ref_standoff.GetFloat());
+			if (!taken && score >= 0.0f && ApproachSpot(r.spot, homeKnown, home, standoff, spot) && reachable(spot))
 				free.push_back({ r.entity, spot, "resource", score });
 		}
 		auto bySortKey = [](const Candidate& a, const Candidate& b) { return a.sortKey < b.sortKey; };

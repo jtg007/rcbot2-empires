@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "bot.h"
+#include "bot_empires.h"
 #include "bot_empires_doors.h"
 #include "bot_empires_look_logic.h"
 #include "bot_empires_telemetry.h"
@@ -75,6 +76,9 @@ struct LipEscape
 	int embeddedVehicle = -1; // inside a vehicle hull (bot_navmesh_stuck_block.h)
 	int embeddedCount = 0;
 	float embeddedAt = -1000.0f;
+	RCBotNavStuckBlock::NoPathTrap noPath;
+	bool trapRespawn = false; // set while planning (inside botThink), carried out in Frame()
+	Vector trapOrigin = vec3_origin;
 };
 LipEscape s_lipEscape[RCBOT_MAXPLAYERS];
 
@@ -635,6 +639,68 @@ int ObserverTeam(CBot* bot)
 
 namespace RCBotNavMeshProvider
 {
+// Every plan from this spot fails: if points 250-500 away are unreachable too, the bot sits in a pocket
+// of the mesh (not just behind a closed door) and respawns.
+static void CheckNoPathTrap(CBot* bot, const Vector& start)
+{
+	const int slot = CBots::slotOfEdict(bot->getEdict());
+	const CBotMod* mod = CBotGlobals::getCurrentMod();
+	if (mod == nullptr || mod->getBotType() != BOTTYPE_EMPIRES ||
+		!rcbot_empires_nav_trap_respawn.GetBool() || engine == nullptr || helpers == nullptr ||
+		slot < 0 || slot >= RCBOT_MAXPLAYERS)
+		return;
+	LipEscape& esc = s_lipEscape[slot];
+	const float now = engine->Time();
+	if (!esc.noPath.fail(start.x, start.y, now) || now - esc.lastRespawnAt <= 60.0f)
+		return;
+	IPlayerInfo* info = playerinfomanager != nullptr ? playerinfomanager->GetPlayerInfo(bot->getEdict()) : nullptr;
+	if (info == nullptr || info->IsDead() || info->IsInAVehicle() ||
+		static_cast<CBotEmpires*>(bot)->isEmpiresWorkingAtBuilding())
+		return;
+	const int failures = esc.noPath.count;
+	esc.noPath.reset(); // next check after another 15 s of failures
+	int probes = 0;
+	for (int i = 0; i < 8; ++i)
+	{
+		const float angle = static_cast<float>(i) * (6.28318530718f / 8.0f);
+		const float range = (i & 1) != 0 ? 500.0f : 250.0f;
+		Vector spot;
+		if (!RCBotNavMesh::ClosestPointOnMesh(start + Vector(std::cos(angle), std::sin(angle), 0.0f) * range, 100.0f, spot))
+			continue;
+		++probes;
+		RCBotNavMesh::Path probe;
+		if (RCBotNavMesh::BuildPath(start, spot, probe) == RCBotNavMesh::PathResult::SUCCESS)
+			return;
+	}
+	if (probes < 3)
+		return;
+	RCBOT_DIAG("[RCBOT2] stall-escalate who=navmesh stage=2 reason=no-path-trap userid=%d pos=(%.0f %.0f %.0f) failures=%d probes=%d\n",
+		engine->GetPlayerUserId(bot->getEdict()), start.x, start.y, start.z, failures, probes);
+	// Never kill here: this runs inside CBot::think, which goes on with schedules the death just freed
+	// (two server crashes, crossroads 20261204-174950).
+	esc.trapRespawn = true;
+	esc.trapOrigin = start;
+}
+
+static void RespawnTrappedBots()
+{
+	for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
+	{
+		LipEscape& esc = s_lipEscape[slot];
+		if (!esc.trapRespawn)
+			continue;
+		esc.trapRespawn = false;
+		CBot* bot = CBots::get(slot);
+		if (bot == nullptr || !bot->inUse() || !bot->isAlive() || helpers == nullptr ||
+			(bot->getOrigin() - esc.trapOrigin).Length2D() > RCBotNavStuckBlock::kLastExitSpotRadius)
+			continue;
+		RCBOT_DIAG("[RCBOT2] stall-escalate who=navmesh stage=3 reason=no-path-trap-respawn userid=%d pos=(%.0f %.0f %.0f)\n",
+			engine->GetPlayerUserId(bot->getEdict()), esc.trapOrigin.x, esc.trapOrigin.y, esc.trapOrigin.z);
+		esc.lastRespawnAt = engine->Time();
+		helpers->ClientCommand(bot->getEdict(), "kill\n");
+	}
+}
+
 bool Start(CBot* bot, const Vector& goal)
 {
 	if (bot == nullptr || !bot->inUse() || !bot->isAlive())
@@ -694,6 +760,8 @@ bool StartForIntent(CBot* bot, const std::uint64_t intentId,
 			RCBotNavigation::Provider::NAVMESH,
 			RCBotNavigation::FailureClass::STRUCTURAL_PLANNING,
 			failureReasonFor(pathResult), resultFor(pathResult), detail);
+		if (pathResult == RCBotNavMesh::PathResult::NO_PATH)
+			CheckNoPathTrap(bot, start);
 		return false;
 	}
 	ExtendPathToGoal(bot, goal, path);
@@ -823,6 +891,7 @@ void Frame()
 		engine == nullptr)
 		return;
 	UpdateInputOnlyDoorBlocks();
+	RespawnTrappedBots();
 
 	for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
 	{

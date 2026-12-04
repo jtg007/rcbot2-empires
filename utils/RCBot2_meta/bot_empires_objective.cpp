@@ -884,7 +884,7 @@ namespace
 		case NAVGOAL_REPAIR: return 40.0f;   // stand point next to the building
 		case NAVGOAL_CAPTURE: return 90.0f;  // coast 20261128-230321: 150 left bots outside the cap trigger
 		case NAVGOAL_DEFEND: return 250.0f;
-		case NAVGOAL_RESOURCE: return 200.0f;
+		case NAVGOAL_RESOURCE: return rcbot_empires_ref_standoff.GetFloat() > 0.0f ? 100.0f : 200.0f;
 		default: return 300.0f; // building/commander origins sit inside solids
 		}
 	}
@@ -925,13 +925,15 @@ namespace
 		const float kMin = 400.0f, const float kMax = 1200.0f, const Vector* avoidNear = nullptr)
 	{
 		const auto ground = RCBotNavMesh::CollectLocalGroundSamples(flag, kMax + 400.0f, 0, 0, 100000);
+		const float standoff = rcbot_empires_ref_standoff.GetFloat() * 0.8f;
+		const float keepClear = standoff > 0.0f && EmpiresNearFreeResourcePoint(flag, kMax + standoff) ? standoff : 0.0f;
 		std::vector<Vector> all;
 		std::vector<Vector> moved;
 		std::vector<Vector> high;
 		for (const auto& sample : ground.samples)
 		{
 			const float d = (sample.origin - flag).Length2D();
-			if (d < kMin || d > kMax)
+			if (d < kMin || d > kMax || (keepClear > 0.0f && EmpiresNearFreeResourcePoint(sample.origin, keepClear)))
 				continue;
 			all.push_back(sample.origin);
 			const bool farEnough = avoidNear == nullptr || (sample.origin - *avoidNear).Length2D() >= 140.0f;
@@ -3591,6 +3593,8 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 			empiresNavGoalDistance2D(origin, goal), "emp_cap_point" });
 	}
 
+	EmpiresNavGoalCandidate defendFallback{ 0, Vector(0, 0, 0), 1.0e9f, "emp_cap_point" };
+
 	// 0. Defend: own points the enemy may take right now (linear maps open only the
 	// front point; as_escort NF holds 1-5 and must keep BE off 5). The share of
 	// defenders follows the share of points the team owns, by bot rank, so an
@@ -3670,6 +3674,12 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 				guard.distance = empiresNavGoalDistance2D(origin, spot);
 			}
 			tiers[NAVGOAL_DEFEND].push_back(guard);
+		}
+		else
+		{
+			for (const EmpiresNavGoalCandidate& candidate : threatened)
+				if (candidate.distance < defendFallback.distance)
+					defendFallback = candidate;
 		}
 	}
 
@@ -3788,6 +3798,25 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 			if (!findEmpiresBuildingApproachPoint(pEdict, origin, extra, true, goal))
 				continue;
 		}
+		else if (type == NAVGOAL_RESOURCE && rcbot_empires_ref_standoff.GetFloat() > 0.0f)
+		{
+			// Guard the point from a distance, on our side of it, each bot at another angle: the refinery needs the place.
+			const float standoff = rcbot_empires_ref_standoff.GetFloat();
+			const float base = std::atan2(origin.y - goal.y, origin.x - goal.x) +
+				0.6f * static_cast<float>((engine->IndexOfEdict(m_pEdict) % 5) - 2);
+			const Vector point = goal;
+			for (int step = 0; step < 8; ++step)
+			{
+				const float yaw = base + static_cast<float>((step + 1) / 2) * (step % 2 == 1 ? 0.785398f : -0.785398f);
+				Vector onMesh;
+				if (RCBotNavMesh::ClosestPointOnMesh(point + Vector(std::cos(yaw), std::sin(yaw), 0.0f) * standoff, 200.0f, onMesh) &&
+					(onMesh - point).Length2D() > standoff * 0.75f && std::fabs(onMesh.z - point.z) < 250.0f)
+				{
+					goal = onMesh;
+					break;
+				}
+			}
+		}
 		float candDist = empiresNavGoalDistance2D(origin, goal);
 		if (rcbot_empires_personalities.GetBool())
 		{
@@ -3891,6 +3920,21 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 	int tier = 0;
 	while (tier < NAVGOAL_TYPES && tiers[tier].empty())
 		++tier;
+	// Outside the defender share but nothing to attack (as_escort: NF cannot leave through the BE gate,
+	// the last of five NF bots stood at the spawn): guard the threatened flag like the others.
+	if (tier >= NAVGOAL_TYPES && defendFallback.entity > 0 && rcbot_empires_defend_fallback.GetBool())
+	{
+		Vector spot;
+		if (pickEmpiresDefendSpot(defendFallback.origin, m_iEmpiresNavGoalPicks % 2 == 0, spot))
+		{
+			defendFallback.origin = spot;
+			defendFallback.distance = empiresNavGoalDistance2D(origin, spot);
+		}
+		RCBOT_DIAG("[RCBOT2] goal-roam defend-fallback userid=%d team=%d entity=%d dist=%.0f\n",
+			userId, team, defendFallback.entity, defendFallback.distance);
+		tiers[NAVGOAL_DEFEND].push_back(defendFallback);
+		tier = NAVGOAL_DEFEND;
+	}
 	if (tier >= NAVGOAL_TYPES)
 	{
 		m_flEmpiresNavGoalNextPick = now + kNavGoalNoneRetry;

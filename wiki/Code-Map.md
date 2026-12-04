@@ -40,6 +40,7 @@ Synergy, FF ... files that Empires does not use). `scripts/` and `tools/` are co
 | `bot_empires_lawliet.cpp` / `.h` | Lawliet APC rush: team coordinator (about 0.5 s), crew tasks, UserCmd overrides. Policy in header (unit tested). |
 | `bot_empires_engineer.cpp` | Engineer support targets, repair/build/resupply actions, interruption for combat. |
 | `bot_empires_engibot.cpp` | EngiBot purchase via chat, limit/leash, cleanup; team resource ledger read/write. |
+| `bot_empires_build_request.h/.cpp` | Team-chat building requests to a bot commander (words, queue, answers) and renaming bots; placement in `bot_empires_commander_economy.cpp`. |
 | `bot_empires_turret_build.cpp` / `bot_empires_turret_plan.h` | Refinery MG/ML turret placement and rank-30+ upgrades (`scripts/run_turret_plan_tests.sh`). |
 | `bot_empires_deployables.cpp` | Refinery three-part wall and radar/camera behind it (engineer kit items 4/5/6). |
 | `bot_empires_ammo_crate.cpp` | Answers vehicle ammo calls with a supply crate (`engSelect 7`). |

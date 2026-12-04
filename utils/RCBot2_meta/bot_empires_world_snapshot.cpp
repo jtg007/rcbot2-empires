@@ -26,6 +26,8 @@ extern IServerGameDLL* servergamedll;
 extern IPlayerInfoManager* playerinfomanager;
 extern CGlobalVars* gpGlobals;
 
+class CBotEmpires;
+bool EmpiresVehicleAlive(const CBotEmpires* bot, const edict_t* vehicle); // bot_empires_vehicle.cpp
 bool EmpiresVehicleIsWreck(const edict_t* vehicle);
 
 namespace
@@ -435,19 +437,9 @@ void RefreshWorldSnapshot(const int currentTick)
 			EmpiresPropCache::ReadEntityInt(e, "m_iMaxHealth", v.maxHealth);
 			EmpiresPropCache::ReadEntityInt(e, "m_iCarcassHealth", v.carcassHealth);
 			v.isWreck = EmpiresVehicleIsWreck(e);
-			// Match EmpiresVehicleAlive semantics: carcass == 0 && (hull > 0 || health > 0)
-			if (v.isWreck || v.carcassHealth > 0)
-			{
-				v.alive = false;
-			}
-			else
-			{
-				float totalHull = 0.0f;
-				if (EmpiresPropCache::ReadEntityFloat(e, "m_flTotalHealth", totalHull))
-					v.alive = totalHull > 0.0f;
-				else
-					v.alive = v.health > 0;
-			}
+			// Same test as everywhere else. m_iCarcassHealth says nothing here: a driven tank already has
+			// 200 (as_escort 20261204-163417, vehicle 572), so engineers "cleared" living tanks in a loop.
+			v.alive = EmpiresVehicleAlive(nullptr, e);
 			EmpiresPropCache::ReadEntityHandle(e, "m_hPassengers", 0, v.driverClient);
 			if (col != nullptr)
 			{

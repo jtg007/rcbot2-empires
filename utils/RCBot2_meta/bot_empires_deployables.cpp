@@ -11,6 +11,7 @@
 #include "bot_globals.h"
 #include "bot_getprop.h"
 #include "bot_navmesh_api.h"
+#include "bot_buttons.h"
 #include "bot_schedule.h"
 #include "bot_cvars.h"
 #include "in_buttons.h"
@@ -33,6 +34,7 @@ constexpr float kArrive = 40.0f;
 constexpr float kDetectCover = 900.0f;  // a camera/radar this close covers the refinery
 constexpr float kWallRadius[] = {420.0f, 480.0f, 370.0f, 540.0f, 590.0f}; // middle piece distance from the refinery (540/590 clear an existing front turret)
 constexpr float kWallHalf = 110.0f;     // half of the middle piece; endpoints stay within the kit's 150
+constexpr float kAvWallHalf = 75.0f;    // half of the single piece against a vehicle
 constexpr float kWingBack = 140.0f;     // wings bend back toward the refinery ...
 constexpr float kWingOut = 100.0f;      // ... and outward
 constexpr float kStandOff = 50.0f;      // the engineer stands this far behind a segment
@@ -294,9 +296,9 @@ Vector WallPointStand(const Vector pts[4], int k, const Vector& refinery, float 
 bool CBotEmpires::handleEmpiresEngineerDeployables()
 {
 	EmpiresDeployJob& job = m_deploy;
-	const char* blocked = gpGlobals == nullptr || engine == nullptr || !rcbot_empires_engineer_deployables.GetBool() ||
+	const char* blocked = gpGlobals == nullptr || engine == nullptr || (!rcbot_empires_engineer_deployables.GetBool() && !(job.av && job.stage != 0)) ||
 		!isEmpiresEngineerClass() || EmpiresIsEngibot(m_pEdict) ? "off" :
-		(job.stage != 0 && job.item == 6 && !rcbot_empires_build_ref_walls.GetBool()) ? "ref-walls-off" :
+		(job.stage != 0 && job.item == 6 && !job.av && !rcbot_empires_build_ref_walls.GetBool()) ? "ref-walls-off" :
 		m_iReviveTarget != 0 ? "revive" :
 		m_iBuildAssignStage > 0 ? "build-assign" : m_iTurretRefinery != 0 || m_iTurretBuilding != 0 ||
 		m_bTurretBuildArmed || m_iTurretUpgrade != 0 ? "turret" : m_iAmmoCrateStage != 0 ? "ammo-crate" :
@@ -582,6 +584,7 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 			}
 			return false;
 		}
+		job.av = false;
 		job.item = pickItem;
 		job.refinery = pickRefinery;
 		job.tries = 0;
@@ -634,7 +637,7 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 		if (job.item == 6)
 		{
 			// A weapon switch resets the kit's point counter: start the chain again from the last good point.
-			job.segment = job.segment > 0 ? job.segment - 1 : 0;
+			job.segment = job.av ? 1 : job.segment > 0 ? job.segment - 1 : 0;
 			job.resetChain = true;
 		}
 		job.stageAt = now;
@@ -653,6 +656,15 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 		Vector onMesh;
 		if (RCBotNavMesh::IsLoaded() && RCBotNavMesh::ClosestPointOnMesh(job.stand, 80.0f, onMesh))
 			job.stand = onMesh;
+		if (job.av)
+		{
+			// One piece: points 1 and 2 in front of the engineer, both within the kit's reach from one stand.
+			const Vector lat(-job.aim[1].y, job.aim[1].x, 0.0f);
+			const Vector mid = job.aim[0] + job.aim[1] * job.radius;
+			pts[0] = pts[1] = mid - lat * kAvWallHalf;
+			pts[2] = pts[3] = mid + lat * kAvWallHalf;
+			job.stand = mid - job.aim[1] * 95.0f; // 70 touched the piece's box (20261204-204110)
+		}
 	}
 
 	const Vector origin = getOrigin();
@@ -707,6 +719,9 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 	const edict_t* weapon = CClassInterface::getCurrentWeapon(m_pEdict);
 	const bool kitActive = weapon != nullptr && !weapon->IsFree() && weapon->GetClassName() != nullptr &&
 		std::strcmp(weapon->GetClassName(), kit) == 0;
+
+	if (job.av && job.stage >= 2 && m_pButtons != nullptr)
+		m_pButtons->duck(0.5f); // the fresh piece is 55-58 high
 
 	// Build up a placed device or wall piece with the kit (item 0 = repair path).
 	if (job.stage == 5)
@@ -763,7 +778,7 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 					return true;
 			}
 			RCBOT_DIAG("[RCBOT2] deploy done userid=%d item=%s refinery=%d\n", userId, ItemName(job.item), job.refinery);
-			if (job.item == 6)
+			if (job.item == 6 && !job.av)
 				SetMark(s_walled, job.refinery, now + 600.0f);
 			SetMark(s_claim, job.refinery, now + 2.0f);
 			job.stage = 0;
@@ -1137,7 +1152,7 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 		{
 			// The chain was lost (weapon switch): start again from the previous point.
 			RCBOT_DIAG("[RCBOT2] deploy wall-chain-lost userid=%d point=%d\n", userId, job.segment);
-			job.segment = (std::max)(0, job.segment - 1);
+			job.segment = (std::max)(job.av ? 1 : 0, job.segment - 1);
 			job.firstPoint = true;
 			job.stage = 1;
 			job.stageAt = now;
@@ -1167,7 +1182,7 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 			job.click = pieces;
 			job.tries = 0;
 			job.firstPoint = false;
-			if (++job.segment < 4)
+			if (++job.segment < (job.av ? 3 : 4))
 			{
 				job.stage = 1;
 				job.stageAt = now;
@@ -1175,7 +1190,7 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 				job.bestDist = 1.0e9f;
 				return true;
 			}
-			job.segment = 3;
+			job.segment = job.av ? 2 : 3;
 			job.built = 0; // stage 5 picks the first unfinished piece
 			job.stage = 5;
 			job.stageAt = now;

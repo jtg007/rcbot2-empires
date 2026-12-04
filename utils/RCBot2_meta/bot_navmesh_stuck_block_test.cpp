@@ -20,6 +20,17 @@ void Expect(bool cond, const char* msg)
 
 int main()
 {
+	{
+		NoPathTrap trap;
+		Expect(!trap.fail(0, 0, 100), "first failure: no trap");
+		Expect(!trap.fail(5, 0, 105), "second failure: no trap");
+		Expect(!trap.fail(0, 5, 110), "three failures in 10 s: too early");
+		Expect(trap.fail(0, 0, 116), "failures at one spot for 16 s: check");
+		Expect(!trap.fail(200, 0, 117), "moved away: starts over");
+		Expect(!trap.fail(200, 0, 200), "long gap: starts over");
+		trap.reset();
+		Expect(!trap.fail(200, 0, 216), "after reset: starts over");
+	}
 	Expect(StuckBlockSeconds(0.0f, 2, true) == 0.0f, "other exits open: permanent block stays");
 	Expect(StuckBlockSeconds(0.0f, 0, true) == kLastExitBlockSeconds, "last exit of the bot's area: timed block");
 	Expect(StuckBlockSeconds(0.0f, 0, false) == 0.0f, "cvar off: legacy permanent block");

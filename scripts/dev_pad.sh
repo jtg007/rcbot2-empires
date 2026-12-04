@@ -6,7 +6,7 @@
 # Use a debug purchase in place and damage the tank right after purchase.
 # The real purchase at the factory and the retreat from the front are covered
 # by longer runs and dev_check.
-# PAD_MEDIUM=1: the Medium Tank instead of the Heavy; PAD_TEAM=be: BE instead of NF.
+# PAD_MEDIUM=1: the Medium Tank instead of the Heavy, 2: Light Tank (NF) / AFV (BE); PAD_TEAM=be: BE instead of NF.
 # Usage: scripts/dev_pad.sh [map] [timescale]   (DEV_PRE="cvar 1" is appended to the setup)
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 t=2; [[ "${PAD_TEAM:-nf}" == be ]] && t=3
