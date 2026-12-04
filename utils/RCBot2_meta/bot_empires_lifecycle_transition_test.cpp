@@ -25,6 +25,7 @@
 
 #include "bot_empires_squad_runtime.h"
 #include "bot_empires_squad_join.h"
+#include "bot_empires_barracks_execution.h"
 #include "bot_empires_commander_order_adapter.h"
 #include "bot_recovery_episode.h"
 #include "bot_squad_order_recipient.h"
@@ -318,6 +319,46 @@ void TestRecipientFullRosterLossRetiresParent()
 	std::cout << "LT6 PASS\n";
 }
 
+// LT7: Dead-bot cached spawn validation and fallback priority after start barracks loss.
+void TestDeadSpawnValidationAndFallbackPriority()
+{
+	using namespace EmpiresBarracksExecution;
+	Require(IsCachedSpawnStillValid(true, true, true, true, false),
+		"LT7 valid friendly built barracks spawn passes");
+	Require(!IsCachedSpawnStillValid(false, true, true, true, false),
+		"LT7 freed entity fails");
+	Require(!IsCachedSpawnStillValid(true, false, true, true, false),
+		"LT7 disabled spawn fails");
+	Require(!IsCachedSpawnStillValid(true, true, false, true, false),
+		"LT7 enemy barracks fails");
+	Require(!IsCachedSpawnStillValid(true, true, true, false, false),
+		"LT7 unbuilt barracks fails");
+	Require(!IsCachedSpawnStillValid(true, true, true, true, true),
+		"LT7 destroyed barracks fails");
+
+	// Full priority chain: own lane barracks -> other barracks -> spawn APC -> CV/base.
+	SpawnFallbackCandidate cands[5];
+	cands[0].spawnId = 1; cands[0].enabled = true; cands[0].valid = true; cands[0].cvFallback = true; cands[0].frontDistance = 9000.0f;
+	cands[1].spawnId = 2; cands[1].enabled = true; cands[1].valid = true; cands[1].spawnApc = true; cands[1].frontDistance = 2000.0f;
+	cands[2].spawnId = 3; cands[2].enabled = true; cands[2].valid = true; cands[2].activeBarracks = true; cands[2].frontDistance = 4000.0f;
+	cands[3].spawnId = 4; cands[3].enabled = true; cands[3].valid = true; cands[3].activeBarracks = true; cands[3].ownLaneBarracks = true; cands[3].frontDistance = 5000.0f;
+	cands[4].spawnId = 99; cands[4].enabled = false; cands[4].valid = false; cands[4].ownLaneBarracks = true; cands[4].frontDistance = 100.0f;
+
+	const char* tier = nullptr;
+	Require(SelectDeadFallbackSpawn(cands, 5, 99, &tier) == 4 && std::string(tier) == "own-lane-barracks",
+		"LT7 prefers own lane barracks first");
+	cands[3].valid = false;
+	Require(SelectDeadFallbackSpawn(cands, 5, 99, &tier) == 3 && std::string(tier) == "other-barracks",
+		"LT7 falls back to other active barracks second");
+	cands[2].valid = false;
+	Require(SelectDeadFallbackSpawn(cands, 5, 99, &tier) == 2 && std::string(tier) == "spawn-apc",
+		"LT7 falls back to spawn APC third");
+	cands[1].valid = false;
+	Require(SelectDeadFallbackSpawn(cands, 5, 99, &tier) == 1 && std::string(tier) == "cv-base",
+		"LT7 falls back to CV/base fourth");
+	std::cout << "LT7 PASS\n";
+}
+
 } // namespace
 
 int main()
@@ -328,6 +369,7 @@ int main()
 	TestEpisodeDeathRespawnTurnover();
 	TestJoinRecontextOnNewObservations();
 	TestRecipientFullRosterLossRetiresParent();
-	std::cout << "LT1..LT6 PASS\n";
+	TestDeadSpawnValidationAndFallbackPriority();
+	std::cout << "LT1..LT7 PASS\n";
 	return 0;
 }

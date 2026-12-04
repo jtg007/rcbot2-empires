@@ -87,23 +87,51 @@ inline void LearnVehicleCost(TeamState& state, float poolAfter, float wagesAfter
 	if (paid >= 50.0f && paid <= 3000.0f)
 		state.vehicleCost = paid;
 }
-// Concurrent vehicle driver limit for a team: explicit cvar override when >= 0, otherwise ~40%
-// (minimum 2). When the team pool piles up past 1500/2500 (coast 20261128-164103: BE sat on
-// 3968 resources with 1-4 vehicles), allow +1/+2 extra drivers while keeping at least 3 teammates
-// (Commander + engineers/infantry) on foot.
-inline int VehicleDriverLimit(int teamBots, int configuredLimit, float teamPool)
+// Concurrent combat-vehicle driver limit for a team (Wave 4b):
+// - Explicit cvar override when configuredLimit >= 0.
+// - Auto mode (configuredLimit < 0): ~30% of total team players (bots + humans), keeping at least
+//   50% of the entire team on foot (maxDrivers <= totalTeamPlayers / 2 for teams >= 2).
+// - Wealth bonus (+1 at >= 1800, +2 at >= 2800) only applies while the >= 50% infantry floor holds.
+inline int VehicleDriverLimit(int totalTeamPlayers, int configuredLimit, float teamPool)
 {
 	if (configuredLimit >= 0)
 		return configuredLimit;
-	const int base = (teamBots * 2 + 2) / 5 > 2 ? (teamBots * 2 + 2) / 5 : 2;
+	if (totalTeamPlayers <= 0)
+		return 0;
+	if (totalTeamPlayers == 1)
+		return 1;
+	const int maxByInfantry = totalTeamPlayers / 2; // >= 50% of the entire team stays infantry
+	int base = (totalTeamPlayers * 3 + 4) / 10;     // ~30% (1 for 3-5, 2 for 6-8, 3 for 9-11, 4 for 12-15)
+	if (base < 1)
+		base = 1;
+	if (base > maxByInfantry)
+		base = maxByInfantry;
 	int bonus = 0;
-	if (teamPool >= 2500.0f)
+	if (teamPool >= 2800.0f)
 		bonus = 2;
-	else if (teamPool >= 1500.0f)
+	else if (teamPool >= 1800.0f)
 		bonus = 1;
-	if (bonus <= 0)
-		return base;
-	const int footFloor = teamBots - 3 > base ? teamBots - 3 : base;
-	return base + bonus < footFloor ? base + bonus : footFloor;
+	const int target = base + bonus;
+	return target < maxByInfantry ? target : maxByInfantry;
+}
+
+// Team vehicle saturation check including living human-driven combat vehicles (excluding CV).
+// When humans already drive tanks, bots automatically scale back so >= 50% of the team stays on foot.
+// In auto mode (configuredLimit < 0), 1 Spawn-APC stays additionally/priority allowed when the team
+// has 0 active APCs (needFirstApc == true), as long as the >= 50% infantry floor is preserved.
+inline bool CanAddVehicleDriver(int totalTeamPlayers, int botDrivers, int humanDrivers,
+	int configuredLimit, float teamPool, bool needFirstApc = false)
+{
+	const int limit = VehicleDriverLimit(totalTeamPlayers, configuredLimit, teamPool);
+	const int totalDrivers = (botDrivers > 0 ? botDrivers : 0) + (humanDrivers > 0 ? humanDrivers : 0);
+	if (totalDrivers < limit)
+		return true;
+	if (needFirstApc && configuredLimit < 0 && totalTeamPlayers >= 2)
+	{
+		const int maxByInfantry = totalTeamPlayers / 2;
+		if (totalDrivers < maxByInfantry && (totalDrivers < limit + 1 || botDrivers <= 0))
+			return true;
+	}
+	return false;
 }
 } // namespace EmpiresTeamEconomy

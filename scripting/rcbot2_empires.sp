@@ -143,7 +143,7 @@ public void OnPluginStart()
 		"1 = restore server's default rcbot_bots_enabled state once all human players disconnect.", 0, true, 0.0, true, 1.0);
 	g_CvarVoteResetMap = CreateConVar("sm_rcbot_votebots_reset_map", "0",
 		"1 = restore server's default rcbot_bots_enabled state on map change.", 0, true, 0.0, true, 1.0);
-	g_CvarVoteIgnoreSpec = CreateConVar("sm_rcbot_votebots_ignore_spec", "0",
+	g_CvarVoteIgnoreSpec = CreateConVar("sm_rcbot_votebots_ignore_spec", "1",
 		"1 = only humans on NF/BE count toward !votebots limits and receive the vote menu.", 0, true, 0.0, true, 1.0);
 	g_CvarAutoStopHumans = CreateConVar("sm_rcbot_autostop_humans", "0",
 		"Automatically disable normal bots (rcbot_bots_enabled 0) once at least this many humans are online (0 = off).", 0, true, 0.0, true, float(MAXPLAYERS));

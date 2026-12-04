@@ -8,6 +8,8 @@
 #include "bot_empires.h"
 #include "bot_empires_internal.h"
 #include "bot_empires_seismic_logic.h"
+#include "bot_empires_world_snapshot.h"
+#include "bot_cvars.h"
 #include "bot_globals.h"
 #include "bot_getprop.h"
 #include "bot_navmesh_api.h"
@@ -136,7 +138,23 @@ Vector SeismicLandPoint(edict_t* building, const Vector& origin, const Vector& e
 			centre = col->GetCollisionOrigin();
 		}
 	}
-	for (int index = gpGlobals->maxClients + 1; index < gpGlobals->maxEntities; ++index)
+	if (rcbot_empires_world_snapshot_cache.GetBool())
+	{
+		const EmpiresWorldSnapshot& snap = GetEmpiresWorldSnapshot();
+		for (const EmpiresSnapshotBox& pb : snap.physboxes)
+		{
+			if (pb.edict == nullptr || Dist2D(pb.origin, origin) > 64.0f)
+				continue;
+			ICollideable* col = pb.edict->GetCollideable();
+			if (col == nullptr)
+				continue;
+			mn = col->OBBMins();
+			mx = col->OBBMaxs();
+			centre = col->GetCollisionOrigin();
+			break;
+		}
+	}
+	else for (int index = gpGlobals->maxClients + 1; index < gpGlobals->maxEntities; ++index)
 	{
 		edict_t* e = INDEXENT(index);
 		if (e == nullptr || e->IsFree() || e->GetClassName() == nullptr ||
@@ -242,7 +260,12 @@ bool CBotEmpires::armEmpiresSeismicThrow(const float now, const int userId, cons
 			continue;
 		if (index == m_iSeismicSkipTarget && now < m_flSeismicSkipUntil)
 			continue;
-		const float score = dist + EmpiresSeismic::TargetPreference(cls);
+		int hType = 0, hEnt = 0;
+		const bool isOrdered = hasActiveHumanCommanderOrder(&hType, &hEnt) &&
+			hType == EmpiresPriority::kOrderAttackTarget && hEnt == index;
+		const bool isBreach = m_flEmpiresBreachWallUntil > now && m_hEmpiresBreachWall.get() == e;
+		const float score = dist + EmpiresSeismic::TargetPreference(cls) -
+			(isOrdered ? 4000.0f : (isBreach ? 3000.0f : 0.0f));
 		if (score >= bestScore)
 			continue;
 		// Aim at the floor just in front of the building's vehicle physbox (it stops grenades,

@@ -96,7 +96,7 @@ private:
 // Preferred distance band from class and weapon (3.25, bot_empires_skirmish_logic.h): a shotgun
 // closes in, a rifle keeps mid range, a sniper keeps its standoff.
 EmpiresSkirmishLogic::SkirmishBandResult SkirmishBand(const CBotWeapon* weapon, int classId, bool rocketStandoff,
-	bool hasRocket)
+	bool hasRocket, float minDistOverride = 0.0f)
 {
 	EmpiresSkirmishLogic::SkirmishBandInput in;
 	in.weaponMaxRange = weapon != nullptr && weapon->getWeaponInfo() != nullptr ? weapon->getPrimaryMaxRange() : 0.0f;
@@ -105,6 +105,7 @@ EmpiresSkirmishLogic::SkirmishBandResult SkirmishBand(const CBotWeapon* weapon, 
 	in.enemyInVehicle = rocketStandoff;
 	in.grenadierRpgEnabled = rcbot_empires_grenadier_rpg.GetBool();
 	in.hasRocket = hasRocket;
+	in.minDistOverride = minDistOverride;
 	return EmpiresSkirmishLogic::ComputeSkirmishBand(in);
 }
 } // namespace
@@ -322,8 +323,14 @@ bool CBotEmpires::handleEmpiresSkirmish()
 
 	// Grenadiers: far capped at 880 (the mortar takes 900+), near >= 400 with rockets (splash);
 	// rocket standoff against a vehicle 550..1300.
+	// Wave 2: rcbot_empires_skirmish_min_dist raises close-range floor (except shotguns) without
+	// interfering with active build/flag/revive interactions.
+	const bool activeInteraction = m_iBuildAssignStage >= 2 || isEmpiresEngineerRepairActionActive() ||
+		m_deploy.stage > 0 || m_iReviveTarget != 0 ||
+		(m_bEmpiresNavGoalActive && m_bEmpiresNavGoalArrivedAtCapture && now < m_flEmpiresNavGoalHoldUntil);
+	const float minDistOverride = activeInteraction ? 0.0f : (std::max)(0.0f, rcbot_empires_skirmish_min_dist.GetFloat());
 	const EmpiresSkirmishLogic::SkirmishBandResult band = SkirmishBand(getCurrentWeapon(), classId, rocketStandoff,
-		classId == EMP_CLASS_GRENADIER && empiresHasRocket());
+		classId == EMP_CLASS_GRENADIER && empiresHasRocket(), minDistOverride);
 	const EmpiresHumanFeel::PersonalityWeights pw = getEmpiresPersonalityWeights();
 	const float nearDist = band.nearDist * pw.skirmishBandScale;
 	const float farDist = band.farDist * pw.skirmishBandScale;
@@ -368,6 +375,7 @@ bool CBotEmpires::handleEmpiresSkirmish()
 		pauseIn.leaveDist = contactDist;
 		pauseIn.classId = classId;
 		pauseIn.recentlyHurt = (now - m_flLastPolledHurtAt) < 3.0f;
+		pauseIn.humanOrderStrict = hasActiveHumanCommanderOrder();
 		if (!EmpiresSkirmishLogic::ShouldSkirmishPauseOrder(pauseIn))
 			return false;
 		m_bSkirmishPausedOrder = true;
@@ -392,20 +400,24 @@ bool CBotEmpires::handleEmpiresSkirmish()
 
 	IPlayerInfo* enemyInfoProgress = playerinfomanager != nullptr ? playerinfomanager->GetPlayerInfo(enemy) : nullptr;
 	const int enemyHpNow = enemyInfoProgress != nullptr ? enemyInfoProgress->GetHealth() : -1;
-	if (EmpiresSkirmishLogic::ShouldSwitchSkirmishTarget(continuity, m_bSkirmishActive, m_pSkirmishEnemy.get() == enemy))
+	// Wave 2: seamless target switch on new-enemy without restarting skirmish state or causing zoom hangs.
+	if (m_bSkirmishActive && m_pSkirmishEnemy.get() != enemy)
 	{
-		// Same fight, other target: keep phase, cover and step counters (contact cover stays once per fight).
+		// Same fight, other target: keep phase, cover and step counters (contact cover stays on 12 s cooldown).
 		RCBOT_DIAG("[RCBOT2] skirmish switch userid=%d enemy_userid=%d dist=%.0f secs=%.1f\n",
 			engine->GetPlayerUserId(m_pEdict), engine->GetPlayerUserId(enemy), dist, now - m_flSkirmishStarted);
 		m_pSkirmishEnemy = enemy;
 		m_flSkirmishProgressAt = now;
 		m_iSkirmishLastEnemyHp = enemyHpNow;
+		const CBotWeapon* curWep = getCurrentWeapon();
+		const bool curScoped = curWep != nullptr && curWep->getWeaponInfo() != nullptr &&
+			curWep->getWeaponInfo()->isScoped();
+		if (!curScoped || dist < 600.0f)
+			resetEmpiresZoomIfNeeded("skirmish-switch", false);
 		calloutEmpiresEnemy(enemy);
 	}
-	else if (!m_bSkirmishActive || m_pSkirmishEnemy.get() != enemy)
+	else if (!m_bSkirmishActive)
 	{
-		if (m_bSkirmishActive)
-			endEmpiresSkirmish("new-enemy");
 		m_bSkirmishActive = true;
 		m_pSkirmishEnemy = enemy;
 		m_flSkirmishStarted = now;
@@ -573,13 +585,53 @@ bool CBotEmpires::handleEmpiresSkirmish()
 		// Step 3: reloading, badly hurt or outnumbered -> break the line of sight if a safe spot
 		// is close, crouch there until reloaded (max 3.5 s), then the fight resumes or the
 		// last-known search peeks out.
+		// Wave 2 / Wave 4: clamp skirmish steps inside target-typed Guard-Order, Move-Anchor, or human SL follow leash.
+		bool leashActive = false;
+		Vector leashAnchor = vec3_origin;
+		float leashRadius = EmpiresPriority::kGuardLeashRadius;
+		{
+			int hType = 0;
+			int hTargetEnt = 0;
+			EmpiresPriority::GuardTargetKind followKind = EmpiresPriority::GuardTargetKind::BUILDING_OR_LOCATION;
+			if (hasActiveHumanCommanderOrder(&hType, &hTargetEnt, &leashAnchor) && hType == EmpiresPriority::kOrderGuard)
+			{
+				leashActive = true;
+				leashRadius = EmpiresPriority::LeashProfileForGuardTarget(
+					classifyEmpiresGuardTarget(hTargetEnt)).combatLeashRadius;
+			}
+			else if (hasActiveEmpiresMoveAnchor())
+			{
+				leashActive = true;
+				leashAnchor = m_vEmpiresMoveAnchorPos;
+				leashRadius = EmpiresPriority::kMoveAnchorRadius;
+			}
+			else if (getEmpiresFollowHumanSquadLeaderAnchor(leashAnchor, followKind))
+			{
+				leashActive = true;
+				leashRadius = EmpiresPriority::LeashProfileForGuardTarget(followKind).combatLeashRadius;
+			}
+		}
+		auto stepWithinLeash = [&](const Vector& spot) -> bool {
+			if (!leashActive)
+				return true;
+			const float curD = (origin - leashAnchor).Length2D();
+			const float nextD = (spot - leashAnchor).Length2D();
+			return nextD <= leashRadius || nextD < curD;
+		};
+
 		const bool tacticalCover = !pause && mode[0] == 'b' && (reloading || hurtBadly || outnumbered) &&
 			rcbot_empires_fight_cover.GetBool();
 		const bool initialCover = !pause && !tacticalCover && rcbot_empires_fight_cover.GetBool() &&
 			EmpiresSkirmishLogic::ShouldTryInitialContactCover(rcbot_empires_skirmish_contact_cover.GetBool(),
-				m_iSkirmishSteps, m_iSkirmishCovers, dist, nearDist, rocketStandoff);
-		if ((tacticalCover || initialCover) && findEmpiresSkirmishCover(origin, enemy, toEnemy, target))
+				m_iSkirmishSteps, m_iSkirmishCovers, dist, nearDist, rocketStandoff,
+				now < m_flSkirmishContactCoverCooldownUntil);
+		if ((tacticalCover || initialCover) && findEmpiresSkirmishCover(origin, enemy, toEnemy, target) &&
+			stepWithinLeash(target))
+		{
 			coverReason = tacticalCover ? (reloading ? "reload" : hurtBadly ? "hurt" : shaken ? "shaken" : "outnumbered") : "contact";
+			if (!tacticalCover)
+				m_flSkirmishContactCoverCooldownUntil = now + EmpiresSkirmishLogic::kContactCoverCooldown;
+		}
 		Vector stepDirections[3];
 		for (int attempt = 0; attempt < 3 && !pause && coverReason == nullptr; ++attempt)
 		{
@@ -595,7 +647,8 @@ bool CBotEmpires::handleEmpiresSkirmish()
 				dir = attempt < 2 ? side * s : (dist < (nearDist + farDist) * 0.5f ? -toEnemy : toEnemy);
 			dir.NormalizeInPlace();
 			stepDirections[attempt] = dir;
-			if (empiresSkirmishSpotSafe(origin, origin + dir * kStepLength, enemy, target))
+			if (empiresSkirmishSpotSafe(origin, origin + dir * kStepLength, enemy, target) &&
+				stepWithinLeash(target))
 			{
 				found = true;
 				if (attempt == 1)
@@ -607,7 +660,7 @@ bool CBotEmpires::handleEmpiresSkirmish()
 		{
 			for (const Vector& dir : stepDirections)
 				if (empiresSkirmishSpotSafe(origin, origin + dir * kShortStepLength, enemy, target) &&
-					(target - origin).Length2D() >= 48.0f)
+					(target - origin).Length2D() >= 48.0f && stepWithinLeash(target))
 				{
 					found = true;
 					RCBOT_DIAG("[RCBOT2] stall-escalate who=skirmish stage=1 reason=short-step userid=%d at=(%.0f %.0f %.0f) to=(%.0f %.0f %.0f)\n",
@@ -615,7 +668,7 @@ bool CBotEmpires::handleEmpiresSkirmish()
 					break;
 				}
 			if (!found && !m_bSkirmishNoStepLogged && seen && !tacticalCover && rcbot_empires_fight_cover.GetBool() &&
-				findEmpiresSkirmishCover(origin, enemy, toEnemy, target))
+				findEmpiresSkirmishCover(origin, enemy, toEnemy, target) && stepWithinLeash(target))
 			{
 				coverReason = "blocked-steps";
 				m_bSkirmishNoStepLogged = true;
@@ -1062,6 +1115,7 @@ void CBotEmpires::resetEmpiresSkirmishState(bool mapChange)
 	m_iSkirmishPhase = 0;
 	m_flSkirmishDisabledUntil = 0.0f;
 	m_flSkirmishTick = 0.0f;
+	m_flSkirmishContactCoverCooldownUntil = 0.0f;
 	m_flSkirmishOddsAt = 0.0f;
 	m_flNextCallout = 0.0f;
 	m_flNextBinocularSpot = 0.0f;

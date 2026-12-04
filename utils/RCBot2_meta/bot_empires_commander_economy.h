@@ -118,12 +118,12 @@ inline float RefineryScore(float income, float distance, bool enemySide)
 	return RefineryScore(income, distance) * (enemySide ? 0.5f : 1.0f);
 }
 
-// TODO 25 lane build-out (user 29.11.): each squad lane (team director flanks A/B/C) gets its refineries from
-// its own engineer and exactly one forward barracks at about half the base-to-base distance, never past the
-// middle. AxisFraction: 0 at the own CV, 1 at the enemy CV, projected on the base axis.
-constexpr float kLaneBarracksMinFraction = 0.30f;
-constexpr float kLaneBarracksMaxFraction = 0.55f;
-constexpr float kLaneBarracksTargetFraction = 0.45f;
+// TODO 25 / Wave 1 lane build-out: each squad lane (team director flanks A/B/C) gets its refineries from
+// its own engineer and at most one forward barracks at ~45-50 % of the base-to-base distance, never past
+// the middle. AxisFraction: 0 at the own CV, 1 at the enemy CV, projected on the base axis.
+constexpr float kLaneBarracksMinFraction = 0.35f;
+constexpr float kLaneBarracksMaxFraction = 0.52f;
+constexpr float kLaneBarracksTargetFraction = 0.475f;
 inline float AxisFraction(float hx, float hy, float ex, float ey, float px, float py)
 {
 	const float ax = ex - hx, ay = ey - hy;
@@ -210,6 +210,10 @@ inline Decision NextBuild(const Inventory& inventory, float resources, BuildType
 			return Decision::NoSite;
 		if (reserveForRefinery && refineryWaiting && step.type != Refinery)
 		{
+			// Wave 1 opening rule: while Refinery 1 or 2 still has no placed site, never spend
+			// opening funds on Radar (save for Ref 1/2 first).
+			if (step.type == Radar)
+				return Decision::NoSite;
 			const int missing = (std::max)(0, 2 - inventory.count[Refinery]);
 			if (resources - kCost[Refinery] * static_cast<float>(missing) < kCost[step.type])
 				return Decision::NoSite;
@@ -433,6 +437,48 @@ inline UnderFireAction DecideBuildUnderFire(bool baseUnderVehicleAttack, BuildTy
 	if (!hasMlNearThreat && mlSiteAvailable && mlTurretCount < 4 && resources >= kCost[MlTurret])
 		return UnderFireAction::BuildMlTurret;
 	return UnderFireAction::HoldFunds;
+}
+
+// Match-live / pre-game countdown gate (CEmpParams::SetGamePhase, server_srv.so 0x644240):
+// 0/1 = pregame (waiting for players), 2 = GAME_PHASE_VOTE (commander vote / wait phase),
+// 3 = GAME_PHASE_TACTICS, 4 = GAME_PHASE_GAME, 5 = GAME_PHASE_INFANTRY_SUDDEN_DEATH,
+// 6 = GAME_PHASE_CV_SUDDEN_DEATH, 7 = GAME_PHASE_END.
+inline bool IsEmpiresMatchLiveState(bool paramsKnown, int gamePhase,
+	bool voteEndKnown, float voteEndTime, float curTime)
+{
+	if (!paramsKnown)
+		return true;
+	if (gamePhase < 4 || gamePhase >= 7)
+		return false;
+	if (voteEndKnown && voteEndTime > 0.0f && curTime < voteEndTime)
+		return false;
+	return true;
+}
+
+inline bool IsEmpiresPreGameCountdownState(bool paramsKnown, int gamePhase,
+	bool voteEndKnown, float voteEndTime, float curTime)
+{
+	if (!paramsKnown)
+		return false;
+	if (gamePhase >= 7)
+		return false;
+	if (gamePhase < 4)
+		return true;
+	return voteEndKnown && voteEndTime > 0.0f && curTime < voteEndTime;
+}
+
+// Rollout lag stagger (Wave 1): spread the very first route planning after round start
+// across ~3.6 s by bot client index so 22-31 bots do not spike A* pathfinding in one frame.
+constexpr float kRolloutStaggerWindowSeconds = 3.6f;
+constexpr int kRolloutStaggerBuckets = 18; // 0.20 s spacing -> [0.0, 3.4] s
+
+inline float RolloutStaggerDelay(int clientIndex)
+{
+	if (clientIndex <= 0)
+		return 0.0f;
+	const int bucket = (clientIndex - 1) % kRolloutStaggerBuckets;
+	return (kRolloutStaggerWindowSeconds / static_cast<float>(kRolloutStaggerBuckets)) *
+		static_cast<float>(bucket);
 }
 }
 

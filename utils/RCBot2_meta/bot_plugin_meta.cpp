@@ -58,11 +58,13 @@
 #include "bot_squads.h"
 #include "bot_accessclient.h"
 #include "bot_weapons.h"
+#include "bot_empires_team_director.h"
 #include "bot_waypoint_visibility.h"
 #include "bot_kv.h"
 #include "bot_sigscan.h"
 #include "bot_mods.h"
 #include "bot_empires_telemetry.h"
+#include "bot_empires_world_snapshot.h"
 #include "bot_empires_lawliet.h"
 
 #if defined(__GNUC__)
@@ -1358,6 +1360,11 @@ void RCBotPluginMeta::BotQuotaCheck() {
 			bot_target = min_bots;
 		}
 
+		// Always keep 1-2 server slots free for joining humans even with spectators online.
+		const int max_slots = gpGlobals != nullptr ? gpGlobals->maxClients : RCBOT_MAXPLAYERS;
+		bot_target = EmpiresTeamDirector::MaxNormalBotsWithSlotReserve(
+			bot_target, max_slots, CBotGlobals::numClients(), bot_count);
+
 		// Change Bot Quota
 		// In MVM mode, don't kick RCBots via quota - TF2 manages BLU team slots
 		const bool bIsMVM = CTeamFortress2Mod::isMapType(TF_MAP_MVM);
@@ -1459,6 +1466,8 @@ void RCBotPluginMeta::Hook_LevelShutdown()
 	RCBotLocalExplorer::LevelShutdown();
 	RCBotNavMesh::LevelShutdown();
 	RCBotNavMeshPoc::LevelShutdown();
+	EmpiresWorldSnapshotLevelReset();
+	EmpiresCpuProfile::Reset("cpu-profile-final");
 	g_bEmpiresDeferredCommanderBot = false;
 	CBots::setEmpiresBootstrapTestMode(false);
 

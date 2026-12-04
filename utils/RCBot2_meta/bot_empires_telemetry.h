@@ -173,4 +173,38 @@ namespace EmpiresAnalysis
 	double GetDurationSeconds();
 }
 
+namespace EmpiresCpuProfile
+{
+	enum class Subsystem : int
+	{
+		EntScan = 0,
+		NavAStar,
+		WallWreckDetour,
+		VehicleSteer,
+		CommanderPlace,
+		VisionCombat,
+		RepairAim,
+		TeamDirector,
+		Telemetry,
+		Count
+	};
+
+	bool Enabled();
+	void BeginFrame();
+	void EndFrame(long long totalUs, long long thinkUs, long long moveUs, int bots);
+	void Reset(const char* reason = nullptr);
+
+	class Scope
+	{
+	public:
+		explicit Scope(Subsystem sub);
+		~Scope();
+		Scope(const Scope&) = delete;
+		Scope& operator=(const Scope&) = delete;
+	private:
+		bool m_active = false;
+		int m_slot = -1;
+	};
+}
+
 #endif // __RCBOT_EMPIRES_TELEMETRY_H__

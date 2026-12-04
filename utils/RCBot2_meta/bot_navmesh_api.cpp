@@ -4,6 +4,7 @@
 #include <unordered_set>
 #include <map>
 #include "bot_navmesh_api.h"
+#include "bot_navmesh_stuck_block.h"
 
 #include <algorithm>
 #include <chrono>
@@ -35,6 +36,7 @@ ConVar rcbot_empires_vehicle_narrow_cost("rcbot_empires_vehicle_narrow_cost", "1
 #include "collisionutils.h"
 #include "cmodel.h"
 #include "bot_empires_telemetry.h"
+#include "bot_empires_world_snapshot.h"
 #include "bot_empires_doors.h"
 #include "bot_empires_wreck_clear.h"
 #include "bot_navigation_experience.h"
@@ -376,22 +378,23 @@ int BlockEdgesBehindBox(const Vector &from, const Vector &mins, const Vector &ma
 	return count;
 }
 
-// Finished engineer wall: an unfinished one is still the build target (dev_deploy 20261129-014756/-014920:
-// detouring it kept the engineer off the third piece, build-up-timeout at 27/100).
-bool IsFinishedEngineerWall(edict_t *edict)
+// Wave 2 (Stufe 2): ALL solid engineer walls taller than 52 HU (finished OR unfinished)
+// are detoured for infantry (and > 18 HU for vehicles), while the specific wall entity(s)
+// an engineer is actively building/repairing are exempted in CollectSolidBuildings.
+bool IsSolidTallEngineerWall(edict_t *edict, bool forVehicle)
 {
-	CBaseEntity *base = edict != nullptr && edict->GetUnknown() != nullptr ? edict->GetUnknown()->GetBaseEntity() : nullptr;
-	const datamap_t *map = base != nullptr ? CBaseEntity_GetDataDescMap(base) : nullptr;
-	if (map == nullptr)
+	if (edict == nullptr || edict->IsFree())
 		return false;
-	const unsigned healthOffset = UTIL_FindInDataMap(map, "m_iHealth");
-	const unsigned maxOffset = UTIL_FindInDataMap(map, "m_iMaxHealth");
-	if (healthOffset == 0 || maxOffset == 0)
+	ICollideable *collideable = edict->GetCollideable();
+	if (collideable == nullptr || collideable->GetSolid() == SOLID_NONE ||
+		(collideable->GetSolidFlags() & FSOLID_NOT_SOLID) != 0)
 		return false;
-	const char *raw = reinterpret_cast<const char *>(base);
-	const int health = *reinterpret_cast<const int *>(raw + healthOffset);
-	const int maxHealth = *reinterpret_cast<const int *>(raw + maxOffset);
-	return maxHealth > 0 && health >= maxHealth;
+	Vector mins(0, 0, 0), maxs(0, 0, 0);
+	collideable->WorldSpaceSurroundingBounds(&mins, &maxs);
+	const Vector origin = collideable->GetCollisionOrigin();
+	const float height = (std::max)(maxs.z - mins.z, maxs.z - origin.z);
+	return RCBotNavStuckBlock::ShouldDetourEngineerWall(
+		rcbot_empires_nav_wall_detour.GetBool(), true, height, false, forVehicle);
 }
 
 bool IsBuiltEmpiresMapObject(edict_t *edict)
@@ -892,6 +895,8 @@ void Frame(const bool simulating)
 		TheNavMesh->Update();
 }
 
+void ResetWave5NavCaches();
+
 void LevelShutdown()
 {
 	if (TheNavMesh != nullptr)
@@ -900,6 +905,7 @@ void LevelShutdown()
 	s_loadAttempted = false;
 	ResetNavComponents();
 	ClearBlockedEdges();
+	ResetWave5NavCaches();
 }
 
 void Shutdown()
@@ -1115,16 +1121,129 @@ constexpr int kDetourMaxCells = 8100;
 
 struct BuildingBox
 {
-	IHandleEntity* handle;
-	Vector mins;
-	Vector maxs;
-	const char* className;
+	IHandleEntity* handle = nullptr;
+	Vector mins = vec3_origin;
+	Vector maxs = vec3_origin;
+	const char* className = nullptr;
+	int entIndex = 0;
+	int serial = 0;
+	int solidFlags = 0;
 };
 
-std::vector<BuildingBox> CollectSolidBuildings(const edict_t* drivenVehicle = nullptr)
+std::vector<BuildingBox> CollectSolidBuildings(const edict_t* drivenVehicle = nullptr,
+	const CBot* observer = nullptr)
 {
+	EmpiresCpuProfile::Scope cpuScope(EmpiresCpuProfile::Subsystem::EntScan);
 	std::vector<BuildingBox> boxes;
 	int props = 0;
+	if (rcbot_empires_world_snapshot_cache.GetBool())
+	{
+		const EmpiresWorldSnapshot& snap = GetEmpiresWorldSnapshot();
+		const bool forVehicle = drivenVehicle != nullptr;
+		const bool wallDetourOn = rcbot_empires_nav_wall_detour.GetBool();
+		const bool wreckDetourOn = rcbot_empires_nav_wreck_detour.GetBool();
+
+		for (const EmpiresSnapshotBuilding& b : snap.buildings)
+		{
+			if (!b.solid || b.handle == nullptr || b.edict == drivenVehicle)
+				continue;
+			BuildingBox box;
+			box.handle = b.handle;
+			box.mins = b.worldMins;
+			box.maxs = b.worldMaxs;
+			box.className = b.className;
+			box.entIndex = b.entIndex;
+			box.serial = b.serial;
+			box.solidFlags = b.solidFlags;
+			boxes.push_back(box);
+		}
+		for (const EmpiresSnapshotWall& w : snap.walls)
+		{
+			if (!w.solid || w.handle == nullptr || w.edict == drivenVehicle)
+				continue;
+			if (w.isMapWall)
+			{
+				if (!w.isBuiltMapWall || std::strcmp(w.className, "emp_eng_map_model") != 0)
+					continue;
+			}
+			else
+			{
+				if (!RCBotNavStuckBlock::ShouldDetourEngineerWall(wallDetourOn, true, w.height, false, forVehicle))
+					continue;
+				if (!forVehicle && EmpiresBotIsBuildingWall(observer, w.edict))
+					continue;
+			}
+			BuildingBox box;
+			box.handle = w.handle;
+			box.mins = w.worldMins;
+			box.maxs = w.worldMaxs;
+			box.className = w.className;
+			box.entIndex = w.entIndex;
+			box.serial = w.serial;
+			box.solidFlags = w.solidFlags;
+			boxes.push_back(box);
+		}
+		for (const EmpiresSnapshotVehicle& v : snap.vehicles)
+		{
+			if (!v.solid || v.handle == nullptr || v.edict == drivenVehicle)
+				continue;
+			const bool isCvClass = std::strcmp(v.className, "emp_nf_commander") == 0 ||
+				std::strcmp(v.className, "emp_imp_commander") == 0;
+			const bool isWreck = wreckDetourOn && v.isWreck;
+			if (!isCvClass && !isWreck)
+				continue;
+			if (isWreck && (v.solidFlags & FSOLID_NOT_SOLID) != 0)
+				continue;
+			BuildingBox box;
+			box.handle = v.handle;
+			box.mins = v.worldMins;
+			box.maxs = v.worldMaxs;
+			box.className = v.className;
+			box.entIndex = v.entIndex;
+			box.serial = v.serial;
+			box.solidFlags = v.solidFlags;
+			boxes.push_back(box);
+		}
+		if (forVehicle)
+		{
+			for (const EmpiresSnapshotBox& pb : snap.physboxes)
+			{
+				if (pb.handle == nullptr || pb.edict == drivenVehicle)
+					continue;
+				BuildingBox box;
+				box.handle = pb.handle;
+				box.mins = pb.worldMins;
+				box.maxs = pb.worldMaxs;
+				box.className = pb.className;
+				box.entIndex = pb.entIndex;
+				box.serial = pb.serial;
+				box.solidFlags = pb.solidFlags;
+				boxes.push_back(box);
+			}
+			for (const EmpiresSnapshotBox& pd : snap.propDynamics)
+			{
+				if (pd.handle == nullptr || pd.edict == drivenVehicle)
+					continue;
+				BuildingBox box;
+				box.handle = pd.handle;
+				box.mins = pd.worldMins;
+				box.maxs = pd.worldMaxs;
+				box.className = pd.className;
+				box.entIndex = pd.entIndex;
+				box.serial = pd.serial;
+				box.solidFlags = pd.solidFlags;
+				boxes.push_back(box);
+				++props;
+			}
+		}
+		static int s_loggedPropsSnap = -1;
+		if (forVehicle && props != s_loggedPropsSnap)
+		{
+			s_loggedPropsSnap = props;
+			RCBOT_DIAG("[RCBOT2] nav-vehicle-obstacles props=%d total=%zu\n", props, boxes.size());
+		}
+		return boxes;
+	}
 	for (int index = gpGlobals->maxClients + 1; index < gpGlobals->maxEntities; ++index)
 	{
 		edict_t* edict = engine->PEntityOfEntIndex(index);
@@ -1144,10 +1263,11 @@ std::vector<BuildingBox> CollectSolidBuildings(const edict_t* drivenVehicle = nu
 		const bool builtMapWall = name != nullptr && std::strcmp(name, "emp_eng_map_model") == 0 &&
 			IsBuiltEmpiresMapObject(edict);
 		const bool isPhysbox = name != nullptr && std::strstr(name, "physbox") != nullptr;
-		// Engineer walls are unknown to the mesh too (Canyon 20261129-003123: 28 of 56 infantry
-		// navmesh-stuck hits were emp_eng_walls; #11 walked into his own wall #275 six times).
-		const bool engineerWall = rcbot_empires_nav_wall_detour.GetBool() && name != nullptr &&
-			std::strcmp(name, "emp_eng_walls") == 0 && IsFinishedEngineerWall(edict);
+		// Wave 2 (Stufe 2): detour ALL solid engineer walls > 52 HU (finished OR unfinished),
+		// explicitly exempting the wall entity(s) that this specific engineer is actively building/repairing.
+		const bool engineerWall = RCBotNavStuckBlock::IsEngineerWallClass(name) &&
+			IsSolidTallEngineerWall(edict, drivenVehicle != nullptr) &&
+			(drivenVehicle != nullptr || !EmpiresBotIsBuildingWall(observer, edict));
 		const bool wreck = rcbot_empires_nav_wreck_detour.GetBool() && EmpiresVehicleIsWreck(edict);
 		if (name == nullptr || (!commanderVehicle && !vehicleProp && !builtMapWall && !engineerWall && !wreck &&
 			(std::strncmp(name, "emp_building_", 13) != 0 || (drivenVehicle == nullptr && isPhysbox))))
@@ -1162,6 +1282,9 @@ std::vector<BuildingBox> CollectSolidBuildings(const edict_t* drivenVehicle = nu
 		BuildingBox box;
 		box.handle = serverEntity;
 		box.className = name;
+		box.entIndex = index;
+		box.serial = static_cast<int>(edict->m_NetworkSerialNumber);
+		box.solidFlags = collideable->GetSolidFlags();
 		collideable->WorldSpaceSurroundingBounds(&box.mins, &box.maxs);
 		boxes.push_back(box);
 		if (vehicleProp)
@@ -2012,12 +2135,14 @@ bool PlanDetour(const Vector& from, const Vector& target, float planeZ,
 	return fastOk;
 }
 
-void ApplyBuildingDetours(Path& path, bool skipGoalBuilding = false, const edict_t* drivenVehicle = nullptr)
+void ApplyBuildingDetours(Path& path, bool skipGoalBuilding = false, const edict_t* drivenVehicle = nullptr,
+	const CBot* observer = nullptr)
 {
+	EmpiresCpuProfile::Scope cpuScope(EmpiresCpuProfile::Subsystem::WallWreckDetour);
 	if (enginetrace == nullptr || gpGlobals == nullptr || path.points.size() < 2)
 		return;
 	const auto started = std::chrono::steady_clock::now();
-	const std::vector<BuildingBox> boxes = CollectSolidBuildings(drivenVehicle);
+	const std::vector<BuildingBox> boxes = CollectSolidBuildings(drivenVehicle, observer);
 	int applied = 0;
 	for (std::size_t i = 0; i + 1 < path.points.size() && applied < 6; ++i)
 	{
@@ -2272,6 +2397,20 @@ void LogIslandSnap(const char* what, const CNavArea* oldArea, const CNavArea* ne
 PathResult BuildPath(const Vector &from, const Vector &to, Path &path,
 	CBot* observer)
 {
+	EmpiresCpuProfile::Scope cpuScope(EmpiresCpuProfile::Subsystem::NavAStar);
+	const auto heavyStart = std::chrono::steady_clock::now();
+	const bool countHeavy = (to - from).Length2D() > EmpiresPerf::FrameHeavyBudget::kUrgentShortDistance;
+	struct HeavyGuard
+	{
+		bool active;
+		std::chrono::steady_clock::time_point t0;
+		~HeavyGuard()
+		{
+			if (active)
+				EmpiresHeavyBudgetConsume(std::chrono::duration_cast<std::chrono::microseconds>(
+					std::chrono::steady_clock::now() - t0).count());
+		}
+	} heavyGuard{ countHeavy, heavyStart };
 	path.clear();
 
 	if (!IsLoaded())
@@ -2430,7 +2569,7 @@ PathResult BuildPath(const Vector &from, const Vector &to, Path &path,
 	else
 		AppendPoint(path, to);
 
-	ApplyBuildingDetours(path);
+	ApplyBuildingDetours(path, false, nullptr, observer);
 
 	for (std::size_t i = 1; i < path.points.size(); ++i)
 		path.length += (path.points[i] - path.points[i - 1]).Length();
@@ -2525,9 +2664,28 @@ void InitVehicleClipSweep(Ray_t& ray, const Vector& from, const Vector& to, floa
 
 std::vector<BuildingBox> CollectVehicleClips()
 {
+	EmpiresCpuProfile::Scope cpuScope(EmpiresCpuProfile::Subsystem::EntScan);
 	std::vector<BuildingBox> clips;
 	if (engine == nullptr || gpGlobals == nullptr || enginetrace == nullptr)
 		return clips;
+	if (rcbot_empires_world_snapshot_cache.GetBool())
+	{
+		const EmpiresWorldSnapshot& snap = GetEmpiresWorldSnapshot();
+		clips.reserve(snap.vehicleClips.size());
+		for (const EmpiresSnapshotBox& c : snap.vehicleClips)
+		{
+			BuildingBox bounds;
+			bounds.handle = c.handle;
+			bounds.className = c.className;
+			bounds.mins = c.worldMins;
+			bounds.maxs = c.worldMaxs;
+			bounds.entIndex = c.entIndex;
+			bounds.serial = c.serial;
+			bounds.solidFlags = c.solidFlags;
+			clips.push_back(bounds);
+		}
+		return clips;
+	}
 	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 	{
 		edict_t* edict = engine->PEntityOfEntIndex(i);
@@ -2779,8 +2937,102 @@ namespace
 	};
 	constexpr float kGapBand = 150.0f;
 	std::map<OccupiedBoxKey, OccupiedBoxEntry> s_occupiedCache;
+	EmpiresPerf::IncrementalObstacleCache s_incrementalObstacleCache;
 	std::string s_occupiedCacheMap;
 	int s_occupiedCacheAreas = -1;
+
+	// Wave 5: 2D spatial grid over TheNavAreas (cell size 256 HU) built once per map load so
+	// OccupiedAreasForBox only checks overlapping cells instead of all ~11,000 nav areas.
+	constexpr float kNavGridCell = 256.0f;
+	std::unordered_map<std::int64_t, std::vector<CNavArea*>> s_navAreaGrid;
+	std::string s_navAreaGridMap;
+	int s_navAreaGridCount = -1;
+
+	std::int64_t NavGridKey(const int cx, const int cy)
+	{
+		return static_cast<std::int64_t>(
+			(static_cast<std::uint64_t>(static_cast<std::uint32_t>(cx)) << 32) |
+			static_cast<std::uint64_t>(static_cast<std::uint32_t>(cy)));
+	}
+
+	void EnsureNavAreaGrid()
+	{
+		const char* map = gpGlobals != nullptr ? STRING(gpGlobals->mapname) : "";
+		if (s_navAreaGridCount == TheNavAreas.Count() && s_navAreaGridMap == map)
+			return;
+		s_navAreaGrid.clear();
+		s_navAreaGridMap = map != nullptr ? map : "";
+		s_navAreaGridCount = TheNavAreas.Count();
+		FOR_EACH_VEC(TheNavAreas, i)
+		{
+			CNavArea* area = TheNavAreas[i];
+			if (area == nullptr)
+				continue;
+			const Vector c = area->GetCenter();
+			const int cx = static_cast<int>(std::floor(c.x / kNavGridCell));
+			const int cy = static_cast<int>(std::floor(c.y / kNavGridCell));
+			s_navAreaGrid[NavGridKey(cx, cy)].push_back(area);
+		}
+	}
+
+	template <typename Fn>
+	void ForEachNavAreaInPaddedBox(const BuildingBox& box, const float pad, Fn&& fn)
+	{
+		EnsureNavAreaGrid();
+		const int minCx = static_cast<int>(std::floor((box.mins.x - pad) / kNavGridCell));
+		const int maxCx = static_cast<int>(std::floor((box.maxs.x + pad) / kNavGridCell));
+		const int minCy = static_cast<int>(std::floor((box.mins.y - pad) / kNavGridCell));
+		const int maxCy = static_cast<int>(std::floor((box.maxs.y + pad) / kNavGridCell));
+		for (int cx = minCx; cx <= maxCx; ++cx)
+		{
+			for (int cy = minCy; cy <= maxCy; ++cy)
+			{
+				auto it = s_navAreaGrid.find(NavGridKey(cx, cy));
+				if (it == s_navAreaGrid.end())
+					continue;
+				for (CNavArea* area : it->second)
+					fn(area);
+			}
+		}
+	}
+
+	const EmpiresPerf::ObstacleAreaEntry& IncrementalOccupiedAreasForBox(const BuildingBox& box, float tightHalf)
+	{
+		const EmpiresPerf::ObstacleCacheKey key = EmpiresPerf::ObstacleCacheKey::Make(
+			box.entIndex, box.serial,
+			box.mins.x, box.mins.y, box.mins.z,
+			box.maxs.x, box.maxs.y, box.maxs.z,
+			box.solidFlags, tightHalf);
+		return s_incrementalObstacleCache.GetOrCompute(key, [&]() {
+			EmpiresPerf::ObstacleAreaEntry entry;
+			const float queryPad = tightHalf + kGapBand;
+			ForEachNavAreaInPaddedBox(box, queryPad, [&](CNavArea* area) {
+				const Vector center = area->GetCenter();
+				if (!InPaddedBox(center, box, queryPad) || center.z + 12.0f + 72.0f < box.mins.z ||
+					center.z + 12.0f > box.maxs.z)
+					return;
+				if (!InPaddedBox(center, box, tightHalf))
+				{
+					entry.nearIds.push_back(area->GetID());
+					return;
+				}
+				const Vector probe(center.x, center.y, center.z + 12.0f);
+				g_detourHalf = 16.0f;
+				if (!HullClearOfBuilding(probe, probe, box))
+					entry.narrow.push_back({ area->GetID(), center.x, center.y, center.z });
+				else
+				{
+					g_detourHalf = tightHalf;
+					if (!HullClearOfBuilding(probe, probe, box))
+						entry.wide.push_back({ area->GetID(), center.x, center.y, center.z });
+					else
+						entry.nearIds.push_back(area->GetID());
+				}
+				g_detourHalf = 16.0f;
+			});
+			return entry;
+		});
+	}
 
 	const OccupiedBoxEntry& OccupiedAreasForBox(const BuildingBox& box, float tightHalf)
 	{
@@ -2831,6 +3083,7 @@ namespace
 std::unordered_set<unsigned> AreasUnderBuildings(const edict_t* drivenVehicle, const Vector& from, const Vector& to,
 	const CNavArea* startArea, unsigned goalId, float vehicleHalf, std::unordered_set<unsigned>* gapAreas = nullptr)
 {
+	EmpiresCpuProfile::Scope cpuScope(EmpiresCpuProfile::Subsystem::WallWreckDetour);
 	const std::vector<BuildingBox> boxes = CollectSolidBuildings(drivenVehicle);
 	const int mode = rcbot_empires_nav_occupied_cache.GetInt();
 	if (mode <= 0 || boxes.empty())
@@ -2839,9 +3092,13 @@ std::unordered_set<unsigned> AreasUnderBuildings(const edict_t* drivenVehicle, c
 	if (map == nullptr || s_occupiedCacheMap != map || s_occupiedCacheAreas != TheNavAreas.Count())
 	{
 		s_occupiedCache.clear();
+		s_incrementalObstacleCache.Clear();
 		s_occupiedCacheMap = map != nullptr ? map : "";
 		s_occupiedCacheAreas = TheNavAreas.Count();
 	}
+	const bool useIncremental = rcbot_empires_nav_wall_wreck_cache.GetBool();
+	if (useIncremental)
+		s_incrementalObstacleCache.BeginEpoch();
 	constexpr float kKeepOutNearEnds = 400.0f;
 	const float tightHalf = (std::max)(16.0f, vehicleHalf);
 	const unsigned startId = startArea->GetID();
@@ -2860,20 +3117,42 @@ std::unordered_set<unsigned> AreasUnderBuildings(const edict_t* drivenVehicle, c
 	std::unordered_set<unsigned> occupied;
 	for (const BuildingBox& box : boxes)
 	{
-		const OccupiedBoxEntry& entry = OccupiedAreasForBox(box, tightHalf);
-		for (const OccupiedAreaHit& hit : entry.narrow)
-			if (hit.id != startId && hit.id != goalId)
-				occupied.insert(hit.id);
-		for (const OccupiedAreaHit& hit : entry.wide)
+		if (useIncremental)
 		{
-			if (hit.id == startId || hit.id == goalId)
-				continue;
-			const bool nearEnd = (startBoxedIn && (hit.center - from).Length2D() < kKeepOutNearEnds) ||
-				(hit.center - to).Length2D() < kKeepOutNearEnds;
-			if (!nearEnd)
-				occupied.insert(hit.id);
+			const EmpiresPerf::ObstacleAreaEntry& entry = IncrementalOccupiedAreasForBox(box, tightHalf);
+			for (const EmpiresPerf::CachedAreaHit& hit : entry.narrow)
+				if (hit.areaId != startId && hit.areaId != goalId)
+					occupied.insert(hit.areaId);
+			for (const EmpiresPerf::CachedAreaHit& hit : entry.wide)
+			{
+				if (hit.areaId == startId || hit.areaId == goalId)
+					continue;
+				const Vector hc(hit.cx, hit.cy, hit.cz);
+				const bool nearEnd = (startBoxedIn && (hc - from).Length2D() < kKeepOutNearEnds) ||
+					(hc - to).Length2D() < kKeepOutNearEnds;
+				if (!nearEnd)
+					occupied.insert(hit.areaId);
+			}
+		}
+		else
+		{
+			const OccupiedBoxEntry& entry = OccupiedAreasForBox(box, tightHalf);
+			for (const OccupiedAreaHit& hit : entry.narrow)
+				if (hit.id != startId && hit.id != goalId)
+					occupied.insert(hit.id);
+			for (const OccupiedAreaHit& hit : entry.wide)
+			{
+				if (hit.id == startId || hit.id == goalId)
+					continue;
+				const bool nearEnd = (startBoxedIn && (hit.center - from).Length2D() < kKeepOutNearEnds) ||
+					(hit.center - to).Length2D() < kKeepOutNearEnds;
+				if (!nearEnd)
+					occupied.insert(hit.id);
+			}
 		}
 	}
+	if (useIncremental)
+		s_incrementalObstacleCache.PruneStale(32);
 	// TODO 28 (user 29.11., screenshot playtest 184942: vehicles bunched between CV, barracks and hangar): an
 	// area near two different buildings is a gap. A building and its own vehicle physbox overlap and count as
 	// one (boxes that touch within 16 units share a group).
@@ -2892,8 +3171,10 @@ std::unordered_set<unsigned> AreasUnderBuildings(const edict_t* drivenVehicle, c
 		for (std::size_t a = 0; a < boxes.size(); ++a)
 		{
 			const int g = root(static_cast<int>(a));
-			const OccupiedBoxEntry& entry = OccupiedAreasForBox(boxes[a], tightHalf);
-			for (unsigned id : entry.nearIds)
+			const std::vector<unsigned>& nearIds = useIncremental ?
+				IncrementalOccupiedAreasForBox(boxes[a], tightHalf).nearIds :
+				OccupiedAreasForBox(boxes[a], tightHalf).nearIds;
+			for (unsigned id : nearIds)
 			{
 				if (id == startId || id == goalId || occupied.count(id) != 0)
 					continue;
@@ -2929,6 +3210,7 @@ std::unordered_set<unsigned> AreasUnderBuildings(const edict_t* drivenVehicle, c
 std::unordered_set<unsigned> StartExitsThroughBuildings(const edict_t* drivenVehicle, const Vector& from,
 	CNavArea* startArea, float width)
 {
+	EmpiresCpuProfile::Scope cpuScope(EmpiresCpuProfile::Subsystem::WallWreckDetour);
 	std::unordered_set<unsigned> blocked;
 	const std::vector<BuildingBox> boxes = CollectSolidBuildings(drivenVehicle);
 	if (boxes.empty())
@@ -3250,6 +3532,17 @@ bool VehicleClipBlocks(const Vector& from, const Vector& to, float width)
 PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, float width, bool allowPartial,
 	float maxWaterDepth, const edict_t* drivenVehicle, float maxClimbDeg)
 {
+	EmpiresCpuProfile::Scope cpuScope(EmpiresCpuProfile::Subsystem::NavAStar);
+	const auto heavyStart = std::chrono::steady_clock::now();
+	struct HeavyGuard
+	{
+		std::chrono::steady_clock::time_point t0;
+		~HeavyGuard()
+		{
+			EmpiresHeavyBudgetConsume(std::chrono::duration_cast<std::chrono::microseconds>(
+				std::chrono::steady_clock::now() - t0).count());
+		}
+	} heavyGuard{ heavyStart };
 	struct ClimbScope
 	{
 		explicit ClimbScope(float deg) { s_vehicleMaxClimbTan = deg > 0.0f ? std::tan(deg * 3.14159265f / 180.0f) : 0.0f; }
@@ -3473,35 +3766,55 @@ namespace
 {
 struct VehicleField
 {
+	using Item = std::pair<float, CNavArea*>;
+	struct Later { bool operator()(const Item& a, const Item& b) const { return a.first > b.first; } };
+
 	bool valid = false;
 	Vector goal;
 	float builtAt = -1.0f;
 	float width = 0.0f;
 	std::string map;
 	std::unordered_map<unsigned, CNavArea*> next; // area id -> next area toward the goal (goal area: nullptr)
+
+	// Wave 5: incremental time-sliced Dijkstra state (prevents 24+ ms single-tick spikes).
+	bool building = false;
+	Vector pendingGoal;
+	float pendingWidth = 0.0f;
+	std::string pendingMap;
+	std::vector<BuildingBox> pendingClips;
+	std::unordered_map<unsigned, float> pendingBest;
+	std::unordered_map<unsigned, CNavArea*> pendingNext;
+	std::priority_queue<Item, std::vector<Item>, Later> pendingOpen;
+	size_t pendingSettled = 0;
+	long long pendingUs = 0;
 };
 VehicleField s_vehicleFields[4];
 }
 
-static void BuildVehicleField(VehicleField& field, CNavArea* goalArea, const Vector& goal, float width)
+static void StartVehicleFieldBuild(VehicleField& field, CNavArea* goalArea, const Vector& goal, float width, const char* map)
+{
+	field.building = true;
+	field.pendingGoal = goal;
+	field.pendingWidth = width;
+	field.pendingMap = map != nullptr ? map : "";
+	field.pendingClips = CollectVehicleClips();
+	field.pendingBest.clear();
+	field.pendingBest.reserve(static_cast<size_t>(TheNavAreas.Count()));
+	field.pendingNext.clear();
+	field.pendingNext.reserve(static_cast<size_t>(TheNavAreas.Count()));
+	while (!field.pendingOpen.empty())
+		field.pendingOpen.pop();
+	field.pendingSettled = 0;
+	field.pendingUs = 0;
+	field.pendingBest[goalArea->GetID()] = 0.0f;
+	field.pendingNext[goalArea->GetID()] = nullptr;
+	field.pendingOpen.push({0.0f, goalArea});
+}
+
+static bool StepVehicleFieldBuild(VehicleField& field, const long long sliceBudgetUs)
 {
 	const auto started = std::chrono::steady_clock::now();
-	field.next.clear();
-	field.next.reserve(static_cast<size_t>(TheNavAreas.Count()));
-	const std::vector<BuildingBox> clips = CollectVehicleClips();
-	const VehicleNavMeshCost cost(width, 32.0f, clips, nullptr);
-	std::unordered_map<unsigned, float> best;
-	best.reserve(static_cast<size_t>(TheNavAreas.Count()));
-	using Item = std::pair<float, CNavArea*>;
-	auto later = [](const Item& a, const Item& b) { return a.first > b.first; };
-	std::priority_queue<Item, std::vector<Item>, decltype(later)> open(later);
-	best[goalArea->GetID()] = 0.0f;
-	field.next[goalArea->GetID()] = nullptr;
-	open.push({0.0f, goalArea});
-	size_t settled = 0;
-	// Predecessor P of A drives P -> A: its cost is the functor for entering A from P, with P's own cost so far
-	// set to 0 so the result is just the step. Two-way links are in A's adjacent lists, one-way ones in its
-	// incoming lists.
+	const VehicleNavMeshCost cost(field.pendingWidth, 32.0f, field.pendingClips, nullptr);
 	auto relax = [&](CNavArea* area, float areaCost, CNavArea* pred) {
 		if (pred == nullptr || pred == area)
 			return;
@@ -3515,22 +3828,23 @@ static void BuildVehicleField(VehicleField& field, CNavArea* goalArea, const Vec
 		if (step < 0.0f)
 			return;
 		const float total = areaCost + step;
-		const auto found = best.find(pred->GetID());
-		if (found != best.end() && found->second <= total)
+		const auto found = field.pendingBest.find(pred->GetID());
+		if (found != field.pendingBest.end() && found->second <= total)
 			return;
-		best[pred->GetID()] = total;
-		field.next[pred->GetID()] = area;
-		open.push({total, pred});
+		field.pendingBest[pred->GetID()] = total;
+		field.pendingNext[pred->GetID()] = area;
+		field.pendingOpen.push({total, pred});
 	};
-	while (!open.empty())
+	int batch = 0;
+	while (!field.pendingOpen.empty())
 	{
-		const Item item = open.top();
-		open.pop();
+		const VehicleField::Item item = field.pendingOpen.top();
+		field.pendingOpen.pop();
 		CNavArea* area = item.second;
-		const auto known = best.find(area->GetID());
-		if (known == best.end() || item.first > known->second)
+		const auto known = field.pendingBest.find(area->GetID());
+		if (known == field.pendingBest.end() || item.first > known->second)
 			continue;
-		++settled;
+		++field.pendingSettled;
 		for (int d = 0; d < NUM_DIRECTIONS; ++d)
 		{
 			const NavConnectVector* adjacent = area->GetAdjacentAreas(static_cast<NavDirType>(d));
@@ -3540,16 +3854,36 @@ static void BuildVehicleField(VehicleField& field, CNavArea* goalArea, const Vec
 			for (int i = 0; i < incoming->Count(); ++i)
 				relax(area, item.first, incoming->Element(i).area);
 		}
+		if (sliceBudgetUs > 0 && (++batch & 63) == 0)
+		{
+			const long long elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+				std::chrono::steady_clock::now() - started).count();
+			if (elapsed >= sliceBudgetUs)
+			{
+				field.pendingUs += elapsed;
+				EmpiresHeavyBudgetConsume(elapsed);
+				return false;
+			}
+		}
 	}
-	field.valid = true;
-	field.goal = goal;
-	field.width = width;
-	field.builtAt = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
-	field.map = gpGlobals != nullptr ? STRING(gpGlobals->mapname) : "";
-	const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(
+	const long long elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
 		std::chrono::steady_clock::now() - started).count();
+	field.pendingUs += elapsed;
+	EmpiresHeavyBudgetConsume(elapsed);
+	field.next.swap(field.pendingNext);
+	field.pendingNext.clear();
+	field.pendingBest.clear();
+	field.pendingClips.clear();
+	field.valid = true;
+	field.building = false;
+	field.goal = field.pendingGoal;
+	field.width = field.pendingWidth;
+	field.builtAt = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
+	field.map = field.pendingMap;
 	RCBOT_DIAG("[RCBOT2] vehicle-field build goal=(%.0f %.0f %.0f) areas=%d reached=%zu settled=%zu us=%lld\n",
-		goal.x, goal.y, goal.z, TheNavAreas.Count(), field.next.size(), settled, static_cast<long long>(micros));
+		field.goal.x, field.goal.y, field.goal.z, TheNavAreas.Count(), field.next.size(),
+		field.pendingSettled, field.pendingUs);
+	return true;
 }
 
 bool VehicleFieldLeg(int slot, const Vector& goal, const Vector& from, float lead, float width, float maxAge, Vector& aim)
@@ -3559,15 +3893,39 @@ bool VehicleFieldLeg(int slot, const Vector& goal, const Vector& from, float lea
 	VehicleField& field = s_vehicleFields[slot];
 	const float now = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
 	const char* map = gpGlobals != nullptr ? STRING(gpGlobals->mapname) : "";
-	if (!field.valid || field.map != map || now < field.builtAt || now - field.builtAt > maxAge ||
-		(field.goal - goal).Length2D() > 500.0f || field.width != width)
+	const bool needsBuild = !field.valid || field.map != map || now < field.builtAt || now - field.builtAt > maxAge ||
+		(field.goal - goal).Length2D() > 500.0f || field.width != width;
+	if (needsBuild || field.building)
 	{
-		CNavArea* goalArea = TheNavMesh->GetNearestNavArea(goal);
-		if (goalArea == nullptr)
-			goalArea = TheNavMesh->GetNearestNavArea(goal, 10000.0f, false, false);
-		if (goalArea == nullptr)
-			return false;
-		BuildVehicleField(field, goalArea, goal, width);
+		const long long budgetUs = static_cast<long long>((std::max)(0, rcbot_empires_frame_heavy_budget_us.GetInt()));
+		if (!field.building || field.pendingMap != map || (field.pendingGoal - goal).Length2D() > 500.0f ||
+			field.pendingWidth != width)
+		{
+			if (budgetUs > 0 && !EmpiresHeavyBudgetCanStart(false))
+			{
+				if (!field.valid || field.map != map)
+					return false;
+			}
+			else
+			{
+				CNavArea* goalArea = TheNavMesh->GetNearestNavArea(goal);
+				if (goalArea == nullptr)
+					goalArea = TheNavMesh->GetNearestNavArea(goal, 10000.0f, false, false);
+				if (goalArea == nullptr)
+					return false;
+				StartVehicleFieldBuild(field, goalArea, goal, width, map);
+			}
+		}
+		if (field.building)
+		{
+			if (budgetUs <= 0 || EmpiresHeavyBudgetCanStart(false))
+			{
+				const long long sliceUs = budgetUs > 0 ? (std::max)(1200LL, budgetUs) : 0LL;
+				StepVehicleFieldBuild(field, sliceUs);
+			}
+			if (!field.valid || field.map != map)
+				return false;
+		}
 	}
 	CNavArea* area = TheNavMesh->GetNearestNavArea(from);
 	if (area == nullptr)
@@ -3597,6 +3955,28 @@ bool VehicleFieldLeg(int slot, const Vector& goal, const Vector& from, float lea
 			return true;
 	}
 	return true;
+}
+
+void ResetWave5NavCaches()
+{
+	s_occupiedCache.clear();
+	s_incrementalObstacleCache.Clear();
+	s_occupiedCacheMap.clear();
+	s_occupiedCacheAreas = -1;
+	s_navAreaGrid.clear();
+	s_navAreaGridMap.clear();
+	s_navAreaGridCount = -1;
+	for (VehicleField& f : s_vehicleFields)
+	{
+		f.valid = false;
+		f.building = false;
+		f.next.clear();
+		f.pendingNext.clear();
+		f.pendingBest.clear();
+		f.pendingClips.clear();
+		while (!f.pendingOpen.empty())
+			f.pendingOpen.pop();
+	}
 }
 
 int BlockVehicleEdgeAt(const Vector &position, const std::vector<unsigned int> &areaIds, float seconds)

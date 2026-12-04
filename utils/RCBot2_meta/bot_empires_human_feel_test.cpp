@@ -170,6 +170,48 @@ int main()
 		Check(!RoadMinePlacementAllowed(true, 2, 400.0f, 500.0f, false), "blocked off front lane");
 	}
 
+	// Wave 4b: Weighted per-bot vehicle buy affinity, dynamic pool scaling & skip_infantry cooldown.
+	{
+		const float hunterMid = ComputeVehicleBuyChance(Personality::HUNTER, 1.0f, 1400.0f);
+		const float frontMid = ComputeVehicleBuyChance(Personality::FRONTLINER, 1.0f, 1400.0f);
+		const float flankMid = ComputeVehicleBuyChance(Personality::FLANKER, 1.0f, 1400.0f);
+		Check(hunterMid > 0.79f && hunterMid < 0.81f, "hunter baseline tank affinity ~0.80");
+		Check(frontMid > 0.49f && frontMid < 0.51f, "frontliner baseline tank affinity ~0.50");
+		Check(flankMid > 0.24f && flankMid < 0.26f, "flanker baseline tank affinity ~0.25");
+
+		const float frontTight = ComputeVehicleBuyChance(Personality::FRONTLINER, 1.0f, 600.0f);
+		const float flankSurplus = ComputeVehicleBuyChance(Personality::FLANKER, 1.0f, 2600.0f);
+		const float flankHoard = ComputeVehicleBuyChance(Personality::FLANKER, 1.0f, 3200.0f);
+		Check(frontTight < frontMid, "tight team pool lowers combat tank buy chance");
+		Check(flankSurplus > 0.70f && flankHoard >= 0.99f, "surplus > 2200 ramps buy chance toward 1.0");
+		Check(ComputeVehicleBuyChance(Personality::HUNTER, 0.0f, 3500.0f) == 0.0f, "buy_weight=0 disables voluntary rolls");
+
+		// Negative roll sets 45-60 s cooldown and suppresses 10-Hz re-rolling.
+		const VehicleBuyRollResult miss = EvaluateVehicleBuyRoll(
+			100.0f, 0.0f, Personality::FLANKER, 1.0f, 1000.0f, false, false, 1, 0.90f, 0.5f);
+		Check(!miss.allowed && miss.rolledSkip &&
+			miss.nextCooldownUntil >= 145.0f && miss.nextCooldownUntil <= 160.0f,
+			"negative roll triggers skip_infantry with 45-60 s cooldown");
+		const VehicleBuyRollResult throttled = EvaluateVehicleBuyRoll(
+			100.1f, miss.nextCooldownUntil, Personality::FLANKER, 1.0f, 1000.0f, false, false, 1, 0.01f, 0.0f);
+		Check(!throttled.allowed && throttled.onCooldown && !throttled.rolledSkip,
+			"active cooldown prevents 10-Hz re-rolling even on low random roll");
+		const VehicleBuyRollResult afterCd = EvaluateVehicleBuyRoll(
+			miss.nextCooldownUntil + 0.1f, miss.nextCooldownUntil, Personality::HUNTER, 1.0f, 1400.0f, false, false, 1, 0.10f, 0.0f);
+		Check(afterCd.allowed && !afterCd.onCooldown, "roll allowed again once cooldown expires");
+
+		// Determinism & tactical bypasses: 1st Spawn-APC, explicit test forcing, and 0 team vehicles bought.
+		const VehicleBuyRollResult apcBypass = EvaluateVehicleBuyRoll(
+			105.0f, 200.0f, Personality::FLANKER, 0.0f, 600.0f, true, false, 3, 0.99f, 0.0f);
+		Check(apcBypass.allowed && apcBypass.bypassed, "1st Spawn-APC bypasses buy-roll and cooldown");
+		const VehicleBuyRollResult testBypass = EvaluateVehicleBuyRoll(
+			105.0f, 200.0f, Personality::FLANKER, 0.0f, 600.0f, false, true, 3, 0.99f, 0.0f);
+		Check(testBypass.allowed && testBypass.bypassed, "explicit test forcing bypasses buy-roll");
+		const VehicleBuyRollResult zeroVehBypass = EvaluateVehicleBuyRoll(
+			105.0f, 200.0f, Personality::FLANKER, 0.0f, 1200.0f, false, false, 0, 0.99f, 0.0f);
+		Check(zeroVehBypass.allowed && zeroVehBypass.bypassed, "first match vehicle (0 bought) bypasses random skip");
+	}
+
 	if (g_failures == 0)
 		std::printf("human feel tests PASS\n");
 	return g_failures == 0 ? 0 : 1;

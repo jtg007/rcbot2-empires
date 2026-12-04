@@ -72,5 +72,13 @@ Measured: run 20261115-115258, `unit_command_type_now=0`. Test aid: write 1 to t
 
 - Type 2 events with commander_userid -1 (all players, early in the round) probably come from the map's
   `CEmpCommanderAutoTarget`, not from a human.
-- Guard and heal/repair/resupply from a squad leader cannot be told apart by type (all 4); whether +0x152d is networked is unknown.
+- Guard and heal/repair/resupply from a squad leader cannot be told apart by type (all 4).
+- Confirmed (2026-12-04): `+0x152d` (`+0xd5` past `m_iCommandType` at `+0x1458`) is a server-side non-networked
+  bool written to `0` by `Command_emp_unit_order` (`0x64ed56`), written to `1` by `CEmpPlayer::GiveSquadOrder`
+  (`0x65bdd3`, `0x65bfab`, `0x65c1eb`, `0x65c3ab`, `0x65c502`), and read in `CEmpPlayer::PostThink`
+  (`0x66959e`, `0x6696d0`) and `CEmpPlayer::ClientCommand` (`0x66e042`, `0x66f35a`) to route completion/rejection
+  feedback to `GetSquadLeader(m_iSquad)` instead of the commander. In `GiveSquadOrder`, type 4 ("Guard", including
+  Guard-on-self via the F-menu) writes `m_iCommandTarget[0] = targetEnt` (the squadleader's own entindex for
+  Guard-on-self) and `+0x152d = 1` on every same-team, same-squad player without updating `m_vCommandLocation`;
+  code `34` aborts (`m_iCommandType = 0`).
 - Meaning of type+100 in emp_unit_order and of byte +0x14e8 on the commander.

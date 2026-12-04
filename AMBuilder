@@ -46,6 +46,7 @@ sourceFiles = [
   "utils/RCBot2_meta/bot_empires_team_director.cpp",
   "utils/RCBot2_meta/bot_empires_match_flow.cpp",
   "utils/RCBot2_meta/bot_empires_lawliet.cpp",
+  "utils/RCBot2_meta/bot_empires_world_snapshot.cpp",
   "utils/RCBot2_meta/bot_events.cpp",
   "utils/RCBot2_meta/bot_fortress.cpp",
   "utils/RCBot2_meta/bot_ga.cpp",

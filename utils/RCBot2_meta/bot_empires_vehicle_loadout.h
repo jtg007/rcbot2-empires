@@ -182,7 +182,7 @@ inline Loadout BuildTankLoadout(const ChassisProfile& p, bool useGasEngine, bool
 // before engine and armour upgrades.
 inline Loadout ChoosePurchaseLoadout(bool nf, bool wantJeep,
 	const bool researchDone[EmpiresCommanderEconomy::kResearchItemCount], float availableBudget,
-	bool wantApc = false, bool wantMissile = false)
+	bool wantApc = false, bool wantMissile = false, bool allowHeavyTier = true)
 {
 	if (wantJeep)
 		return MakeJeepLoadout(nf);
@@ -200,15 +200,17 @@ inline Loadout ChoosePurchaseLoadout(bool nf, bool wantJeep,
 	const bool unlimited = availableBudget < 0.0f;
 
 	// Pick the highest researched chassis whose base build fits the budget.
+	// Wave 4b: When allowHeavyTier is false (pool below rcbot_empires_vehicle_heavy_min_res),
+	// stay on Light Tank / AFV instead of pulling expensive Medium/Heavy chassis.
 	ChassisProfile chosen = ProfileForChassis(nf, nf ? 2 : 10);
-	if (hasHeavy)
+	if (allowHeavyTier && hasHeavy)
 	{
 		const ChassisProfile heavy = ProfileForChassis(nf, nf ? 5 : 13);
 		const Loadout baseHeavy = BuildTankLoadout(heavy, false, false);
 		if (unlimited || static_cast<float>(baseHeavy.estimatedCost) <= availableBudget)
 			chosen = heavy;
 	}
-	if (chosen.chassis != (nf ? 5 : 13) && hasMed)
+	if (allowHeavyTier && chosen.chassis != (nf ? 5 : 13) && hasMed)
 	{
 		const ChassisProfile med = ProfileForChassis(nf, nf ? 3 : 11);
 		const Loadout baseMed = BuildTankLoadout(med, false, false);
@@ -293,6 +295,216 @@ inline Loadout ChooseRefitLoadout(bool nf, int currentChassis,
 			useComp = true;
 	}
 	return BuildTankLoadout(p, useGas, useComp, withMissile);
+}
+
+inline const char* ChassisTypeName(int chassis)
+{
+	switch (chassis)
+	{
+	case 0: return "nf_jeep";
+	case 1: return "nf_apc";
+	case 2: return "nf_light";
+	case 3: return "nf_medium";
+	case 4: return "nf_artillery";
+	case 5: return "nf_heavy";
+	case 8: return "be_jeep";
+	case 9: return "be_apc";
+	case 10: return "be_afv";
+	case 11: return "be_medium";
+	case 12: return "be_artillery";
+	case 13: return "be_heavy";
+	case 15: return "nf_cv";
+	case 16: return "be_cv";
+	default: return "unknown";
+	}
+}
+
+// Wave 3 (Task 4): When Medium or Heavy tank is researched and the team is moderately close
+// to affording it, defer buying a lower-tier Light/AFV briefly so the team fields stronger armor.
+// Disabled during base alert, for explicit Jeep/APC buys, or when saveTierEnabled is false.
+struct TierSaveDecision
+{
+	bool defer = false;
+	int targetChassis = -1;
+	int targetCost = 0;
+	int shortfall = 0;
+};
+
+// Wave 4b: Tiered resource thresholds (No Tank vs. Light/AFV vs. Medium/Heavy).
+// Adds an automatic build-money buffer when a human is seated in the own CV as Commander:
+// - min_res default 550 (+350 = 900 with human commander): blocks all combat tanks below this
+//   floor (or if purchase would dip into protected team reserve); 1st Spawn-APC stays allowed.
+// - heavy_min_res default 1350 (+550 = 1900 with human commander): locks Medium/Heavy/Artillery
+//   below this threshold while allowing Light/AFV; bypassed during acute base defense (base-alert).
+constexpr float kHumanCommanderMinResBuffer = 350.0f;
+constexpr float kHumanCommanderHeavyMinResBuffer = 550.0f;
+
+struct VehicleResourceTierDecision
+{
+	bool allowCombatTank = true;    // threshold (a): Light/AFV or better allowed
+	bool allowHeavyOrMedium = true; // threshold (b): Medium/Heavy/Artillery allowed
+	bool apcOnlyException = false;  // true when below min_res and 1st Spawn-APC is still allowed
+	bool baseAlertBypass = false;   // true when acute base defense bypassed comfort threshold (b)
+	float effectiveMinRes = 550.0f;
+	float effectiveHeavyMinRes = 1350.0f;
+};
+
+inline VehicleResourceTierDecision EvaluateVehicleResourceTiers(
+	float teamPool, float wages, float vehicleCost, float teamReserve,
+	float minResCvar, float heavyMinResCvar,
+	bool humanCommander, bool baseAlertActive, bool needFirstApc)
+{
+	VehicleResourceTierDecision out;
+	const float clampedMin = minResCvar > 0.0f ? minResCvar : 0.0f;
+	const float clampedHeavy = heavyMinResCvar > 0.0f ? heavyMinResCvar : 0.0f;
+	out.effectiveMinRes = clampedMin + (humanCommander && clampedMin > 0.0f ? kHumanCommanderMinResBuffer : 0.0f);
+	out.effectiveHeavyMinRes = clampedHeavy + (humanCommander && clampedHeavy > 0.0f ? kHumanCommanderHeavyMinResBuffer : 0.0f);
+
+	if (teamPool < 0.0f)
+		return out; // unknown pool: let the game decide
+
+	const float safeWages = wages > 0.0f ? wages : 0.0f;
+	const float safeCost = vehicleCost > 0.0f ? vehicleCost : 0.0f;
+	const float safeReserve = teamReserve > 0.0f ? teamReserve : 0.0f;
+	const float poolDrain = safeCost > safeWages ? (safeCost - safeWages) : 0.0f;
+	const bool keepsReserve = (poolDrain <= 0.0f) || ((teamPool - poolDrain) >= safeReserve);
+
+	if (teamPool < out.effectiveMinRes || !keepsReserve)
+	{
+		out.allowCombatTank = false;
+		out.allowHeavyOrMedium = false;
+		out.apcOnlyException = needFirstApc && keepsReserve;
+		return out;
+	}
+
+	if (teamPool < out.effectiveHeavyMinRes)
+	{
+		if (baseAlertActive)
+		{
+			out.allowHeavyOrMedium = true;
+			out.baseAlertBypass = true;
+		}
+		else
+		{
+			out.allowHeavyOrMedium = false;
+		}
+	}
+	return out;
+}
+
+inline TierSaveDecision EvaluateTierSave(bool nf,
+	const bool researchDone[EmpiresCommanderEconomy::kResearchItemCount],
+	float availableBudget, bool baseAlertActive, bool saveTierEnabled,
+	bool wantJeep = false, bool wantApc = false, bool allowHeavyTier = true)
+{
+	TierSaveDecision out;
+	// Wave 4b: No deadlock with rcbot_empires_vehicle_heavy_min_res — when Medium/Heavy are
+	// locked by the heavy threshold (allowHeavyTier == false), immediately release Light/AFV.
+	if (!saveTierEnabled || baseAlertActive || wantJeep || wantApc || !allowHeavyTier ||
+		researchDone == nullptr || availableBudget < 0.0f)
+		return out;
+
+	const bool hasMed = researchDone[EmpiresCommanderEconomy::kResearchMediumTank];
+	const bool hasHeavy = researchDone[EmpiresCommanderEconomy::kResearchHeavyTank];
+	if (!hasMed && !hasHeavy)
+		return out;
+
+	// If Heavy is researched, defer when we are within 35% of affording a base Heavy tank.
+	if (hasHeavy)
+	{
+		const ChassisProfile heavy = ProfileForChassis(nf, nf ? 5 : 13);
+		const Loadout baseHeavy = BuildTankLoadout(heavy, false, false);
+		const float heavyCost = static_cast<float>(baseHeavy.estimatedCost);
+		if (availableBudget >= heavyCost)
+			return out; // already affordable
+		if (availableBudget >= heavyCost * 0.65f)
+		{
+			out.defer = true;
+			out.targetChassis = heavy.chassis;
+			out.targetCost = baseHeavy.estimatedCost;
+			out.shortfall = static_cast<int>(heavyCost - availableBudget + 0.5f);
+			return out;
+		}
+	}
+
+	// If Medium is researched and not yet affordable, defer when we are within 50% of a base Medium
+	// (avoids burning ~230-350 res on a Light/AFV right before Medium at 414/464).
+	if (hasMed)
+	{
+		const ChassisProfile med = ProfileForChassis(nf, nf ? 3 : 11);
+		const Loadout baseMed = BuildTankLoadout(med, false, false);
+		const float medCost = static_cast<float>(baseMed.estimatedCost);
+		if (availableBudget < medCost && availableBudget >= medCost * 0.50f)
+		{
+			out.defer = true;
+			out.targetChassis = med.chassis;
+			out.targetCost = baseMed.estimatedCost;
+			out.shortfall = static_cast<int>(medCost - availableBudget + 0.5f);
+			return out;
+		}
+	}
+
+	return out;
+}
+
+// Wave 3 (Task 2): Command Vehicle auto-repair gating with hysteresis.
+// - Explicit Commander Guard order on the CV always repairs immediately to 100%.
+// - Unsolicited auto-repair starts only when CV hull < threshold (default 0.50) OR any armor
+//   side < 0.25. Once started (alreadyRepairing = true), it repairs with hysteresis up to 0.90,
+//   or all the way to 1.00 when there is no other pending building or combat-tank work nearby.
+inline bool ShouldRepairCommandVehicle(float hullFrac, float worstArmorFrac,
+	bool alreadyRepairing, bool explicitGuardOrder, bool otherWorkPending,
+	float hullThreshold = 0.50f)
+{
+	const float clampedThresh = hullThreshold < 0.05f ? 0.05f : (hullThreshold > 0.99f ? 0.99f : hullThreshold);
+	const bool anyDamage = hullFrac < 0.995f || worstArmorFrac < 0.995f;
+	if (!anyDamage)
+		return false;
+	if (explicitGuardOrder)
+		return true;
+	if (!alreadyRepairing)
+		return hullFrac < clampedThresh || worstArmorFrac < 0.25f;
+	if (!otherWorkPending)
+		return true; // completely idle base: top off to 100%
+	return hullFrac < 0.90f || worstArmorFrac < 0.90f;
+}
+
+// Wave 3 (Task 3): Earlier repair-pad retreat threshold with distance buffer.
+// Starts retreating at ~52% total/hull HP (plus up to +8% buffer for distant pads) OR as soon as
+// any shot armor side drops below 25% (plus up to +4% buffer for distant pads).
+struct VehicleRetreatEval
+{
+	bool shouldRetreat = false;
+	float effectiveHullThreshold = 0.52f;
+	float effectiveArmorThreshold = 0.25f;
+	bool lowTotalOrHull = false;
+	bool sideBreached = false;
+};
+
+inline VehicleRetreatEval EvaluateVehicleRetreat(float hullFrac, float totalFrac,
+	bool hasKnownArmorSide, float worstArmorFrac, float bestArmorFrac,
+	float nearestPadDist, bool isSpawnApc, float spawnApcHullThreshold = 0.60f)
+{
+	VehicleRetreatEval out;
+	float distBuffer = 0.0f;
+	if (nearestPadDist > 2000.0f)
+	{
+		const float t = (nearestPadDist - 2000.0f) / 10000.0f;
+		distBuffer = (t > 1.0f ? 1.0f : t) * 0.08f;
+	}
+	const float baseHull = isSpawnApc ? spawnApcHullThreshold : 0.52f;
+	out.effectiveHullThreshold = baseHull + distBuffer;
+	if (out.effectiveHullThreshold > 0.72f)
+		out.effectiveHullThreshold = 0.72f;
+	out.effectiveArmorThreshold = 0.25f + distBuffer * 0.5f;
+	if (out.effectiveArmorThreshold > 0.35f)
+		out.effectiveArmorThreshold = 0.35f;
+
+	out.lowTotalOrHull = hullFrac < out.effectiveHullThreshold || totalFrac < out.effectiveHullThreshold;
+	out.sideBreached = hasKnownArmorSide &&
+		(worstArmorFrac < out.effectiveArmorThreshold || bestArmorFrac < 0.30f);
+	out.shouldRetreat = out.lowTotalOrHull || out.sideBreached;
+	return out;
 }
 } // namespace EmpiresVehicleLoadout
 

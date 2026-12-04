@@ -7,6 +7,7 @@
 #include "bot_cvars.h"
 #include "bot_empires.h"
 #include "bot_empires_native_placement.h"
+#include "bot_empires_team_director.h"
 #include "bot_getprop.h"
 #include "bot_globals.h"
 #include "bot_plugin_meta.h"
@@ -22,8 +23,16 @@
 bool EmpiresTeamResources(int team, float& resources);
 bool EmpiresModifyTeamResources(int team, float delta);
 bool EmpiresBinaryOffsetsTrusted();
+void SetEmpiresRespawnGate(edict_t* e, float until); // bot_empires.cpp
+bool EmpiresPlayerLifeStateDead(const edict_t* e); // bot_empires.cpp
 void ApplyDistinctBotName(edict_t* pEdict, const char* szName, int team, int botClass); // bot.cpp
 int EmpiresBotNameTeam(const char* name); // bot.cpp
+
+// Note on EngiBot minimap/unit color (Wave 3 Task 6 RE check against server_srv.so):
+// Neither DT_SDKPlayer, DT_PlayerResource, nor DT_PlayerTeamResource exposes any minimap or
+// commander-view unit color NetProp/SendProp (CBaseEntity::m_clrRender only tints the 3D world
+// model). The Empires client HUD derives minimap/unit colors strictly from team, class, squad,
+// and commander/selection state, so a custom EngiBot minimap color cannot be set server-side.
 
 // Turret on the commander's order: "Attack location" (m_iCommandType 2) to an EngiBot. The order
 // consumer walks it there; on arrival it places an MG turret facing the enemy and builds it up.
@@ -51,6 +60,8 @@ struct EngibotTeam
 	bool homeKnown[kMaxEngibots] = {};
 	Vector home[kMaxEngibots];        // first spawn, used when the team has no CV
 	EngibotTurretJob turret[kMaxEngibots];
+	bool wasAlive[kMaxEngibots] = {};
+	float respawnGateUntil[kMaxEngibots] = {};
 	int count = 0;
 };
 EngibotTeam s_engibots[4];
@@ -165,6 +176,8 @@ void Prune(int team)
 		t.homeKnown[kept] = t.homeKnown[i];
 		t.home[kept] = t.home[i];
 		t.turret[kept] = t.turret[i];
+		t.wasAlive[kept] = t.wasAlive[i];
+		t.respawnGateUntil[kept] = t.respawnGateUntil[i];
 		++kept;
 	}
 	t.count = kept;
@@ -327,6 +340,8 @@ void HandleEngibotRequest(edict_t* speaker, const int speakerId, const bool test
 			t.nextTick[t.count] = 0.0f;
 			t.homeKnown[t.count] = false;
 			t.turret[t.count] = EngibotTurretJob();
+			t.wasAlive[t.count] = false;
+			t.respawnGateUntil[t.count] = 0.0f;
 			++t.count;
 			float after = -1.0f;
 			EmpiresTeamResources(team, after);
@@ -430,6 +445,142 @@ bool EmpiresEngibotWithinLeash(const edict_t* player, const Vector& at)
 	return (at - anchor).Length2D() <= (std::max)(500.0f, rcbot_empires_engibot_leash.GetFloat());
 }
 
+// Wave 3 (Task 2): True when there is any unfinished or damaged non-recycling own building
+// within the EngiBot's base leash (used to cap unsolicited CV auto-repair at 90% when busy).
+bool CBotEmpires::empiresEngibotHasPendingBuildingWork(int team) const
+{
+	if (m_pEdict == nullptr || engine == nullptr || gpGlobals == nullptr)
+		return false;
+	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+	{
+		edict_t* e = engine->PEntityOfEntIndex(i);
+		if (e == nullptr || e->IsFree() || e->GetClassName() == nullptr ||
+			std::strncmp(e->GetClassName(), "emp_building_", 13) != 0 ||
+			std::strcmp(e->GetClassName(), "emp_building_vehicle_physbox") == 0 ||
+			CClassInterface::getTeam(e) != team)
+			continue;
+		if (!EmpiresEngibotWithinLeash(m_pEdict, CBotGlobals::entityOrigin(e)))
+			continue;
+		bool recycling = false;
+		if (readEmpiresEntityBoolProperty(e, "m_bRecycling", recycling) && recycling)
+			continue;
+		int health = -1, maxHealth = -1;
+		if (readEmpiresEntityIntProperty(e, "m_iHealth", health) &&
+			readEmpiresEntityIntProperty(e, "m_iMaxHealth", maxHealth) &&
+			maxHealth > 0 && health > 0 && health < maxHealth)
+			return true;
+	}
+	return false;
+}
+
+bool EmpiresEngibotHasPendingBuildingWork(const CBotEmpires* bot, int team)
+{
+	return bot != nullptr && bot->empiresEngibotHasPendingBuildingWork(team);
+}
+
+// Wave 3 (Task 6): EngiBot recycling/deconstruction on Commander Attack-Target order (order == 3).
+// - Enemy structures/walls: deconstruct with Engineer kit PrimaryAttack (handleEmpiresWallDeconstruct).
+// - Friendly structures/deployables (e.g. own turrets/walls/crates): walk within kit reach, aim,
+//   and send emp_eng_recycle.
+// - Vehicle carcasses (m_iCarcassHealth > 0): deconstruct with Engineer kit PrimaryAttack.
+bool CBotEmpires::tickEngibotRecycleOrder(const int team, const int order, const int targetEnt)
+{
+	if (order != 3 || targetEnt <= 0 || gpGlobals == nullptr || engine == nullptr ||
+		targetEnt >= gpGlobals->maxEntities)
+		return false;
+	edict_t* target = engine->PEntityOfEntIndex(targetEnt);
+	if (target == nullptr || target->IsFree() || target->GetClassName() == nullptr)
+		return false;
+
+	const char* cls = target->GetClassName();
+	const int enemyTeam = team == 2 ? 3 : 2;
+	int targetTeam = CClassInterface::getTeam(target);
+	if (targetTeam != 2 && targetTeam != 3)
+		readEmpiresEntityIntProperty(target, "m_iTeamNum", targetTeam);
+
+	// 1. Enemy structure/wall: use the standard Engineer deconstruct handler.
+	if (targetTeam == enemyTeam)
+	{
+		if (handleEmpiresWallDeconstruct())
+			return true;
+		return false;
+	}
+
+	// 2. Vehicle carcass / wreck: deconstruct with kit PrimaryAttack.
+	int carcassHp = 0;
+	if (std::strcmp(cls, "emp_vehicle") == 0 && !EmpiresVehicleAlive(this, target) &&
+		readEmpiresEntityIntProperty(target, "m_iCarcassHealth", carcassHp) && carcassHp > 0)
+	{
+		const Vector eye = getEyePosition();
+		Vector kitAim = CBotGlobals::worldCenter(target);
+		const bool inReach = findEmpiresKitAim(target, eye, kitAim, false);
+		if (!inReach)
+		{
+			setMoveTo(CBotGlobals::entityOrigin(target));
+			return true;
+		}
+		stopMoving();
+		const char* kit = team == 2 ? "weapon_emp_nf_engineer_kit" : "weapon_emp_imp_engineer_kit";
+		const edict_t* curWep = CClassInterface::getCurrentWeapon(m_pEdict);
+		const bool kitActive = curWep != nullptr && !curWep->IsFree() && curWep->GetClassName() != nullptr &&
+			std::strcmp(curWep->GetClassName(), kit) == 0;
+		if (!kitActive)
+			selectWeaponName(kit);
+		int buildItem = 0;
+		if (readEmpiresDebugIntProperty(m_pEdict, "m_iEngineerBuildItem", buildItem) && buildItem != 0 && helpers != nullptr)
+			helpers->ClientCommand(m_pEdict, "engSelect 0\n");
+		setLookVector(kitAim);
+		setLookAtTask(LOOK_VECTOR, 0.25f);
+		if (kitActive && buildItem == 0 &&
+			EmpiresTeamDirector::EngibotBuildDutyActive(gpGlobals->curtime, rcbot_empires_engibot_build_rate.GetFloat()))
+		{
+			primaryAttack(true, 0.25f);
+			m_bWreckClearAttacking = true;
+		}
+		return true;
+	}
+
+	// 3. Friendly deployable / structure ordered to recycle (own turret, wall, crate, camera, radar).
+	const bool isDeployable = std::strncmp(cls, "emp_eng_", 8) == 0 ||
+		(std::strncmp(cls, "emp_building_", 13) == 0 && std::strstr(cls, "turret") != nullptr);
+	if (targetTeam == team && isDeployable)
+	{
+		const Vector eye = getEyePosition();
+		Vector aim = CBotGlobals::worldCenter(target);
+		const bool inReach = findEmpiresKitAim(target, eye, aim, false);
+		if (!inReach)
+		{
+			if ((CBotGlobals::entityOrigin(target) - getOrigin()).Length2D() < 260.0f)
+				setMoveTo(CBotGlobals::entityOrigin(target));
+			return false; // let Commander order navigation walk closer first
+		}
+		stopMoving();
+		const char* kit = team == 2 ? "weapon_emp_nf_engineer_kit" : "weapon_emp_imp_engineer_kit";
+		const edict_t* curWep = CClassInterface::getCurrentWeapon(m_pEdict);
+		const bool kitActive = curWep != nullptr && !curWep->IsFree() && curWep->GetClassName() != nullptr &&
+			std::strcmp(curWep->GetClassName(), kit) == 0;
+		if (!kitActive)
+		{
+			selectWeaponName(kit);
+			return true;
+		}
+		setLookVector(aim);
+		setLookAtTask(LOOK_VECTOR, 0.3f);
+		static float s_nextRecycleCmd[RCBOT_MAXPLAYERS + 1] = {};
+		const int selfIdx = engine->IndexOfEdict(m_pEdict);
+		if (helpers != nullptr && selfIdx > 0 && selfIdx <= RCBOT_MAXPLAYERS &&
+			(gpGlobals->curtime >= s_nextRecycleCmd[selfIdx] || s_nextRecycleCmd[selfIdx] > gpGlobals->curtime + 5.0f))
+		{
+			s_nextRecycleCmd[selfIdx] = gpGlobals->curtime + 1.0f;
+			helpers->ClientCommand(m_pEdict, "emp_eng_recycle\n");
+			RCBOT_DIAG("[RCBOT2] engibot recycle userid=%d target=%d class=%s kind=deployable\n",
+				engine->GetPlayerUserId(m_pEdict), targetEnt, cls);
+		}
+		return true;
+	}
+	return false;
+}
+
 // Called from the idle branch of the Empires task dispatch instead of capture, squad, roam and
 // refinery turrets: an EngiBot works only inside the leash around its base (team CV, else its
 // first spawn). It takes the nearest damaged or unfinished own building there (claim: one
@@ -459,21 +610,53 @@ bool CBotEmpires::tickEmpiresEngibot()
 	int order = 0;
 	if (!readEmpiresIntProperty(m_pEdict, "m_iCommandType", order))
 		order = 0;
+	int hOrderType = 0, hOrderEnt = 0;
+	Vector hOrderPos = vec3_origin;
+	const bool strictOrder = hasActiveHumanCommanderOrder(&hOrderType, &hOrderEnt, &hOrderPos);
+	const bool moveAnchor = hasActiveEmpiresMoveAnchor();
+
+	// Wave 3 (Task 6): Explicit commander orders to EngiBots must never be overridden by CV-leash
+	// or base auto-repair!
+	// - Move (1): let Commander Move walk straight to destination (do not pull back or auto-repair base).
+	if (order == 1 || (strictOrder && hOrderType == EmpiresPriority::kOrderMove))
+		return true;
+	// - Move anchor active after arriving at a Move order: work locally at destination, no CV leash.
+	if (moveAnchor)
+	{
+		handleEmpiresMoveAnchorHold();
+		return true;
+	}
+	// - Attack-Location (2): turret order owns the EngiBot until placed/done; no CV auto-repair while en route.
 	if (tickEngibotTurretOrder(t.turret[index], team, order))
 		return true;
+	if (order == 2 && m_bEmpiresCommanderMoveRouteIssued && !m_bEmpiresCommanderMoveFinished)
+		return true;
+	// - Attack-Target (3): recycle/deconstruct ordered enemy structure, wreck, or own deployable.
+	if (order == 3 || (strictOrder && hOrderType == EmpiresPriority::kOrderAttackTarget))
+	{
+		const int recycleEnt = hOrderEnt > 0 ? hOrderEnt : readEmpiresGuardTargetIndex();
+		tickEngibotRecycleOrder(team, 3, recycleEnt);
+		return true;
+	}
 	if (now < t.nextTick[index])
 		return true;
 	t.nextTick[index] = now + 2.0f;
 
 	edict_t* cv = TeamCommanderVehicle(team);
-	// A standing commander order: work only around the order spot, else the order's leash (500)
-	// and the base pull it back and forth (expert review 15.11.).
-	// Only attack location (the turret order) keeps the work there; guard stays set all round and
-	// once the guarded building is full the EngiBot serves the base again (human test 15.11.: it stood
-	// at a finished turret while base buildings waited).
-	const bool atOrder = order == 2 && m_bEmpiresCommanderMoveRouteIssued;
-	const Vector anchor = atOrder ? m_vEmpiresCommanderMoveTarget : (cv != nullptr ? CBotGlobals::entityOrigin(cv) : t.home[index]);
-	const float leash = atOrder ? 450.0f : (std::max)(500.0f, rcbot_empires_engibot_leash.GetFloat());
+	// Guard order (4) anchors at the guarded target/location (500 HU leash), Attack-Location (2)
+	// anchors at the ordered spot (450 HU leash); otherwise anchor at base CV / spawn.
+	const bool atAttackOrder = order == 2 && m_bEmpiresCommanderMoveRouteIssued;
+	const bool atGuardOrder = (order == 4 && m_bEmpiresCommanderMoveRouteIssued) ||
+		(strictOrder && hOrderType == EmpiresPriority::kOrderGuard);
+	const Vector guardAnchor = (strictOrder && hOrderType == EmpiresPriority::kOrderGuard)
+		? hOrderPos : m_vEmpiresCommanderMoveTarget;
+	const Vector anchor = atAttackOrder ? m_vEmpiresCommanderMoveTarget
+		: (atGuardOrder ? guardAnchor : (cv != nullptr ? CBotGlobals::entityOrigin(cv) : t.home[index]));
+	const float guardLeash = atGuardOrder
+		? EmpiresPriority::LeashProfileForGuardTarget(classifyEmpiresGuardTarget(hOrderEnt)).combatLeashRadius
+		: EmpiresPriority::kGuardLeashRadius;
+	const float leash = atAttackOrder ? 450.0f
+		: (atGuardOrder ? guardLeash : (std::max)(500.0f, rcbot_empires_engibot_leash.GetFloat()));
 	const Vector origin = getOrigin();
 
 	// Buildings the other EngiBots work on. The claim alone expired while one was building (the
@@ -501,6 +684,10 @@ bool CBotEmpires::tickEmpiresEngibot()
 			std::strncmp(e->GetClassName(), "emp_building_", 13) != 0 ||
 			std::strcmp(e->GetClassName(), "emp_building_vehicle_physbox") == 0 ||
 			CClassInterface::getTeam(e) != team)
+			continue;
+		// Never try to repair a building that the commander is actively recycling (m_bRecycling == 1).
+		bool recycling = false;
+		if (readEmpiresEntityBoolProperty(e, "m_bRecycling", recycling) && recycling)
 			continue;
 		const Vector at = CBotGlobals::entityOrigin(e);
 		if ((at - anchor).Length2D() > leash)
@@ -549,9 +736,14 @@ bool CBotEmpires::tickEmpiresEngibot()
 	else
 		t.claim[index] = 0;
 
+	// Wave 3 (Task 6): When idle in base without an active commander order, recycle nearby vehicle
+	// carcasses / wrecks inside the base leash (refunds team resources & clears VF bay).
+	if (!strictOrder && order == 0 && handleEmpiresWreckDeconstruct())
+		return true;
+
 	const float home = (origin - anchor).Length2D();
-	// A standing commander order (attack location = 2, guard = 4) keeps it where the commander sent it.
-	if (order != 2 && order != 4 && home > leash * 0.6f && (m_pSchedules == nullptr || m_pSchedules->isEmpty()))
+	// Any active commander order (1=Move, 2=Attack, 3=Attack-Target, 4=Guard) suppresses CV-leash pull.
+	if (!strictOrder && order == 0 && home > leash * 0.6f && (m_pSchedules == nullptr || m_pSchedules->isEmpty()))
 	{
 		// Wait 900 out, each EngiBot on its own side: standing next to the CV blocked the
 		// commander's building spots (run 20261115-030313: barracks 36/36 invalid, both at 328).
@@ -805,6 +997,39 @@ void EmpiresEngibotFrame()
 				RCBOT_DIAG("[RCBOT2] engibot kick userid=%d team=%d reason=%s\n", t.userIds[i], team, kickReason);
 			}
 			t.count = 0;
+		}
+	}
+	// Wave 3 (Task 6): Custom EngiBot respawn delay (rcbot_empires_engibot_respawn_time >= 0).
+	const float customRespawn = rcbot_empires_engibot_respawn_time.GetFloat();
+	if (customRespawn >= 0.0f && engine != nullptr && gpGlobals != nullptr)
+	{
+		const float now = gpGlobals->curtime;
+		for (int team = 2; team <= 3; ++team)
+		{
+			EngibotTeam& t = s_engibots[team];
+			for (int i = 0; i < t.count; ++i)
+			{
+				edict_t* e = PlayerByUserId(t.userIds[i]);
+				if (e == nullptr || e->IsFree())
+					continue;
+				const bool alive = CBotGlobals::entityIsAlive(e) && !EmpiresPlayerLifeStateDead(e);
+				if (t.wasAlive[i] && !alive)
+				{
+					t.respawnGateUntil[i] = now + customRespawn;
+					SetEmpiresRespawnGate(e, t.respawnGateUntil[i]);
+					e->m_fStateFlags |= FL_EDICT_CHANGED;
+					RCBOT_DIAG("[RCBOT2] engibot respawn-gate userid=%d team=%d delay=%.1f\n",
+						t.userIds[i], team, customRespawn);
+				}
+				else if (!alive && t.respawnGateUntil[i] > 0.0f)
+				{
+					const float targetTime = now >= t.respawnGateUntil[i] ? (now - 0.1f) : t.respawnGateUntil[i];
+					SetEmpiresRespawnGate(e, targetTime);
+				}
+				else if (alive)
+					t.respawnGateUntil[i] = 0.0f;
+				t.wasAlive[i] = alive;
+			}
 		}
 	}
 	static float s_next = 0.0f;

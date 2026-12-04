@@ -43,6 +43,36 @@ int main()
 	Expect(DecideVehicleEmbedded(2, false, true) == VehicleEmbeddedAction::NONE, "no way out yet: keep counting");
 	Expect(DecideVehicleEmbedded(3, true, true) == VehicleEmbeddedAction::RESPAWN, "third at the same spot: respawn");
 	Expect(DecideVehicleEmbedded(3, false, false) == VehicleEmbeddedAction::WAIT, "respawn on cooldown: wait");
+
+	// Wave 2: 4-Stage Engineer Wall Handler.
+	Expect(IsEngineerWallClass("emp_eng_walls") && IsEngineerWallClass("emp_eng_wall"), "wall class match");
+	Expect(!IsEngineerWallClass("emp_building_refinery") && !IsEngineerWallClass(nullptr), "non-wall rejected");
+	// Stage 1: height classification (<=18 step, 19..52 crouch-jump, >52 solid detour).
+	Expect(ClassifyWallHeight(12.0f) == WallObstacleClass::NONE, "12 HU wall is normal step-up");
+	Expect(ClassifyWallHeight(18.0f) == WallObstacleClass::NONE, "18 HU wall is normal step-up");
+	Expect(ClassifyWallHeight(19.0f) == WallObstacleClass::CROUCH_JUMP, "19 HU unbuilt wall triggers crouch-jump");
+	Expect(ClassifyWallHeight(36.0f) == WallObstacleClass::CROUCH_JUMP, "36 HU unbuilt wall triggers crouch-jump");
+	Expect(ClassifyWallHeight(52.0f) == WallObstacleClass::CROUCH_JUMP, "52 HU wall still crouch-jumpable");
+	Expect(ClassifyWallHeight(53.0f) == WallObstacleClass::SOLID_DETOUR, "53 HU solid wall requires detour");
+	Expect(ClassifyWallHeight(96.0f) == WallObstacleClass::SOLID_DETOUR, "96 HU finished wall requires detour");
+	// Stage 2: detour all solid walls > 52 HU (finished or unfinished), exempt active builder.
+	Expect(ShouldDetourEngineerWall(true, true, 72.0f, false, false), "infantry detours solid wall > 52 HU");
+	Expect(!ShouldDetourEngineerWall(true, true, 72.0f, true, false), "active builder exempt from own wall detour");
+	Expect(!ShouldDetourEngineerWall(true, true, 40.0f, false, false), "infantry crouch-jumps <= 52 HU instead of detouring");
+	Expect(ShouldDetourEngineerWall(true, true, 40.0f, false, true), "vehicle detours solid wall > 18 HU");
+	Expect(!ShouldDetourEngineerWall(false, true, 96.0f, false, false), "cvar off disables wall detour");
+	Expect(!ShouldDetourEngineerWall(true, false, 96.0f, false, false), "non-solid wall not detoured");
+	// Stage 3: walled-off enemy wall -> breach roles only; riflemen/scouts never shoot bullets at walls.
+	Expect(ClassifyWallBreachRole(0, false) == WallBreachRole::NONE, "scout never shoots bullets at walls");
+	Expect(ClassifyWallBreachRole(1, false) == WallBreachRole::NONE, "rifleman never shoots bullets at walls");
+	Expect(ClassifyWallBreachRole(2, false) == WallBreachRole::GRENADIER_BLAST, "grenadier breaches with explosives");
+	Expect(ClassifyWallBreachRole(3, false) == WallBreachRole::ENGINEER_BREACH, "engineer breaches with seismic/deconstruct");
+	Expect(ClassifyWallBreachRole(1, true) == WallBreachRole::VEHICLE_BREACH, "vehicle breaches enemy wall");
+	Expect(ShouldTriggerWallBreach(true, true, false, WallBreachRole::GRENADIER_BLAST), "walled-off grenadier breaches enemy wall");
+	Expect(ShouldTriggerWallBreach(true, true, false, WallBreachRole::ENGINEER_BREACH), "walled-off engineer breaches enemy wall");
+	Expect(!ShouldTriggerWallBreach(true, true, false, WallBreachRole::NONE), "rifleman never triggers bullet breach");
+	Expect(!ShouldTriggerWallBreach(false, true, false, WallBreachRole::GRENADIER_BLAST), "friendly wall never breached");
+	Expect(!ShouldTriggerWallBreach(true, true, true, WallBreachRole::GRENADIER_BLAST), "short detour avoids unnecessary breach");
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "%d nav stuck block test(s) failed\n", g_failures);

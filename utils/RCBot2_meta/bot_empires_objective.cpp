@@ -3,6 +3,7 @@
 #include "bot_empires_capture_route_terminal.h"
 #include "bot_empires_telemetry.h"
 #include "bot_empires_team_director.h"
+#include "bot_empires_world_snapshot.h"
 #include "bot_empires_lawliet.h"
 #include "bot_empires_seismic_logic.h"
 #include "bot_globals.h"
@@ -1874,6 +1875,13 @@ bool CBotEmpires::handleEmpiresRocketVehicle()
 	if (!rcbot_empires_grenadier_rpg_vehicle_priority.GetBool() || gpGlobals == nullptr || engine == nullptr ||
 		m_pSchedules == nullptr || m_pEdict == nullptr || m_pEdict->IsFree() || !isAlive())
 		return false;
+	// Wave 2: explicit human commander orders override grenadier_rpg_vehicle_priority
+	// unless the human commander explicitly ordered Attack-Target on that exact vehicle.
+	int humanOrderType = 0;
+	int humanOrderTargetEnt = 0;
+	const bool strictHumanOrder = hasActiveHumanCommanderOrder(&humanOrderType, &humanOrderTargetEnt);
+	if (strictHumanOrder && humanOrderType != EmpiresPriority::kOrderAttackTarget)
+		return false;
 	const float now = gpGlobals->curtime;
 	if (now < m_flEmpiresRocketVehicleNext || now < m_flEmpiresBuildingAttackNext ||
 		m_flEmpiresTurretRocketUntil > 0.0f || isEmpiresMortarActionActive() || m_iEmpiresBuildingActionMode != 0)
@@ -1917,6 +1925,9 @@ bool CBotEmpires::handleEmpiresRocketVehicle()
 			continue;
 		int vTeam = -1;
 		if (!readEmpiresEntityIntProperty(e, "m_iTeamNum", vTeam) || vTeam != enemyTeam || !EmpiresVehicleAlive(this, e))
+			continue;
+		if (strictHumanOrder && !EmpiresPriority::HumanOrderAllowsRpgVehicleInterrupt(
+			true, humanOrderType, humanOrderTargetEnt, index))
 			continue;
 		const float dist = empiresNavGoalDistance2D(origin, CBotGlobals::entityOrigin(e));
 		if (dist < 300.0f || dist >= bestDist)
@@ -2579,6 +2590,12 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 	}
 	const bool hasRpgAmmo = launcher != nullptr && rpgAmmoType >= 0 && getAmmo(rpgAmmoType) > 0;
 
+	int humanOrderType = 0;
+	int humanOrderTargetEnt = 0;
+	const bool hasHumanAttackTarget = hasActiveHumanCommanderOrder(&humanOrderType, &humanOrderTargetEnt) &&
+		humanOrderType == EmpiresPriority::kOrderAttackTarget && humanOrderTargetEnt > 0;
+	edict_t* breachWallEdict = (m_flEmpiresBreachWallUntil > now) ? m_hEmpiresBreachWall.get() : nullptr;
+
 	struct TargetCandidate
 	{
 		edict_t* edict;
@@ -2590,6 +2607,7 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 		bool isCv;
 		bool isApc;
 		int chassis;
+		bool priorityTarget;
 	};
 	std::vector<TargetCandidate> candidates;
 	for (int index = gpGlobals->maxClients + 1; index < gpGlobals->maxEntities; ++index)
@@ -2598,25 +2616,31 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 		if (e == nullptr || e->IsFree() || e->GetClassName() == nullptr || e->GetUnknown() == nullptr)
 			continue;
 		const char* className = e->GetClassName();
+		const bool isOrderedTarget = hasHumanAttackTarget && index == humanOrderTargetEnt;
+		const bool isBreachWall = breachWallEdict != nullptr && e == breachWallEdict;
 		const bool isCv = std::strcmp(className, enemyCvClass) == 0;
 		bool isApc = false;
+		bool isEnemyVehicle = false;
 		int chassis = -1;
 		if (!isCv && std::strcmp(className, "emp_vehicle") == 0)
 		{
 			int vTeam = -1;
 			if (readEmpiresEntityIntProperty(e, "m_iTeamNum", vTeam) && vTeam == enemyTeam &&
-				readEmpiresEntityIntProperty(e, "m_iChassis", chassis) &&
-				(chassis == 1 || chassis == 9) && EmpiresVehicleAlive(this, e))
+				EmpiresVehicleAlive(this, e))
 			{
-				isApc = true;
+				isEnemyVehicle = true;
+				if (readEmpiresEntityIntProperty(e, "m_iChassis", chassis) && (chassis == 1 || chassis == 9))
+					isApc = true;
 			}
 		}
 		bool isBuilding = false;
-		if (!isCv && !isApc)
+		if (!isCv && !isApc && !(isOrderedTarget && isEnemyVehicle))
 		{
-			if (std::strncmp(className, "emp_building_", 13) != 0 ||
-				std::strstr(className, "physbox") != nullptr ||
-				std::strstr(className, "panel") != nullptr)
+			const bool isEngWall = std::strcmp(className, "emp_eng_walls") == 0;
+			const bool isEmpBuilding = std::strncmp(className, "emp_building_", 13) == 0 &&
+				std::strstr(className, "physbox") == nullptr &&
+				std::strstr(className, "panel") == nullptr;
+			if (!isEmpBuilding && !(isEngWall && (isOrderedTarget || isBreachWall)))
 				continue;
 			int buildingTeam = -1;
 			if (!readEmpiresEntityIntProperty(e, "m_iTeamNum", buildingTeam) ||
@@ -2630,15 +2654,21 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 			isBuilding = true;
 		}
 		int health = 0;
-		const bool hasHealth = !isCv && !isApc && readEmpiresEntityIntProperty(e, "m_iHealth", health);
-		if ((isCv || isApc) ? !EmpiresVehicleAlive(this, e) : (!hasHealth || health <= 0))
+		const bool isVehTarget = isCv || isApc || (isOrderedTarget && isEnemyVehicle);
+		const bool hasHealth = !isVehTarget && readEmpiresEntityIntProperty(e, "m_iHealth", health);
+		if (isVehTarget ? !EmpiresVehicleAlive(this, e) : (!hasHealth || health <= 0))
 			continue;
 		const Vector at = CBotGlobals::entityOrigin(e);
 		const float dist = empiresNavGoalDistance2D(origin, at);
-		if (dist < 220.0f || dist > 3400.0f)
+		const float minDist = (isOrderedTarget || isBreachWall) ? 60.0f : 220.0f;
+		if (dist < minDist || dist > 3400.0f)
 			continue;
 		float bonus = 0.0f;
-		if (isApc)
+		if (isOrderedTarget)
+			bonus = 4000.0f;
+		else if (isBreachWall)
+			bonus = 3000.0f;
+		else if (isApc)
 			bonus = 1500.0f;
 		else if (isCv)
 			bonus = 800.0f;
@@ -2649,7 +2679,8 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 			std::strstr(className, "radar") != nullptr ||
 			std::strstr(className, "turret") != nullptr)
 			bonus = 200.0f;
-		candidates.push_back({ e, className, at, dist, dist - bonus, health, isCv, isApc, chassis });
+		candidates.push_back({ e, className, at, dist, dist - bonus, health, isCv, isApc, chassis,
+			isOrderedTarget || isBreachWall });
 	}
 	if (candidates.empty())
 	{
@@ -2659,12 +2690,12 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 	std::sort(candidates.begin(), candidates.end(),
 		[](const TargetCandidate& a, const TargetCandidate& b) { return a.score < b.score; });
 
-	// 1. RPG on direct line of sight (220..2600 HU).
+	// 1. RPG on direct line of sight (160..2600 HU for ordered/breach targets, else 220..2600 HU).
 	if (hasRpgAmmo)
 	{
 		for (const TargetCandidate& c : candidates)
 		{
-			if (c.dist > 2600.0f)
+			if (c.dist > 2600.0f || c.dist < (c.priorityTarget ? 160.0f : 220.0f))
 				continue;
 			QAngle aim;
 			if (!empiresTurretRocketAim(eye, m_pEdict, c.edict, aim, true))
@@ -2675,6 +2706,20 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 					userId, engine->IndexOfEdict(c.edict), c.chassis, c.dist);
 			RCBOT_DIAG("[RCBOT2] building-rpg armed userid=%d target=%d class=%s dist=%.0f health=%d ammo=%d\n",
 				userId, engine->IndexOfEdict(c.edict), c.className, c.dist, c.health, m_iEmpiresTurretRocketAmmo);
+			return true;
+		}
+	}
+
+	// 1b. Close-range Mine breach for human Attack-Target or walled-off enemy wall when RPG is unavailable/too close.
+	for (const TargetCandidate& c : candidates)
+	{
+		if (!c.priorityTarget || c.dist > 260.0f)
+			continue;
+		if (requestEmpiresMineFireOnce())
+		{
+			m_flEmpiresBuildingAttackNext = now + 2.5f;
+			RCBOT_DIAG("[RCBOT2] wall-breach mine userid=%d target=%d class=%s dist=%.0f\n",
+				userId, engine->IndexOfEdict(c.edict), c.className, c.dist);
 			return true;
 		}
 	}
@@ -3178,6 +3223,8 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 		if (m_iEmpiresNavGoalAttempts < kNavGoalMaxAttempts &&
 			(learned || m_iEmpiresNavGoalRetries < kNavGoalMaxRetries))
 		{
+			if (!EmpiresHeavyBudgetCanStart(false, dist))
+				return true; // defer long retry to next server tick (+15 ms) without consuming attempt
 			if (!learned)
 				++m_iEmpiresNavGoalRetries;
 			++m_iEmpiresNavGoalAttempts;
@@ -3204,6 +3251,23 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 	if (!m_pSchedules->isEmpty() || now < m_flEmpiresNavGoalNextPick)
 		return false;
 
+	// Wave 1 rollout lag stagger: spread the very first route planning across ~3.6 s by bot index
+	// so 22-31 bots do not spike A* pathfinding on the same frame after round start.
+	if (!m_bEmpiresInitialRolloutStaggered && m_pEdict != nullptr && engine != nullptr)
+	{
+		m_bEmpiresInitialRolloutStaggered = true;
+		const float stagger = EmpiresCommanderEconomy::RolloutStaggerDelay(engine->IndexOfEdict(m_pEdict));
+		if (stagger > 0.01f)
+		{
+			m_flEmpiresNavGoalNextPick = now + stagger;
+			if (m_deploy.nextSearch < now + stagger)
+				m_deploy.nextSearch = now + stagger + 1.0f;
+			if (m_vehicle.nextDecision < now + stagger)
+				m_vehicle.nextDecision = now + stagger;
+			return false;
+		}
+	}
+
 	// Seated in a vehicle (passenger of another bot's vehicle, run 20261113-122756 userid=7):
 	// the origin is not a world position, so planning on foot fails with start-area-not-found.
 	if (EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0)
@@ -3212,6 +3276,8 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 		return false;
 	}
 
+	if (!EmpiresHeavyBudgetCanStart(false))
+		return false; // defer long goal pick to next server tick (+15 ms)
 	return pickEmpiresNavmeshGoal();
 }
 

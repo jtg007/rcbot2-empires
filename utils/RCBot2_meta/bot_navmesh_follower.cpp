@@ -5,13 +5,18 @@
 #include <cmath>
 
 #include "bot.h"
+#include "bot_getprop.h"
 #include "bot_globals.h"
+#include "bot_navmesh_api.h"
+#include "bot_navmesh_stuck_block.h"
 #include "cmodel.h"
 #include "const.h"
 #include "edict.h"
 #include "navmesh/util/UtilTrace.h"
 
 extern CGlobalVars *gpGlobals;
+extern IServerGameEnts *servergameents;
+extern IEngineTrace *enginetrace;
 
 namespace
 {
@@ -55,6 +60,51 @@ void TracePlayerHull(CBot *bot, const Vector &from, const Vector &to,
 		ignore = bot->getEdict()->GetIServerEntity();
 	UTIL_TraceHull(from, to, mins, maxs, MASK_PLAYERSOLID, ignore,
 		COLLISION_GROUP_PLAYER_MOVEMENT, trace);
+}
+
+// Wave 2 (Stufe 1): detect a low/unbuilt emp_eng_wall* (~19-52 HU above bot feet) right ahead
+// and trigger a targeted crouch-jump (+jump + +duck) instead of stalling against it.
+bool LowEngineerWallAhead(CBot *bot, const Vector &feet, const Vector &moveGoal)
+{
+	if (bot == nullptr || bot->getEdict() == nullptr || servergameents == nullptr || enginetrace == nullptr)
+		return false;
+	if ((CClassInterface::getPlayerFlags(bot->getEdict()) & FL_ONGROUND) == 0)
+		return false;
+	Vector dir(moveGoal.x - feet.x, moveGoal.y - feet.y, 0.0f);
+	const float len = dir.Length2D();
+	if (len < 1.0f)
+		return false;
+	dir /= len;
+	const float reach = (std::min)(len, 52.0f);
+	trace_t hit;
+	TracePlayerHull(bot, feet + Vector(0.0f, 0.0f, 20.0f),
+		feet + dir * reach + Vector(0.0f, 0.0f, 20.0f),
+		Vector(-14.0f, -14.0f, 0.0f), Vector(14.0f, 14.0f, 34.0f), &hit);
+	if (hit.startsolid || hit.fraction >= 1.0f || hit.m_pEnt == nullptr)
+		return false;
+	edict_t *wall = servergameents->BaseEntityToEdict(hit.m_pEnt);
+	if (wall == nullptr || wall->IsFree() ||
+		!RCBotNavStuckBlock::IsEngineerWallClass(wall->GetClassName()) ||
+		EmpiresBotIsBuildingWall(bot, wall))
+		return false;
+	ICollideable *col = wall->GetCollideable();
+	if (col == nullptr)
+		return false;
+	Vector mins(0, 0, 0), maxs(0, 0, 0);
+	col->WorldSpaceSurroundingBounds(&mins, &maxs);
+	float topZ = maxs.z;
+	if (IServerEntity *se = wall->GetIServerEntity())
+	{
+		Ray_t downRay;
+		downRay.Init(Vector(hit.endpos.x, hit.endpos.y, maxs.z + 16.0f),
+			Vector(hit.endpos.x, hit.endpos.y, mins.z - 4.0f));
+		trace_t topHit;
+		enginetrace->ClipRayToEntity(downRay, MASK_PLAYERSOLID, se, &topHit);
+		if (!topHit.startsolid && topHit.fraction < 1.0f)
+			topZ = topHit.endpos.z;
+	}
+	return RCBotNavStuckBlock::ClassifyWallHeight(topZ - feet.z) ==
+		RCBotNavStuckBlock::WallObstacleClass::CROUCH_JUMP;
 }
 }
 
@@ -313,6 +363,11 @@ FollowStatus PathFollower::Update(CBot *bot)
 	// Keep the spike on Valve's area-path geometry. Local side-steering is
 	// intentionally disabled until the raw area crossing is proven on its own.
 	const Vector moveGoal = m_path.points[m_goalIndex];
+	if (LowEngineerWallAhead(bot, feet, moveGoal))
+	{
+		bot->jump();
+		bot->duck(true);
+	}
 	bot->setMoveLookPriority(MOVELOOK_OVERRIDE);
 	bot->setMoveTo(moveGoal);
 	bot->setMoveLookPriority(MOVELOOK_TASK);

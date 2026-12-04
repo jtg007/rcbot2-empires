@@ -51,5 +51,80 @@ const char* AssignCreatedBarracks(Status status, int newCount, int index, int se
 }
 Status ExecuteNative(Attempt& attempt, const EmpiresNativePlacement::ContextIdentity& context,
 	const EmpiresSpatial::SearchResult& search, EmpiresNativePlacement::Diagnostics& diagnostics);
+
+// Dead-bot spawn validation & fallback selection (Wave 1):
+// A cached spawn building becomes invalid as soon as it is destroyed, unbuilt, disabled, or enemy-owned.
+inline bool IsCachedSpawnStillValid(bool entityExists, bool enabled,
+	bool friendly, bool fullyBuilt, bool destroyed)
+{
+	return entityExists && enabled && friendly && fullyBuilt && !destroyed;
+}
+
+struct SpawnFallbackCandidate
+{
+	int spawnId = -1;
+	bool enabled = false;
+	bool valid = false;
+	bool ownLaneBarracks = false;
+	bool activeBarracks = false;
+	bool spawnApc = false;
+	bool cvFallback = false;
+	float frontDistance = 1.0e9f;
+};
+
+// Priority order when reselecting a dead bot's spawn after losing its cached barracks:
+//   1. Own lane active barracks
+//   2. Any other active friendly barracks
+//   3. Friendly spawn APC
+//   4. Command Vehicle / base fallback (or any remaining enabled valid spawn)
+inline int SelectDeadFallbackSpawn(const SpawnFallbackCandidate* candidates, int count,
+	int excludeSpawnId = -1, const char** outTier = nullptr)
+{
+	if (candidates == nullptr || count <= 0)
+		return -1;
+	bool hasNonExcluded = false;
+	for (int i = 0; i < count; ++i)
+	{
+		if (candidates[i].valid && candidates[i].enabled &&
+			(excludeSpawnId < 0 || candidates[i].spawnId != excludeSpawnId))
+		{
+			hasNonExcluded = true;
+			break;
+		}
+	}
+	auto tierOf = [](const SpawnFallbackCandidate& c) -> int
+	{
+		if (c.ownLaneBarracks) return 0;
+		if (c.activeBarracks) return 1;
+		if (c.spawnApc) return 2;
+		if (c.cvFallback) return 3;
+		return 4;
+	};
+	static const char* const kTierNames[5] = {
+		"own-lane-barracks", "other-barracks", "spawn-apc", "cv-base", "fallback"
+	};
+	const SpawnFallbackCandidate* best = nullptr;
+	int bestTier = 99;
+	for (int i = 0; i < count; ++i)
+	{
+		const SpawnFallbackCandidate& c = candidates[i];
+		if (!c.valid || !c.enabled || c.spawnId < 0)
+			continue;
+		if (hasNonExcluded && excludeSpawnId >= 0 && c.spawnId == excludeSpawnId)
+			continue;
+		const int tier = tierOf(c);
+		if (best == nullptr || tier < bestTier ||
+			(tier == bestTier && c.frontDistance < best->frontDistance))
+		{
+			best = &c;
+			bestTier = tier;
+		}
+	}
+	if (best == nullptr)
+		return -1;
+	if (outTier != nullptr)
+		*outTier = kTierNames[bestTier];
+	return best->spawnId;
+}
 }
 #endif

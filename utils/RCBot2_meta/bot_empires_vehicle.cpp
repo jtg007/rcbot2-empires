@@ -3,6 +3,7 @@
 // reverse-engineering/notes/vehicle-driving.md.
 
 #include "bot_empires.h"
+#include "bot_profile.h"
 #include "bot_empires_binary.h"
 #include "bot_empires_team_economy.h"
 #include "bot_empires_lawliet.h"
@@ -12,6 +13,8 @@
 #include "bot_buttons.h"
 #include "bot_cvars.h"
 #include "bot_empires_team_director.h"
+#include "bot_empires_telemetry.h"
+#include "bot_empires_world_snapshot.h"
 #include "bot_globals.h"
 #include "bot_mods.h"
 #include "bot_getprop.h"
@@ -89,7 +92,9 @@ ConVar rcbot_empires_vehicle_hold("rcbot_empires_vehicle_hold", "0", 0,
 ConVar rcbot_empires_vehicle_shell_trace("rcbot_empires_vehicle_shell_trace", "0", 0,
 	"Diagnosis: log where cannon shells/missiles end while a driver bot has a target");
 ConVar rcbot_empires_vehicle_curve_speed("rcbot_empires_vehicle_curve_speed", "1", 0,
-	"Anticipatory curve speed along the route for all chassis (arc-length Menger curvature); 0 = off");
+	"Anticipatory curve speed along the route for all chassis (arc-length Menger curvature with polyline smoothing); 0 = off");
+ConVar rcbot_empires_vehicle_cruise_boost("rcbot_empires_vehicle_cruise_boost", "1", 0,
+	"Wave 4: apply vehicle boost (IN_SPEED) on long, obstacle-free, aligned straights for chassis with boost/torqueboost (0 = off)");
 ConVar rcbot_empires_vehicle_path_precision("rcbot_empires_vehicle_path_precision", "1", 0,
 	"Two-stage coast/proportional curve braking, chassis-graded brake decel and heading-error speed cap, "
 	"tighter coast band at passages/precise points, and context-steer reset on reverse (1 = enabled, 0 = legacy)");
@@ -837,6 +842,7 @@ struct RepairRequest
 	bool armorDamaged = false;
 	bool baseScan = false; // found by an EngiBot in base / on a repair pad (e.g. human vehicle)
 	bool human = false;    // TODO 8.3: a human drives it; bot calls do not take the slot over
+	bool guardOrder = false; // Wave 3: explicit Commander Guard order on this vehicle/CV (always 100%)
 };
 RepairRequest s_repairRequest[4];
 // TODO 8.4: the engineer walking with a tank (one per team).
@@ -1070,6 +1076,16 @@ static bool VehicleCarriesMissile(edict_t* turret)
 	return false;
 }
 
+int EmpiresVehicleReadPassenger0(const CBotEmpires* bot, const edict_t* vehicle)
+{
+	if (bot == nullptr || vehicle == nullptr || vehicle->IsFree())
+		return -1;
+	int driver = -1;
+	if (!bot->readEmpiresEntityHandleProperty(vehicle, "m_hPassengers", 0, driver))
+		return -1;
+	return driver;
+}
+
 int EmpiresVehiclePlayerVehicle(const CBotEmpires* bot, const edict_t* player)
 {
 	int index = -1;
@@ -1081,8 +1097,12 @@ int EmpiresVehiclePlayerVehicle(const CBotEmpires* bot, const edict_t* player)
 	return index;
 }
 
+bool EmpiresVehicleAlive(const CBotEmpires* bot, const edict_t* vehicle);
+
 namespace
 {
+bool DebugBuildVehicles();
+
 bool IsCommanderChassis(int chassis)
 {
 	return chassis >= 14 && chassis <= 16;
@@ -1091,6 +1111,90 @@ bool IsCommanderChassis(int chassis)
 bool IsApcChassis(int chassis)
 {
 	return chassis == 1 || chassis == 9;
+}
+
+// Wave 4b: Tracks total vehicles bought per team during the current match so the team's
+// very first vehicle skips random buy-roll rejection for determinism.
+int s_teamVehiclesBought[4] = { 0, 0, 0, 0 };
+
+struct TeamVehicleSaturation
+{
+	int totalPlayers = 0;   // connected non-HLTV non-EngiBot bots + humans on this team
+	int humanDrivers = 0;   // living human-driven combat vehicles on this team (excl. CV)
+	bool hasAliveApc = false;
+	bool humanCommander = false;
+	bool needFirstApc = false;
+};
+
+TeamVehicleSaturation ScanTeamVehicleSaturation(const CBotEmpires* bot, int team, int fallbackTeamBots)
+{
+	TeamVehicleSaturation s;
+	if (engine == nullptr || gpGlobals == nullptr)
+	{
+		s.totalPlayers = fallbackTeamBots;
+		return s;
+	}
+	if (playerinfomanager != nullptr)
+	{
+		for (int i = 1; i <= gpGlobals->maxClients; ++i)
+		{
+			edict_t* e = engine->PEntityOfEntIndex(i);
+			IPlayerInfo* info = (e != nullptr && !e->IsFree()) ? playerinfomanager->GetPlayerInfo(e) : nullptr;
+			if (info == nullptr || !info->IsConnected() || info->IsHLTV() || info->GetTeamIndex() != team ||
+				EmpiresIsEngibot(e))
+				continue;
+			++s.totalPlayers;
+			if (!info->IsFakeClient() && EmpiresVehicleReadInt(bot, e, "m_bCommander", 0) != 0)
+				s.humanCommander = true;
+		}
+	}
+	if (s.totalPlayers < fallbackTeamBots)
+		s.totalPlayers = fallbackTeamBots;
+
+	const char* ownCvClass = team == 2 ? "emp_nf_commander" : "emp_imp_commander";
+	const int maxEnts = engine->GetEntityCount();
+	for (int i = gpGlobals->maxClients + 1; i < maxEnts; ++i)
+	{
+		edict_t* e = engine->PEntityOfEntIndex(i);
+		if (e == nullptr || e->IsFree())
+			continue;
+		const bool isCv = IsClass(e, ownCvClass);
+		const bool isVeh = IsClass(e, "emp_vehicle");
+		if (!isCv && !isVeh)
+			continue;
+		if (EmpiresVehicleReadInt(bot, e, "m_iTeamNum", -1) != team || !EmpiresVehicleAlive(bot, e))
+			continue;
+		const int ch = EmpiresVehicleReadInt(bot, e, "m_iChassis", -1);
+		if (isCv || IsCommanderChassis(ch))
+		{
+			const int driverIdx = EmpiresVehicleReadPassenger0(bot, e);
+			if (driverIdx >= 1 && driverIdx <= gpGlobals->maxClients && playerinfomanager != nullptr)
+			{
+				edict_t* de = engine->PEntityOfEntIndex(driverIdx);
+				IPlayerInfo* dinfo = (de != nullptr && !de->IsFree()) ? playerinfomanager->GetPlayerInfo(de) : nullptr;
+				if (dinfo != nullptr && dinfo->IsConnected() && !dinfo->IsFakeClient() && dinfo->GetTeamIndex() == team)
+					s.humanCommander = true;
+			}
+			continue;
+		}
+		if (IsApcChassis(ch))
+			s.hasAliveApc = true;
+		const int driverIdx = EmpiresVehicleReadPassenger0(bot, e);
+		if (driverIdx >= 1 && driverIdx <= gpGlobals->maxClients && playerinfomanager != nullptr)
+		{
+			edict_t* de = engine->PEntityOfEntIndex(driverIdx);
+			IPlayerInfo* dinfo = (de != nullptr && !de->IsFree()) ? playerinfomanager->GetPlayerInfo(de) : nullptr;
+			if (dinfo != nullptr && dinfo->IsConnected() && !dinfo->IsFakeClient() &&
+				!dinfo->IsDead() && dinfo->GetHealth() > 0 && dinfo->GetTeamIndex() == team)
+				++s.humanDrivers;
+		}
+	}
+
+	bool researchDone[EmpiresCommanderEconomy::kResearchItemCount] = {};
+	const bool haveResearch = EmpiresReadTeamResearch(team, researchDone);
+	s.needFirstApc = !s.hasAliveApc && haveResearch &&
+		researchDone[EmpiresCommanderEconomy::kResearchApcSpawn];
+	return s;
 }
 
 } // namespace
@@ -1113,13 +1217,12 @@ bool EmpiresBotWantsVfSpawn(const CBotEmpires* bot, int team)
 	if (!EmpiresTeamEconomy::PurchaseAllowed(wages, pool, money.vehicleCost, reserve))
 		return false;
 
-	// Same driver quota as the vehicle buy path (TODO 5.24): without it every
-	// non-Engineer spawned at the VF as soon as the team could afford one tank
-	// (run 20261121-130658). Recent VF-spawn claims of bots that are not driving
-	// yet count as drivers, so simultaneous respawns do not all pick the VF.
+	// Same driver quota as the vehicle buy path (TODO 5.24 / Wave 4b): includes living human
+	// combat-vehicle drivers, total team size (bots + humans), >= 50% infantry floor, tiered
+	// resource floors, and per-bot skip_infantry cooldown.
 	constexpr float kClaimFor = 30.0f;
 	static float s_vfSpawnClaim[RCBOT_MAXPLAYERS] = {};
-	int drivers = 0;
+	int botDrivers = 0;
 	int teamBots = 1;
 	for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
 	{
@@ -1130,12 +1233,31 @@ bool EmpiresBotWantsVfSpawn(const CBotEmpires* bot, int team)
 		const CBotEmpires* empOther = static_cast<const CBotEmpires*>(other);
 		++teamBots;
 		if (empOther->m_vehicle.stage != EmpiresVehicleStage::NONE && !empOther->m_vehicle.billNye)
-			++drivers;
+			++botDrivers;
 		else if (s_vfSpawnClaim[slot] > 0.0f && now - s_vfSpawnClaim[slot] < kClaimFor)
-			++drivers;
+			++botDrivers;
 	}
-	const int limit = EmpiresTeamEconomy::VehicleDriverLimit(teamBots, rcbot_empires_vehicle_drivers.GetInt(), pool);
-	if (drivers >= limit)
+	const TeamVehicleSaturation sat = ScanTeamVehicleSaturation(bot, team, teamBots);
+	const bool explicitTestForcing =
+		(rcbot_empires_vehicle_debug_buy.GetBool() && DebugBuildVehicles()) ||
+		rcbot_empires_vehicle_debug_team.GetInt() > 0 ||
+		rcbot_empires_commander_first.GetInt() == 5;
+	const int boughtCount = (team >= 0 && team < 4) ? s_teamVehiclesBought[team] : 0;
+	if (now < bot->m_vehicle.buyRollCooldownUntil && !sat.needFirstApc && !explicitTestForcing && boughtCount > 0)
+		return false;
+
+	const EmpiresVehicleLoadout::VehicleResourceTierDecision tierEval =
+		EmpiresVehicleLoadout::EvaluateVehicleResourceTiers(
+			pool, wages, money.vehicleCost, reserve,
+			rcbot_empires_vehicle_min_res.GetFloat(),
+			rcbot_empires_vehicle_heavy_min_res.GetFloat(),
+			sat.humanCommander, EmpiresTeamDirectorBaseAlertActive(team), sat.needFirstApc);
+	if (!tierEval.allowCombatTank && !tierEval.apcOnlyException)
+		return false;
+
+	if (!EmpiresTeamEconomy::CanAddVehicleDriver(
+			sat.totalPlayers, botDrivers, sat.humanDrivers,
+			rcbot_empires_vehicle_drivers.GetInt(), pool, sat.needFirstApc))
 		return false;
 	for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
 		if (CBots::getBot(slot) == bot)
@@ -1304,7 +1426,8 @@ void TraceShells(int userId, edict_t* target)
 }
 
 bool HasClearFireLine(edict_t* self, edict_t* vehicle, const Vector& eye, edict_t* target,
-	const char** why = nullptr, float* fraction = nullptr, int* blocker = nullptr, Vector* end = nullptr)
+	const char** why = nullptr, float* fraction = nullptr, int* blocker = nullptr, Vector* end = nullptr,
+	bool projectileCollision = false)
 {
 	if (enginetrace == nullptr || target == nullptr || target->IsFree())
 		return false;
@@ -1314,8 +1437,11 @@ bool HasClearFireLine(edict_t* self, edict_t* vehicle, const Vector& eye, edict_
 	if (end != nullptr)
 		*end = centre;
 	ray.Init(eye, centre);
+	// Wave 3 (Task 5): Tank cannons and missiles are solid projectiles that collide with
+	// chain-link fences / grates (CONTENTS_GRATE), whereas hitscan MGs pass through grates.
+	const int traceMask = projectileCollision ? (MASK_SHOT | CONTENTS_GRATE) : MASK_SHOT;
 	CTraceFilterWorldOnly worldFilter;
-	enginetrace->TraceRay(ray, MASK_SHOT, &worldFilter, &hit);
+	enginetrace->TraceRay(ray, traceMask, &worldFilter, &hit);
 	if (hit.fraction <= 0.97f)
 	{
 		if (why != nullptr)
@@ -1325,7 +1451,7 @@ bool HasClearFireLine(edict_t* self, edict_t* vehicle, const Vector& eye, edict_
 		return false;
 	}
 	FireLineFilter entities(self, vehicle, target);
-	enginetrace->TraceRay(ray, MASK_SHOT, &entities, &hit);
+	enginetrace->TraceRay(ray, traceMask, &entities, &hit);
 	const bool clear = hit.fraction > 0.97f ||
 		(target->GetUnknown() != nullptr && hit.m_pEnt == target->GetUnknown()->GetBaseEntity());
 	if (!clear)
@@ -2174,7 +2300,9 @@ void ClearBotVehicleAbandonIfMoved(edict_t* e, const int idx, const Vector& pos)
 
 // Way around the factory to its ramp: the mesh still has areas under a
 // factory built after generation, so a plain route ran into its back wall
-// (run 205248). Corners outside the hull, same side as the bot.
+// (run 205248). Wave 3 (Task 4): plan around BOTH sides of the VF and verify
+// real navmesh reachability leg-by-leg to the ramp entrance, choosing the
+// shortest genuinely reachable route.
 std::vector<Vector> FactoryRoute(edict_t* factory, const Vector& from)
 {
 	const Vector origin = CBotGlobals::entityOrigin(factory);
@@ -2186,32 +2314,111 @@ std::vector<Vector> FactoryRoute(edict_t* factory, const Vector& from)
 	const Vector left(-fwd.y, fwd.x, 0.0f);
 	const float localX = DotProduct(from - origin, fwd);
 	const float localY = DotProduct(from - origin, left);
-	const float side = localY >= 0.0f ? 1.0f : -1.0f;
+	const float preferredSide = localY >= 0.0f ? 1.0f : -1.0f;
 	const float sideOut = be ? 900.0f : 1050.0f;
 	const float backOut = be ? -950.0f : -600.0f;
 	const float frontOut = be ? 1400.0f : 1150.0f;
-	std::vector<Vector> route;
-	if (localX < frontOut - 100.0f || std::fabs(localY) < sideOut - 100.0f)
-	{
-		if (localX < 0.0f)
-			route.push_back(origin + fwd * backOut + left * (side * sideOut));
-		route.push_back(origin + fwd * frontOut + left * (side * sideOut));
-	}
+
 	Vector entrance, inside;
 	FactoryPoints(factory, entrance, inside);
-	route.push_back(entrance);
-	// The points lie around the factory, so they take its height, not the
-	// buyer's (Palmbay session 20261120-205119: buyers ~900 below the plateau
-	// factory got goals at their own height; the navmesh put the goal in the
-	// buyer's own area, "goal reached" at once, no movement for 90-200 s).
-	for (Vector& point : route)
+
+	auto snapPoints = [&](std::vector<Vector>& pts) {
+		// The points lie around the factory, so they take its height, not the buyer's.
+		for (Vector& point : pts)
+		{
+			point.z = origin.z;
+			Vector mesh;
+			if (RCBotNavMesh::IsLoaded() && RCBotNavMesh::ClosestPointOnMesh(point, 200.0f, mesh))
+				point = mesh;
+		}
+	};
+
+	auto buildSideCandidate = [&](float side) {
+		std::vector<Vector> pts;
+		if (localX < frontOut - 100.0f || std::fabs(localY) < sideOut - 100.0f)
+		{
+			if (localX < 0.0f)
+				pts.push_back(origin + fwd * backOut + left * (side * sideOut));
+			pts.push_back(origin + fwd * frontOut + left * (side * sideOut));
+		}
+		pts.push_back(entrance);
+		snapPoints(pts);
+		return pts;
+	};
+
+	std::vector<std::vector<Vector>> candidates;
+	// Already in front of the ramp: consider direct entrance first.
+	if (localX >= frontOut - 100.0f && std::fabs(localY) <= sideOut)
 	{
-		point.z = origin.z;
-		Vector mesh;
-		if (RCBotNavMesh::IsLoaded() && RCBotNavMesh::ClosestPointOnMesh(point, 200.0f, mesh))
-			point = mesh;
+		std::vector<Vector> direct = {entrance};
+		snapPoints(direct);
+		candidates.push_back(direct);
 	}
-	return route;
+	candidates.push_back(buildSideCandidate(preferredSide));
+	candidates.push_back(buildSideCandidate(-preferredSide));
+
+	if (!RCBotNavMesh::IsLoaded())
+		return candidates.front();
+
+	auto evaluateRoute = [&](const std::vector<Vector>& pts, bool& allReachable, int& reachedLegs, float& totalLen) {
+		allReachable = !pts.empty();
+		reachedLegs = 0;
+		totalLen = 0.0f;
+		Vector cur = from;
+		for (const Vector& pt : pts)
+		{
+			RCBotNavMesh::Path path;
+			const RCBotNavMesh::PathResult res = RCBotNavMesh::BuildPath(cur, pt, path);
+			const bool legOk = res == RCBotNavMesh::PathResult::SUCCESS && !path.partial &&
+				!path.points.empty() && Dist2D(path.points.back(), pt) < 220.0f;
+			if (legOk)
+			{
+				++reachedLegs;
+				totalLen += path.length;
+			}
+			else
+			{
+				allReachable = false;
+				totalLen += Dist2D(cur, pt) * 4.0f + 5000.0f;
+			}
+			cur = pt;
+		}
+	};
+
+	int bestIdx = 0;
+	bool bestAll = false;
+	int bestLegs = -1;
+	float bestLen = 1.0e12f;
+	for (int i = 0; i < static_cast<int>(candidates.size()); ++i)
+	{
+		bool all = false;
+		int legs = 0;
+		float len = 0.0f;
+		evaluateRoute(candidates[i], all, legs, len);
+		const bool better = (all && !bestAll) ||
+			(all == bestAll && (all ? (len < bestLen) : (legs > bestLegs || (legs == bestLegs && len < bestLen))));
+		if (better)
+		{
+			bestIdx = i;
+			bestAll = all;
+			bestLegs = legs;
+			bestLen = len;
+		}
+	}
+	if (!bestAll)
+	{
+		// Neither full corner route was completely reachable (e.g. cliff/plateau edge):
+		// test direct navmesh path to the ramp entrance before falling back.
+		std::vector<Vector> direct = {entrance};
+		snapPoints(direct);
+		bool directAll = false;
+		int directLegs = 0;
+		float directLen = 0.0f;
+		evaluateRoute(direct, directAll, directLegs, directLen);
+		if (directAll)
+			return direct;
+	}
+	return candidates[bestIdx];
 }
 
 // The game's CTraceFilterNoNPCsOrPlayer is a CTraceFilterSimple with
@@ -2256,11 +2463,13 @@ std::vector<Vector> RepairPadEntrances(edict_t* station, float z, char* why, siz
 	for (int k = 0; k < 4; ++k)
 	{
 		const Vector dir = YawDir(yaw + 90.0f * k);
-		Vector start = centre + dir * (extent[k] + 200.0f);
+		Vector start = centre + dir * (extent[k] + 220.0f);
 		Vector end = centre + dir * 100.0f;
-		start.z = end.z = z + 40.0f;
+		// Wave 3 (Task 3): Always trace at the repair station's own height rather than the
+		// retreating vehicle's distant origin Z (hill/valley offsets misclassified closed sides).
+		start.z = end.z = centre.z + 44.0f;
 		Ray_t ray;
-		ray.Init(start, end, Vector(-60, -60, 0), Vector(60, 60, 60));
+		ray.Init(start, end, Vector(-72, -72, 0), Vector(72, 72, 68));
 		CTraceFilterGameNone filter;
 		trace_t hit;
 		enginetrace->TraceRay(ray, MASK_SOLID, &filter, &hit);
@@ -2268,8 +2477,16 @@ std::vector<Vector> RepairPadEntrances(edict_t* station, float z, char* why, siz
 		const bool isOpen = !hit.startsolid && reached < extent[k] * 0.5f;
 		if (isOpen)
 		{
-			Vector entry = centre + dir * (extent[k] + 300.0f);
-			entry.z = z;
+			Vector entry = centre + dir * (extent[k] + 340.0f);
+			entry.z = centre.z;
+			Vector onMesh;
+			if (RCBotNavMesh::IsLoaded() && RCBotNavMesh::ClosestPointOnMesh(entry, 160.0f, onMesh))
+			{
+				const Vector rel = onMesh - centre;
+				const float lateral = std::fabs(-rel.x * dir.y + rel.y * dir.x);
+				if (lateral < 90.0f)
+					entry = onMesh;
+			}
 			open.push_back(entry);
 		}
 		if (why != nullptr && used < whySize)
@@ -2623,11 +2840,13 @@ void CBotEmpires::resetEmpiresVehicle(const char* reason, float cooldown)
 	const bool wantJeep = m_vehicle.wantJeep;
 	const int abandonedVehicle = m_vehicle.abandonedVehicle;
 	const float abandonedUntil = m_vehicle.abandonedUntil;
+	const float buyRollCooldownUntil = m_vehicle.buyRollCooldownUntil;
 	m_vehicle = EmpiresVehicleBrain();
 	m_vehicle.failures = failures;
 	m_vehicle.wantJeep = wantJeep;
 	m_vehicle.abandonedVehicle = abandonedVehicle;
 	m_vehicle.abandonedUntil = abandonedUntil;
+	m_vehicle.buyRollCooldownUntil = buyRollCooldownUntil;
 	m_vehicle.cooldownUntil = now + cooldown;
 	m_vehicle.nextDecision = now + 1.0f;
 }
@@ -2711,7 +2930,192 @@ bool EmpiresEngibotWithinLeash(const edict_t* player, const Vector& at); // bot_
 
 namespace
 {
-bool VehicleNeedsBaseRepair(const CBotEmpires* bot, edict_t* e, float maxSpeed, int& worstSide, bool& armorDamaged)
+bool IsCommandVehicleEntity(const CBotEmpires* bot, const edict_t* e)
+{
+	if (e == nullptr || e->IsFree())
+		return false;
+	if (IsClass(e, "emp_nf_commander") || IsClass(e, "emp_imp_commander"))
+		return true;
+	return bot != nullptr && IsClass(e, "emp_vehicle") &&
+		IsCommanderChassis(EmpiresVehicleReadInt(bot, e, "m_iChassis", -1));
+}
+
+// Wave 3 (Task 1): Real 100-HU engineer kit ray trace (matches CWeaponNFEngineerKit::PrimaryAttack
+// 0x3cf448: 100 HU length, MASK_SHOT | CONTENTS_GRATE = 0x4600400b). Uses ClipRayToEntity directly
+// against the vehicle's real VPhysics hull (avoiding the plugin CTraceFilterSimple CONTENTS_MONSTER
+// quirk) plus a world-occlusion check. Returns true only when the actual kit beam hits `vehicle`
+// (rejects empty air inside an overhanging OBB such as tank barrels or AFV hulls).
+// Wave 5: per-bot cache for FindVehicleKitAimPoint and FindVehicleRealSurfaceOnSide (~0.45 s within 12 HU / 5 deg).
+EmpiresPerf::RepairAimCacheEntry s_kitAimCache[RCBOT_MAXPLAYERS + 1];
+EmpiresPerf::RepairAimCacheEntry s_realSurfaceCache[RCBOT_MAXPLAYERS + 1];
+
+bool FindVehicleKitAimPoint(edict_t* self, edict_t* vehicle, const Vector& eye,
+	const Vector& preferredFace, const Vector& hullCenter, Vector& outAim, float* outHitDist = nullptr)
+{
+	EmpiresCpuProfile::Scope cpuScope(EmpiresCpuProfile::Subsystem::RepairAim);
+	if (outHitDist != nullptr)
+		*outHitDist = 999.0f;
+	if (enginetrace == nullptr || self == nullptr || vehicle == nullptr || vehicle->IsFree() ||
+		vehicle->GetIServerEntity() == nullptr)
+		return false;
+
+	const int botIdx = engine != nullptr ? engine->IndexOfEdict(self) : -1;
+	const int vehIdx = engine != nullptr ? engine->IndexOfEdict(vehicle) : -1;
+	const int vehSerial = static_cast<int>(vehicle->m_NetworkSerialNumber);
+	const float now = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
+	const Vector vehOrigin = CBotGlobals::entityOrigin(vehicle);
+	const float vehYaw = vehicle->GetCollideable() != nullptr ? vehicle->GetCollideable()->GetCollisionAngles().y : 0.0f;
+	const bool useCache = rcbot_empires_ray_lookahead_cache.GetBool() &&
+		botIdx > 0 && botIdx <= RCBOT_MAXPLAYERS && vehIdx > 0;
+	if (useCache)
+	{
+		const EmpiresPerf::RepairAimCacheEntry& c = s_kitAimCache[botIdx];
+		if (c.Matches(vehIdx, vehSerial, now, eye.x, eye.y, eye.z,
+			vehOrigin.x, vehOrigin.y, vehOrigin.z, vehYaw,
+			preferredFace.x, preferredFace.y, preferredFace.z))
+		{
+			if (c.hit)
+			{
+				outAim = Vector(c.outAim[0], c.outAim[1], c.outAim[2]);
+				if (outHitDist != nullptr)
+					*outHitDist = c.outHitDist;
+			}
+			return c.hit;
+		}
+	}
+
+	auto storeKitCache = [&](const bool ok) -> bool {
+		if (useCache)
+		{
+			EmpiresPerf::RepairAimCacheEntry& c = s_kitAimCache[botIdx];
+			c.valid = true;
+			c.vehicleIndex = vehIdx;
+			c.vehicleSerial = vehSerial;
+			c.cachedAt = now;
+			c.botEye[0] = eye.x; c.botEye[1] = eye.y; c.botEye[2] = eye.z;
+			c.vehOrigin[0] = vehOrigin.x; c.vehOrigin[1] = vehOrigin.y; c.vehOrigin[2] = vehOrigin.z;
+			c.vehYaw = vehYaw;
+			c.preferredFace[0] = preferredFace.x; c.preferredFace[1] = preferredFace.y; c.preferredFace[2] = preferredFace.z;
+			c.hit = ok;
+			c.outAim[0] = outAim.x; c.outAim[1] = outAim.y; c.outAim[2] = outAim.z;
+			c.outHitDist = outHitDist != nullptr ? *outHitDist : 999.0f;
+		}
+		return ok;
+	};
+
+	constexpr float kKitReach = 94.0f; // 6 HU safety margin inside game's 100 HU trace
+	constexpr int kKitMask = MASK_SHOT | CONTENTS_GRATE;
+	CTraceFilterWorldOnly worldOnly;
+
+	auto probeDir = [&](Vector dir) -> bool {
+		const float len = dir.Length();
+		if (len <= 1.0e-3f)
+			return false;
+		dir /= len;
+		Ray_t ray;
+		ray.Init(eye, eye + dir * kKitReach);
+		trace_t hit;
+		enginetrace->ClipRayToEntity(ray, kKitMask, vehicle->GetIServerEntity(), &hit);
+		if (hit.fraction >= 1.0f)
+			return false;
+		// When the engineer is pressed directly against the hull (startsolid), step the ray start
+		// back 12 HU to verify the beam enters the real chassis rather than grazing empty air.
+		if (hit.startsolid)
+		{
+			Ray_t backRay;
+			backRay.Init(eye - dir * 12.0f, eye + dir * kKitReach);
+			enginetrace->ClipRayToEntity(backRay, kKitMask, vehicle->GetIServerEntity(), &hit);
+			if (hit.fraction >= 1.0f)
+				return false;
+		}
+		trace_t world;
+		enginetrace->TraceRay(ray, kKitMask, &worldOnly, &world);
+		if (world.fraction < hit.fraction)
+			return false;
+		const float hitDist = hit.fraction * kKitReach;
+		outAim = eye + dir * (hitDist + 4.0f);
+		if (outHitDist != nullptr)
+			*outHitDist = hitDist;
+		return true;
+	};
+
+	const Vector nearest = NearestOnVehicle(vehicle, eye);
+	const Vector candidates[] = {
+		preferredFace,
+		preferredFace + Vector(0.0f, 0.0f, -16.0f),
+		preferredFace + Vector(0.0f, 0.0f, 16.0f),
+		nearest,
+		hullCenter,
+		hullCenter + Vector(0.0f, 0.0f, -16.0f),
+		hullCenter + Vector(0.0f, 0.0f, 16.0f),
+	};
+	for (const Vector& c : candidates)
+		if (probeDir(c - eye))
+			return storeKitCache(true);
+
+	const float baseYaw = std::atan2(hullCenter.y - eye.y, hullCenter.x - eye.x);
+	for (const float yawOff : {0.0f, -0.25f, 0.25f, -0.5f, 0.5f})
+		for (const float rise : {0.0f, -0.25f, -0.5f, 0.25f})
+			if (probeDir(Vector(std::cos(baseYaw + yawOff), std::sin(baseYaw + yawOff), rise)))
+				return storeKitCache(true);
+
+	return storeKitCache(false);
+}
+
+bool FindVehicleRealSurfaceOnSide(edict_t* self, edict_t* vehicle, const Vector& fromOutside,
+	const Vector& hullCenter, Vector& outSurface)
+{
+	EmpiresCpuProfile::Scope cpuScope(EmpiresCpuProfile::Subsystem::RepairAim);
+	if (enginetrace == nullptr || vehicle == nullptr || vehicle->IsFree() ||
+		vehicle->GetIServerEntity() == nullptr)
+		return false;
+	const int botIdx = (engine != nullptr && self != nullptr) ? engine->IndexOfEdict(self) : -1;
+	const int vehIdx = engine != nullptr ? engine->IndexOfEdict(vehicle) : -1;
+	const int vehSerial = static_cast<int>(vehicle->m_NetworkSerialNumber);
+	const float now = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
+	const Vector vehOrigin = CBotGlobals::entityOrigin(vehicle);
+	const float vehYaw = vehicle->GetCollideable() != nullptr ? vehicle->GetCollideable()->GetCollisionAngles().y : 0.0f;
+	const bool useCache = rcbot_empires_ray_lookahead_cache.GetBool() &&
+		botIdx > 0 && botIdx <= RCBOT_MAXPLAYERS && vehIdx > 0;
+	if (useCache)
+	{
+		const EmpiresPerf::RepairAimCacheEntry& c = s_realSurfaceCache[botIdx];
+		if (c.Matches(vehIdx, vehSerial, now, fromOutside.x, fromOutside.y, fromOutside.z,
+			vehOrigin.x, vehOrigin.y, vehOrigin.z, vehYaw,
+			hullCenter.x, hullCenter.y, hullCenter.z))
+		{
+			if (c.hit)
+				outSurface = Vector(c.outAim[0], c.outAim[1], c.outAim[2]);
+			return c.hit;
+		}
+	}
+	const Vector start(fromOutside.x, fromOutside.y, hullCenter.z);
+	Ray_t ray;
+	ray.Init(start, hullCenter);
+	trace_t tr;
+	enginetrace->ClipRayToEntity(ray, MASK_SHOT | CONTENTS_GRATE, vehicle->GetIServerEntity(), &tr);
+	const bool ok = !tr.startsolid && tr.fraction < 1.0f;
+	if (ok)
+		outSurface = tr.endpos;
+	if (useCache)
+	{
+		EmpiresPerf::RepairAimCacheEntry& c = s_realSurfaceCache[botIdx];
+		c.valid = true;
+		c.vehicleIndex = vehIdx;
+		c.vehicleSerial = vehSerial;
+		c.cachedAt = now;
+		c.botEye[0] = fromOutside.x; c.botEye[1] = fromOutside.y; c.botEye[2] = fromOutside.z;
+		c.vehOrigin[0] = vehOrigin.x; c.vehOrigin[1] = vehOrigin.y; c.vehOrigin[2] = vehOrigin.z;
+		c.vehYaw = vehYaw;
+		c.preferredFace[0] = hullCenter.x; c.preferredFace[1] = hullCenter.y; c.preferredFace[2] = hullCenter.z;
+		c.hit = ok;
+		c.outAim[0] = outSurface.x; c.outAim[1] = outSurface.y; c.outAim[2] = outSurface.z;
+	}
+	return ok;
+}
+
+bool VehicleNeedsBaseRepair(const CBotEmpires* bot, edict_t* e, float maxSpeed, int& worstSide, bool& armorDamaged,
+	bool alreadyRepairing = false, bool explicitGuard = false, bool otherWorkPending = true)
 {
 	worstSide = -1;
 	armorDamaged = false;
@@ -2720,8 +3124,9 @@ bool VehicleNeedsBaseRepair(const CBotEmpires* bot, edict_t* e, float maxSpeed, 
 	if (EmpiresVehicleExceedsSpeed(e, maxSpeed))
 		return false;
 	float hp = -1.0f, maxHp = -1.0f;
-	const bool hullDamaged = ReadVehicleHealth(e, hp) && ReadVehicleMaxHealth(e, maxHp) &&
-		hp > 0.0f && maxHp > 0.0f && hp < maxHp - 0.5f;
+	const bool hpKnown = ReadVehicleHealth(e, hp) && ReadVehicleMaxHealth(e, maxHp) && hp > 0.0f && maxHp > 0.0f;
+	const bool hullDamaged = hpKnown && hp < maxHp - 0.5f;
+	const float hullFrac = hpKnown ? hp / maxHp : 1.0f;
 	const int armorMax = EmpiresVehicleReadInt(bot, e, "m_iMaxArmorHealth", 0);
 	int worstVal = armorMax;
 	if (armorMax > 0)
@@ -2741,7 +3146,35 @@ bool VehicleNeedsBaseRepair(const CBotEmpires* bot, edict_t* e, float maxSpeed, 
 			}
 		}
 	}
+	if (IsCommandVehicleEntity(bot, e))
+	{
+		const float worstArmorFrac = (armorDamaged && armorMax > 0)
+			? static_cast<float>(worstVal) / static_cast<float>(armorMax) : 1.0f;
+		return EmpiresVehicleLoadout::ShouldRepairCommandVehicle(
+			hullFrac, worstArmorFrac, alreadyRepairing, explicitGuard, otherWorkPending,
+			rcbot_empires_cv_repair_threshold.GetFloat());
+	}
 	return hullDamaged || armorDamaged;
+}
+
+bool HasDamagedCombatVehicleInLeash(const CBotEmpires* bot, int team, const edict_t* exclude = nullptr)
+{
+	if (bot == nullptr || engine == nullptr || gpGlobals == nullptr)
+		return false;
+	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+	{
+		edict_t* e = engine->PEntityOfEntIndex(i);
+		if (e == nullptr || e == exclude || e->IsFree() || !IsRepairableVehicleClass(e) ||
+			IsCommandVehicleEntity(bot, e) || EmpiresVehicleReadInt(bot, e, "m_iTeamNum", -1) != team)
+			continue;
+		if (!EmpiresEngibotWithinLeash(bot->getEdict(), CBotGlobals::entityOrigin(e)))
+			continue;
+		int side = -1;
+		bool armor = false;
+		if (VehicleNeedsBaseRepair(bot, e, 120.0f, side, armor))
+			return true;
+	}
+	return false;
 }
 
 edict_t* FindBaseVehicleForEngibotRepair(CBotEmpires* bot, int team, int& worstSide, bool& armorDamaged)
@@ -2761,8 +3194,11 @@ edict_t* FindBaseVehicleForEngibotRepair(CBotEmpires* bot, int team, int& worstS
 			CClassInterface::getTeam(e) == team)
 			pads.push_back(CBotGlobals::entityOrigin(e));
 	}
+	const bool pendingBuildings = EmpiresEngibotHasPendingBuildingWork(bot, team);
+	const bool pendingCombatVeh = HasDamagedCombatVehicleInLeash(bot, team);
 	const Vector origin = bot->getOrigin();
 	edict_t* best = nullptr;
+	bool bestIsCv = true;
 	bool bestOnPad = false;
 	float bestDist = 1.0e9f;
 	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
@@ -2774,9 +3210,10 @@ edict_t* FindBaseVehicleForEngibotRepair(CBotEmpires* bot, int team, int& worstS
 		const Vector at = CBotGlobals::entityOrigin(e);
 		if (!EmpiresEngibotWithinLeash(bot->getEdict(), at) || !bot->empiresRepairCallAllowed(e))
 			continue;
+		const bool isCv = IsCommandVehicleEntity(bot, e);
 		int side = -1;
 		bool armor = false;
-		if (!VehicleNeedsBaseRepair(bot, e, 80.0f, side, armor))
+		if (!VehicleNeedsBaseRepair(bot, e, 80.0f, side, armor, false, false, pendingBuildings || pendingCombatVeh))
 			continue;
 		bool onPad = false;
 		for (const Vector& pad : pads)
@@ -2786,9 +3223,13 @@ edict_t* FindBaseVehicleForEngibotRepair(CBotEmpires* bot, int team, int& worstS
 				break;
 			}
 		const float d = Dist2D(origin, at);
-		if (best == nullptr || (onPad && !bestOnPad) || (onPad == bestOnPad && d < bestDist))
+		const bool better = best == nullptr ||
+			(!isCv && bestIsCv) ||
+			(isCv == bestIsCv && ((onPad && !bestOnPad) || (onPad == bestOnPad && d < bestDist)));
+		if (better)
 		{
 			best = e;
+			bestIsCv = isCv;
 			bestOnPad = onPad;
 			bestDist = d;
 			worstSide = side;
@@ -2801,6 +3242,7 @@ edict_t* FindBaseVehicleForEngibotRepair(CBotEmpires* bot, int team, int& worstS
 
 void CBotEmpires::tickEmpiresVehicle()
 {
+	EmpiresCpuProfile::Scope cpuScope(EmpiresCpuProfile::Subsystem::VehicleSteer);
 	if (gpGlobals == nullptr || engine == nullptr || m_pEdict == nullptr || m_pEdict->IsFree())
 		return;
 	const float now = gpGlobals->curtime;
@@ -3053,7 +3495,7 @@ void CBotEmpires::tickEmpiresVehicle()
 					{
 						int side = -1;
 						bool armorDamaged = false;
-						if (VehicleNeedsBaseRepair(this, guardVeh, 120.0f, side, armorDamaged))
+						if (VehicleNeedsBaseRepair(this, guardVeh, 120.0f, side, armorDamaged, false, true, false))
 						{
 							const bool canClaim = r.vehicle <= 0 || now > r.until || r.vehicle == guardTarget ||
 								(r.engineerUserId != userId && now > r.claimUntil) || !r.human;
@@ -3072,6 +3514,7 @@ void CBotEmpires::tickEmpiresVehicle()
 								r.armorDamaged = armorDamaged;
 								r.baseScan = true;
 								r.human = true;
+								r.guardOrder = true;
 								hurt = guardVeh;
 								if (fresh)
 									RCBOT_DIAG("[RCBOT2] guard-vehicle-repair userid=%d veh=%d class=%s dist=%.0f side=%d armor=%d\n",
@@ -3083,7 +3526,9 @@ void CBotEmpires::tickEmpiresVehicle()
 				}
 				// EngiBots also repair damaged own vehicles in the base / on a repair pad without a
 				// bot repair call (e.g. human-driven or parked vehicles, TODO 7.1).
-				if (hurt == nullptr && RepairRequestVehicle(team) == nullptr && EmpiresIsEngibot(m_pEdict))
+				// Wave 3 (Task 6): never override an explicit human commander order or Move anchor.
+				if (hurt == nullptr && RepairRequestVehicle(team) == nullptr && EmpiresIsEngibot(m_pEdict) &&
+					!hasActiveHumanCommanderOrder() && !hasActiveEmpiresMoveAnchor())
 				{
 					int side = -1;
 					bool armorDamaged = false;
@@ -3136,9 +3581,11 @@ void CBotEmpires::tickEmpiresVehicle()
 		if (m_iEmpiresDoorButton >= 0)
 			return;
 		const bool lawlietBuyer = client > 0 && EmpiresLawlietWantsApcBuy(team, client);
+		const bool debugBuy = rcbot_empires_vehicle_debug_buy.GetBool() && DebugBuildVehicles();
+		TeamVehicleSaturation sat;
 		if (!billNye && !lawlietBuyer)
 		{
-			int drivers = 0;
+			int botDrivers = 0;
 			int teamBots = 1;
 			for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
 			{
@@ -3149,14 +3596,23 @@ void CBotEmpires::tickEmpiresVehicle()
 				const CBotEmpires* other = static_cast<const CBotEmpires*>(bot);
 				++teamBots;
 				if (other->m_vehicle.stage != EmpiresVehicleStage::NONE && !other->m_vehicle.billNye)
-					++drivers;
+					++botDrivers;
 			}
-			// 11 vs 11 on rainbowroad with a limit of 2: most bots walked (user).
-			// Coast 20261128-164103: raise cap when the team pool piles up past 1500/2500.
+			// Wave 4b: Real team saturation including living human-driven combat vehicles (excl. CV),
+			// ~30% default cap with >= 50% infantry floor, +1/+2 wealth bonus at 1800/2800 res, and
+			// 1 Spawn-APC priority allowance.
 			float teamPool = -1.0f;
 			EmpiresTeamResources(team, teamPool);
-			const int limit = EmpiresTeamEconomy::VehicleDriverLimit(teamBots, rcbot_empires_vehicle_drivers.GetInt(), teamPool);
-			if (drivers >= limit)
+			sat = ScanTeamVehicleSaturation(this, team, teamBots);
+			const int configuredLimit = rcbot_empires_vehicle_drivers.GetInt();
+			if (debugBuy && configuredLimit < 0)
+			{
+				const int debugLimit = (std::max)(2, EmpiresTeamEconomy::VehicleDriverLimit(sat.totalPlayers, configuredLimit, teamPool));
+				if (botDrivers + sat.humanDrivers >= debugLimit)
+					return;
+			}
+			else if (!EmpiresTeamEconomy::CanAddVehicleDriver(
+					sat.totalPlayers, botDrivers, sat.humanDrivers, configuredLimit, teamPool, sat.needFirstApc))
 				return;
 		}
 		if (rcbot_empires_vehicle_debug_team.GetInt() > 0 && team != rcbot_empires_vehicle_debug_team.GetInt())
@@ -3267,7 +3723,6 @@ void CBotEmpires::tickEmpiresVehicle()
 		edict_t* factory = nullptr;
 		Vector factoryOrigin;
 		int factoryTeam = -1;
-		const bool debugBuy = rcbot_empires_vehicle_debug_buy.GetBool() && DebugBuildVehicles();
 		const bool hasFactory = !debugBuy && findEmpiresVehicleFactory(team, factory, factoryOrigin, factoryTeam);
 		if (hasFactory)
 			EmpiresTeamDirectorNotifyFactoryReady(team);
@@ -3293,6 +3748,7 @@ void CBotEmpires::tickEmpiresVehicle()
 			const float reserve = EmpiresTeamEconomy::ActiveReserve(money, gpGlobals->curtime);
 			if (!lawlietBuyer && !EmpiresTeamEconomy::PurchaseAllowed(wages, pool, money.vehicleCost, reserve))
 			{
+				EmpiresTeamDirectorVehicleBuyWait(team, false, true);
 				if (now >= v.nextLog)
 				{
 					v.nextLog = now + 20.0f;
@@ -3300,6 +3756,57 @@ void CBotEmpires::tickEmpiresVehicle()
 						userId, wages, pool, money.vehicleCost, reserve);
 				}
 				return;
+			}
+			const bool baseAlert = EmpiresTeamDirectorBaseAlertActive(team);
+			const EmpiresVehicleLoadout::VehicleResourceTierDecision tierEval =
+				EmpiresVehicleLoadout::EvaluateVehicleResourceTiers(
+					pool, wages, money.vehicleCost, reserve,
+					rcbot_empires_vehicle_min_res.GetFloat(),
+					rcbot_empires_vehicle_heavy_min_res.GetFloat(),
+					sat.humanCommander, baseAlert, sat.needFirstApc);
+			if (!lawlietBuyer && !v.billNye && !v.wantJeep &&
+				!tierEval.allowCombatTank && !tierEval.apcOnlyException)
+			{
+				EmpiresTeamDirectorVehicleBuyWait(team, false, true);
+				if (now >= v.nextLog)
+				{
+					v.nextLog = now + 20.0f;
+					RCBOT_DIAG("[RCBOT2] vehicle skip userid=%d reason=min-res pool=%.0f min=%.0f human_cmd=%d\n",
+						userId, pool, tierEval.effectiveMinRes, sat.humanCommander ? 1 : 0);
+				}
+				return;
+			}
+			// Wave 3 (Task 4) + Wave 4b deadlock guard: When Medium or Heavy tank is researched and
+			// funds are moderately close, save briefly instead of immediately buying a Light/AFV
+			// (disabled during base alert OR when Medium/Heavy are locked by heavy_min_res).
+			if (!lawlietBuyer && !v.billNye && !v.wantJeep && rcbot_empires_vehicle_save_tier.GetBool() && pool >= 0.0f)
+			{
+				static float s_tierSaveSince[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+				bool researchDone[EmpiresCommanderEconomy::kResearchItemCount] = {};
+				const bool haveResearch = EmpiresReadTeamResearch(team, researchDone);
+				const float budgetNow = (std::max)(0.0f, wages) + (std::max)(0.0f, pool - reserve);
+				const EmpiresVehicleLoadout::TierSaveDecision saveDec =
+					EmpiresVehicleLoadout::EvaluateTierSave(team == 2, haveResearch ? researchDone : nullptr,
+						budgetNow, baseAlert, true, false, sat.needFirstApc, tierEval.allowHeavyOrMedium);
+				if (saveDec.defer)
+				{
+					if (s_tierSaveSince[team] < 0.0f || now < s_tierSaveSince[team] || now - s_tierSaveSince[team] > 120.0f)
+						s_tierSaveSince[team] = now;
+					if (now - s_tierSaveSince[team] < 45.0f)
+					{
+						EmpiresTeamDirectorVehicleBuyWait(team, false, true);
+						if (now >= v.nextLog)
+						{
+							v.nextLog = now + 15.0f;
+							RCBOT_DIAG("[RCBOT2] vehicle skip userid=%d reason=save-tier target=%s budget=%.0f need=%d shortfall=%d waited=%.0f\n",
+								userId, EmpiresVehicleLoadout::ChassisTypeName(saveDec.targetChassis),
+								budgetNow, saveDec.targetCost, saveDec.shortfall, now - s_tierSaveSince[team]);
+						}
+						return;
+					}
+				}
+				else
+					s_tierSaveSince[team] = -1.0f;
 			}
 			const float lawlietApcMinCost = team == 2 ? 324.0f : 364.0f;
 			if (lawlietBuyer && pool >= 0.0f && wages + pool < lawlietApcMinCost)
@@ -3326,6 +3833,7 @@ void CBotEmpires::tickEmpiresVehicle()
 				// Only bots that reached this decision themselves in the last seconds (run
 				// 20261114: the richer bot sat in a commander stage and never bought).
 				if (other->m_vehicle.stage != EmpiresVehicleStage::NONE || now < other->m_vehicle.cooldownUntil ||
+					now < other->m_vehicle.buyRollCooldownUntil ||
 					other->m_vehicle.nextDecision < now - 1.0f || other->commanderDutyBlocksSideTasks() ||
 					other->isEmpiresEngineerClass() || EmpiresVehiclePlayerVehicle(other, other->getEdict()) >= 0)
 					continue;
@@ -3349,12 +3857,131 @@ void CBotEmpires::tickEmpiresVehicle()
 				}
 				return;
 			}
+			// Fair-play buyer rule (Wave 1): a living bot only walks to the VF to buy if it is
+			// already near the base/VF (< 1800 HU) and out of enemy sight/combat; otherwise leave
+			// the slot for the next naturally killed bot spawning at the base/VF.
+			const float vfDist = Dist2D(getOrigin(), factoryOrigin);
+			const float realNow = engine->Time();
+			const float lastCombat = (std::max)(m_fLastHurtTime, m_fLastSeeEnemy);
+			bool enemyInSight = hasSomeConditions(CONDITION_SEE_CUR_ENEMY) ||
+				(lastCombat > 0.0f && realNow - lastCombat < EmpiresTeamDirector::kKillSpawnNoCombat);
+			if (!enemyInSight && enginetrace != nullptr)
+			{
+				const Vector myEye = getEyePosition();
+				const int enemyTeamCheck = team == EMP_TEAM_NF ? EMP_TEAM_BE : EMP_TEAM_NF;
+				for (int ei = 1; ei <= gpGlobals->maxClients; ++ei)
+				{
+					edict_t* ep = engine->PEntityOfEntIndex(ei);
+					if (ep == nullptr || ep->IsFree() || CClassInterface::getTeam(ep) != enemyTeamCheck ||
+						!CBotGlobals::entityIsAlive(ep))
+						continue;
+					const Vector enemyEye = CBotGlobals::entityOrigin(ep) + Vector(0.0f, 0.0f, 56.0f);
+					if ((enemyEye - myEye).Length2D() > 2600.0f)
+						continue;
+					CTraceFilterWorldOnly filter;
+					trace_t hit;
+					Ray_t ray;
+					ray.Init(myEye, enemyEye);
+					enginetrace->TraceRay(ray, MASK_SOLID_BRUSHONLY, &filter, &hit);
+					if (!hit.startsolid && hit.fraction >= 0.98f)
+					{
+						enemyInSight = true;
+						break;
+					}
+				}
+			}
+			// Wave 3 (Task 4): 25s foot-walk fallback for CanStartLiveVehicleBuy.
+			// If a vehicle buy stays ready >= 25 s without any dead teammate spawning near the VF
+			// or any bot < 1800 HU taking it, allow exactly ONE free non-engineer outside combat/sight
+			// to walk regularly to the VF on foot (GOTO_FACTORY, NO kill-spawn!).
+			bool anotherBuyerActive = false;
+			bool closerFreeCandidate = false;
+			for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
+			{
+				CBot* bot = CBots::getBot(slot);
+				if (bot == nullptr || bot == this || !bot->inUse() || bot->getEdict() == nullptr ||
+					!bot->isAlive() || CClassInterface::getTeam(bot->getEdict()) != team)
+					continue;
+				CBotEmpires* other = static_cast<CBotEmpires*>(bot);
+				if (other->m_vehicle.stage == EmpiresVehicleStage::GOTO_FACTORY ||
+					other->m_vehicle.stage == EmpiresVehicleStage::BUYING ||
+					other->m_vehicle.stage == EmpiresVehicleStage::WAIT_SPAWN)
+				{
+					anotherBuyerActive = true;
+					break;
+				}
+				if (vfDist >= EmpiresTeamDirector::kLiveVehicleBuyMaxBaseDist &&
+					other->m_vehicle.stage == EmpiresVehicleStage::NONE &&
+					now >= other->m_vehicle.cooldownUntil &&
+					now >= other->m_vehicle.buyRollCooldownUntil &&
+					!other->commanderDutyBlocksSideTasks() &&
+					!other->isEmpiresEngineerClass() &&
+					!other->hasActiveHumanCommanderOrder() &&
+					EmpiresVehiclePlayerVehicle(other, other->getEdict()) < 0 &&
+					!other->hasSomeConditions(CONDITION_SEE_CUR_ENEMY))
+				{
+					const float otherDist = Dist2D(other->getOrigin(), factoryOrigin);
+					if (otherDist + 250.0f < vfDist)
+						closerFreeCandidate = true;
+				}
+			}
+			const float buyWait = anotherBuyerActive
+				? EmpiresTeamDirectorVehicleBuyWait(team, false, true)
+				: EmpiresTeamDirectorVehicleBuyWait(team, true, false);
+			if (!lawlietBuyer && !EmpiresTeamDirector::CanStartLiveVehicleBuy(
+				vfDist, enemyInSight, buyWait, anotherBuyerActive || closerFreeCandidate))
+			{
+				if (now >= v.nextLog)
+				{
+					v.nextLog = now + 20.0f;
+					RCBOT_DIAG("[RCBOT2] vehicle skip userid=%d reason=%s vf_dist=%.0f buy_wait=%.0f\n",
+						userId, enemyInSight ? "enemy-sight" : "far-from-base", vfDist, buyWait);
+				}
+				return;
+			}
+			if (!lawlietBuyer && vfDist >= EmpiresTeamDirector::kLiveVehicleBuyMaxBaseDist)
+				RCBOT_DIAG("[RCBOT2] vehicle far-buyer-fallback userid=%d team=%d vf_dist=%.0f waited=%.1fs\n",
+					userId, team, vfDist, buyWait);
+			// Wave 4b: Weighted per-bot purchase decision by personality & team pool, with 45-60 s
+			// skip_infantry cooldown (bypassed for 1st Spawn-APC, explicit test forcing, or 0 bought).
+			if (!lawlietBuyer && !v.billNye && !v.wantJeep)
+			{
+				const bool explicitTestForcing = debugBuy ||
+					rcbot_empires_vehicle_debug_team.GetInt() > 0 ||
+					rcbot_empires_commander_first.GetInt() == 5;
+				const int boughtCount = (team >= 0 && team < 4) ? s_teamVehiclesBought[team] : 0;
+				const EmpiresHumanFeel::Personality personality = getEmpiresPersonality();
+				const EmpiresHumanFeel::VehicleBuyRollResult rollRes = EmpiresHumanFeel::EvaluateVehicleBuyRoll(
+					now, v.buyRollCooldownUntil, personality,
+					rcbot_empires_vehicle_buy_weight.GetFloat(), pool,
+					sat.needFirstApc, explicitTestForcing, boughtCount,
+					randomFloat(0.0f, 1.0f), randomFloat(0.0f, 1.0f),
+					rcbot_empires_personalities.GetBool());
+				if (!rollRes.allowed)
+				{
+					if (rollRes.rolledSkip)
+					{
+						v.buyRollCooldownUntil = rollRes.nextCooldownUntil;
+						RCBOT_DIAG("[RCBOT2] vehicle buy-roll userid=%d personality=%s chance=%.2f pool=%.0f result=skip_infantry cooldown=%.0f\n",
+							userId, EmpiresHumanFeel::PersonalityName(personality), rollRes.chance, pool,
+							rollRes.nextCooldownUntil - now);
+					}
+					return;
+				}
+			}
+			if (!EmpiresHeavyBudgetCanStart(false))
+			{
+				v.nextDecision = now; // retry next server tick (+15 ms) without burning buy decision
+				return;
+			}
+			EmpiresTeamDirectorVehicleBuyWait(team, false, true);
 			v.deferredSince = 0.0f;
 			v.factory = factory;
 			v.factoryIndex = engine->IndexOfEdict(factory);
 			v.buyInPlace = false;
 			v.factoryRoute = FactoryRoute(factory, getOrigin());
 			v.factoryRouteIndex = 0;
+			v.cornerWalkRequests = 0;
 			v.goal = v.factoryRoute.front();
 			v.purchaseStep = 0;
 			takeMovement();
@@ -3476,6 +4103,7 @@ void CBotEmpires::tickEmpiresVehicle()
 				m_pNavigator->clear();
 			v.factoryRoute = FactoryRoute(walkFactory, getOrigin());
 			v.factoryRouteIndex = 0;
+			v.cornerWalkRequests = 0;
 			if (!v.factoryRoute.empty())
 				v.goal = v.factoryRoute.front();
 			if (RCBotNavMesh::IsLoaded())
@@ -3491,7 +4119,12 @@ void CBotEmpires::tickEmpiresVehicle()
 	if (v.stageUntil > 0.0f && now > v.stageUntil && v.stage != EmpiresVehicleStage::GIVE_UP_EXIT)
 	{
 		++v.failures;
-		if (v.failures >= 2 && !v.billNye && !(client > 0 && EmpiresLawlietWantsApcBuy(team, client)))
+		// Wave 3 (Task 4): Never force an emergency jeep (wantJeep) when the failure was only a
+		// walk/pathing error (GOTO_FACTORY walk-timeout / corner-unreachable); only fall back to
+		// jeep when the actual vehicle purchase/spawn failed repeatedly.
+		const bool purchaseFailure = v.stage == EmpiresVehicleStage::BUYING || v.stage == EmpiresVehicleStage::WAIT_SPAWN;
+		if (purchaseFailure && v.failures >= 2 && !v.billNye &&
+			!(client > 0 && EmpiresLawlietWantsApcBuy(team, client)))
 			v.wantJeep = true;
 		if (v.stage == EmpiresVehicleStage::GOTO_FACTORY)
 			RCBOT_DIAG("[RCBOT2] vehicle walk-timeout userid=%d pos=(%.0f %.0f %.0f) goal=(%.0f %.0f) step=%d route=%zu/%zu "
@@ -3588,6 +4221,7 @@ void CBotEmpires::tickEmpiresVehicle()
 				Dist2D(getOrigin(), v.factoryRoute[v.factoryRouteIndex]) < 200.0f)
 			{
 				++v.factoryRouteIndex;
+				v.cornerWalkRequests = 0;
 				v.goal = v.factoryRoute[v.factoryRouteIndex];
 				v.nextAction = now;
 				RCBOT_DIAG("[RCBOT2] vehicle factory-route userid=%d next=%zu at=(%.0f %.0f)\n", userId,
@@ -3627,18 +4261,19 @@ void CBotEmpires::tickEmpiresVehicle()
 		if (!RCBotNavMesh::IsLoaded() || (m_pSchedules != nullptr && m_pSchedules->isEmpty()))
 		{
 			// The path ended as close to a corner as the mesh allows (corner on a plateau edge,
-			// Palmbay runs 20261120-211159/211224: buyers stopped ~310 from it, the 200 check never
-			// passed): take the next corner instead of asking for the same path again.
+			// Palmbay runs 20261120-211159/211224): skip after 1 try within 500 HU, OR Wave 3
+			// (Task 4): unconditionally after 2 failed attempts regardless of the 500-HU radius.
 			if (v.purchaseStep == 0 && v.factoryRouteIndex + 1 < v.factoryRoute.size() &&
-				Dist2D(getOrigin(), v.factoryRoute[v.factoryRouteIndex]) < 500.0f && v.walkRequests >= 1)
+				((Dist2D(getOrigin(), v.factoryRoute[v.factoryRouteIndex]) < 500.0f && v.cornerWalkRequests >= 1) ||
+					v.cornerWalkRequests >= 2))
 			{
-				RCBOT_DIAG("[RCBOT2] stall-escalate who=buyer userid=%d stage=1 reason=corner-unreachable corner=(%.0f %.0f) dist=%.0f\n",
+				RCBOT_DIAG("[RCBOT2] stall-escalate who=buyer userid=%d stage=1 reason=corner-unreachable corner=(%.0f %.0f) dist=%.0f tries=%d\n",
 					userId, v.factoryRoute[v.factoryRouteIndex].x, v.factoryRoute[v.factoryRouteIndex].y,
-					Dist2D(getOrigin(), v.factoryRoute[v.factoryRouteIndex]));
+					Dist2D(getOrigin(), v.factoryRoute[v.factoryRouteIndex]), v.cornerWalkRequests);
 				++v.factoryRouteIndex;
 				v.goal = v.factoryRoute[v.factoryRouteIndex];
 				v.nextAction = now;
-				v.walkRequests = 0;
+				v.cornerWalkRequests = 0;
 				requestNavigation(v.goal, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0);
 				return;
 			}
@@ -3651,6 +4286,7 @@ void CBotEmpires::tickEmpiresVehicle()
 				clearNavigationAttemptCooldownForStartAnchorRetry();
 				requestNavigation(origin, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0);
 				++v.walkRequests;
+				++v.cornerWalkRequests;
 			}
 			else if (!RCBotNavMesh::IsLoaded())
 				setMoveTo(origin);
@@ -3691,42 +4327,60 @@ void CBotEmpires::tickEmpiresVehicle()
 			bool researchDone[EmpiresCommanderEconomy::kResearchItemCount] = {};
 			const bool haveResearch = EmpiresReadTeamResearch(team, researchDone);
 			float budget = -1.0f;
-			if (!v.buyInPlace)
+			float poolNow = -1.0f;
+			float wagesNow = 0.0f;
+			float reserveNow = 0.0f;
+			if (EmpiresTeamResources(team, poolNow))
 			{
-				float pool = -1.0f;
-				if (EmpiresTeamResources(team, pool))
+				if (v.buyInPlace)
 				{
-					const float wages = (std::max)(0.0f, EmpiresPlayerWages(m_pEdict));
-					const float reserve = lawlietBuyer ? 0.0f :
+					budget = poolNow;
+				}
+				else
+				{
+					wagesNow = (std::max)(0.0f, EmpiresPlayerWages(m_pEdict));
+					reserveNow = lawlietBuyer ? 0.0f :
 						EmpiresTeamEconomy::ActiveReserve(
 							EmpiresTeamEconomy::Team(team), gpGlobals->curtime);
-					budget = wages + (std::max)(0.0f, pool - reserve);
+					budget = wagesNow + (std::max)(0.0f, poolNow - reserveNow);
 				}
 			}
-			bool wantApc = lawlietBuyer;
-			if (!lawlietBuyer && !jeep && !v.buyInPlace && haveResearch &&
-				researchDone[EmpiresCommanderEconomy::kResearchApcSpawn])
+			const TeamVehicleSaturation buySat = ScanTeamVehicleSaturation(this, team, 1);
+			const bool wantApc = lawlietBuyer || (!jeep && !v.buyInPlace && buySat.needFirstApc);
+			bool allowHeavyTier = true;
+			if (!v.buyInPlace && !lawlietBuyer && !jeep)
 			{
-				bool hasApc = false;
-				const int maxEnts = engine->GetEntityCount();
-				for (int eIdx = gpGlobals->maxClients + 1; eIdx < maxEnts; ++eIdx)
+				const EmpiresTeamEconomy::TeamState& moneyNow = EmpiresTeamEconomy::Team(team);
+				const EmpiresVehicleLoadout::VehicleResourceTierDecision buyTier =
+					EmpiresVehicleLoadout::EvaluateVehicleResourceTiers(
+						poolNow, wagesNow, moneyNow.vehicleCost, reserveNow,
+						rcbot_empires_vehicle_min_res.GetFloat(),
+						rcbot_empires_vehicle_heavy_min_res.GetFloat(),
+						buySat.humanCommander, EmpiresTeamDirectorBaseAlertActive(team), buySat.needFirstApc);
+				if (!buyTier.allowCombatTank && !buyTier.apcOnlyException)
 				{
-					edict_t* ent = engine->PEntityOfEntIndex(eIdx);
-					if (ent == nullptr || ent->IsFree() || !IsClass(ent, "emp_vehicle") ||
-						CClassInterface::getTeam(ent) != team || !EmpiresVehicleAlive(this, ent))
-						continue;
-					const int ch = EmpiresVehicleReadInt(this, ent, "m_iChassis", -1);
-					if (ch == 1 || ch == 9)
-					{
-						hasApc = true;
-						break;
-					}
+					RCBOT_DIAG("[RCBOT2] vehicle skip userid=%d reason=min-res-abort pool=%.0f min=%.0f human_cmd=%d\n",
+						userId, poolNow, buyTier.effectiveMinRes, buySat.humanCommander ? 1 : 0);
+					resetEmpiresVehicle("min-res-abort", 10.0f);
+					return;
 				}
-				wantApc = !hasApc;
+				allowHeavyTier = buyTier.allowHeavyOrMedium;
 			}
 			v.purchaseLoadout = EmpiresVehicleLoadout::ChoosePurchaseLoadout(
 				nf, jeep, haveResearch ? researchDone : nullptr, budget, wantApc,
-				rcbot_empires_vehicle_missiles.GetBool());
+				rcbot_empires_vehicle_missiles.GetBool(), allowHeavyTier);
+			// Wave 3 (Task 4) + Wave 4b: Log researched tiers, budget, heavy gate, and chosen chassis at purchase.
+			RCBOT_DIAG("[RCBOT2] vehicle purchase-choice userid=%d team=%d tiers=med:%d,heavy:%d,comp:%d,gas:%d,apc:%d "
+				"budget=%.0f heavy_ok=%d chosen=%s chassis=%d cost=%d jeep=%d apc=%d missile=%d\n",
+				userId, team,
+				haveResearch && researchDone[EmpiresCommanderEconomy::kResearchMediumTank] ? 1 : 0,
+				haveResearch && researchDone[EmpiresCommanderEconomy::kResearchHeavyTank] ? 1 : 0,
+				haveResearch && researchDone[EmpiresCommanderEconomy::kResearchCompositeArmor] ? 1 : 0,
+				haveResearch && researchDone[EmpiresCommanderEconomy::kResearchGasTurbineEngine] ? 1 : 0,
+				haveResearch && researchDone[EmpiresCommanderEconomy::kResearchApcSpawn] ? 1 : 0,
+				budget, allowHeavyTier ? 1 : 0, EmpiresVehicleLoadout::ChassisTypeName(v.purchaseLoadout.chassis),
+				v.purchaseLoadout.chassis, v.purchaseLoadout.estimatedCost, jeep ? 1 : 0,
+				v.purchaseLoadout.isApc() ? 1 : 0, v.purchaseLoadout.missileSlot >= 0 ? 1 : 0);
 			if (v.purchaseLoadout.isApc())
 				RCBOT_DIAG("[RCBOT2] vehicle apc-buy userid=%d team=%d chassis=%d cost=%d\n",
 					userId, team, v.purchaseLoadout.chassis, v.purchaseLoadout.estimatedCost);
@@ -3804,9 +4458,12 @@ void CBotEmpires::tickEmpiresVehicle()
 			v.vehicle = seated;
 			v.vehicleIndex = inVehicle;
 			v.failures = 0;
+			v.wantJeep = false;
 			const Vector at = CBotGlobals::entityOrigin(seated);
 			LogEmpiresVehicleEcon("after", userId, getTeam(), m_pEdict);
 			v.loadoutVerify = true; // log the bought loadout once (3.10f)
+			if (team >= 0 && team < 4)
+				++s_teamVehiclesBought[team];
 			RCBOT_DIAG("[RCBOT2] vehicle bought userid=%d vehicle=%d chassis=%d pos=(%.0f %.0f %.0f) seated=1\n",
 				userId, inVehicle, EmpiresVehicleReadInt(this, seated, "m_iChassis", -1), at.x, at.y, at.z);
 			v.lastVehicleOrigin = at;
@@ -3872,6 +4529,8 @@ void CBotEmpires::tickEmpiresVehicle()
 		const Vector at = CBotGlobals::entityOrigin(found);
 		LogEmpiresVehicleEcon("after", userId, getTeam(), m_pEdict);
 		v.loadoutVerify = true; // log the bought loadout once (3.10f)
+		if (team >= 0 && team < 4)
+			++s_teamVehiclesBought[team];
 		RCBOT_DIAG("[RCBOT2] vehicle bought userid=%d vehicle=%d chassis=%d pos=(%.0f %.0f %.0f) dist=%.0f\n",
 			userId, v.vehicleIndex, EmpiresVehicleReadInt(this, found, "m_iChassis", -1), at.x, at.y, at.z, bestDistance);
 		setStage(EmpiresVehicleStage::APPROACH, 40.0f);
@@ -4075,7 +4734,10 @@ void CBotEmpires::tickEmpiresVehicle()
 		{
 			int side = -1;
 			bool armorDamaged = false;
-			if (!VehicleNeedsBaseRepair(this, hurt, 120.0f, side, armorDamaged))
+			const bool isCv = IsCommandVehicleEntity(this, hurt);
+			const bool otherWork = isCv && !r.guardOrder &&
+				(EmpiresEngibotHasPendingBuildingWork(this, team) || HasDamagedCombatVehicleInLeash(this, team, hurt));
+			if (!VehicleNeedsBaseRepair(this, hurt, 120.0f, side, armorDamaged, true, r.guardOrder, otherWork))
 			{
 				r = RepairRequest();
 				resetEmpiresVehicle("repair-done", 3.0f);
@@ -4201,6 +4863,8 @@ void CBotEmpires::tickEmpiresVehicle()
 		const Vector faceLocal(mid.x + kDirX[side] * hx, mid.y + kDirY[side] * hy, mid.z);
 		Vector face;
 		VectorTransform(faceLocal, toWorld, face);
+		Vector hullCenter;
+		VectorTransform(mid, toWorld, hullCenter);
 		const float reach = (NearestOnVehicle(hurt, eye) - eye).Length();
 		const char* kit = team == 2 ? "weapon_emp_nf_engineer_kit" : "weapon_emp_imp_engineer_kit";
 		const edict_t* weapon = CClassInterface::getCurrentWeapon(m_pEdict);
@@ -4214,43 +4878,46 @@ void CBotEmpires::tickEmpiresVehicle()
 		// Without readable side armor there is nothing to walk round for.
 		// Armor only matters when some side is below full.
 		const bool armorKnown = r.armorDamaged;
-		// Armor work needs the middle of the side (from a corner the kit hits the
-		// neighbour side, run 223745); hull work only needs reach.
-		const bool standing = armorKnown ? atSide && Dist2D(getOrigin(), goal) < 60.0f && reach < 95.0f :
-			reach < 75.0f;
-		// Aim at the nearest OBB point when a kit trace actually hits the vehicle there;
-		// on large sloped hulls (especially Command Vehicles) the OBB corner can be empty air,
-		// so fall back to the vehicle's center where the solid body sits.
-		auto pickRepairAim = [&]() -> Vector {
-			const Vector nearest = NearestOnVehicle(hurt, eye);
-			Vector center;
-			VectorTransform(mid, toWorld, center);
-			if (enginetrace != nullptr)
-			{
-				Vector dir = nearest - eye;
-				const float len = dir.Length();
-				if (len > 1.0f)
-				{
-					trace_t tr;
-					Ray_t ray;
-					ray.Init(eye, eye + dir * (145.0f / len));
-					CTraceFilterSimple filter(m_pEdict->GetUnknown(), 0);
-					enginetrace->TraceRay(ray, MASK_SHOT, &filter, &tr);
-					if (tr.m_pEnt != nullptr && hurt->GetUnknown() != nullptr &&
-						tr.m_pEnt == hurt->GetUnknown()->GetBaseEntity())
-						return nearest;
-				}
-			}
-			return center;
-		};
+		// Wave 3 (Task 1): Accept standing=1 only when the real 100-HU engineer kit ray actually
+		// hits the vehicle hull (not empty air inside an overhanging OBB on tanks/AFVs).
+		Vector kitAim = hullCenter;
+		float kitHitDist = 999.0f;
+		const bool kitHits = FindVehicleKitAimPoint(m_pEdict, hurt, eye, face, hullCenter, kitAim, &kitHitDist);
+		const bool centeredOnSide = atSide &&
+			((kDirY[side] != 0.0f) ? (std::fabs(me.x - mid.x) <= hx * 0.85f + 24.0f)
+				: (std::fabs(me.y - mid.y) <= hy * 0.85f + 24.0f));
+		const bool standing = kitHits && (!armorKnown || centeredOnSide);
+		const float engibotRate = EmpiresIsEngibot(m_pEdict) ? rcbot_empires_engibot_build_rate.GetFloat() : 1.0f;
+		const bool canWeldTick = EmpiresTeamDirector::EngibotBuildDutyActive(now, engibotRate);
+		const float rateScale = engibotRate < 0.99f ? (1.0f / (std::max)(0.2f, engibotRate)) : 1.0f;
 		if (!standing)
 		{
-			// Pressed against the hull (reach 15, run 223126): step out first,
-			// walking along it toward a corner just rubs.
 			Vector walkTo = goal;
-			if (reach < 45.0f)
+			if (atSide && !kitHits)
 			{
-				Vector out = eye - NearestOnVehicle(hurt, eye);
+				// OBB overhangs the actual chassis (AFV, tank gun barrel): move straight toward
+				// the real hull surface on this side so the 100-HU kit trace connects.
+				Vector realSurface;
+				if (FindVehicleRealSurfaceOnSide(m_pEdict, hurt, goal, hullCenter, realSurface))
+				{
+					Vector outFromHull = goal - realSurface;
+					outFromHull.z = 0.0f;
+					if (outFromHull.Length() > 1.0f)
+						walkTo = realSurface + outFromHull.Normalized() * 32.0f;
+					else
+						walkTo = realSurface;
+				}
+				else
+				{
+					const Vector closerLocal(mid.x + kDirX[side] * (std::max)(24.0f, hx - 35.0f),
+						mid.y + kDirY[side] * (std::max)(24.0f, hy - 35.0f), mins.z);
+					VectorTransform(closerLocal, toWorld, walkTo);
+				}
+			}
+			else if (!atSide && kitHits && kitHitDist < 42.0f)
+			{
+				// Pressed against the solid chassis while walking round to another side: step out first.
+				Vector out = eye - kitAim;
 				out.z = 0.0f;
 				if (out.Length() < 1.0f)
 					out = getOrigin() - CBotGlobals::entityOrigin(hurt);
@@ -4269,13 +4936,12 @@ void CBotEmpires::tickEmpiresVehicle()
 				m_pSchedules->freeMemory();
 			setMoveTo(walkTo);
 			v.assistOverride = false;
-			// The hull mends from any side: work while passing close by. With readable armor too: a blocked
-			// side centre kept the engineer walking round without one weld for 20 s while the APC died
-			// (Canyon 20261129-120448, #17 at APC 500: reach 47-76, hp 55 never rose).
-			if (kitActive && reach < 85.0f && (!armorKnown || rcbot_empires_repair_weld_passing.GetBool()))
+			// Weld while passing only when the real 100-HU kit trace connects with the hull.
+			if (kitActive && kitHits && (!armorKnown || rcbot_empires_repair_weld_passing.GetBool()))
 			{
-				VectorAngles(pickRepairAim() - eye, v.view);
-				v.buttons = IN_ATTACK;
+				VectorAngles(kitAim - eye, v.view);
+				if (canWeldTick)
+					v.buttons = IN_ATTACK;
 				v.assistOverride = true;
 			}
 			// No headway to the side (blocked corner, run 221432): try the next one.
@@ -4297,16 +4963,12 @@ void CBotEmpires::tickEmpiresVehicle()
 		else
 		{
 			v.assistOverride = true;
-			VectorAngles(pickRepairAim() - eye, v.view);
-			if (kitActive)
+			VectorAngles(kitAim - eye, v.view);
+			if (kitActive && canWeldTick)
 				v.buttons = IN_ATTACK;
-			// The OBB overhangs the hull (gun barrel at the front, left side):
-			// at reach 61-87 the 100-unit kit trace missed and front/left never
-			// mended, at reach 40-44 rear/right did (run 120808). No gain for
-			// 1.5 s → close in on the hull while welding.
-			if (now - v.assistLastRise > 1.5f && reach > 30.0f)
+			if (now - v.assistLastRise > 1.5f * rateScale && kitHitDist > 30.0f)
 				v.forward = 150.0f;
-			if (now - v.assistLastRise > 4.0f)
+			if (now - v.assistLastRise > 4.0f * rateScale)
 			{
 				v.assistSide = kNextSide[side];
 				v.assistLastRise = now;
@@ -4321,9 +4983,9 @@ void CBotEmpires::tickEmpiresVehicle()
 			float hp = -1.0f;
 			ReadVehicleHealth(hurt, hp);
 			RCBOT_DIAG("[RCBOT2] vehicle repair-assist userid=%d veh=%d hp=%.0f armor=%d/%d/%d/%d side=%d my_side=%d "
-				"standing=%d reach=%.0f kit=%d\n", userId, engine->IndexOfEdict(hurt), hp,
+				"standing=%d kit_hit=%d hit_dist=%.0f reach=%.0f kit=%d\n", userId, engine->IndexOfEdict(hurt), hp,
 				ReadArmorSide(hurt, 0), ReadArmorSide(hurt, 1), ReadArmorSide(hurt, 2), ReadArmorSide(hurt, 3),
-				side, mySide, standing ? 1 : 0, reach, kitActive ? 1 : 0);
+				side, mySide, standing ? 1 : 0, kitHits ? 1 : 0, kitHitDist, reach, kitActive ? 1 : 0);
 		}
 		return;
 	}
@@ -4573,15 +5235,20 @@ void CBotEmpires::tickEmpiresVehicle()
 				return false;
 			if (e == v.target.get() && now - v.fightSight < 3.0f)
 				return true;
+			const int eIdx = e != nullptr ? engine->IndexOfEdict(e) : -1;
+			const bool isInfantry = eIdx >= 1 && eIdx <= gpGlobals->maxClients;
+			// Wave 3 (Task 5): Cannon shells and missiles collide with grates/fences (CONTENTS_GRATE),
+			// whereas hitscan MG bullets against infantry pass through grates.
+			const int sightMask = isInfantry ? MASK_SHOT : (MASK_SHOT | CONTENTS_GRATE);
 			trace_t hit;
 			Ray_t ray;
 			ray.Init(eye, EntityCenter(e));
 			CTraceFilterWorldOnly worldOnly; // also static props (rocks, crates)
-			enginetrace->TraceRay(ray, MASK_SHOT, &worldOnly, &hit);
+			enginetrace->TraceRay(ray, sightMask, &worldOnly, &hit);
 			if (hit.fraction <= 0.97f)
 				return false;
 			CVehicleSightFilter filter;
-			enginetrace->TraceRay(ray, MASK_SHOT, &filter, &hit);
+			enginetrace->TraceRay(ray, sightMask, &filter, &hit);
 			return hit.fraction > 0.97f ||
 				(hit.m_pEnt != nullptr && e->GetUnknown() != nullptr && hit.m_pEnt == e->GetUnknown()->GetBaseEntity());
 		};
@@ -4731,10 +5398,13 @@ void CBotEmpires::tickEmpiresVehicle()
 			best = bestEmpty;
 			bestScore = bestEmptyScore;
 		}
-		// Armed vehicles shell the enemy command vehicle and base buildings.
+		// Armed vehicles shell the enemy command vehicle, base buildings, and blocking/ordered enemy walls.
 		if (best == nullptr && armed && canDamageArmour)
 		{
 			const char* cv = enemyTeam == 2 ? "emp_nf_commander" : "emp_imp_commander";
+			int hOrderType = 0, hOrderTarget = 0;
+			const bool hasHumanAttack = hasActiveHumanCommanderOrder(&hOrderType, &hOrderTarget) &&
+				hOrderType == EmpiresPriority::kOrderAttackTarget && hOrderTarget > 0;
 			for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 			{
 				edict_t* e = engine->PEntityOfEntIndex(i);
@@ -4742,26 +5412,39 @@ void CBotEmpires::tickEmpiresVehicle()
 					continue;
 				const char* name = e->GetClassName();
 				const bool isCv = std::strcmp(name, cv) == 0;
+				const bool isOrdered = hasHumanAttack && i == hOrderTarget;
+				const bool isWall = std::strncmp(name, "emp_eng_wall", 12) == 0;
 				// Commander-placed buildings use team-neutral classnames (emp_building_barracks, ...);
 				// match all emp_building_* via m_iTeamNum with prefix fallback for map-placed ones.
 				bool isBuilding = std::strncmp(name, "emp_building_", 13) == 0 &&
 					std::strstr(name, "physbox") == nullptr && std::strstr(name, "panel") == nullptr;
-				if (isBuilding)
+				if (isBuilding || isWall)
 				{
 					int buildingTeam = EmpiresVehicleReadInt(this, e, "m_iTeamNum", -1);
 					if (buildingTeam != 2 && buildingTeam != 3)
 						buildingTeam = std::strncmp(name, "emp_building_nf_", 16) == 0 ? 2 :
 							(std::strncmp(name, "emp_building_imp_", 17) == 0 ? 3 : -1);
-					isBuilding = buildingTeam == enemyTeam;
+					const bool enemyStruct = buildingTeam == enemyTeam;
+					if (isWall)
+					{
+						// Breach enemy walls if explicitly ordered OR blocking nearby (< 650 HU while slowed).
+						const float wallDist = Dist2D(origin, CBotGlobals::entityOrigin(e));
+						isBuilding = enemyStruct && (isOrdered || (v.slowSince > 0.0f && wallDist < 650.0f));
+					}
+					else
+					{
+						isBuilding = enemyStruct;
+					}
 				}
 				if (!isCv && !isBuilding)
 					continue;
 				if (isBuilding && EmpiresVehicleReadInt(this, e, "m_iHealth", 1) <= 0)
 					continue;
-				const float score = Dist2D(origin, CBotGlobals::entityOrigin(e)) + (isCv ? 0.0f : 500.0f);
+				const float score = Dist2D(origin, CBotGlobals::entityOrigin(e)) +
+					(isOrdered ? -2000.0f : (isCv ? 0.0f : 500.0f));
 				// Last resort only (vehicles and infantry come first, user 20.11.), and only what the
 				// driver can see: no shelling through hills and other buildings.
-				if (score < 4000.0f && score < bestScore && inSight(e))
+				if ((isOrdered || score < 4000.0f) && score < bestScore && inSight(e))
 				{
 					bestScore = score;
 					best = e;
@@ -4832,7 +5515,7 @@ void CBotEmpires::tickEmpiresVehicle()
 				Ray_t ray;
 				ray.Init(from, to);
 				CTraceFilterWorldOnly worldOnly;
-				enginetrace->TraceRay(ray, MASK_SHOT, &worldOnly, &hit);
+				enginetrace->TraceRay(ray, MASK_SHOT | CONTENTS_GRATE, &worldOnly, &hit);
 				return hit.fraction > 0.97f;
 			};
 			std::vector<Vector> ownAssets;
@@ -5255,7 +5938,8 @@ void CBotEmpires::tickEmpiresVehicle()
 						{
 							// Canyon/cliff maps: the straight line misses the mesh. Walk back along the own vehicle
 							// route to the front instead (one route search costs ~35 ms on Canyon: again after 60 s, 20 s without a spot, or when the front moved).
-							if (Dist2D(v.routeStageFor, front) > 500.0f || now - v.routeStageAt > (v.routeStageKnown ? 60.0f : 20.0f) || now < v.routeStageAt)
+							if ((Dist2D(v.routeStageFor, front) > 500.0f || now - v.routeStageAt > (v.routeStageKnown ? 60.0f : 20.0f) || now < v.routeStageAt) &&
+								EmpiresHeavyBudgetCanStart(false))
 							{
 								v.routeStageFor = front;
 								v.routeStageAt = now;
@@ -6056,9 +6740,11 @@ void CBotEmpires::tickEmpiresVehicle()
 	if (health > 0.0f && v.maxHealth > 0.0f)
 	{
 		const float hullFrac = health / v.maxHealth;
-		// One weak side: turn a strong one to the enemy (below). Back only when
-		// every side is nearly through or the hull is low.
-		const bool armorGone = bestSide >= 0 && bestArmor < 0.3f;
+		float totalMax = v.maxHealth;
+		for (int k = 0; k < 4; ++k)
+			if (v.armorMaxSeen[k] > 0)
+				totalMax += static_cast<float>(v.armorMaxSeen[k]);
+		const float totalFrac = totalMax > 0.0f ? total / totalMax : hullFrac;
 		// 3.10d / 3.10b: an MG sharing its button with the cannon (adopted vehicle, other loadout)
 		// cannot be used on infantry (mg-mixed), or heavy weapons are empty; refit/rearm on a pad
 		// (or crate/ammo-call). Supports all refittable tank chassis (Light/AFV, Medium, Heavy).
@@ -6102,7 +6788,35 @@ void CBotEmpires::tickEmpiresVehicle()
 			}
 		}
 		const bool spawnApcHull = IsApcChassis(chassis) && !EmpiresLawlietIsCrew(team, client);
-		const float retreatHull = spawnApcHull ? rcbot_empires_apc_retreat_hull.GetFloat() : 0.4f;
+		// Wave 3 (Task 3): Compute distance to nearest finished own repair station for the
+		// retreat distance buffer (earlier retreat when far from a safe pad).
+		float nearestPadDist = -1.0f;
+		if (!lawlietDrive && !v.retreating && !v.billNye && !v.commanderCV)
+		{
+			for (int pi = gpGlobals->maxClients + 1; pi < gpGlobals->maxEntities; ++pi)
+			{
+				edict_t* pe = engine->PEntityOfEntIndex(pi);
+				if (pe == nullptr || pe->IsFree() || pe->GetClassName() == nullptr)
+					continue;
+				if (std::strncmp(pe->GetClassName(), "emp_building_", 13) != 0 ||
+					std::strstr(pe->GetClassName(), "repairstation") == nullptr)
+					continue;
+				const int pTeam = EmpiresVehicleReadInt(this, pe, "m_iTeamNum", -1);
+				if (pTeam != team && (pTeam == 2 || pTeam == 3))
+					continue;
+				const int pHp = EmpiresVehicleReadInt(this, pe, "m_iHealth", 0);
+				const int pMax = EmpiresVehicleReadInt(this, pe, "m_iMaxHealth", 0);
+				if (pHp <= 0 || (pMax > 0 && pHp < pMax))
+					continue;
+				const float d = Dist2D(origin, CBotGlobals::entityOrigin(pe));
+				if (nearestPadDist < 0.0f || d < nearestPadDist)
+					nearestPadDist = d;
+			}
+		}
+		const EmpiresVehicleLoadout::VehicleRetreatEval retreatEval =
+			EmpiresVehicleLoadout::EvaluateVehicleRetreat(hullFrac, totalFrac,
+				worstSide >= 0, worstArmor, bestArmor >= 0.0f ? bestArmor : 1.0f,
+				nearestPadDist, spawnApcHull, rcbot_empires_apc_retreat_hull.GetFloat());
 		// 5.14a: a park spot under fire (hit from out of sight: turrets, mortars, rockets) is given up.
 		if (spawnApcHull && !v.retreating && v.goalValid && v.goalKind == 2 && v.supportKnown &&
 			Dist2D(origin, v.supportSpot) < 300.0f)
@@ -6160,8 +6874,8 @@ void CBotEmpires::tickEmpiresVehicle()
 				v.apcHitWinTotal = total;
 			}
 		}
-		if (!lawlietDrive && !v.retreating && !v.billNye && !v.commanderCV && (hullFrac < retreatHull || armorGone || apcFlee) &&
-			now >= v.retreatCooldownUntil)
+		if (!lawlietDrive && !v.retreating && !v.billNye && !v.commanderCV &&
+			(retreatEval.shouldRetreat || apcFlee) && now >= v.retreatCooldownUntil)
 		{
 			v.retreating = true;
 			v.lastHealth = total;
@@ -6171,9 +6885,28 @@ void CBotEmpires::tickEmpiresVehicle()
 			v.padEntryAttempt = 0;
 			v.padStalls = 0;
 			v.padGiveUp = false;
-			RCBOT_DIAG("[RCBOT2] vehicle retreat userid=%d veh=%d hp=%.0f/%.0f armor=%d/%d/%d/%d max=%d worst=%d "
-				"pos=(%.0f %.0f %.0f)\n", userId, v.vehicleIndex, health, v.maxHealth, armor[0], armor[1],
-				armor[2], armor[3], armorMax, worstSide, origin.x, origin.y, origin.z);
+			v.padExitUntil = 0.0f;
+			v.retreatReverseUntil = 0.0f;
+			v.retreatThreatValid = false;
+			// Wave 3 (Task 3): Reverse for the first meters when disengaging from a forward threat
+			// so the stronger front armor stays pointed toward the enemy.
+			if (target != nullptr && now - v.fightSight < 4.0f)
+			{
+				const float threatBearing = std::fabs(NormalizeYaw(YawTo(origin, targetAt) - heading));
+				if (threatBearing < 95.0f && SafeHeading(origin, heading + 180.0f, 240.0f))
+				{
+					v.retreatReverseUntil = now + 2.6f;
+					v.retreatReverseStart = origin;
+					v.retreatThreatPos = targetAt;
+					v.retreatThreatValid = true;
+					RCBOT_DIAG("[RCBOT2] vehicle retreat-reverse start userid=%d veh=%d threat=(%.0f %.0f) bearing=%.0f\n",
+						userId, v.vehicleIndex, targetAt.x, targetAt.y, threatBearing);
+				}
+			}
+			RCBOT_DIAG("[RCBOT2] vehicle retreat userid=%d veh=%d hp=%.0f/%.0f total=%.2f armor=%d/%d/%d/%d max=%d worst=%d "
+				"pad_dist=%.0f thresh=%.2f/%.2f pos=(%.0f %.0f %.0f)\n", userId, v.vehicleIndex, health, v.maxHealth,
+				totalFrac, armor[0], armor[1], armor[2], armor[3], armorMax, worstSide, nearestPadDist,
+				retreatEval.effectiveHullThreshold, retreatEval.effectiveArmorThreshold, origin.x, origin.y, origin.z);
 		}
 		if (v.retreating)
 		{
@@ -6224,7 +6957,62 @@ void CBotEmpires::tickEmpiresVehicle()
 			{
 				RCBOT_DIAG("[RCBOT2] vehicle %s userid=%d veh=%d hp=%.0f/%.0f armor=%d/%d/%d/%d max=%d refit_sent=%d\n", end, userId,
 					v.vehicleIndex, health, v.maxHealth, armor[0], armor[1], armor[2], armor[3], armorMax, v.refitDone ? 1 : 0);
+				// Wave 3 (Task 3): When finishing on a repair pad, drive straight off along an open
+				// pad exit axis before handing control back to navmesh routing so Medium/Heavy tanks
+				// never pivot 90 degrees into the repair pad side walls/crane.
+				if (v.padStation > 0 && v.padStation < gpGlobals->maxEntities)
+				{
+					edict_t* padEnt = engine->PEntityOfEntIndex(v.padStation);
+					if (padEnt != nullptr && !padEnt->IsFree())
+					{
+						const Vector padC = CBotGlobals::entityOrigin(padEnt);
+						if (Dist2D(origin, padC) < 320.0f)
+						{
+							const std::vector<Vector> exits = RepairPadEntrances(padEnt, padC.z, nullptr, 0);
+							if (!exits.empty())
+							{
+								const Vector noseDir = YawDir(heading);
+								Vector bestDir(0, 0, 0);
+								float bestDot = -2.0f;
+								float bestClear = 360.0f;
+								bool bestRev = false;
+								for (const Vector& ex : exits)
+								{
+									Vector d = ex - padC;
+									d.z = 0.0f;
+									const float len = d.Length2D();
+									if (len < 1.0f)
+										continue;
+									const Vector u = d / len;
+									const float dot = u.x * noseDir.x + u.y * noseDir.y;
+									const bool clearFwd = DriveLineClear(origin, origin + u * (len + 120.0f), v.width * 0.45f, vehicle);
+									const float score = dot + (clearFwd ? 1.5f : 0.0f);
+									if (score > bestDot)
+									{
+										bestDot = score;
+										bestDir = u;
+										bestClear = (std::max)(340.0f, len + v.width * 0.5f);
+										bestRev = dot < 0.0f;
+									}
+								}
+								if (bestDir.Length2D() > 0.5f)
+								{
+									v.padExitStation = v.padStation;
+									v.padExitUntil = now + 6.0f;
+									v.padExitCenter = padC;
+									v.padExitDir = bestDir;
+									v.padExitClearDist = bestClear;
+									v.padExitReverse = bestRev;
+									RCBOT_DIAG("[RCBOT2] vehicle pad-exit start userid=%d veh=%d station=%d reverse=%d clear=%.0f dir=(%.2f %.2f)\n",
+										userId, v.vehicleIndex, v.padExitStation, bestRev ? 1 : 0, bestClear, bestDir.x, bestDir.y);
+								}
+							}
+						}
+					}
+				}
 				v.retreating = false;
+				v.retreatReverseUntil = 0.0f;
+				v.retreatThreatValid = false;
 				v.parkValid = false;
 				v.homeParkValid = false;
 				v.padGiveUp = false;
@@ -6637,8 +7425,9 @@ void CBotEmpires::tickEmpiresVehicle()
 					ranked.empty() ? -1.0f : ranked[0].first, ranked.size() > 1 ? ranked[1].first : -1.0f,
 					v.padEntryAttempt, why);
 			}
-			drivingToPad = Dist2D(origin, pad) >= 140.0f;
-			if (v.padEntryValid && !v.padInside && Dist2D(origin, v.padEntry) < 250.0f)
+			drivingToPad = Dist2D(origin, pad) >= 145.0f;
+			if (v.padEntryValid && !v.padInside &&
+				EmpiresContextSteer::PadEntryAligned(origin.x, origin.y, pad.x, pad.y, v.padEntry.x, v.padEntry.y))
 			{
 				v.padInside = true;
 				v.nextReplan = 0.0f;
@@ -6647,12 +7436,12 @@ void CBotEmpires::tickEmpiresVehicle()
 			if (v.padEntryValid && !v.padInside)
 			{
 				driveTo = v.padEntry;
-				arrive = 150.0f;
+				arrive = 140.0f;
 			}
 			else
 			{
 				driveTo = pad;
-				arrive = 100.0f;
+				arrive = 90.0f;
 				// On the pad follow its axis (entry -> centre), aiming 350 ahead on
 				// the centre line: straight at the centre from a point beside the
 				// entry the tank hit the station building on the pad's side (run
@@ -6666,7 +7455,7 @@ void CBotEmpires::tickEmpiresVehicle()
 					{
 						axis /= len;
 						const float along = (origin.x - pad.x) * axis.x + (origin.y - pad.y) * axis.y;
-						if (along > 150.0f)
+						if (along > 140.0f)
 						{
 							driveTo = pad + axis * (std::max)(0.0f, along - 350.0f);
 							driveTo.z = pad.z;
@@ -6674,7 +7463,7 @@ void CBotEmpires::tickEmpiresVehicle()
 					}
 				}
 			}
-			if (!v.refitDone && Dist2D(origin, pad) < 140.0f && std::fabs(forwardSpeed) < 60.0f &&
+			if (!v.refitDone && Dist2D(origin, pad) < 165.0f && std::fabs(forwardSpeed) < 65.0f &&
 				now >= v.refitNext && helpers != nullptr)
 			{
 				const bool nf = team == 2;
@@ -6962,6 +7751,44 @@ void CBotEmpires::tickEmpiresVehicle()
 			return;
 		}
 	}
+	// Wave 3 (Task 3): Straight drive-off from the repair pad platform along an open exit axis
+	// so Medium/Heavy tanks clear the pad walls/crane cleanly before turning onto a navmesh route.
+	if (v.padExitUntil > 0.0f && !v.retreating && !v.commanderCV)
+	{
+		const float distFromPad = Dist2D(origin, v.padExitCenter);
+		const float exitYaw = RAD2DEG(std::atan2(v.padExitDir.y, v.padExitDir.x));
+		const float moveYaw = v.padExitReverse ? NormalizeYaw(heading + 180.0f) : heading;
+		const bool safeExit = SafeHeading(origin, moveYaw, 240.0f);
+		if (distFromPad >= v.padExitClearDist || now >= v.padExitUntil || !safeExit)
+		{
+			RCBOT_DIAG("[RCBOT2] vehicle pad-exit end userid=%d veh=%d reason=%s dist=%.0f\n",
+				userId, v.vehicleIndex,
+				distFromPad >= v.padExitClearDist ? "cleared" : (!safeExit ? "edge" : "timeout"), distFromPad);
+			v.padExitUntil = 0.0f;
+			v.padExitStation = -1;
+			v.nextReplan = 0.0f;
+		}
+		else
+		{
+			// Steer gently to track the pad centerline without pivoting into the side walls.
+			const Vector alongTarget = v.padExitCenter + v.padExitDir * (distFromPad + 260.0f);
+			const float wantYaw = YawTo(origin, alongTarget);
+			const float steerErr = v.padExitReverse
+				? NormalizeYaw(NormalizeYaw(wantYaw + 180.0f) - heading)
+				: NormalizeYaw(wantYaw - heading);
+			float padSide = (std::max)(-0.55f, (std::min)(0.55f, -steerErr / 35.0f)) * kMaxMove;
+			if (v.padExitReverse)
+				padSide = -padSide;
+			const float absSpd = std::fabs(forwardSpeed);
+			v.forward = v.padExitReverse
+				? (forwardSpeed < -240.0f ? 0.0f : -kMaxMove * 0.85f)
+				: (absSpd < 260.0f ? kMaxMove * 0.85f : 0.0f);
+			v.side = padSide;
+			v.buttons = 0;
+			v.view = QAngle(0, exitYaw, 0);
+			return;
+		}
+	}
 	// Run the same throttle and steering sequence in both modes. Use the real
 	// driver input path and stop sampling before handing control back to the bot.
 	if (turnTest)
@@ -7030,7 +7857,8 @@ void CBotEmpires::tickEmpiresVehicle()
 		const Vector routeTarget = driveTo;
 		const edict_t* drivenCV = v.commanderCV ? vehicle : nullptr;
 		const edict_t* sightVehicle = v.padInside ? nullptr : vehicle;
-		if (now >= v.nextReplan || Dist2D(v.routeGoal, driveTo) > 500.0f)
+		if ((now >= v.nextReplan || Dist2D(v.routeGoal, driveTo) > 500.0f) &&
+			EmpiresHeavyBudgetCanStart(v.route.empty() && Dist2D(origin, driveTo) <= 600.0f, Dist2D(origin, driveTo)))
 		{
 			const bool sameGoal = Dist2D(v.routeGoal, driveTo) <= 500.0f;
 			v.nextManeuver = 0.0f;
@@ -7159,17 +7987,25 @@ void CBotEmpires::tickEmpiresVehicle()
 			// Off the route: plan again soon.
 			if (Dist2D(origin, v.route[v.routeIndex]) > 1200.0f)
 				v.nextReplan = (std::min)(v.nextReplan, now + 0.5f);
-			// Scan ahead along the route (up to ~1100 HU, cached per routeIndex) for the next tight passage
-			// using world + static props + solid buildings/gates, so both lookahead and context steering
-			// prepare before entering the bend in front of a gate.
+			// Scan ahead along the route (up to ~1100 HU, cached per routeIndex and short time/distance window)
+			// for the next tight passage using world + static props + solid buildings/gates, so both lookahead
+			// and context steering prepare before entering the bend in front of a gate.
+			const bool rayCacheOn = rcbot_empires_ray_lookahead_cache.GetBool();
+			const bool narrowWindowFresh = rayCacheOn &&
+				v.ctxNarrowRouteSize == v.route.size() &&
+				now >= v.ctxNarrowAtTime && (now - v.ctxNarrowAtTime) <= EmpiresPerf::VehicleLookaheadCacheEntry::kMaxAgeSec &&
+				Dist2D(origin, v.ctxNarrowOrigin) <= EmpiresPerf::VehicleLookaheadCacheEntry::kMaxMoveHU &&
+				(!v.ctxNarrow || v.ctxGateRouteIndex >= v.routeIndex);
 			if (rcbot_empires_vehicle_context_steer.GetBool() && enginetrace != nullptr &&
-				v.routeIndex < v.route.size() &&
+				v.routeIndex < v.route.size() && !narrowWindowFresh &&
 				(v.ctxNarrowIndex != v.routeIndex || v.ctxNarrowRouteSize != v.route.size() ||
 					Dist2D(v.ctxNarrowAt, v.route[v.routeIndex]) > 1.0f))
 			{
 				v.ctxNarrowIndex = v.routeIndex;
 				v.ctxNarrowRouteSize = v.route.size();
 				v.ctxNarrowAt = v.route[v.routeIndex];
+				v.ctxNarrowAtTime = now;
+				v.ctxNarrowOrigin = origin;
 				v.ctxNarrow = false;
 				v.ctxGateRouteIndex = static_cast<std::size_t>(-1);
 				CVehicleSightFilter gateFilter(vehicle);
@@ -7193,28 +8029,35 @@ void CBotEmpires::tickEmpiresVehicle()
 					const float candAxis = YawTo(cand, v.route[axisEnd]);
 					const Vector dir = YawDir(candAxis);
 					const Vector side(-dir.y, dir.x, 0.0f);
+					const float sideRayLen = halfWidth + 300.0f;
 					float narrowest = 1.0e9f;
+					bool foundTight = false;
 					for (const float ahead : {0.0f, 200.0f})
 					{
 						const Vector at = cand + dir * ahead + Vector(0, 0, 40);
-						float free = 0.0f;
-						for (const float s : {-1.0f, 1.0f})
+						float sideFree[2] = { sideRayLen, sideRayLen };
+						const float signs[2] = { -1.0f, 1.0f };
+						for (int si = 0; si < 2; ++si)
 						{
 							trace_t hit;
 							Ray_t ray;
-							ray.Init(at, at + side * (s * (halfWidth + 300.0f)));
+							ray.Init(at, at + side * (signs[si] * sideRayLen));
 							enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &gateFilter, &hit);
-							free += CtxWallFraction(hit) * (halfWidth + 300.0f);
+							sideFree[si] = CtxWallFraction(hit) * sideRayLen;
 						}
-						narrowest = (std::min)(narrowest, free);
+						if (EmpiresContextSteer::IsTightPassage(sideFree[0], sideFree[1], sideRayLen, v.width))
+						{
+							foundTight = true;
+							narrowest = (std::min)(narrowest, sideFree[0] + sideFree[1]);
+						}
 					}
-					if (narrowest < v.width + 400.0f)
+					if (foundTight)
 					{
 						v.ctxNarrow = true;
 						v.ctxGateRouteIndex = k;
 						v.ctxGatePoint = cand;
 						v.ctxAxis = candAxis;
-						v.ctxGateFree = narrowest - v.width;
+						v.ctxGateFree = (std::max)(0.0f, narrowest - v.width);
 						break;
 					}
 				}
@@ -7223,19 +8066,46 @@ void CBotEmpires::tickEmpiresVehicle()
 			// upcoming tight passage while still approaching it.
 			const float look = (std::max)(350.0f, (std::min)(1400.0f, 300.0f + speed * 0.7f));
 			std::size_t pick = v.routeIndex;
-			float along = Dist2D(origin, v.route[v.routeIndex]);
-			for (std::size_t k = v.routeIndex + 1; k < v.route.size(); ++k)
+			const bool lookCacheHit = rayCacheOn &&
+				v.ctxLookCache.Matches(now, origin.x, origin.y, origin.z, heading, v.routeIndex, v.route.size()) &&
+				v.ctxLookCache.narrow == v.ctxNarrow &&
+				v.ctxLookCache.gateRouteIndex == v.ctxGateRouteIndex &&
+				v.ctxLookCache.pickedIndex >= v.routeIndex &&
+				v.ctxLookCache.pickedIndex < v.route.size();
+			if (lookCacheHit)
 			{
-				if (!v.routePrecise.empty() && precisePoint(k - 1))
-					break;
-				if (v.ctxNarrow && k > v.ctxGateRouteIndex)
-					break;
-				along += Dist2D(v.route[k - 1], v.route[k]);
-				if (along > look || std::fabs(v.route[k].z - origin.z) > 200.0f ||
-					RCBotNavMesh::VehicleClipBlocks(origin, v.route[k], v.width) ||
-					!DriveLineClear(origin, v.route[k], v.width * 0.5f, sightVehicle))
-					break;
-				pick = k;
+				pick = v.ctxLookCache.pickedIndex;
+			}
+			else
+			{
+				float along = Dist2D(origin, v.route[v.routeIndex]);
+				for (std::size_t k = v.routeIndex + 1; k < v.route.size(); ++k)
+				{
+					if (!v.routePrecise.empty() && precisePoint(k - 1))
+						break;
+					if (v.ctxNarrow && k > v.ctxGateRouteIndex)
+						break;
+					along += Dist2D(v.route[k - 1], v.route[k]);
+					if (along > look || std::fabs(v.route[k].z - origin.z) > 200.0f ||
+						RCBotNavMesh::VehicleClipBlocks(origin, v.route[k], v.width) ||
+						!DriveLineClear(origin, v.route[k], v.width * 0.5f, sightVehicle))
+						break;
+					pick = k;
+				}
+				if (rayCacheOn)
+				{
+					v.ctxLookCache.valid = true;
+					v.ctxLookCache.cachedAt = now;
+					v.ctxLookCache.origin[0] = origin.x;
+					v.ctxLookCache.origin[1] = origin.y;
+					v.ctxLookCache.origin[2] = origin.z;
+					v.ctxLookCache.heading = heading;
+					v.ctxLookCache.routeIndex = v.routeIndex;
+					v.ctxLookCache.routeSize = v.route.size();
+					v.ctxLookCache.pickedIndex = pick;
+					v.ctxLookCache.narrow = v.ctxNarrow;
+					v.ctxLookCache.gateRouteIndex = v.ctxGateRouteIndex;
+				}
 			}
 			driveTo = v.route[pick];
 			maneuverFrom = pick > 0 ? v.route[pick - 1] : origin;
@@ -7374,6 +8244,7 @@ void CBotEmpires::tickEmpiresVehicle()
 			break;
 		}
 	}
+	bool atPassageNow = false;
 	// Context steering (rcbot_empires_vehicle_context_steer): gate run 20261127-104131, a BE Heavy came in
 	// at -150 for a -83 gate, chased the gate point and pressed its nose into the wall beside it for 10 s.
 	if (rcbot_empires_vehicle_context_steer.GetBool() && onRoute && found && target == nullptr && !v.billNye &&
@@ -7419,6 +8290,7 @@ void CBotEmpires::tickEmpiresVehicle()
 		const Vector& gate = v.ctxNarrow ? v.ctxGatePoint : v.route[v.routeIndex];
 		const float toGate = Dist2D(origin, gate);
 		const bool atPassage = v.ctxNarrow && toGate < CS::kPassagePreview;
+		atPassageNow = atPassage;
 		if (atPassage)
 		{
 			const float entryYaw = CS::EntryAim(origin.x, origin.y, gate.x, gate.y, v.ctxAxis, TurnRadius(chassis, speed));
@@ -7541,8 +8413,9 @@ void CBotEmpires::tickEmpiresVehicle()
 	float forward = kMaxMove * throttle;
 	const float routeSteer = (std::max)(-1.0f, (std::min)(1.0f, -err / 30.0f));
 	// Diagnostic for tight passages (gates): with walls close beside the hull log the heading against
-	// the route segment and the free space to both sides (4 Hz).
-	if (onRoute && v.routeIndex > 0 && v.routeIndex < v.route.size() && now >= v.nextTightLog && enginetrace != nullptr)
+	// the route segment and the free space to both sides (4 Hz). Only trace when diagnostic logging is on.
+	if (rcbot_empires_debug_log.GetBool() && onRoute && v.routeIndex > 0 && v.routeIndex < v.route.size() &&
+		now >= v.nextTightLog && enginetrace != nullptr)
 	{
 		v.nextTightLog = now + 0.25f;
 		const Vector dir = YawDir(heading);
@@ -7723,7 +8596,8 @@ void CBotEmpires::tickEmpiresVehicle()
 	// light tank, AFV, APC, jeep), forwardmove exactly 0, speed <= 20 mph.
 	const bool pivots = chassis == 3 || chassis == 4 || chassis == 5 || chassis == 11 || chassis == 12 ||
 		chassis == 13;
-	if (pivots && std::fabs(err) > 50.0f)
+	const float pivotMinErr = (v.retreating && v.padInside) ? 75.0f : 50.0f;
+	if (pivots && std::fabs(err) > pivotMinErr)
 	{
 		side = err > 0.0f ? -kMaxMove : kMaxMove;
 		forward = forwardSpeed > 150.0f ? -kMaxMove * 0.6f : forwardSpeed < -150.0f ? kMaxMove * 0.6f : 0.0f;
@@ -7856,13 +8730,20 @@ void CBotEmpires::tickEmpiresVehicle()
 		side = 0.0f;
 		forward = forwardSpeed > 60.0f ? -kMaxMove * 0.6f : forwardSpeed < -60.0f ? kMaxMove * 0.6f : 0.0f;
 	}
-	// On the repair pad: creep and stop at the centre (run 20261112-121820
-	// crossed it at 350 u/s and swung into the station walls).
+	// On the repair pad: give Medium/Heavy tanks full climbing torque up the ramp (old 0.3 cap
+	// stalled them halfway up) and brake cleanly onto the platform center (Wave 3 Task 3).
 	if (v.retreating && v.padInside)
 	{
-		forward = (std::min)(forward, kMaxMove * (goalDistance < 500.0f ? 0.3f : 0.5f));
-		if (goalDistance < 350.0f && forwardSpeed > 120.0f)
-			forward = -kMaxMove * 0.6f;
+		float padDist = goalDistance;
+		if (v.padStation > 0 && v.padStation < gpGlobals->maxEntities)
+		{
+			edict_t* padEnt = engine->PEntityOfEntIndex(v.padStation);
+			if (padEnt != nullptr && !padEnt->IsFree())
+				padDist = Dist2D(origin, CBotGlobals::entityOrigin(padEnt));
+		}
+		forward = kMaxMove * EmpiresContextSteer::PadClimbThrottle(padDist, forwardSpeed, forward / kMaxMove);
+		if (padDist < 135.0f)
+			side = 0.0f;
 	}
 	// Bill Nye lining up behind a vehicle: slow down so the turn-around does
 	// not carry the jeep off the end of the road.
@@ -7899,6 +8780,7 @@ void CBotEmpires::tickEmpiresVehicle()
 	// TODO 21: Column spacing: when rolling close behind an own vehicle directly ahead, ease off
 	// throttle / brake gently instead of ramming its rear and triggering mutual stuck-reverses.
 	// Only while rolling (> 60 u/s) so stopped tanks can still steer around or reverse normally.
+	bool friendlyAheadClose = false;
 	if (rcbot_empires_vehicle_spread_push.GetBool() && !v.commanderCV && !v.billNye && !v.retreating &&
 		!lawlietHold && !holdBrake && !facing && v.exitUntil <= 0.0f && forward > 0.0f && forwardSpeed > 60.0f)
 	{
@@ -7916,12 +8798,14 @@ void CBotEmpires::tickEmpiresVehicle()
 			Vector rel = CBotGlobals::entityOrigin(oe) - origin;
 			rel.z = 0.0f;
 			const float d = rel.Length2D();
-			if (d < 1.0f || d >= 380.0f)
+			if (d < 1.0f || d >= 500.0f)
 				continue;
 			const float fwdDot = (rel.x * fwdDir.x + rel.y * fwdDir.y) / d;
 			if (fwdDot > 0.85f && d < nearestAhead)
 				nearestAhead = d;
 		}
+		if (nearestAhead < 500.0f)
+			friendlyAheadClose = true;
 		if (nearestAhead < 260.0f)
 			forward = -kMaxMove * 0.45f;
 		else if (nearestAhead < 380.0f && forwardSpeed > 180.0f)
@@ -7952,6 +8836,38 @@ void CBotEmpires::tickEmpiresVehicle()
 		forward = kMaxMove * (std::max)(-1.0f, (std::min)(1.0f, error / 100.0f));
 		if (requested == 0.0f && speed < 30.0f)
 			forward = 0.0f;
+	}
+
+	// Wave 3 (Task 3): Initial reverse disengage from combat — back up ~320 HU while keeping
+	// the stronger front armor aimed toward the threat before turning around for the pad.
+	bool retreatReversing = false;
+	if (v.retreating && v.retreatReverseUntil > 0.0f && !v.padInside && !v.parkValid && !lawlietDrive)
+	{
+		const float backedDist = Dist2D(origin, v.retreatReverseStart);
+		const bool rearClear = rearSafe &&
+			DriveLineClear(origin, origin + YawDir(heading + 180.0f) * 160.0f, v.width * 0.45f, vehicle);
+		const bool stalledBack = now > v.retreatReverseUntil - 1.6f && speed < 25.0f;
+		if (now >= v.retreatReverseUntil || backedDist >= 320.0f || !rearClear || stalledBack)
+		{
+			RCBOT_DIAG("[RCBOT2] vehicle retreat-reverse end userid=%d veh=%d dist=%.0f reason=%s\n",
+				userId, v.vehicleIndex, backedDist,
+				backedDist >= 320.0f ? "distance" : (!rearClear ? "blocked" : (stalledBack ? "stalled" : "time")));
+			v.retreatReverseUntil = 0.0f;
+			v.nextReplan = 0.0f;
+		}
+		else
+		{
+			retreatReversing = true;
+			forward = forwardSpeed < -280.0f ? 0.0f : -kMaxMove;
+			if (v.retreatThreatValid)
+			{
+				const float frontErr = NormalizeYaw(YawTo(origin, v.retreatThreatPos) - heading);
+				side = (std::max)(-0.8f, (std::min)(0.8f, frontErr / 35.0f)) * kMaxMove;
+			}
+			else
+				side = 0.0f;
+			v.slowSince = 0.0f;
+		}
 	}
 
 	// A rocking tank can repeatedly cross the speed threshold without moving a hull length.
@@ -8065,7 +8981,7 @@ void CBotEmpires::tickEmpiresVehicle()
 			forward = 0.0f;
 		}
 	}
-	else if (!lawlietHold && (padStalled || backTurnStalled || routeStalled || (speed < 40.0f &&
+	else if (!lawlietHold && !retreatReversing && (padStalled || backTurnStalled || routeStalled || (speed < 40.0f &&
 		(applyManeuver || ((forward > 0.0f || haltedByEdge) && !facing && !(v.billNye && v.ramming))))))
 	{
 		if (!padStalled && !backTurnStalled && !routeStalled && v.slowSince == 0.0f)
@@ -8253,6 +9169,30 @@ void CBotEmpires::tickEmpiresVehicle()
 	}
 	if (ram && std::fabs(err) < 15.0f && forward > 0.0f)
 		buttons |= IN_SPEED; // boost into the target
+	else if (rcbot_empires_vehicle_cruise_boost.GetBool() && onRoute && v.routeIndex < v.route.size())
+	{
+		float remainingRouteDist = Dist2D(origin, v.route[v.routeIndex]);
+		for (std::size_t rk = v.routeIndex + 1; rk < v.route.size() && remainingRouteDist < 900.0f; ++rk)
+			remainingRouteDist += Dist2D(v.route[rk - 1], v.route[rk]);
+		EmpiresContextSteer::CruiseBoostInput boostIn;
+		boostIn.enabled = true;
+		boostIn.onRoute = onRoute;
+		boostIn.headingSafe = headingSafe;
+		boostIn.routeTight = routeTight;
+		boostIn.atPassage = atPassageNow;
+		boostIn.isCommanderCV = v.commanderCV;
+		boostIn.inCombatOrHold = v.fightMove || facing || holdBrake || lawlietHold ||
+			(v.retreating && v.padInside) || v.detourActive || v.cvBackUntil > 0.0f ||
+			now < v.reverseUntil || applyManeuver || approachingHold;
+		boostIn.friendlyAhead = friendlyAheadClose;
+		boostIn.absHeadingErrDeg = std::fabs(err);
+		boostIn.throttleFraction = forward / kMaxMove;
+		boostIn.forwardSpeed = forwardSpeed;
+		boostIn.curveSpeedCap = curveSpeed;
+		boostIn.remainingRouteDist = remainingRouteDist;
+		if (EmpiresContextSteer::ShouldCruiseBoost(boostIn))
+			buttons |= IN_SPEED;
+	}
 	// Boomtanking: a sharp turn at speed swings the tail round with the handbrake
 	// instead of a wide arc past the target.
 	if (v.commanderCV && ram && found && std::fabs(err) > 55.0f && forwardSpeed > 300.0f)
@@ -8331,6 +9271,7 @@ void CBotEmpires::tickEmpiresVehicle()
 			v.aimVel = Vector(0, 0, 0);
 			v.aimLastPos = normalCentre;
 			v.aimLastTime = now;
+			v.aimDriftNextAt = 0.0f;
 		}
 		else if (now - v.aimLastTime >= 0.2f)
 		{
@@ -8378,6 +9319,41 @@ void CBotEmpires::tickEmpiresVehicle()
 				const float minAimZ = CBotGlobals::entityOrigin(target).z + 18.0f;
 				if (aim.z < minAimZ)
 					aim.z = minAimZ;
+				VectorAngles(aim - eye, worldView);
+			}
+		}
+		// Wave 3 (Task 5): Human-like vehicle aim error (bell-curve drift + movement error from
+		// bot_empires_combat_aim.h). Exempts stationary buildings so K4 structure destruction stays exact.
+		const bool stationaryBuilding = !infantry && !targetIsVehicle;
+		const float aimErrScale = rcbot_empires_vehicle_aim_error.GetFloat();
+		if (aimErrScale > 0.0f && !stationaryBuilding && range > 1.0f)
+		{
+			if (now >= v.aimDriftNextAt || now < v.aimSince)
+			{
+				v.aimDriftBellYaw = EmpiresCombatAim::BellNoise(
+					randomFloat(-1.0f, 1.0f), randomFloat(-1.0f, 1.0f), randomFloat(-1.0f, 1.0f));
+				v.aimDriftBellPitch = EmpiresCombatAim::BellNoise(
+					randomFloat(-1.0f, 1.0f), randomFloat(-1.0f, 1.0f), randomFloat(-1.0f, 1.0f));
+				v.aimDriftNextAt = now + EmpiresCombatAim::kBaseErrorResampleSeconds;
+			}
+			EmpiresVehicleAim::VehicleAimErrorInput errIn;
+			errIn.errorScale = aimErrScale;
+			errIn.stationaryBuilding = false;
+			errIn.infantryTarget = infantry;
+			errIn.range = range;
+			errIn.timeOnTarget = now - v.aimSince;
+			errIn.ownSpeed = speed;
+			errIn.targetSpeed = Vector(v.aimVel.x, v.aimVel.y, 0.0f).Length();
+			errIn.aimSkill = m_pProfile != nullptr ? m_pProfile->m_fAimSkill : 0.75f;
+			errIn.bellYaw = v.aimDriftBellYaw;
+			errIn.bellPitch = v.aimDriftBellPitch;
+			const EmpiresVehicleAim::VehicleAimErrorOffset errOff =
+				EmpiresVehicleAim::ComputeVehicleAimError(errIn);
+			if (errOff.rightOffset != 0.0f || errOff.upOffset != 0.0f)
+			{
+				Vector fwdVec, rightVec, upVec;
+				AngleVectors(worldView, &fwdVec, &rightVec, &upVec);
+				aim += rightVec * errOff.rightOffset + upVec * errOff.upOffset;
 				VectorAngles(aim - eye, worldView);
 			}
 		}
@@ -8436,7 +9412,7 @@ void CBotEmpires::tickEmpiresVehicle()
 			int blockIndex = -1;
 			Vector blockEnd(0, 0, 0);
 			const bool lineClear = HasClearFireLine(m_pEdict, vehicle, eye, target, &blockWhy, &blockFrac,
-				&blockIndex, &blockEnd);
+				&blockIndex, &blockEnd, !infantry);
 			if (lineClear)
 			{
 				v.fightSight = now;
@@ -8597,6 +9573,84 @@ void CBotEmpires::tickEmpiresVehicle()
 				{
 					buttons &= ~(IN_ATTACK | IN_ATTACK2);
 					why = "fire-group-switch";
+				}
+				// Wave 3 (Task 5): Building/turret no-damage guard (e.g. shells blocked by a fence,
+				// railing, or unseen lip). After 4 s without real HP loss (unless an enemy engineer is
+				// actively repairing), reposition/flank; after 8 s temporarily skip the target.
+				if (!infantry && !targetIsVehicle && ((buttons & (IN_ATTACK | IN_ATTACK2)) != 0))
+				{
+					const int bldHp = EmpiresVehicleReadInt(this, target, "m_iHealth", -1);
+					if (bldHp > 0)
+					{
+						const bool gap = now - v.structFireLastTick > 2.5f;
+						if (v.structFireTarget != targetIndex || gap)
+						{
+							v.structFireTarget = targetIndex;
+							v.structFireHp0 = bldHp;
+							v.structFireHpLast = bldHp;
+							v.structFireTime = 0.0f;
+							v.structFireStage = 0;
+						}
+						else
+						{
+							const float dt = (std::min)(now - v.structFireLastTick, 0.25f);
+							v.structFireTime += dt;
+						}
+						bool enemyRepairing = bldHp > v.structFireHpLast;
+						if (!enemyRepairing && playerinfomanager != nullptr)
+						{
+							const Vector bldPos = CBotGlobals::entityOrigin(target);
+							const char* enemyKit = enemyTeam == 2 ? "weapon_emp_nf_engineer_kit" : "weapon_emp_imp_engineer_kit";
+							for (int ei = 1; ei <= gpGlobals->maxClients && !enemyRepairing; ++ei)
+							{
+								edict_t* ep = engine->PEntityOfEntIndex(ei);
+								if (ep == nullptr || ep->IsFree() || CClassInterface::getTeam(ep) != enemyTeam ||
+									!CBotGlobals::entityIsAlive(ep))
+									continue;
+								if (Dist2D(CBotGlobals::entityOrigin(ep), bldPos) > 280.0f)
+									continue;
+								const edict_t* ewep = CClassInterface::getCurrentWeapon(ep);
+								if (ewep != nullptr && !ewep->IsFree() && ewep->GetClassName() != nullptr &&
+									std::strcmp(ewep->GetClassName(), enemyKit) == 0)
+									enemyRepairing = true;
+							}
+						}
+						if (bldHp < v.structFireHp0)
+						{
+							v.structFireHp0 = bldHp;
+							v.structFireTime = 0.0f;
+							v.structFireStage = 0;
+						}
+						else if (enemyRepairing)
+						{
+							v.structFireTime = 0.0f;
+						}
+						v.structFireHpLast = bldHp;
+						v.structFireLastTick = now;
+
+						const int noDmgStage = EmpiresVehicleAim::EvaluateStructureNoDamage(
+							v.structFireTime, v.structFireHp0, bldHp, enemyRepairing, v.structFireStage);
+						const char* tgtCls = target->GetClassName() != nullptr ? target->GetClassName() : "?";
+						if (noDmgStage == 1)
+						{
+							v.structFireStage = 1;
+							v.fightDir = v.fightDir == 0.0f ? (randomFloat(0.0f, 1.0f) < 0.5f ? 1.0f : -1.0f) : -v.fightDir;
+							v.fireBlockedFlankUntil = now + 5.0f;
+							RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle-fire userid=%d stage=1 reason=building-no-damage-reposition "
+								"target=%d class=%s fired=%.1f hp=%d\n", userId, targetIndex, tgtCls, v.structFireTime, bldHp);
+						}
+						else if (noDmgStage == 2)
+						{
+							v.structFireStage = 2;
+							v.fireBlockedSkipTarget = targetIndex;
+							v.fireBlockedSkipUntil = now + 15.0f;
+							v.target = nullptr;
+							v.nextTargetPick = now;
+							v.structFireTarget = -1;
+							RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle-fire userid=%d stage=2 reason=building-no-damage-skip "
+								"target=%d class=%s fired=%.1f hp=%d\n", userId, targetIndex, tgtCls, v.structFireTime, bldHp);
+						}
+					}
 				}
 				// 3.21 diagnosis: one line per MG engagement on infantry (fire time, time the target
 				// moved > 80 u/s, health at start and end).
@@ -9092,7 +10146,24 @@ bool CBotEmpires::handleEmpiresTankEscort()
 		if (claim.engineerUserId >= 0 && claim.engineerUserId != userId && now < claim.until)
 			return false; // another engineer escorts already
 		float bestDist = 3000.0f;
-		for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+		if (rcbot_empires_world_snapshot_cache.GetBool())
+		{
+			const EmpiresWorldSnapshot& snap = GetEmpiresWorldSnapshot();
+			for (const EmpiresSnapshotVehicle& sv : snap.vehicles)
+			{
+				if (!sv.alive || sv.team != team || sv.isCV || IsApcChassis(sv.chassis) ||
+					sv.driverClient <= 0 || sv.driverClient > gpGlobals->maxClients)
+					continue;
+				if (sv.entIndex == m_iEscortRejected && now < m_flEscortCooldownUntil + 60.0f)
+					continue;
+				const float d = Dist2D(origin, sv.origin);
+				if (d > bestDist)
+					continue;
+				bestDist = d;
+				tank = sv.edict;
+			}
+		}
+		else for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 		{
 			if (i == m_iEscortRejected && now < m_flEscortCooldownUntil + 60.0f)
 				continue;
@@ -9283,45 +10354,82 @@ bool CBotEmpires::handleEmpiresWreckDeconstruct()
 		const char* cvClass = team == 2 ? "emp_nf_commander" : "emp_imp_commander";
 		Vector cvPos;
 		bool hasCV = false;
-		for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities && !hasCV; ++i)
-		{
-			edict_t* e = engine->PEntityOfEntIndex(i);
-			if (IsClass(e, cvClass))
-			{
-				cvPos = CBotGlobals::entityOrigin(e);
-				hasCV = true;
-			}
-		}
-
 		int bestIdx = 0;
 		int bestHp = 0;
 		bool bestBay = false;
 		float bestScore = 1.0e9f;
 		float bestDist = 0.0f;
-		for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+		if (rcbot_empires_world_snapshot_cache.GetBool())
 		{
-			edict_t* e = engine->PEntityOfEntIndex(i);
-			if (!IsClass(e, "emp_vehicle"))
-				continue;
-			if (now < s_wreckClaim[i].until)
-				continue;
-			const bool alive = EmpiresVehicleAlive(this, e);
-			int carcassHp = 0;
-			if (alive || !readEmpiresEntityIntProperty(e, "m_iCarcassHealth", carcassHp) || carcassHp <= 0)
-				continue;
-			const Vector at = CBotGlobals::entityOrigin(e);
-			const float distToEng = Dist2D(getOrigin(), at);
-			const float distToBuild = hasFactory ? Dist2D(at, factoryBuild) : 1.0e9f;
-			const float distToCV = hasCV ? Dist2D(at, cvPos) : 1.0e9f;
-			const EmpiresWreckClear::CarcassEval ev = EmpiresWreckClear::EvaluateCarcass(
-				alive, carcassHp, distToEng, hasFactory, distToBuild, hasCV, distToCV);
-			if (!ev.eligible || ev.score >= bestScore)
-				continue;
-			bestScore = ev.score;
-			bestIdx = i;
-			bestHp = carcassHp;
-			bestBay = ev.blocksFactory;
-			bestDist = distToEng;
+			const EmpiresWorldSnapshot& snap = GetEmpiresWorldSnapshot();
+			for (const EmpiresSnapshotVehicle& sv : snap.vehicles)
+			{
+				if (!hasCV && std::strcmp(sv.className, cvClass) == 0)
+				{
+					cvPos = sv.origin;
+					hasCV = true;
+				}
+			}
+			for (const EmpiresSnapshotVehicle& sv : snap.vehicles)
+			{
+				if (std::strcmp(sv.className, "emp_vehicle") != 0 || sv.alive || sv.carcassHealth <= 0)
+					continue;
+				if (sv.entIndex > 0 && sv.entIndex < MAX_EDICTS && now < s_wreckClaim[sv.entIndex].until)
+					continue;
+				if (EmpiresIsEngibot(m_pEdict) && !EmpiresEngibotWithinLeash(m_pEdict, sv.origin))
+					continue;
+				const float distToEng = Dist2D(getOrigin(), sv.origin);
+				const float distToBuild = hasFactory ? Dist2D(sv.origin, factoryBuild) : 1.0e9f;
+				const float distToCV = hasCV ? Dist2D(sv.origin, cvPos) : 1.0e9f;
+				const EmpiresWreckClear::CarcassEval ev = EmpiresWreckClear::EvaluateCarcass(
+					sv.alive, sv.carcassHealth, distToEng, hasFactory, distToBuild, hasCV, distToCV);
+				if (!ev.eligible || ev.score >= bestScore)
+					continue;
+				bestScore = ev.score;
+				bestIdx = sv.entIndex;
+				bestHp = sv.carcassHealth;
+				bestBay = ev.blocksFactory;
+				bestDist = distToEng;
+			}
+		}
+		else
+		{
+			for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities && !hasCV; ++i)
+			{
+				edict_t* e = engine->PEntityOfEntIndex(i);
+				if (IsClass(e, cvClass))
+				{
+					cvPos = CBotGlobals::entityOrigin(e);
+					hasCV = true;
+				}
+			}
+			for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+			{
+				edict_t* e = engine->PEntityOfEntIndex(i);
+				if (!IsClass(e, "emp_vehicle"))
+					continue;
+				if (now < s_wreckClaim[i].until)
+					continue;
+				const bool alive = EmpiresVehicleAlive(this, e);
+				int carcassHp = 0;
+				if (alive || !readEmpiresEntityIntProperty(e, "m_iCarcassHealth", carcassHp) || carcassHp <= 0)
+					continue;
+				const Vector at = CBotGlobals::entityOrigin(e);
+				if (EmpiresIsEngibot(m_pEdict) && !EmpiresEngibotWithinLeash(m_pEdict, at))
+					continue;
+				const float distToEng = Dist2D(getOrigin(), at);
+				const float distToBuild = hasFactory ? Dist2D(at, factoryBuild) : 1.0e9f;
+				const float distToCV = hasCV ? Dist2D(at, cvPos) : 1.0e9f;
+				const EmpiresWreckClear::CarcassEval ev = EmpiresWreckClear::EvaluateCarcass(
+					alive, carcassHp, distToEng, hasFactory, distToBuild, hasCV, distToCV);
+				if (!ev.eligible || ev.score >= bestScore)
+					continue;
+				bestScore = ev.score;
+				bestIdx = i;
+				bestHp = carcassHp;
+				bestBay = ev.blocksFactory;
+				bestDist = distToEng;
+			}
 		}
 		if (bestIdx == 0)
 			return false;
@@ -9440,7 +10548,9 @@ bool CBotEmpires::handleEmpiresWreckDeconstruct()
 
 	setLookVector(kitAim);
 	setLookAtTask(LOOK_VECTOR, 0.25f);
-	if (kitActive && buildItem == 0)
+	if (kitActive && buildItem == 0 &&
+		(!EmpiresIsEngibot(m_pEdict) ||
+			EmpiresTeamDirector::EngibotBuildDutyActive(now, rcbot_empires_engibot_build_rate.GetFloat())))
 	{
 		primaryAttack(true, 0.35f);
 		m_bWreckClearAttacking = true;
@@ -9473,7 +10583,24 @@ bool CBotEmpires::handleEmpiresFactoryBayEnemy()
 
 	edict_t* blocker = nullptr;
 	float bestDist = 1.0e9f;
-	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+	if (rcbot_empires_world_snapshot_cache.GetBool())
+	{
+		for (const EmpiresSnapshotVehicle& sv : GetEmpiresWorldSnapshot().vehicles)
+		{
+			if (std::strcmp(sv.className, "emp_vehicle") != 0)
+				continue;
+			const float distToBay = Dist2D(sv.origin, factoryBuild);
+			const float distToMe = Dist2D(getOrigin(), sv.origin);
+			if (!EmpiresWreckClear::IsEnemyFactoryBlocker(sv.alive, sv.team, team, true, distToBay, distToMe))
+				continue;
+			if (distToMe < bestDist)
+			{
+				bestDist = distToMe;
+				blocker = sv.edict;
+			}
+		}
+	}
+	else for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 	{
 		edict_t* e = engine->PEntityOfEntIndex(i);
 		if (!IsClass(e, "emp_vehicle"))
@@ -9734,6 +10861,8 @@ int EmpiresVehicleDebugCrate(float distance)
 
 void EmpiresVehicleLevelReset()
 {
+	for (int& bought : s_teamVehiclesBought)
+		bought = 0;
 	for (RepairRequest& r : s_repairRequest)
 		r = RepairRequest();
 	for (WreckClaim& c : s_wreckClaim)
@@ -9747,6 +10876,10 @@ void EmpiresVehicleLevelReset()
 	g_maneuverPerf = ManeuverPerf();
 	g_maneuverTick = -1;
 	g_maneuverTickCalls = 0;
+	for (auto& c : s_kitAimCache)
+		c = EmpiresPerf::RepairAimCacheEntry();
+	for (auto& c : s_realSurfaceCache)
+		c = EmpiresPerf::RepairAimCacheEntry();
 }
 
 // Test-only: arm an obstacle for the next NF Light/BE AFV driver (see VehicleObstacleTest).

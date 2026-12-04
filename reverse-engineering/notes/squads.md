@@ -43,6 +43,18 @@ The normal route is `CEmpPlayer::ClientCommand("emp_menu_command", ...)`. Menu a
 
 Timed effects use separate per-player deadlines. Activation writes active ID/time for members present then; join copies points but not active power state. Leave, death, and spawn did not visibly clear the recovered power fields, but persistence is **INFERRED STATIC** and needs runtime verification. No separate power cooldown was found beyond the shared debounce. “Mass Heal” remains unresolved; the central dispatch labels selector 3/action 49 “Instant Heal.”
 
+## Squad orders (F-menu)
+
+Squad leaders issue orders to all same-team, same-squad players via `CEmpPlayer::ClientCommand` →
+`CEmpPlayer::GiveSquadOrder(int order, int targetEnt, Vector const& pos, char const* name)` (`0x65bac0`),
+gated on the leader byte `+0x150c != 0`. It writes the exact same `m_iCommandType` (`+0x1458`),
+`m_vCommandLocation` (`+0x145c`, types 1/2), and `m_iCommandTarget[0]` (`+0x1468`, types 3/4) fields as
+Commander RTS orders (`Command_emp_unit_order`), and distinguishes squad-issued orders via server-side byte
+`+0x152d = 1` (`0` for commander orders, `0x64ed56`). Input codes: `1` = Move, `2` = Attack Location,
+`3` = Attack Target, `4` = Guard (including Guard-on-self where `targetEnt` is the squadleader's entindex;
+does not overwrite `m_vCommandLocation`), `14`/`15`/`30` = Resupply/Heal/Repair (all set `m_iCommandType = 4`
+plus `targetEnt`), `34` = Abort (`m_iCommandType = 0`).
+
 ## Bot inputs and policy boundary
 
 Current checkout reads squad ID, leader marker, position, and mirrored points; members can be grouped from the team roster. Active power ID/time and timed bonus deadlines have NetworkVar wrapper evidence, but a current RCBot reader was not found. The checkout contains an autonomous vacancy-revive transaction that applies bot policy (candidate/Engineer/vacancy/balance checks) and invokes the normal `emp_menu_command 48 1` route. Native Mass Revive itself did not show an Engineer requirement. Do not conflate that policy with native mechanics or interpret trailing `1` as a recovered power ID.

@@ -151,6 +151,38 @@ void TestStaleOldNavigationCannotMutateReplacement()
 		adapter.ActiveKey().orderId == 1502,
 		"HANDOFF-U6 stale result rejected");
 }
+
+void TestStrictHumanOrderAndMoveAnchorHold()
+{
+	Capture capture;
+	CommanderMoveOrderAdapter adapter(CaptureEvent, &capture);
+	StartNavigation(adapter, 1601, 901, 951, NavigationProvider::NAVMESH);
+	adapter.SetOrderMetadata(1, true);
+	Require(adapter.IsStrictHumanOrder() && adapter.CommandType() == 1,
+		"HANDOFF-U7 strict human move metadata tracked");
+	Require(adapter.ObserveNavigationTerminal(Context(901, 951,
+		NavigationProvider::NAVMESH, NavigationTerminalResult::COMPLETE), 10.0),
+		"HANDOFF-U7 move completes");
+	Require(adapter.BeginMoveAnchorHold(10.0, 27.5, Target(10.0f, 20.0f, 30.0f)),
+		"HANDOFF-U7 post-move 25-30s anchor hold begins");
+	Require(adapter.IsMoveAnchorHoldActive(20.0) && adapter.IsMoveAnchorHoldActive(37.4),
+		"HANDOFF-U7 anchor hold active across window");
+	Require(!adapter.IsMoveAnchorHoldActive(37.5),
+		"HANDOFF-U7 anchor hold expires cleanly");
+	// A replacement order cancels an active Move anchor immediately.
+	Require(adapter.BeginMoveAnchorHold(40.0, 28.0, Target(10.0f, 20.0f, 30.0f)),
+		"HANDOFF-U7 second anchor hold begins");
+	adapter.ObserveNewMove(Target(50.0f, 60.0f, 70.0f), 1602, 1, 42, 45.0, 345.0);
+	Require(!adapter.IsMoveAnchorHoldActive(46.0),
+		"HANDOFF-U7 new order clears previous move anchor");
+	// Wave 4: explicit human squadleader orders carry strict + fromSquadLeader metadata.
+	adapter.SetOrderMetadata(4, true, true);
+	Require(adapter.IsStrictHumanOrder() && adapter.IsFromSquadLeader() && adapter.CommandType() == 4,
+		"HANDOFF-U7 squadleader guard metadata tracked");
+	adapter.ObserveAbort(DetailReason::CANCELLED, 47.0);
+	Require(!adapter.IsStrictHumanOrder() && !adapter.IsFromSquadLeader(),
+		"HANDOFF-U7 abort clears squadleader metadata");
+}
 }
 
 int main()
@@ -161,12 +193,14 @@ int main()
 	TestPathStuckMapsToOrderStuck();
 	TestUnreachableMapsToOrderUnreachable();
 	TestStaleOldNavigationCannotMutateReplacement();
+	TestStrictHumanOrderAndMoveAnchorHold();
 	std::puts("HANDOFF-U1 PASS");
 	std::puts("HANDOFF-U2 PASS");
 	std::puts("HANDOFF-U3 PASS");
 	std::puts("HANDOFF-U4 PASS");
 	std::puts("HANDOFF-U5 PASS");
 	std::puts("HANDOFF-U6 PASS");
-	std::puts("RESULT 6/6 PASS");
+	std::puts("HANDOFF-U7 PASS");
+	std::puts("RESULT 7/7 PASS");
 	return 0;
 }

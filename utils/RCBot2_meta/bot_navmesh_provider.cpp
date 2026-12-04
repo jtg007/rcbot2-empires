@@ -38,6 +38,7 @@ struct Route
 	CBot* bot = nullptr;
 	bool active = false;
 	float lastJump = -100.0f;
+	float crouchJumpUntil = 0.0f; // Wave 2 (Stufe 1): hold +duck through low-wall crouch-jump apex
 	float lastSwimLog = -100.0f;
 	bool ladderAligned = false; // swimming: lined up in front of the ladder
 	int jumps = 0;
@@ -153,6 +154,94 @@ bool LedgeAhead(CBot* bot, const Vector& point)
 	if (hit.startsolid || hit.allsolid)
 		return false;
 	return hit.fraction < 1.0f && hit.plane.normal.z < 0.7f;
+}
+
+bool ReadWallStats(edict_t* wall, int& outHp, int& outMaxHp, int& outTeam, float& outTopZ, float& outHeight)
+{
+	outHp = -1;
+	outMaxHp = -1;
+	outTeam = -1;
+	outTopZ = 0.0f;
+	outHeight = 0.0f;
+	if (wall == nullptr || wall->IsFree())
+		return false;
+	outTeam = CClassInterface::getTeam(wall);
+	if (wall->GetUnknown() != nullptr)
+	{
+		if (CBaseEntity* base = wall->GetUnknown()->GetBaseEntity())
+		{
+			if (const datamap_t* map = CBaseEntity_GetDataDescMap(base))
+			{
+				const unsigned hpOff = UTIL_FindInDataMap(map, "m_iHealth");
+				const unsigned maxOff = UTIL_FindInDataMap(map, "m_iMaxHealth");
+				const char* raw = reinterpret_cast<const char*>(base);
+				if (hpOff != 0)
+					outHp = *reinterpret_cast<const int*>(raw + hpOff);
+				if (maxOff != 0)
+					outMaxHp = *reinterpret_cast<const int*>(raw + maxOff);
+			}
+		}
+	}
+	if (ICollideable* col = wall->GetCollideable())
+	{
+		Vector mins(0, 0, 0), maxs(0, 0, 0);
+		col->WorldSpaceSurroundingBounds(&mins, &maxs);
+		outTopZ = maxs.z;
+		outHeight = (std::max)(maxs.z - mins.z, maxs.z - CBotGlobals::entityOrigin(wall).z);
+	}
+	return true;
+}
+
+// Wave 2 (Stufe 1): detect an unbuilt/low emp_eng_wall* right ahead whose real top edge is
+// ~19-52 HU above the bot's feet, so the follower executes a targeted crouch-jump (+jump + +duck).
+bool LowEngineerWallAhead(CBot* bot, const Vector& point, edict_t*& outWall, float& outTopDz)
+{
+	outWall = nullptr;
+	outTopDz = 0.0f;
+	if (enginetrace == nullptr || servergameents == nullptr || bot == nullptr || bot->getEdict() == nullptr)
+		return false;
+	const Vector origin = bot->getOrigin();
+	Vector dir(point.x - origin.x, point.y - origin.y, 0.0f);
+	const float len = dir.Length2D();
+	if (len < 1.0f)
+		return false;
+	dir /= len;
+	const float reach = (std::min)(len, 56.0f);
+	SkipSelfAndPlayers skip(bot->getEdict()->GetIServerEntity());
+	Ray_t ray;
+	ray.Init(origin + Vector(0, 0, 20.0f), origin + dir * reach + Vector(0, 0, 20.0f),
+		Vector(-14.0f, -14.0f, 0.0f), Vector(14.0f, 14.0f, 34.0f));
+	trace_t hit;
+	enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &skip, &hit);
+	if (hit.startsolid || hit.allsolid || hit.fraction >= 1.0f || hit.m_pEnt == nullptr)
+		return false;
+	edict_t* wall = servergameents->BaseEntityToEdict(hit.m_pEnt);
+	if (wall == nullptr || wall->IsFree() ||
+		!RCBotNavStuckBlock::IsEngineerWallClass(wall->GetClassName()) ||
+		EmpiresBotIsBuildingWall(bot, wall))
+		return false;
+	ICollideable* col = wall->GetCollideable();
+	if (col == nullptr)
+		return false;
+	Vector mins(0, 0, 0), maxs(0, 0, 0);
+	col->WorldSpaceSurroundingBounds(&mins, &maxs);
+	float topZ = maxs.z;
+	if (IServerEntity* se = wall->GetIServerEntity())
+	{
+		Ray_t downRay;
+		downRay.Init(Vector(hit.endpos.x, hit.endpos.y, maxs.z + 16.0f),
+			Vector(hit.endpos.x, hit.endpos.y, mins.z - 4.0f));
+		trace_t topHit;
+		enginetrace->ClipRayToEntity(downRay, MASK_PLAYERSOLID, se, &topHit);
+		if (!topHit.startsolid && topHit.fraction < 1.0f)
+			topZ = topHit.endpos.z;
+	}
+	outTopDz = topZ - origin.z;
+	if (RCBotNavStuckBlock::ClassifyWallHeight(outTopDz) !=
+		RCBotNavStuckBlock::WallObstacleClass::CROUCH_JUMP)
+		return false;
+	outWall = wall;
+	return true;
 }
 
 bool DoorDatamapInt(edict_t* door, const char* name, int& value)
@@ -1013,6 +1102,17 @@ void Frame()
 							e != nullptr ? engine->IndexOfEdict(e) : -1,
 							hit.endpos.x, hit.endpos.y, hit.endpos.z,
 							hit.plane.normal.x, hit.plane.normal.y, hit.plane.normal.z);
+						// Wave 2 (Stufe 2): always log HP/MaxHP and team when stuck against emp_eng_walls.
+						if (e != nullptr && RCBotNavStuckBlock::IsEngineerWallClass(hitName))
+						{
+							int wHp = -1, wMax = -1, wTeam = -1;
+							float wTopZ = 0.0f, wHeight = 0.0f;
+							ReadWallStats(e, wHp, wMax, wTeam, wTopZ, wHeight);
+							RCBOT_DIAG("[RCBOT2] navmesh-stuck-wall userid=%d wall=%d hp=%d/%d team=%d bot_team=%d lift=%.0f height=%.1f\n",
+								engine != nullptr ? engine->GetPlayerUserId(bot->getEdict()) : -1,
+								engine != nullptr ? engine->IndexOfEdict(e) : -1,
+								wHp, wMax, wTeam, botTeam, lift, wHeight);
+						}
 						// TODO 3.1 diagnosis: whose vehicle, where, is the bot on foot.
 						if (lift == 2.0f && hit.startsolid && e != nullptr && e->GetClassName() != nullptr &&
 							std::strcmp(e->GetClassName(), "emp_vehicle") == 0 && e->GetCollideable() != nullptr)
@@ -1295,6 +1395,17 @@ void Frame()
 						const RCBotNavStuckBlock::LastExitAction action = RCBotNavStuckBlock::DecideLastExit(esc.lastExitCount,
 							best < 1.0e8f, lastExitHit && onFoot && helpers != nullptr && now - esc.lastRespawnAt > 60.0f);
 						const int uid = engine->GetPlayerUserId(bot->getEdict());
+						// Wave 2 (Stufe 3): solid enemy emp_eng_walls blocking without a short detour ->
+						// notify breach roles (Grenadier/Engineer/Vehicle); Riflemen/Scouts never shoot walls.
+						if (closedDoor != nullptr && RCBotNavStuckBlock::IsEngineerWallClass(closedDoor->GetClassName()))
+						{
+							const int botTeam = CClassInterface::getTeam(bot->getEdict());
+							const int wallTeam = CClassInterface::getTeam(closedDoor);
+							const bool isEnemyWall = (botTeam == 2 || botTeam == 3) &&
+								(wallTeam == 2 || wallTeam == 3) && wallTeam != botTeam;
+							if (isEnemyWall && (best >= 1.0e8f || lastExitHit))
+								EmpiresNotifyBlockedEnemyWall(bot, closedDoor);
+						}
 						if (action == RCBotNavStuckBlock::LastExitAction::ESCAPE)
 						{
 							route.escapeTarget = bestTo;
@@ -1559,11 +1670,33 @@ void Frame()
 			for (const Vector& ladderPoint : route.path.ladderPoints)
 				ladderTarget = ladderTarget || (ladderPoint - route.path.points[route.point]).LengthSqr() < 1.0f;
 			// A jump at a ladder throws the bot off it again.
-			const bool lipAhead = toPoint.z > 4.0f && toPoint.z <= kStepHeight && toPoint.Length2D() < 96.0f &&
+			const bool onGroundNow = (CClassInterface::getPlayerFlags(bot->getEdict()) & FL_ONGROUND) != 0;
+			if (engine->Time() < route.crouchJumpUntil)
+				bot->duck(true);
+			edict_t* lowWall = nullptr;
+			float lowWallDz = 0.0f;
+			const bool lowWallJump = !ladderTarget && onGroundNow &&
+				engine->Time() - route.lastJump > 0.7f &&
+				LowEngineerWallAhead(bot, route.path.points[route.point], lowWall, lowWallDz);
+			if (lowWallJump)
+			{
+				bot->jump();
+				bot->duck(true);
+				route.lastJump = engine->Time();
+				route.crouchJumpUntil = engine->Time() + 0.55f;
+				++route.jumps;
+				int wHp = -1, wMax = -1, wTeam = -1;
+				float wTopZ = 0.0f, wHeight = 0.0f;
+				ReadWallStats(lowWall, wHp, wMax, wTeam, wTopZ, wHeight);
+				RCBOT_DIAG("[RCBOT2] navmesh-wall-crouch-jump userid=%d wall=%d top_dz=%.1f hp=%d/%d team=%d\n",
+					engine->GetPlayerUserId(bot->getEdict()),
+					lowWall != nullptr ? engine->IndexOfEdict(lowWall) : -1,
+					lowWallDz, wHp, wMax, wTeam);
+			}
+			const bool lipAhead = !lowWallJump && toPoint.z > 4.0f && toPoint.z <= kStepHeight && toPoint.Length2D() < 96.0f &&
 				rcbot_empires_nav_lip_jump.GetBool() && LedgeAhead(bot, route.path.points[route.point]);
-			if (!ladderTarget && (toPoint.z > kStepHeight || lipAhead) && toPoint.Length2D() < 96.0f &&
-				engine->Time() - route.lastJump > 0.6f &&
-				(CClassInterface::getPlayerFlags(bot->getEdict()) & FL_ONGROUND) != 0)
+			if (!lowWallJump && !ladderTarget && (toPoint.z > kStepHeight || lipAhead) && toPoint.Length2D() < 96.0f &&
+				engine->Time() - route.lastJump > 0.6f && onGroundNow)
 			{
 				bot->jump();
 				route.lastJump = engine->Time();

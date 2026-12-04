@@ -69,6 +69,17 @@ namespace RCBotCommanderOrder
 		// and provider retry policy remain entirely in the navigation layer.
 		bool Update(double now);
 
+		// Wave 2 / Wave 4: human-order strict metadata (Commander RTS & Squadleader F-menu) & post-Move anchor hold.
+		void SetOrderMetadata(int commandType, bool strictHumanOrder, bool fromSquadLeader = false);
+		int CommandType() const;
+		bool IsStrictHumanOrder() const;
+		bool IsFromSquadLeader() const;
+		bool BeginMoveAnchorHold(double now, double durationSeconds,
+			const RCBotOrder::TargetPosition& origin);
+		bool IsMoveAnchorHoldActive(double now) const;
+		RCBotOrder::TargetPosition MoveAnchorOrigin() const;
+		void ClearMoveAnchorHold();
+
 	private:
 		void Emit(const RCBotOrder::UpdateResult& result);
 		bool SetRuntimeContext(
@@ -87,6 +98,12 @@ namespace RCBotCommanderOrder
 		std::uint64_t m_nextGeneration = 0;
 		std::uint64_t m_lastTerminalNavigationIntentId = 0;
 		RCBotOrderTelemetry::RuntimeContext m_runtimeContext;
+		int m_commandType = 0;
+		bool m_strictHumanOrder = false;
+		bool m_fromSquadLeader = false;
+		bool m_anchorHoldActive = false;
+		double m_anchorHoldUntil = 0.0;
+		RCBotOrder::TargetPosition m_anchorOrigin;
 	};
 }
 

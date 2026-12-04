@@ -97,6 +97,16 @@ namespace RCBotEmpiresSquadJoin
 		// imposing an undocumented maximum ID.
 		return { Status::JOIN, highestSquadId + 1 };
 	}
+
+	// Wave 2: in a pure bot squad, an Engineer (classId == 3) takes squad lead (pos 0)
+	// so Heal Aura and Squad Revive stay active on the leader; if a human is present,
+	// the human always outranks all bots.
+	inline bool ShouldBotEngineerTakeLead(bool squadHasHuman, int candidateClassId, int currentLeaderClassId)
+	{
+		if (squadHasHuman)
+			return false;
+		return candidateClassId == 3 && currentLeaderClassId != 3;
+	}
 }
 
 #endif

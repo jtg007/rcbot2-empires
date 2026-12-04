@@ -173,10 +173,116 @@ inline Result Choose(float heading, float desiredYaw, const float (&danger)[kSlo
 	return r;
 }
 
+inline float PointToSegmentDistSq(Point2D p, Point2D a, Point2D b)
+{
+	const float abx = b.x - a.x;
+	const float aby = b.y - a.y;
+	const float abLenSq = abx * abx + aby * aby;
+	if (abLenSq < 1.0f)
+	{
+		const float dx = p.x - a.x;
+		const float dy = p.y - a.y;
+		return dx * dx + dy * dy;
+	}
+	float t = ((p.x - a.x) * abx + (p.y - a.y) * aby) / abLenSq;
+	if (t < 0.0f)
+		t = 0.0f;
+	else if (t > 1.0f)
+		t = 1.0f;
+	const float dx = p.x - (a.x + abx * t);
+	const float dy = p.y - (a.y + aby * t);
+	return dx * dx + dy * dy;
+}
+
+// Simplify a raw navmesh preview polyline with iterative Douglas-Peucker so small lateral
+// portal zigzags within half a lane (~65 HU) collapse into a smooth straight while real corners
+// and multi-segment bends stay intact.
+inline int SimplifyRoutePolyline(Point2D origin, const Point2D* route, std::size_t count, std::size_t first,
+	Point2D* outPts, int maxOut, float lateralTolerance = 65.0f)
+{
+	if (route == nullptr || first >= count || outPts == nullptr || maxOut < 2)
+		return 0;
+	constexpr int kMaxRaw = 33;
+	Point2D raw[kMaxRaw];
+	int rawCount = 0;
+	raw[rawCount++] = origin;
+	float arc = 0.0f;
+	Point2D prev = origin;
+	for (std::size_t i = first; i < count && rawCount < kMaxRaw; ++i)
+	{
+		const float seg = std::hypot(route[i].x - prev.x, route[i].y - prev.y);
+		if (seg < 1.0f)
+			continue;
+		raw[rawCount++] = route[i];
+		arc += seg;
+		prev = route[i];
+		if (arc > 1900.0f)
+			break;
+	}
+	if (rawCount <= 2)
+	{
+		const int n = rawCount < maxOut ? rawCount : maxOut;
+		for (int i = 0; i < n; ++i)
+			outPts[i] = raw[i];
+		return n;
+	}
+
+	bool keep[kMaxRaw] = {};
+	keep[0] = true;
+	keep[rawCount - 1] = true;
+	int stackLo[kMaxRaw];
+	int stackHi[kMaxRaw];
+	int sp = 0;
+	stackLo[sp] = 0;
+	stackHi[sp] = rawCount - 1;
+	++sp;
+	const float tolSq = lateralTolerance * lateralTolerance;
+	while (sp > 0)
+	{
+		--sp;
+		const int lo = stackLo[sp];
+		const int hi = stackHi[sp];
+		if (hi <= lo + 1)
+			continue;
+		float bestDistSq = 0.0f;
+		int bestIdx = -1;
+		for (int i = lo + 1; i < hi; ++i)
+		{
+			const float dSq = PointToSegmentDistSq(raw[i], raw[lo], raw[hi]);
+			if (dSq > bestDistSq)
+			{
+				bestDistSq = dSq;
+				bestIdx = i;
+			}
+		}
+		if (bestIdx >= 0 && bestDistSq > tolSq)
+		{
+			keep[bestIdx] = true;
+			if (sp + 2 <= kMaxRaw)
+			{
+				stackLo[sp] = lo;
+				stackHi[sp] = bestIdx;
+				++sp;
+				stackLo[sp] = bestIdx;
+				stackHi[sp] = hi;
+				++sp;
+			}
+		}
+	}
+
+	int outCount = 0;
+	for (int i = 0; i < rawCount && outCount < maxOut; ++i)
+	{
+		if (keep[i])
+			outPts[outCount++] = raw[i];
+	}
+	return outCount;
+}
+
 // Arc-length curvature speed cap along the upcoming polyline (Regulated Pure Pursuit style).
-// Resampling at uniform arc-length steps detects multi-segment bends (e.g. a 110 deg turn split
-// across 3-4 short navmesh portals before a gate) that single-segment angle checks miss, while
-// returning 0 (no cap) on straights and gentle bends.
+// Wave 4: pre-simplifies small navmesh portal zigzags (<= 65 HU lateral) and uses a 300 HU
+// primary chord so straight roads stay at full cruising speed while real 90-deg turns and
+// multi-segment gate bends still brake cleanly.
 inline float PolylineCurveSpeed(Point2D origin, const Point2D* route, std::size_t count, std::size_t first,
 	TurnProfile profile, float brakeDecel = kBrakeDecel)
 {
@@ -184,17 +290,23 @@ inline float PolylineCurveSpeed(Point2D origin, const Point2D* route, std::size_
 		return 0.0f;
 	if (brakeDecel < 50.0f)
 		brakeDecel = kBrakeDecel;
+	constexpr int kMaxSimple = 33;
+	Point2D simple[kMaxSimple];
+	const int simpleCount = SimplifyRoutePolyline(origin, route, count, first, simple, kMaxSimple, 65.0f);
+	if (simpleCount < 3)
+		return 0.0f;
+
 	constexpr float kStep = 100.0f;
 	constexpr int kMaxSamples = 17; // 0 .. 1600 HU preview
 	Point2D samples[kMaxSamples];
 	int n = 0;
-	samples[n++] = origin;
+	samples[n++] = simple[0];
 
-	Point2D cur = origin;
+	Point2D cur = simple[0];
 	float carry = 0.0f;
-	for (std::size_t i = first; i < count && n < kMaxSamples; ++i)
+	for (int i = 1; i < simpleCount && n < kMaxSamples; ++i)
 	{
-		const Point2D next = route[i];
+		const Point2D next = simple[i];
 		const float dx = next.x - cur.x;
 		const float dy = next.y - cur.y;
 		const float segLen = std::hypot(dx, dy);
@@ -216,7 +328,7 @@ inline float PolylineCurveSpeed(Point2D origin, const Point2D* route, std::size_
 
 	float limitSq = 0.0f;
 	const float minSpeedSq = profile.minTurnSpeed * profile.minTurnSpeed;
-	auto evalAt = [&](int idx, int span) {
+	auto evalAt = [&](int idx, int span, float maxCosine) {
 		const float ax = samples[idx].x - samples[idx - span].x;
 		const float ay = samples[idx].y - samples[idx - span].y;
 		const float bx = samples[idx + span].x - samples[idx].x;
@@ -230,7 +342,7 @@ inline float PolylineCurveSpeed(Point2D origin, const Point2D* route, std::size_
 			cosine = 1.0f;
 		else if (cosine < -0.999f)
 			cosine = -0.999f;
-		if (cosine >= 0.92f) // gentler than ~23 deg over the chord: full speed
+		if (cosine >= maxCosine)
 			return;
 		// Menger curvature radius of the circle through (A, B, C): exact on multi-segment arcs.
 		const float cross = std::fabs(ax * by - ay * bx);
@@ -243,20 +355,67 @@ inline float PolylineCurveSpeed(Point2D origin, const Point2D* route, std::size_
 		const float radius = (la * lb * lc) / denom;
 		const float atTurnSq = (std::max)(minSpeedSq, profile.lateralAccel * radius);
 		const float dist = static_cast<float>(idx) * kStep;
-		// Account for ~0.25 s steering latency (~100 HU) on top of the entry chord.
+		// Account for ~0.25 s steering latency (~60 HU) on top of the entry chord.
 		const float chord = static_cast<float>(span) * kStep;
 		const float brakeDist = (std::max)(0.0f, dist - chord - 60.0f);
 		const float allowedSq = atTurnSq + 2.0f * brakeDecel * brakeDist;
 		limitSq = limitSq == 0.0f ? allowedSq : (std::min)(limitSq, allowedSq);
 	};
 
-	// Immediate tight bend right ahead (span 1 = 100 HU chord) plus smoothed bends (span 2 = 200 HU).
-	evalAt(1, 1);
-	for (int j = 2; j + 2 < n; ++j)
-		evalAt(j, 2);
-	if (n == 4)
-		evalAt(2, 1);
+	// Primary chord >= 300 HU (span 3) ignores gentle wiggles on straight roads while catching
+	// real corners and multi-segment bends. Short-range sharp corners (< 300 HU ahead) use
+	// span 2 / span 1 only for decisive turns (> ~31 deg / > ~45 deg).
+	if (n >= 5)
+		evalAt(2, 2, 0.85f);
+	else if (n >= 3)
+		evalAt(1, 1, 0.70f);
+	for (int j = 3; j + 3 < n; ++j)
+		evalAt(j, 3, 0.90f);
 	return limitSq > 0.0f ? std::sqrt(limitSq) : 0.0f;
+}
+
+// Wave 4: Distinguish a genuine tight passage / gate from a lone roadside tree or prop beside an
+// open lane. Returns true only when BOTH sides narrow the corridor (< vehicleWidth + 260 HU), OR
+// a single obstacle intrudes right beside the driving lane (< halfWidth + 55 HU).
+inline bool IsTightPassage(float leftFree, float rightFree, float rayLength, float vehicleWidth)
+{
+	const float halfWidth = vehicleWidth * 0.5f;
+	const bool leftHit = leftFree < rayLength - 1.0f;
+	const bool rightHit = rightFree < rayLength - 1.0f;
+	if ((std::min)(leftFree, rightFree) < halfWidth + 55.0f)
+		return true;
+	return leftHit && rightHit && (leftFree + rightFree) < (vehicleWidth + 260.0f);
+}
+
+// Wave 4: Straight-line cruise boost gate (IN_SPEED -> VPhysics torqueboost/booster on Jeeps and
+// boosted chassis). Only fires on long, obstacle-free, aligned straights away from gates, corners,
+// cliffs, combat, and teammates.
+struct CruiseBoostInput
+{
+	bool enabled = false;
+	bool onRoute = false;
+	bool headingSafe = false;
+	bool routeTight = false;
+	bool atPassage = false;
+	bool isCommanderCV = false;
+	bool inCombatOrHold = false;
+	bool friendlyAhead = false;
+	float absHeadingErrDeg = 0.0f;
+	float throttleFraction = 0.0f;
+	float forwardSpeed = 0.0f;
+	float curveSpeedCap = 0.0f;
+	float remainingRouteDist = 0.0f;
+};
+
+inline bool ShouldCruiseBoost(const CruiseBoostInput& in)
+{
+	if (!in.enabled || !in.onRoute || !in.headingSafe || in.routeTight || in.atPassage ||
+		in.isCommanderCV || in.inCombatOrHold || in.friendlyAhead)
+		return false;
+	if (in.curveSpeedCap > 0.0f)
+		return false;
+	return in.throttleFraction >= 0.95f && in.absHeadingErrDeg <= 10.0f &&
+		in.forwardSpeed >= 150.0f && in.remainingRouteDist >= 800.0f;
 }
 
 // Speed cap while approaching a tight passage: slows down early enough to swing onto the passage
@@ -329,5 +488,50 @@ inline float RegulateCurveThrottle(float desiredThrottle, float forwardSpeed, fl
 		return 0.0f;
 	const float ramp = (-excess) / 120.0f;
 	return (std::min)(desiredThrottle, (std::min)(1.0f, ramp));
+}
+
+// Wave 3 (Task 3): Repair-pad approach alignment check for Medium/Heavy tanks.
+// Prevents flipping padInside=true while still far off the ramp centerline (driving diagonally into
+// side walls/crane). Returns true when within 130 HU of the entry point OR within 220 HU with
+// lateral offset <= 110 HU from the pad axis.
+inline bool PadEntryAligned(float x, float y, float padX, float padY, float entryX, float entryY)
+{
+	const float dEntry = std::hypot(x - entryX, y - entryY);
+	if (dEntry >= 220.0f)
+		return false;
+	if (dEntry < 130.0f)
+		return true;
+	const float ax = entryX - padX;
+	const float ay = entryY - padY;
+	const float len = std::hypot(ax, ay);
+	if (len < 1.0f)
+		return true;
+	const float ux = ax / len;
+	const float uy = ay / len;
+	const float lateral = std::fabs(-(x - padX) * uy + (y - padY) * ux);
+	return lateral <= 110.0f;
+}
+
+// Wave 3 (Task 3): Ramp-climb & platform-stop longitudinal throttle for repair pads ([-1, 1]).
+// Medium/Heavy tanks stalled on the inclined pad ramp at the old 0.3 throttle cap; keep full
+// climbing torque while slow on the ramp (padDist >= 145) and brake cleanly on the platform.
+inline float PadClimbThrottle(float padDist, float forwardSpeed, float currentThrottle)
+{
+	if (padDist < 135.0f)
+	{
+		if (forwardSpeed > 55.0f)
+			return -0.6f;
+		if (forwardSpeed < -55.0f)
+			return 0.6f;
+		return 0.0f;
+	}
+	const float targetSpeed = padDist < 190.0f ? 115.0f : 185.0f;
+	if (forwardSpeed > targetSpeed + 25.0f)
+		return -0.5f;
+	if (forwardSpeed > targetSpeed)
+		return 0.0f;
+	if (forwardSpeed < 75.0f)
+		return (std::max)(currentThrottle, 0.85f); // strong climb torque up the pad ramp
+	return (std::min)((std::max)(currentThrottle, 0.55f), 0.75f);
 }
 } // namespace EmpiresContextSteer

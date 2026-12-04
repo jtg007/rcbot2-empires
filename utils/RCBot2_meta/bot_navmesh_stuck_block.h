@@ -79,6 +79,73 @@ inline VehicleEmbeddedAction DecideVehicleEmbedded(int countAtSpot, bool escapeF
 	return escapeFound ? VehicleEmbeddedAction::ESCAPE : VehicleEmbeddedAction::NONE;
 }
 
+// Wave 2: 4-Stage Engineer Wall Handler (SDK-free so it is unit-tested offline).
+//   Stage 1: low/unbuilt emp_eng_wall* (~19-52 HU above bot feet) -> targeted crouch-jump (+jump + +duck).
+//   Stage 2: solid tall emp_eng_wall* (> 52 HU, finished OR unfinished) -> detour around it,
+//            explicitly exempting the wall entity(s) that this specific engineer is actively building/repairing.
+//   Stage 3: walled-off by a solid enemy wall with no short detour -> local breach target for
+//            explosive/deconstruct roles (Grenadier RPG/Mortar/Mine, Engineer Seismic/Deconstruct, Vehicles);
+//            rifle classes (Scout/Rifleman) NEVER fire bullets at walls.
+constexpr float kWallStepMaxHeight = 18.0f;
+constexpr float kWallCrouchJumpMinHeight = 19.0f;
+constexpr float kWallCrouchJumpMaxHeight = 52.0f;
+
+enum class WallObstacleClass
+{
+	NONE = 0,     // <= 18 HU (normal step-up) or non-blocking
+	CROUCH_JUMP,  // 19..52 HU above bot feet -> +jump + +duck
+	SOLID_DETOUR  // > 52 HU -> detour / breach
+};
+
+inline bool IsEngineerWallClass(const char* name)
+{
+	return name != nullptr && std::strncmp(name, "emp_eng_wall", 12) == 0;
+}
+
+inline WallObstacleClass ClassifyWallHeight(float wallTopAboveFeet)
+{
+	if (wallTopAboveFeet > kWallCrouchJumpMaxHeight)
+		return WallObstacleClass::SOLID_DETOUR;
+	if (wallTopAboveFeet >= kWallCrouchJumpMinHeight)
+		return WallObstacleClass::CROUCH_JUMP;
+	return WallObstacleClass::NONE;
+}
+
+inline bool ShouldDetourEngineerWall(bool wallDetourCvar, bool isSolid, float wallHeight,
+	bool botActivelyBuildingThisWall, bool isVehicle)
+{
+	if (!wallDetourCvar || !isSolid || botActivelyBuildingThisWall)
+		return false;
+	if (isVehicle)
+		return wallHeight > kWallStepMaxHeight;
+	return wallHeight > kWallCrouchJumpMaxHeight;
+}
+
+enum class WallBreachRole
+{
+	NONE = 0,        // Scout (0), Rifleman (1): never shoot bullets at walls
+	GRENADIER_BLAST, // Grenadier (2): RPG / Mortar / Mine
+	ENGINEER_BREACH, // Engineer (3): Seismic / Kit Deconstruct
+	VEHICLE_BREACH   // Vehicle: cannon / HE / anti-structure weapon
+};
+
+inline WallBreachRole ClassifyWallBreachRole(int classId, bool inVehicle)
+{
+	if (inVehicle)
+		return WallBreachRole::VEHICLE_BREACH;
+	if (classId == 2)
+		return WallBreachRole::GRENADIER_BLAST;
+	if (classId == 3)
+		return WallBreachRole::ENGINEER_BREACH;
+	return WallBreachRole::NONE;
+}
+
+inline bool ShouldTriggerWallBreach(bool isEnemyWall, bool wallSolidTall, bool hasShortDetour,
+	WallBreachRole role)
+{
+	return isEnemyWall && wallSolidTall && !hasShortDetour && role != WallBreachRole::NONE;
+}
+
 } // namespace RCBotNavStuckBlock
 
 #endif // BOT_NAVMESH_STUCK_BLOCK_H

@@ -17,6 +17,7 @@
 #include "bot_empires_leader_actuation.h"
 #include "bot_empires_vacancy_revive.h"
 #include "bot_empires_priority.h"
+#include "bot_empires_perf_cache.h"
 #include "bot_navigator.h"
 #include "bot_navmesh_api.h"
 #include "bot_squad_order_recipient.h"
@@ -289,6 +290,9 @@ void EmpiresObjectiveLevelReset();
 void EmpiresReleaseDoorButtonClaim(int userId);
 void EmpiresEngibotLevelReset(); // bot_empires_engibot.cpp
 bool EmpiresIsEngibot(const edict_t* player);
+bool EmpiresEngibotHasPendingBuildingWork(const class CBotEmpires* bot, int team); // bot_empires_engibot.cpp
+bool EmpiresTeamDirectorBaseAlertActive(int team); // bot_empires_team_director.cpp
+float EmpiresTeamDirectorVehicleBuyWait(int team, bool ready, bool reset); // bot_empires_team_director.cpp
 // TODO 8.2: player_death of any player (bot_events.cpp); remembers teammates killed by the enemy.
 void EmpiresNoteFriendlyDeath(edict_t* victim, edict_t* attacker);
 // TODO 8.3: a connected human player (not a bot) with this userid / edict (bot_empires_heal.cpp).
@@ -298,6 +302,7 @@ bool EmpiresIsHuman(edict_t* player);
 void EmpiresInjectNearDeath(int team, const Vector& at, const Vector& threat);
 void EmpiresCommanderOrdersLevelReset(); // bot_empires_commander_orders.cpp
 bool EmpiresCommanderOrderIsOurs(int team, int client); // bot_empires_commander_orders.cpp
+bool EmpiresOrderIsFromSquadLeader(edict_t* e);         // bot_empires_commander_orders.cpp (+0x152d)
 
 // 3.10b step 3: a vehicle's "I need ammo" call (emp_menu_command 29), one slot per vehicle (up to
 // kEmpiresAmmoRequestSlots per team); an engineer walks over and places a supply crate
@@ -345,10 +350,12 @@ struct EmpiresVehicleBrain
 	float nextAction = 0.0f;
 	float stageUntil = 0.0f;
 	float cooldownUntil = 0.0f;
+	float buyRollCooldownUntil = 0.0f; // Wave 4b: 45-60 s skip_infantry cooldown after negative buy-roll
 	float nextEmptyLog = 0.0f;
 	float deferredSince = 0.0f; // richer-buyer wait start (5.5a), bounded to 30 s
 	Vector walkFrom = Vector(0, 0, 0); // GOTO_FACTORY: position at the last progress check
 	int walkRequests = 0;       // GOTO_FACTORY: navigation requests (diagnostic)
+	int cornerWalkRequests = 0; // Wave 3: retries for the current VF corner waypoint
 	float walkCheckAt = 0.0f;   // next progress check (a walk that still closes in gets more time)
 	float walkBestFactory = 0.0f; // GOTO_FACTORY: nearest 2D distance to the factory so far
 	float walkBestAt = 0.0f;      // ... and when it was reached (moving-away check over 60 s)
@@ -407,11 +414,14 @@ struct EmpiresVehicleBrain
 	std::size_t ctxNarrowIndex = static_cast<std::size_t>(-1);
 	std::size_t ctxNarrowRouteSize = 0;
 	Vector ctxNarrowAt = Vector(0, 0, 0);
+	float ctxNarrowAtTime = -10.0f;
+	Vector ctxNarrowOrigin = Vector(0, 0, 0);
 	bool ctxNarrow = false;
 	std::size_t ctxGateRouteIndex = static_cast<std::size_t>(-1);
 	Vector ctxGatePoint = Vector(0, 0, 0);
 	float ctxAxis = 0.0f;
 	float ctxGateFree = 0.0f;
+	EmpiresPerf::VehicleLookaheadCacheEntry ctxLookCache;
 	float nextManeuver = 0.0f;
 	float maneuverRecoverUntil = 0.0f;
 	float maneuverSteer = 0.0f;
@@ -463,6 +473,18 @@ struct EmpiresVehicleBrain
 	bool retreating = false;
 	bool parkValid = false;
 	bool homeParkValid = false;
+	// Wave 3: initial reverse disengage from combat (front armor facing threat) and straight
+	// drive-off from the repair pad platform so Medium/Heavy tanks never pivot into pad walls.
+	float retreatReverseUntil = 0.0f;
+	Vector retreatReverseStart = Vector(0, 0, 0);
+	Vector retreatThreatPos = Vector(0, 0, 0);
+	bool retreatThreatValid = false;
+	int padExitStation = -1;
+	float padExitUntil = 0.0f;
+	Vector padExitCenter = Vector(0, 0, 0);
+	Vector padExitDir = Vector(1, 0, 0);
+	float padExitClearDist = 350.0f;
+	bool padExitReverse = false;
 	// Commander drives the CV from the driver seat (still commander): to a goal
 	// set by the commander economy; no retreat, no weapons.
 	bool commanderCV = false;
@@ -500,6 +522,16 @@ struct EmpiresVehicleBrain
 	float fireBlockedFlankUntil = 0.0f;
 	int fireBlockedSkipTarget = -1;
 	float fireBlockedSkipUntil = 0.0f;
+	// Wave 3: human-like aim drift & building/turret no-damage guard (e.g. fence/railing block).
+	float aimDriftNextAt = 0.0f;
+	float aimDriftBellYaw = 0.0f;
+	float aimDriftBellPitch = 0.0f;
+	int structFireTarget = -1;
+	int structFireHp0 = -1;
+	int structFireHpLast = -1;
+	float structFireTime = 0.0f;
+	float structFireLastTick = 0.0f;
+	int structFireStage = 0;
 	// Target motion for leading shots.
 	int aimTarget = -1;
 	Vector aimLastPos = Vector(0, 0, 0);
@@ -755,6 +787,7 @@ public:
 	int m_iEmpiresSkillFlags = -1;
 	int m_iEmpiresSkillRank = -1;
 	friend int EmpiresVehicleReadInt(const CBotEmpires*, const edict_t*, const char*, int);
+	friend int EmpiresVehicleReadPassenger0(const CBotEmpires*, const edict_t*);
 	friend int EmpiresVehiclePlayerVehicle(const CBotEmpires*, const edict_t*);
 	friend bool EmpiresVehicleAlive(const CBotEmpires*, const edict_t*);
 	friend bool EmpiresBotWantsVfSpawn(const CBotEmpires*, int);
@@ -778,6 +811,14 @@ public:
 	float m_fCommanderEntryNextReplan = 0.0f;
 	float m_fCommanderEntryUseAt = 0.0f;      // when IN_USE was tapped (stage 2)
 	bool m_bCommanderEntryFarUseTried = false; // one USE from > 200 per approach
+	// Commander RTS camera focus: keeps the commander player entity above own base or active build site
+	// instead of floating at map origin (0,0,0) after entering CommanderInterface(true).
+	Vector m_vCommanderCamFocus = Vector(0.0f, 0.0f, 0.0f);
+	float m_flCommanderCamFocusUntil = 0.0f;
+	bool m_bCommanderCamFocusValid = false;
+	float m_flCommanderCamLastTick = 0.0f;
+	void setCommanderCameraFocus(const Vector& focus, float holdSeconds = 10.0f);
+	void updateCommanderCamera(CBotCmd& command);
 	// Commander Engineer out of the CV to finish a building himself: 1 leaving the seat,
 	// 2 building (build-assign), then the seat choice puts him back in.
 	int m_iCommanderBuildStage = 0;
@@ -799,6 +840,7 @@ public:
 	// Test-only: act as if a human of the team wanted the Commander seat.
 	static void requestCommanderYieldTest(int team);
 	bool isEmpiresEngineerClass() const;
+	void onEmpiresWeaponSelect(const char* weaponName) const;
 	// Human commander: up to rcbot_empires_engineer_help_human free engineers of the team build or
 	// repair unfinished/damaged own buildings near the CV (the bot commander's economy does this
 	// otherwise). Called every 10 s from EmpiresEngibotFrame.
@@ -861,10 +903,12 @@ public:
 	bool requestEmpiresBuildAssignment(edict_t* building, int tier = -1);
 	EmpiresPriority::Job empiresEngineerJob() const;
 	bool tickEmpiresEngibot(); // bot_empires_engibot.cpp
+	bool empiresEngibotHasPendingBuildingWork(int team) const; // bot_empires_engibot.cpp
 	bool empiresRepairCallAllowed(edict_t* hurt); // bot_empires_vehicle.cpp
 	bool commanderOrderHoldsFrom(edict_t* vehicle); // bot_empires.cpp
 	int readEmpiresGuardTargetIndex() const; // bot_empires.cpp
 	bool tickEngibotTurretOrder(struct EngibotTurretJob& job, int team, int order); // bot_empires_engibot.cpp
+	bool tickEngibotRecycleOrder(int team, int order, int targetEnt); // bot_empires_engibot.cpp
 	void applyEmpiresTeamClassName(); // bot_empires_engibot.cpp
 	void tickEmpiresBuildAssignment();
 	void tickEmpiresGuardOrder();
@@ -967,6 +1011,17 @@ public:
 	bool requestBootstrapSpawn();
 	bool requestBootstrapSpawnConfirmation();
 
+	// Wave 2 / Wave 4: strict human commander & squadleader orders, post-Move anchor, target-typed Guard/Follow leash, and wall breach.
+	bool hasActiveHumanCommanderOrder(int* outType = nullptr, int* outTargetEnt = nullptr, Vector* outTarget = nullptr,
+		bool* outFromSquadLeader = nullptr) const;
+	bool hasActiveEmpiresMoveAnchor() const;
+	bool isFollowingHumanSquadLeader() const;
+	EmpiresPriority::GuardTargetKind classifyEmpiresGuardTarget(int targetEnt) const;
+	Vector computeEmpiresGuardFollowSpot(edict_t* targetEdict, EmpiresPriority::GuardTargetKind kind) const;
+	bool getEmpiresFollowHumanSquadLeaderAnchor(Vector& outAnchor, EmpiresPriority::GuardTargetKind& outKind) const;
+	bool isActivelyBuildingWall(const edict_t* wall) const;
+	void noteEmpiresBlockedEnemyWall(edict_t* wall);
+
 private:
 	int classifyEmpiresPlayer(edict_t* pEdict) const;
 	static bool isEmpiresRepairableBuildingClass(const char* className,
@@ -1008,6 +1063,7 @@ private:
 	int m_iSkirmishStage = 0;
 	int m_iSkirmishCovers = 0;
 	float m_flSkirmishTick = 0.0f;
+	float m_flSkirmishContactCoverCooldownUntil = 0.0f;
 	bool m_bSkirmishNoStepLogged = false;
 	mutable int m_iSkirmishRejectMask = 0;
 	mutable char m_szSkirmishRejectHit[48] = {};
@@ -1226,6 +1282,11 @@ private:
 	bool wantEmpiresRunOver(EmpiresVehicleBrain& v, edict_t* target, const Vector& targetAt, const Vector& origin,
 		float now, int userId);
 	void relaxEmpiresSniperScope();
+	bool isEmpiresZoomActive(bool* outWeaponIronSights = nullptr) const;
+	void resetEmpiresZoomIfNeeded(const char* reason, bool forceImmediate = false);
+	void tickEmpiresZoomSafety();
+	int m_iSniperLastWeaponIndex = -1;
+	float m_flZoomResetNextTap = 0.0f;
 	int m_iSniperTarget = -1;
 	int m_iSniperShots = 0;
 	int m_iSniperToggleFails = 0;
@@ -1318,6 +1379,24 @@ private:
 	} m_deploy;
 	bool handleEmpiresGrenadierTurretAttack();
 	bool handleEmpiresBuildingAttack();
+	bool handleEmpiresWallDeconstruct();
+	bool handleEmpiresMoveAnchorHold();
+	bool handleEmpiresGuardOrderHold();
+	void clearEmpiresMoveAnchor(const char* reason = nullptr);
+	bool m_bEmpiresMoveAnchorActive = false;
+	Vector m_vEmpiresMoveAnchorPos = vec3_origin;
+	float m_flEmpiresMoveAnchorUntil = 0.0f;
+	float m_flEmpiresMoveAnchorScanAt = 0.0f;
+	MyEHandle m_hEmpiresBreachWall;
+	float m_flEmpiresBreachWallUntil = 0.0f;
+	MyEHandle m_hEmpiresDeconstructTarget;
+	float m_flEmpiresDeconstructStart = 0.0f;
+	float m_flEmpiresDeconstructProgressAt = 0.0f;
+	int m_iEmpiresDeconstructLastHealth = -1;
+	float m_flEmpiresDeconstructNextNav = 0.0f;
+	float m_flEmpiresDeconstructDeselectAt = 0.0f;
+	bool m_bEmpiresDeconstructAttacking = false;
+	float m_flWallBreachSkipLogAt = 0.0f;
 	// A grenadier with rockets breaks off any task, commander orders included, for an RPG shot at an
 	// enemy vehicle in range and sight (bot_empires_objective.cpp).
 	bool handleEmpiresRocketVehicle();
@@ -1344,6 +1423,12 @@ private:
 	void endEmpiresNavmeshGoal(const char* event, const char* reason,
 		float avoidSeconds);
 	int findEmpiresSquadLeader(int team, int squad) const;
+	void tickEmpiresSquadLeadershipPolicy();
+	bool handleEmpiresFollowHumanSquadLeader(bool regroupOnly);
+	float m_flEmpiresSquadLeadPolicyNext = 0.0f;
+	bool m_bEmpiresSquadLeadPolicyPending = false;
+	float m_flEmpiresHumanFollowNextNav = 0.0f;
+	Vector m_vEmpiresHumanFollowGoal = vec3_origin;
 	void updateEmpiresVacancyReviveIntervention();
 	static bool readLeadActuationParty(CBotEmpires* reader,
 		RCBotEmpiresLeadActuation::LeadActuationParty& party);
@@ -1422,6 +1507,10 @@ private:
 		int reentryWaypoint);
 	void prepareEmpiresEnemyLosFixture();
 	bool beginNormalRespawn();
+	void tickEmpiresDeadSpawnValidation();
+	bool isEmpiresSpawnCandidateStillValid(int team, int spawnId, const edict_t* spawnEdict, const char** outReason = nullptr) const;
+	float m_flDeadSpawnValidateNext = 0.0f;
+	bool m_bEmpiresInitialRolloutStaggered = false;
 	bool submitBootstrapUserCmd(int buttons, const char* phase);
 	void failBootstrapSpawnConfirmation(const char* reason);
 	bool readBootstrapClass(int& classId, bool& classDesired, bool& classDesiredKnown,
@@ -1991,6 +2080,7 @@ private:
 	bool m_bEmpiresSprinting = false;
 	float m_flEmpiresSprintForceUntil = 0.0f; // a task wants a sprint now (scout stun closing)
 	float m_flEmpiresSprintLogAt = 0.0f;
+	float m_flEmpiresSprintCheckLogAt = 0.0f; // separate 2s diagnostic log timer so active sprints are visible
 	float m_flEmpiresSprintCheckAt = 0.0f;  // stamina must fall while the key is held
 	float m_flEmpiresSprintCheckStamina = -1.0f;
 	float m_flEmpiresSprintReleaseUntil = 0.0f; // short release for a fresh press
@@ -2165,5 +2255,10 @@ float EmpiresThreatAt(int team, const Vector& at, bool vehicleOnly = false);
 void EmpiresThreatMarkVehicleBlock(int team, int building, const Vector& at);
 // True while no engineer should be sent to `building` (own or nearby vehicle-block mark active).
 bool EmpiresThreatBuildingBlocked(int team, edict_t* building);
+
+// Central match-live / pre-game countdown gate (bot_empires_match_flow.cpp).
+bool EmpiresIsMatchLive(int* outPhase = nullptr, float* outVoteRemaining = nullptr);
+bool EmpiresIsPreGameCountdown();
+float EmpiresMatchLiveStartTime();
 
 #endif // _BOT_EMPIRES_H_

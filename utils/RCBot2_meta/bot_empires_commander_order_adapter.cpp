@@ -26,6 +26,10 @@ void CommanderMoveOrderAdapter::Reset()
 	m_nextGeneration = 0;
 	m_lastTerminalNavigationIntentId = 0;
 	m_runtimeContext = RCBotOrderTelemetry::RuntimeContext{};
+	m_commandType = 0;
+	m_strictHumanOrder = false;
+	m_fromSquadLeader = false;
+	ClearMoveAnchorHold();
 }
 
 bool CommanderMoveOrderAdapter::HasActiveOrder() const
@@ -74,6 +78,7 @@ void CommanderMoveOrderAdapter::ObserveNewMove(
 {
 	if (m_active)
 		ObserveReplacement(now);
+	ClearMoveAnchorHold();
 
 	// A completed or failed protocol instance is immutable.  Start the next
 	// order in a fresh instance instead of rewriting the terminal record.
@@ -231,6 +236,7 @@ bool CommanderMoveOrderAdapter::ObserveReplacement(const double now)
 	{
 		RememberTerminal(result);
 		ClearActive();
+		ClearMoveAnchorHold();
 		return true;
 	}
 	return false;
@@ -246,6 +252,7 @@ bool CommanderMoveOrderAdapter::ObserveAbort(
 	const RCBotOrder::DetailReason reason, const double now,
 	const RCBotOrderTelemetry::RuntimeContext& context)
 {
+	ClearMoveAnchorHold();
 	if (!m_active)
 		return false;
 	if (!SetRuntimeContext(context))
@@ -422,5 +429,61 @@ void CommanderMoveOrderAdapter::ClearActive()
 		m_lastTerminalNavigationIntentId = m_runtimeContext.navigationIntentId;
 	m_active = false;
 	m_activeKey = RCBotOrder::OrderKey();
+	m_commandType = 0;
+	m_strictHumanOrder = false;
+	m_fromSquadLeader = false;
+}
+
+void CommanderMoveOrderAdapter::SetOrderMetadata(const int commandType,
+	const bool strictHumanOrder, const bool fromSquadLeader)
+{
+	if (!m_active)
+		return;
+	m_commandType = commandType;
+	m_strictHumanOrder = strictHumanOrder;
+	m_fromSquadLeader = fromSquadLeader;
+}
+
+int CommanderMoveOrderAdapter::CommandType() const
+{
+	return m_active ? m_commandType : 0;
+}
+
+bool CommanderMoveOrderAdapter::IsStrictHumanOrder() const
+{
+	return m_active && m_strictHumanOrder;
+}
+
+bool CommanderMoveOrderAdapter::IsFromSquadLeader() const
+{
+	return m_active && m_fromSquadLeader;
+}
+
+bool CommanderMoveOrderAdapter::BeginMoveAnchorHold(const double now,
+	const double durationSeconds, const RCBotOrder::TargetPosition& origin)
+{
+	if (!(durationSeconds > 0.0) || !origin.IsFinite())
+		return false;
+	m_anchorHoldActive = true;
+	m_anchorHoldUntil = now + durationSeconds;
+	m_anchorOrigin = origin;
+	return true;
+}
+
+bool CommanderMoveOrderAdapter::IsMoveAnchorHoldActive(const double now) const
+{
+	return m_anchorHoldActive && now < m_anchorHoldUntil;
+}
+
+RCBotOrder::TargetPosition CommanderMoveOrderAdapter::MoveAnchorOrigin() const
+{
+	return m_anchorOrigin;
+}
+
+void CommanderMoveOrderAdapter::ClearMoveAnchorHold()
+{
+	m_anchorHoldActive = false;
+	m_anchorHoldUntil = 0.0;
+	m_anchorOrigin = RCBotOrder::TargetPosition{};
 }
 }

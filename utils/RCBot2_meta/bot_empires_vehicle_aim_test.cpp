@@ -256,6 +256,61 @@ int main()
 			"AP-MG APC can damage armour");
 	}
 
+	// Wave 3 (Task 5): Human-like vehicle aim error & building/turret no-damage guard.
+	{
+		VehicleAimErrorInput in;
+		in.errorScale = 1.0f;
+		in.stationaryBuilding = false;
+		in.infantryTarget = true;
+		in.range = 800.0f;
+		in.timeOnTarget = 0.0f;
+		in.ownSpeed = 200.0f;
+		in.targetSpeed = 220.0f;
+		in.aimSkill = 0.75f;
+		in.bellYaw = 0.5f;
+		in.bellPitch = 0.5f;
+
+		const VehicleAimErrorOffset fresh = ComputeVehicleAimError(in);
+		Expect(fresh.rightOffset > 5.0f && fresh.upOffset > 1.0f,
+			"fresh target switch with movement produces noticeable human aim error");
+
+		// Settling on target reduces error.
+		VehicleAimErrorInput settledIn = in;
+		settledIn.timeOnTarget = 1.5f;
+		settledIn.ownSpeed = 0.0f;
+		settledIn.targetSpeed = 0.0f;
+		const VehicleAimErrorOffset settled = ComputeVehicleAimError(settledIn);
+		Expect(settled.rightOffset > 0.0f && settled.rightOffset < fresh.rightOffset,
+			"stationary settled tracking shrinks aim error below fresh moving shot");
+
+		// Stationary buildings are completely exempt (preserves K4 building destruction).
+		VehicleAimErrorInput bldIn = in;
+		bldIn.stationaryBuilding = true;
+		bldIn.infantryTarget = false;
+		const VehicleAimErrorOffset bldErr = ComputeVehicleAimError(bldIn);
+		Expect(bldErr.rightOffset == 0.0f && bldErr.upOffset == 0.0f,
+			"stationary buildings get zero aim error");
+
+		// CVar scale = 0 restores exact legacy aim.
+		VehicleAimErrorInput offIn = in;
+		offIn.errorScale = 0.0f;
+		const VehicleAimErrorOffset offErr = ComputeVehicleAimError(offIn);
+		Expect(offErr.rightOffset == 0.0f && offErr.upOffset == 0.0f,
+			"errorScale=0 produces exact aim");
+
+		// Building/turret no-damage guard (fence/railing blocker).
+		Expect(EvaluateStructureNoDamage(3.0f, 200, 200, false, 0) == 0,
+			"no-damage guard waits until 4 s before stage 1");
+		Expect(EvaluateStructureNoDamage(4.2f, 200, 200, false, 0) == 1,
+			"no-damage guard escalates to stage 1 (reposition) at >= 4 s");
+		Expect(EvaluateStructureNoDamage(8.2f, 200, 200, false, 1) == 2,
+			"no-damage guard escalates to stage 2 (skip target) at >= 8 s");
+		Expect(EvaluateStructureNoDamage(6.0f, 200, 150, false, 0) == 0,
+			"real HP loss suppresses no-damage escalation");
+		Expect(EvaluateStructureNoDamage(9.0f, 200, 200, true, 1) == 0,
+			"active enemy repair suppresses no-damage escalation");
+	}
+
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "%d failure(s)\n", g_failures);

@@ -178,6 +178,148 @@ int main()
 		}
 	}
 
+	// 6. Wave 3: Tier save, Command Vehicle auto-repair hysteresis, and earlier retreat threshold.
+	{
+		bool medTech[kResearchItemCount] = {};
+		medTech[kResearchMediumTank] = true;
+		// NF Medium base cost = 414; at 300 res (shortfall 114), save instead of buying Light.
+		const TierSaveDecision saveMed = EvaluateTierSave(true, medTech, 300.0f, false, true);
+		Require(saveMed.defer && saveMed.targetChassis == 3 && saveMed.shortfall > 0,
+			"VL-W3-1 defer Light when Medium researched and moderately close");
+		// Base alert overrides tier saving so team responds immediately.
+		const TierSaveDecision alertNoSave = EvaluateTierSave(true, medTech, 300.0f, true, true);
+		Require(!alertNoSave.defer, "VL-W3-2 base alert disables tier saving");
+		// CVar off disables tier saving.
+		const TierSaveDecision cvarOff = EvaluateTierSave(true, medTech, 300.0f, false, false);
+		Require(!cvarOff.defer, "VL-W3-3 save_tier=0 disables tier saving");
+		// Already affords Medium -> do not defer.
+		const TierSaveDecision medAffordable = EvaluateTierSave(true, medTech, 450.0f, false, true);
+		Require(!medAffordable.defer, "VL-W3-4 affordable Medium does not defer");
+
+		// Heavy researched (NF Heavy base = 1130): at 850 res (>= 65%), defer for Heavy; at 500 res, buy Medium.
+		bool heavyTech[kResearchItemCount] = {};
+		heavyTech[kResearchMediumTank] = true;
+		heavyTech[kResearchHeavyTank] = true;
+		const TierSaveDecision saveHeavy = EvaluateTierSave(true, heavyTech, 850.0f, false, true);
+		Require(saveHeavy.defer && saveHeavy.targetChassis == 5, "VL-W3-5 defer for Heavy when close");
+		const TierSaveDecision buyMedNow = EvaluateTierSave(true, heavyTech, 500.0f, false, true);
+		Require(!buyMedNow.defer, "VL-W3-6 buy Medium immediately when Heavy is far away");
+
+		// Command Vehicle auto-repair threshold & hysteresis (Task 2).
+		Require(!ShouldRepairCommandVehicle(0.80f, 0.80f, false, false, true, 0.50f),
+			"VL-W3-7 CV at 80% hull/armor does not trigger unsolicited repair");
+		Require(ShouldRepairCommandVehicle(0.45f, 0.80f, false, false, true, 0.50f),
+			"VL-W3-8 CV below 50% hull starts unsolicited repair");
+		Require(ShouldRepairCommandVehicle(0.90f, 0.20f, false, false, true, 0.50f),
+			"VL-W3-9 CV with armor side below 25% starts unsolicited repair");
+		Require(ShouldRepairCommandVehicle(0.85f, 0.85f, true, false, true, 0.50f),
+			"VL-W3-10 active CV repair continues via hysteresis up to 90%");
+		Require(!ShouldRepairCommandVehicle(0.92f, 0.92f, true, false, true, 0.50f),
+			"VL-W3-11 active CV repair stops at 90% when other base work is pending");
+		Require(ShouldRepairCommandVehicle(0.92f, 0.92f, true, false, false, 0.50f),
+			"VL-W3-12 active CV repair tops off to 100% when completely idle");
+		Require(ShouldRepairCommandVehicle(0.95f, 0.95f, false, true, true, 0.50f),
+			"VL-W3-13 explicit Guard order on CV always repairs immediately to 100%");
+		Require(!ShouldRepairCommandVehicle(1.0f, 1.0f, false, true, false, 0.50f),
+			"VL-W3-14 full CV needs no repair");
+
+		// Earlier repair-pad retreat threshold + distance buffer (Task 3).
+		const VehicleRetreatEval healthy = EvaluateVehicleRetreat(0.80f, 0.78f, true, 0.60f, 0.90f, 1500.0f, false);
+		Require(!healthy.shouldRetreat, "VL-W3-15 healthy tank does not retreat");
+		const VehicleRetreatEval lowTotal = EvaluateVehicleRetreat(0.65f, 0.50f, true, 0.40f, 0.60f, 1500.0f, false);
+		Require(lowTotal.shouldRetreat && lowTotal.lowTotalOrHull,
+			"VL-W3-16 tank retreats at 50% total HP");
+		const VehicleRetreatEval sideBreach = EvaluateVehicleRetreat(0.95f, 0.75f, true, 0.22f, 0.90f, 1500.0f, false);
+		Require(sideBreach.shouldRetreat && sideBreach.sideBreached,
+			"VL-W3-17 tank retreats as soon as a shot armor side falls below 25%");
+		const VehicleRetreatEval farPad = EvaluateVehicleRetreat(0.56f, 0.56f, true, 0.50f, 0.70f, 10000.0f, false);
+		Require(farPad.shouldRetreat && farPad.effectiveHullThreshold > 0.56f,
+			"VL-W3-18 distant repair pad adds retreat buffer");
+		const VehicleRetreatEval nearPadSameHp = EvaluateVehicleRetreat(0.56f, 0.56f, true, 0.50f, 0.70f, 1000.0f, false);
+		Require(!nearPadSameHp.shouldRetreat,
+			"VL-W3-19 near repair pad keeps 52% threshold so 56% stays in fight");
+	}
+
+	// 7. Wave 4b: Tiered resource thresholds (No Tank vs Light/AFV vs Medium/Heavy), human commander
+	//    buffers, base-alert bypass, and zero deadlock with Wave 3 EvaluateTierSave.
+	{
+		bool fullTech[kResearchItemCount] = {};
+		fullTech[kResearchMediumTank] = true;
+		fullTech[kResearchHeavyTank] = true;
+		fullTech[kResearchApcSpawn] = true;
+
+		// 1x economy: pool 420 (< 550) blocks combat tanks, but allows 1st Spawn-APC.
+		const VehicleResourceTierDecision lowNoApc = EvaluateVehicleResourceTiers(
+			420.0f, 0.0f, 250.0f, 0.0f, 550.0f, 1350.0f, false, false, false);
+		Require(!lowNoApc.allowCombatTank && !lowNoApc.allowHeavyOrMedium && !lowNoApc.apcOnlyException,
+			"VL-W4B-1 1x economy below 550 blocks combat tanks");
+		const VehicleResourceTierDecision lowNeedApc = EvaluateVehicleResourceTiers(
+			420.0f, 0.0f, 250.0f, 0.0f, 550.0f, 1350.0f, false, false, true);
+		Require(!lowNeedApc.allowCombatTank && lowNeedApc.apcOnlyException,
+			"VL-W4B-2 1x economy below 550 still allows 1st Spawn-APC");
+
+		// Protected team reserve respected even when pool >= min_res.
+		const VehicleResourceTierDecision reserveCut = EvaluateVehicleResourceTiers(
+			600.0f, 0.0f, 250.0f, 450.0f, 550.0f, 1350.0f, false, false, false);
+		Require(!reserveCut.allowCombatTank,
+			"VL-W4B-3 purchase dipping into commander reserve blocked");
+
+		// Mid economy (850 res): Light/AFV allowed, Medium/Heavy locked!
+		const VehicleResourceTierDecision midTier = EvaluateVehicleResourceTiers(
+			850.0f, 0.0f, 250.0f, 0.0f, 550.0f, 1350.0f, false, false, false);
+		Require(midTier.allowCombatTank && !midTier.allowHeavyOrMedium,
+			"VL-W4B-4 850 res allows Light/AFV and locks Medium/Heavy");
+		const Loadout nfLightOnly = ChoosePurchaseLoadout(true, false, fullTech, 850.0f, false, false, midTier.allowHeavyOrMedium);
+		const Loadout beAfvOnly = ChoosePurchaseLoadout(false, false, fullTech, 850.0f, false, false, midTier.allowHeavyOrMedium);
+		Require(nfLightOnly.chassis == 2 && beAfvOnly.chassis == 10,
+			"VL-W4B-5 ChoosePurchaseLoadout stays on Light/AFV when heavy tier locked");
+
+		// NO DEADLOCK with Wave 3 EvaluateTierSave when heavy/med are locked by heavy_min_res!
+		const TierSaveDecision noDeadlockMed = EvaluateTierSave(
+			true, fullTech, 350.0f, false, true, false, false, midTier.allowHeavyOrMedium);
+		Require(!noDeadlockMed.defer,
+			"VL-W4B-6 EvaluateTierSave does NOT deadlock when heavy_min_res locks Medium/Heavy");
+		const TierSaveDecision noDeadlockHeavy = EvaluateTierSave(
+			true, fullTech, 850.0f, false, true, false, false, midTier.allowHeavyOrMedium);
+		Require(!noDeadlockHeavy.defer,
+			"VL-W4B-7 EvaluateTierSave immediately releases Light/AFV at 850 res while heavy locked");
+
+		// Base alert bypasses comfort threshold (b) so defense tanks can pull Medium/Heavy.
+		const VehicleResourceTierDecision alertTier = EvaluateVehicleResourceTiers(
+			900.0f, 0.0f, 250.0f, 0.0f, 550.0f, 1350.0f, false, true, false);
+		Require(alertTier.allowCombatTank && alertTier.allowHeavyOrMedium && alertTier.baseAlertBypass,
+			"VL-W4B-8 base-alert bypasses heavy_min_res comfort threshold");
+
+		// Rich 2000+ economy unlocks Medium/Heavy cleanly.
+		const VehicleResourceTierDecision richTier = EvaluateVehicleResourceTiers(
+			2100.0f, 0.0f, 250.0f, 0.0f, 550.0f, 1350.0f, false, false, false);
+		Require(richTier.allowCombatTank && richTier.allowHeavyOrMedium,
+			"VL-W4B-9 2100 res unlocks Medium/Heavy");
+		const Loadout nfHeavy = ChoosePurchaseLoadout(true, false, fullTech, 2100.0f, false, false, richTier.allowHeavyOrMedium);
+		Require(nfHeavy.chassis == 5, "VL-W4B-10 2100 res buys NF Heavy when researched");
+
+		// Human commander seated in CV adds automatic +350 / +550 build-money buffers (900 / 1900).
+		const VehicleResourceTierDecision humanCmdLow = EvaluateVehicleResourceTiers(
+			850.0f, 0.0f, 250.0f, 0.0f, 550.0f, 1350.0f, true, false, false);
+		Require(humanCmdLow.effectiveMinRes == 900.0f && humanCmdLow.effectiveHeavyMinRes == 1900.0f &&
+			!humanCmdLow.allowCombatTank,
+			"VL-W4B-11 human commander raises thresholds to 900/1900 and blocks combat tanks at 850");
+		const VehicleResourceTierDecision humanCmdMid = EvaluateVehicleResourceTiers(
+			1500.0f, 0.0f, 250.0f, 0.0f, 550.0f, 1350.0f, true, false, false);
+		Require(humanCmdMid.allowCombatTank && !humanCmdMid.allowHeavyOrMedium,
+			"VL-W4B-12 human commander allows Light/AFV at 1500 while locking Medium/Heavy until 1900");
+		const VehicleResourceTierDecision humanCmdRich = EvaluateVehicleResourceTiers(
+			2000.0f, 0.0f, 250.0f, 0.0f, 550.0f, 1350.0f, true, false, false);
+		Require(humanCmdRich.allowCombatTank && humanCmdRich.allowHeavyOrMedium,
+			"VL-W4B-13 human commander unlocks Medium/Heavy at >= 1900");
+
+		// Admin custom heavy_min_res = 2000 (without human commander).
+		const VehicleResourceTierDecision admin2000 = EvaluateVehicleResourceTiers(
+			1950.0f, 0.0f, 250.0f, 0.0f, 550.0f, 2000.0f, false, false, false);
+		Require(admin2000.allowCombatTank && !admin2000.allowHeavyOrMedium,
+			"VL-W4B-14 admin heavy_min_res=2000 locks Medium/Heavy at 1950");
+	}
+
 	std::cout << "PASS vehicle loadout policy\n";
 	return 0;
 }

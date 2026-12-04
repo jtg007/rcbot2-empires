@@ -165,7 +165,8 @@ bool CBotEmpires::handleCustomLookAtTask(const eLookTask lookTask, const float f
 	const float now = engine->Time();
 	const EmpiresLookLogic::LookPriority newPri = PriorityForTask(lookTask);
 	const bool sameTask = (m_iLookTask == lookTask);
-	const bool accept = EmpiresLookLogic::ShouldAcceptLookRequest(
+	const bool accept = (lookTask == LOOK_HURT_ORIGIN && m_iLookTask != LOOK_ENEMY) ||
+		EmpiresLookLogic::ShouldAcceptLookRequest(
 		m_eLookContentPriority,
 		m_flLookContentExpireAt,
 		newPri,
@@ -177,6 +178,11 @@ bool CBotEmpires::handleCustomLookAtTask(const eLookTask lookTask, const float f
 		return true; // handled (rejected by content priority)
 
 	m_iLookTask = lookTask;
+	if (lookTask == LOOK_WAYPOINT || lookTask == LOOK_WAYPOINT_NEXT_ONLY ||
+		lookTask == LOOK_BUILD || lookTask == LOOK_AROUND || lookTask == LOOK_GROUND || lookTask == LOOK_NONE)
+	{
+		resetEmpiresZoomIfNeeded("look-task", false);
+	}
 	m_iLookPriority = m_iMoveLookPriority;
 	m_eLookContentPriority = newPri;
 	if (fTime > 0.0f)

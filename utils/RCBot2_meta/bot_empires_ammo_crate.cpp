@@ -6,6 +6,7 @@
 // vehicles within 1000 every second (RE vehicle-driving.md "Vehicle ammo"); the driver then picks
 // it as its nearest source (step 2). Cooldown: m_flEngineerNextSupply.
 #include "bot_empires.h"
+#include "bot_empires_world_snapshot.h"
 #include "bot_globals.h"
 #include "bot_getprop.h"
 #include "bot_navmesh_api.h"
@@ -50,6 +51,13 @@ bool IsCrate(edict_t* e)
 int CratesNear(const Vector& at, float radius)
 {
 	int n = 0;
+	if (rcbot_empires_world_snapshot_cache.GetBool())
+	{
+		for (const EmpiresSnapshotPoint& c : GetEmpiresWorldSnapshot().crates)
+			if (Dist2D(c.origin, at) < radius)
+				++n;
+		return n;
+	}
 	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 	{
 		edict_t* e = engine->PEntityOfEntIndex(i);
@@ -79,6 +87,13 @@ int CrateKey(int index, const edict_t* e)
 void OwnCratesNear(int team, const Vector& at, std::vector<int>& out)
 {
 	out.clear();
+	if (rcbot_empires_world_snapshot_cache.GetBool())
+	{
+		for (const EmpiresSnapshotPoint& c : GetEmpiresWorldSnapshot().crates)
+			if (c.team == team && Dist2D(c.origin, at) < kCrateRadius && std::fabs(c.origin.z - at.z) < kCrateHeight)
+				out.push_back(c.entIndex + c.serial * 4096);
+		return;
+	}
 	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 	{
 		edict_t* e = engine->PEntityOfEntIndex(i);
@@ -91,6 +106,16 @@ void OwnCratesNear(int team, const Vector& at, std::vector<int>& out)
 // from another floor or the enemy counted as ours, review 22.11.).
 bool NewOwnCrateNear(int team, const Vector& at, const std::vector<int>& before)
 {
+	if (rcbot_empires_world_snapshot_cache.GetBool())
+	{
+		for (const EmpiresSnapshotPoint& c : GetEmpiresWorldSnapshot().crates)
+		{
+			if (c.team == team && Dist2D(c.origin, at) < kCrateRadius && std::fabs(c.origin.z - at.z) < kCrateHeight &&
+				std::find(before.begin(), before.end(), c.entIndex + c.serial * 4096) == before.end())
+				return true;
+		}
+		return false;
+	}
 	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 	{
 		edict_t* e = engine->PEntityOfEntIndex(i);

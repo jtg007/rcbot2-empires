@@ -109,9 +109,11 @@ int main()
 		Expect(Near(r.nearDist, 180.0f) && Near(r.farDist, 650.0f), "zero maxRange fallback 180..650");
 	}
 
-	// 7. Leave-distance hysteresis and cap.
+	// 7. Leave-distance hysteresis (+250 HU floor above band) and cap.
 	Expect(Near(ComputeLeaveDist(1050.0f, false, false, false), 1050.0f), "entry leaveDist == farDist");
-	Expect(Near(ComputeLeaveDist(1050.0f, true, false, false), 1312.5f), "active hysteresis 1.25x");
+	Expect(Near(ComputeLeaveDist(1050.0f, true, false, false), 1312.5f), "active hysteresis 1.25x >= +250");
+	Expect(Near(ComputeLeaveDist(650.0f, true, false, false), 900.0f), "SMG active hysteresis +250 HU");
+	Expect(Near(ComputeLeaveDist(380.0f, true, false, false), 630.0f), "shotgun active hysteresis +250 HU");
 	Expect(Near(ComputeLeaveDist(1600.0f, true, false, false), 2000.0f), "sniper active leaveDist capped at 2000");
 	Expect(Near(ComputeLeaveDist(1800.0f, true, false, false), 2000.0f), "over-cap leaveDist clamped to 2000");
 	Expect(Near(ComputeLeaveDist(650.0f, false, true, false), 1200.0f), "scoutFlank floor 1200");
@@ -183,10 +185,15 @@ int main()
 		Expect(d.fire && !d.passAttacker && d.interruptEngineer, "enemy seen 5 s ago: no attacker, 20 % still interrupts");
 		in.health = 90;
 		d = DecidePolledHurt(in);
-		Expect(d.fire && !d.passAttacker && !d.interruptEngineer, "unseen 10 HP graze: hurt, engineer keeps working");
+		Expect(d.fire && d.setHurtLook && !d.passAttacker && d.interruptEngineer,
+			"Wave 2: unseen 10 HP hit triggers hurt_look and releases unprotected engineer lock");
 		in.enemySeenAgo = -1.0f;
-		in.health = 98;
-		Expect(!DecidePolledHurt(in).fire, "2 HP: filtered");
+		in.health = 99;
+		d = DecidePolledHurt(in);
+		Expect(d.fire && d.damage == 1 && d.setHurtLook && d.interruptEngineer,
+			"Wave 2: 1 HP real damage tick immediately sets hurt_look and interrupts unprotected work");
+		in.health = 100;
+		Expect(!DecidePolledHurt(in).fire, "0 HP drop: filtered");
 		in.health = 70;
 		in.worldDamage = true;
 		Expect(!DecidePolledHurt(in).fire, "world damage (fall): filtered");
@@ -209,8 +216,17 @@ int main()
 		in.buildAssigned = true;
 		in.enemySeenAgo = 0.0f;
 		d = DecidePolledHurt(in);
-		Expect(d.fire && d.passAttacker && !d.allowCover && !d.interruptEngineer,
-			"build assignment: hurt bookkeeping only, no cover, no engineer stop");
+		Expect(d.fire && d.setHurtLook && d.passAttacker && !d.allowCover && !d.interruptEngineer,
+			"build assignment: hurt_look fires, cover suppressed by build assign");
+
+		Expect(ShouldForceLongRangeHurtCover(true, 3500.0f, 3000.0f),
+			"Wave 2: shooter beyond enemy_max_dist triggers immediate cover");
+		Expect(!ShouldForceLongRangeHurtCover(true, 2500.0f, 3000.0f),
+			"Wave 2: shooter inside enemy_max_dist uses normal 35% hurt cover window");
+		Expect(!ShouldForceLongRangeHurtCover(false, 4000.0f, 3000.0f),
+			"Wave 2: unknown damage origin does not force long-range cover");
+		Expect(!ShouldForceLongRangeHurtCover(true, 4000.0f, 0.0f),
+			"Wave 2: enemy_max_dist=0 disables long-range cover override");
 
 		Expect(!BuildAssignBlocksHurtCover(0, false, 100.0f), "no build assign -> cover allowed");
 		Expect(BuildAssignBlocksHurtCover(2, false, 2000.0f), "stage 2 building -> suppresses cover");
@@ -246,6 +262,9 @@ int main()
 		in.rocketStandoff = true;
 		in.classId = kClassGrenadier;
 		Expect(ShouldSkirmishPauseOrder(in), "grenadier RPG standoff pauses order for vehicle");
+		in.humanOrderStrict = true;
+		Expect(!ShouldSkirmishPauseOrder(in), "Wave 2: strict human order never pauses for skirmish");
+		in.humanOrderStrict = false;
 
 		// Flank-hit switch (Petrov #21: target at 2991 HU, shot from 612 HU).
 		Expect(ShouldHurtSwitchFarTarget(true, true, true, 2991.0f, true, 612.0f),
@@ -259,9 +278,11 @@ int main()
 		Expect(!ShouldHurtSwitchFarTarget(false, true, true, 2991.0f, true, 612.0f),
 			"cvar off keeps legacy behaviour");
 
-		// Initial contact cover & no-progress cap.
+		// Initial contact cover (12 s cooldown) & no-progress cap.
 		Expect(ShouldTryInitialContactCover(true, 0, 0, 600.0f, 300.0f, false),
 			"first skirmish decision tries cover at mid range");
+		Expect(!ShouldTryInitialContactCover(true, 0, 0, 600.0f, 300.0f, false, true),
+			"Wave 2: contact cover respects 12 s cooldown");
 		Expect(!ShouldTryInitialContactCover(true, 1, 0, 600.0f, 300.0f, false),
 			"initial contact cover only on first step");
 		Expect(!ShouldTryInitialContactCover(true, 0, 0, 200.0f, 180.0f, false),
@@ -272,12 +293,39 @@ int main()
 	{
 		Expect(ShouldEndSkirmishFar(false, true, 0.0f), "legacy: far ends at once");
 		Expect(ShouldEndSkirmishFar(true, false, 0.0f), "not active: nothing to keep");
-		Expect(!ShouldEndSkirmishFar(true, true, 1.9f), "continuity: brief step out keeps the fight");
-		Expect(ShouldEndSkirmishFar(true, true, 2.0f), "continuity: 2 s beyond leave distance ends it");
+		Expect(!ShouldEndSkirmishFar(true, true, 2.4f), "Wave 2 continuity: < 2.5 s beyond leave keeps the fight");
+		Expect(ShouldEndSkirmishFar(true, true, 2.5f), "Wave 2 continuity: 2.5 s beyond leave distance ends it");
 		Expect(ShouldSwitchSkirmishTarget(true, true, false), "continuity: new enemy switches target");
 		Expect(!ShouldSwitchSkirmishTarget(false, true, false), "legacy: new enemy restarts");
 		Expect(!ShouldSwitchSkirmishTarget(true, true, true), "same enemy: no switch");
 		Expect(!ShouldSwitchSkirmishTarget(true, false, false), "first contact starts a fight");
+	}
+
+	// Wave 2: rcbot_empires_skirmish_min_dist raises close-range floor except shotguns.
+	{
+		SkirmishBandInput rifle;
+		rifle.weaponMaxRange = 2800.0f;
+		rifle.classId = kClassRifleman;
+		rifle.minDistOverride = 450.0f;
+		const SkirmishBandResult rr = ComputeSkirmishBand(rifle);
+		Expect(Near(rr.nearDist, 450.0f) && rr.farDist >= 600.0f,
+			"Wave 2: minDistOverride raises rifle nearDist to 450");
+
+		SkirmishBandInput smg;
+		smg.weaponMaxRange = 1600.0f;
+		smg.classId = kClassEngineer;
+		smg.minDistOverride = 350.0f;
+		const SkirmishBandResult rs = ComputeSkirmishBand(smg);
+		Expect(Near(rs.nearDist, 350.0f) && rs.farDist >= 500.0f,
+			"Wave 2: minDistOverride raises SMG nearDist to 350");
+
+		SkirmishBandInput shotgun;
+		shotgun.weaponMaxRange = 700.0f;
+		shotgun.classId = kClassScout;
+		shotgun.minDistOverride = 450.0f;
+		const SkirmishBandResult rsh = ComputeSkirmishBand(shotgun);
+		Expect(Near(rsh.nearDist, 110.0f) && Near(rsh.farDist, 380.0f),
+			"Wave 2: shotgun is exempt from minDistOverride");
 	}
 
 	if (g_failures != 0)

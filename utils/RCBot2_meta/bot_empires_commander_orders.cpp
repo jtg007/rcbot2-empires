@@ -8,6 +8,7 @@
 #include "bot.h"
 #include "bot_cvars.h"
 #include "bot_empires.h"
+#include "bot_empires_binary.h"
 #include "bot_empires_native_placement.h"
 #include "bot_empires_team_director.h"
 #include "bot_getprop.h"
@@ -66,14 +67,35 @@ const char* PlayerProp(edict_t* e, const char* name, const ServerClass*& cachedC
 	return cachedOffset != 0 ? reinterpret_cast<const char*>(base) + cachedOffset : nullptr;
 }
 
-// Our order is still the one the unit carries: type 2 at the spot we sent. A human squad leader also
-// gives type 2 (GiveSquadOrder 0x65c1db), and a human commander may take over after our commander
-// died; then the location differs and the order is not ours any more (expert review 21.11.).
+// CEmpPlayer+0x152d (0xd5 bytes past m_iCommandType at +0x1458) is set to 1 by
+// CEmpPlayer::GiveSquadOrder (0x65bac0, F-menu squad orders) and cleared to 0 by
+// Command_emp_unit_order (0x64ed56, Commander RTS orders). Verified against
+// m_vCommandLocation == m_iCommandType + 4 and EmpiresBinaryOffsetsTrusted().
+bool ReadOrderFromSquadLeaderFlag(edict_t* e)
+{
+	if (e == nullptr || e->IsFree() || !EmpiresBinaryOffsetsTrusted())
+		return false;
+	static const ServerClass* typeClass = nullptr;
+	static const ServerClass* locationClass = nullptr;
+	static unsigned typeOffset = 0, locationOffset = 0;
+	const char* type = PlayerProp(e, "m_iCommandType", typeClass, typeOffset);
+	const char* location = PlayerProp(e, "m_vCommandLocation", locationClass, locationOffset);
+	if (type == nullptr || location == nullptr || locationOffset != typeOffset + 4)
+		return false;
+	return type[0xd5] != 0;
+}
+
+// Our order is still the one the unit carries: type 2 at the spot we sent, and NOT issued by
+// a squadleader (GiveSquadOrder sets +0x152d = 1, Command_emp_unit_order sets 0). A human
+// squadleader also gives type 2 (GiveSquadOrder 0x65c1db), and a human commander may take over
+// after our commander died; then the flag or location differs and the order is not ours any more.
 bool StillOurs(const TeamOrders& orders, int client)
 {
 	if (!orders.ordered[client] || engine == nullptr)
 		return false;
 	edict_t* e = engine->PEntityOfEntIndex(client);
+	if (ReadOrderFromSquadLeaderFlag(e))
+		return false;
 	static const ServerClass* typeClass = nullptr;
 	static const ServerClass* locationClass = nullptr;
 	static unsigned typeOffset = 0, locationOffset = 0;
@@ -86,6 +108,11 @@ bool StillOurs(const TeamOrders& orders, int client)
 	const float dy = xyz[1] - orders.spot[client].y;
 	return dx * dx + dy * dy < 60.0f * 60.0f;
 }
+}
+
+bool EmpiresOrderIsFromSquadLeader(edict_t* e)
+{
+	return ReadOrderFromSquadLeaderFlag(e);
 }
 
 bool EmpiresCommanderOrderIsOurs(int team, int client)
@@ -262,6 +289,14 @@ void CBotEmpires::tickCommanderOrders(int team, float now, const Vector& home)
 		}
 		if (info->IsDead() || (type != 0 && !orders.ordered[i]))
 			continue;
+		// Wave 2: never overwrite a bot holding a post-Move anchor or following a live human squadleader.
+		if (CBot* unitBot = CBots::getBotPointer(e))
+		{
+			const CBotEmpires* empUnit = static_cast<const CBotEmpires*>(unitBot);
+			if (empUnit->hasActiveHumanCommanderOrder() || empUnit->hasActiveEmpiresMoveAnchor() ||
+				empUnit->isFollowingHumanSquadLeader())
+				continue;
+		}
 		const Vector spot(goal->pos[0], goal->pos[1], goal->pos[2]);
 		if (orders.ordered[i] && (orders.spot[i] - spot).Length2D() < kSameSpot)
 			continue; // already on its way

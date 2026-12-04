@@ -210,7 +210,8 @@ inline void AssignRoles(const int* prev, int count, const RoleSplit& split, int*
 	AssignRoles(prev, nullptr, count, split, out);
 }
 
-// Kill-spawn rules (TODO 5.28).
+// Kill-spawn rules (TODO 5.28 / Wave 1 fair-play): living bots never suicide/kill-spawn
+// in the open field (no disappearing into thin air for vf-buyer or base-defense).
 constexpr float kKillSpawnMinSaved = 3800.0f;     // spawn must be this much closer to the goal than the bot
 constexpr float kKillSpawnNoCombat = 6.0f;        // no damage taken / enemy seen for this long
 constexpr float kKillSpawnBotCooldown = 90.0f;    // per bot
@@ -219,6 +220,64 @@ constexpr float kKillSpawnMinTickets = 20.0f;
 constexpr float kKillSpawnMinTicketShare = 0.25f;
 constexpr float kKillSpawnEmergencySaved = 1500.0f;      // TODO 32 all-in defense
 constexpr float kKillSpawnEmergencyTeamCooldown = 2.0f;
+
+// Live vehicle buyer rules (Wave 1 + Wave 3 fallback): a living bot walks to the VF to buy if it
+// is already near the base/VF (< 1800 HU) and out of enemy sight; otherwise leave the slot for the
+// next naturally killed bot spawning at the base/VF. Wave 3: if a buy stays ready for >= 25 s with
+// no spawn/nearby buyer taking it, allow exactly ONE free out-of-combat non-engineer to walk to
+// the VF on foot (GOTO_FACTORY, NO kill-spawn!).
+constexpr float kLiveVehicleBuyMaxBaseDist = 1800.0f;
+constexpr float kLiveVehicleBuyFallbackWaitSeconds = 25.0f;
+
+inline bool CanStartLiveVehicleBuy(float distToBaseOrVf, bool enemyVisibleOrRecentCombat)
+{
+	return distToBaseOrVf >= 0.0f && distToBaseOrVf < kLiveVehicleBuyMaxBaseDist && !enemyVisibleOrRecentCombat;
+}
+
+inline bool CanStartLiveVehicleBuy(float distToBaseOrVf, bool enemyVisibleOrRecentCombat,
+	float buyReadyWaitSeconds, bool anotherFarBuyerActive)
+{
+	if (enemyVisibleOrRecentCombat || !(distToBaseOrVf >= 0.0f))
+		return false;
+	if (distToBaseOrVf < kLiveVehicleBuyMaxBaseDist)
+		return true;
+	return buyReadyWaitSeconds >= kLiveVehicleBuyFallbackWaitSeconds && !anotherFarBuyerActive;
+}
+
+// Wave 3 (Task 6): EngiBot build/repair rate duty-cycle helper (clamped to [0.1, 1.0]).
+// Returns true during the active share of each 1.0 s cycle so server admins can tune EngiBot
+// construction/repair speed without patching weapon binaries.
+inline bool EngibotBuildDutyActive(float curtime, float buildRate)
+{
+	if (buildRate >= 0.99f)
+		return true;
+	const float clamped = buildRate < 0.1f ? 0.1f : buildRate;
+	const float phase = curtime - std::floor(curtime);
+	return phase < clamped;
+}
+
+// Reserve 1-2 free server slots so bots + spectators never completely fill the server
+// and block real humans from connecting (Wave 1).
+inline int ReservedHumanJoinSlots(int maxClients)
+{
+	if (maxClients <= 2)
+		return 0;
+	if (maxClients <= 6)
+		return 1;
+	return 2;
+}
+
+inline int MaxNormalBotsWithSlotReserve(int desiredBots, int maxClients,
+	int totalConnected, int currentNormalBots)
+{
+	const int reserve = ReservedHumanJoinSlots(maxClients);
+	const int nonNormalClients = totalConnected - currentNormalBots;
+	const int slotCap = maxClients - reserve - (nonNormalClients > 0 ? nonNormalClients : 0);
+	const int clampedCap = slotCap > 0 ? slotCap : 0;
+	if (desiredBots < 0)
+		return 0;
+	return desiredBots < clampedCap ? desiredBots : clampedCap;
+}
 
 struct KillSpawnInput
 {
@@ -234,16 +293,23 @@ struct KillSpawnInput
 	float ticketsMax = 0.0f;
 	float sinceOwnKillSpawn = 1.0e9f;
 	float sinceTeamKillSpawn = 1.0e9f;
-	bool emergency = false;     // TODO 32 all-in base defense: shorter saved distance and team cooldown
+	bool emergency = false;     // TODO 32 all-in base defense: no field suicide when visible/in combat
+	bool inOpenField = true;    // living bots in the open field never kill-spawn
+	bool inEnemySight = false;
 };
 
 // nullptr = allowed, else the first rule that blocks.
+// Fair-play rule: living bots in the open field or in enemy sight never kill-spawn.
 inline const char* KillSpawnBlock(const KillSpawnInput& in)
 {
 	if (!in.enabled)
 		return "cvar-off";
 	if (!in.alive)
 		return "dead";
+	if (in.inOpenField)
+		return "field-suicide-disabled";
+	if (in.inEnemySight)
+		return "enemy-sight";
 	if (!in.onFoot)
 		return "not-on-foot";
 	if (in.busy)

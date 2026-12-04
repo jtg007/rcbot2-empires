@@ -10,6 +10,8 @@ int EmpiresVehicleArmorSide(const edict_t* e, int side); // bot_empires_vehicle.
 #include "bot_empires_binary.h"
 #include "bot_empires_lawliet.h"
 #include "bot_empires_team_director.h"
+#include "bot_empires_telemetry.h"
+#include "bot_empires_world_snapshot.h"
 #include "bot_empires_threat_map.h"
 #include "bot_getprop.h"
 #include "bot_globals.h"
@@ -295,11 +297,34 @@ struct Candidate
 };
 } // namespace
 
+static float s_vehicleBuyReadySince[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+
 const Board* EmpiresTeamDirectorBoard(int team)
 {
 	if (team < 2 || team > 3 || s_team[team].board.updatedAt < 0.0f)
 		return nullptr;
 	return &s_team[team].board;
+}
+
+bool EmpiresTeamDirectorBaseAlertActive(int team)
+{
+	const Board* b = EmpiresTeamDirectorBoard(team);
+	return b != nullptr && b->phase == PHASE_BASE_ALERT;
+}
+
+float EmpiresTeamDirectorVehicleBuyWait(int team, bool ready, bool reset)
+{
+	if (team < 0 || team >= 4 || gpGlobals == nullptr)
+		return 0.0f;
+	if (reset || !ready)
+	{
+		s_vehicleBuyReadySince[team] = -1.0f;
+		return 0.0f;
+	}
+	const float now = gpGlobals->curtime;
+	if (s_vehicleBuyReadySince[team] < 0.0f || now < s_vehicleBuyReadySince[team])
+		s_vehicleBuyReadySince[team] = now;
+	return now - s_vehicleBuyReadySince[team];
 }
 
 float EmpiresTeamDirectorVehicleGraceLeft(int team)
@@ -332,6 +357,8 @@ void EmpiresTeamDirectorLevelReset()
 {
 	for (TeamState& state : s_team)
 		state = TeamState();
+	for (float& t : s_vehicleBuyReadySince)
+		t = -1.0f;
 }
 
 bool EmpiresFairIntelEnabled(int team)
@@ -727,9 +754,12 @@ bool CBotEmpires::tickEmpiresEngineerQuota(int team, float now)
 	const float spawnDist = bot->findNearestEmpiresSpawn(team, bot->getOrigin(), spawnId, spawnAt) ?
 		(bot->getOrigin() - spawnAt).Length2D() : 1.0e9f;
 	const bool needNow = (perSquad > 0 && squadShort(best->squad)) || field < quota;
+	const bool inEnemySight = bot->hasEnemy() || bot->hasSomeConditions(CONDITION_SEE_CUR_ENEMY) ||
+		(bot->m_fLastSeeEnemy > 0.0f && engine->Time() - bot->m_fLastSeeEnemy < kKillSpawnNoCombat) ||
+		(bot->m_fLastHurtTime > 0.0f && engine->Time() - bot->m_fLastHurtTime < kKillSpawnNoCombat);
 	if (!best->dead && needNow &&
 		AllowClassSwitchSuicide(rcbot_empires_class_switch_kill_spawn_only.GetBool(), sinceSpawn, spawnDist) &&
-		!bot->hasEnemy() && bot->m_iUseBuildTarget == 0 && helpers != nullptr)
+		!inEnemySight && bot->m_iUseBuildTarget == 0 && helpers != nullptr)
 	{
 		RCBOT_DIAG("[RCBOT2] class-switch kill userid=%d team=%d squad=%d squad_engineers=%d field=%d quota=%d since_spawn=%.1f spawn_dist=%.0f\n",
 			engine->GetPlayerUserId(bot->getEdict()), team, best->squad, squadEngineers[best->squad], field, quota, sinceSpawn, spawnDist);
@@ -839,6 +869,7 @@ void CBotEmpires::tickEmpiresDynamicClasses(int team, float now, int enemyVehicl
 
 void CBotEmpires::tickTeamDirector()
 {
+	EmpiresCpuProfile::Scope cpuScope(EmpiresCpuProfile::Subsystem::TeamDirector);
 	if (gpGlobals == nullptr || engine == nullptr || playerinfomanager == nullptr || m_pEdict == nullptr)
 		return;
 	const int team = getTeam();
@@ -879,7 +910,32 @@ void CBotEmpires::tickTeamDirector()
 	std::vector<IntelPending> intelPending;
 	std::vector<EmpiresTeamIntel::Sensor> sensors;
 	std::vector<Vector> ownEyes;
-	if (fair)
+	if (fair && rcbot_empires_world_snapshot_cache.GetBool())
+	{
+		const EmpiresWorldSnapshot& snap = GetEmpiresWorldSnapshot();
+		for (const EmpiresSnapshotPlayer& p : snap.players)
+		{
+			if (!p.alive)
+				continue;
+			if (p.team == team)
+				ownEyes.push_back(p.origin + Vector(0, 0, 64));
+			else if (p.team == enemyTeam)
+				intelPending.push_back({ p.edict, p.clientIndex, p.origin, EmpiresTeamIntel::CONTACT_INFANTRY,
+					DISPATCH_INFANTRY, true, "", false });
+		}
+		for (const EmpiresSnapshotSensor& s : snap.sensors)
+		{
+			if (s.team != team || s.health <= 0)
+				continue;
+			EmpiresTeamIntel::Sensor sensor;
+			sensor.pos[0] = s.origin.x;
+			sensor.pos[1] = s.origin.y;
+			sensor.pos[2] = s.origin.z + 32.0f;
+			sensor.isRadar = s.isRadar;
+			sensors.push_back(sensor);
+		}
+	}
+	else if (fair)
 	{
 		for (int i = 1; i <= gpGlobals->maxClients; ++i)
 		{
@@ -937,7 +993,91 @@ void CBotEmpires::tickTeamDirector()
 	int unfinishedOwnBuildings = 0;
 	std::vector<Candidate> ownBarracks;
 	std::vector<Candidate> enemyBarracks;
-	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+	if (rcbot_empires_world_snapshot_cache.GetBool())
+	{
+		const EmpiresWorldSnapshot& snap = GetEmpiresWorldSnapshot();
+		for (const EmpiresSnapshotVehicle& v : snap.vehicles)
+		{
+			if (!v.alive)
+				continue;
+			if (v.isCV && v.team == team && !ownCvKnown)
+			{
+				ownCvKnown = true;
+				ownCv = v.origin;
+				ownCvEntity = v.entIndex;
+				if (v.health > 0 && v.maxHealth > 0)
+					cvHealthShare = static_cast<float>(v.health) / v.maxHealth;
+				watched.push_back({ v.entIndex, v.origin, "cv", 5, false });
+			}
+			else if (v.isCV && v.team == enemyTeam && !enemyCvKnown)
+			{
+				const float pos[3] = { v.origin.x, v.origin.y, v.origin.z };
+				EmpiresTeamIntel::SetInitialEnemyCv(intel, pos);
+				if (fair)
+					intelPending.push_back({ v.edict, v.entIndex, v.origin, EmpiresTeamIntel::CONTACT_ENEMY_CV, DISPATCH_CV, true, "", false });
+				else
+				{
+					enemyCvKnown = true;
+					enemyCv = v.origin;
+					enemyCvEntity = v.entIndex;
+				}
+			}
+			else if (!v.isCV && v.team == enemyTeam)
+			{
+				if (fair)
+					intelPending.push_back({ v.edict, v.entIndex, v.origin, v.chassis == 1 || v.chassis == 9 ? EmpiresTeamIntel::CONTACT_APC :
+						EmpiresTeamIntel::CONTACT_VEHICLE, DISPATCH_VEHICLE, true, "", false });
+				else
+					enemyVehicles.push_back(v.origin);
+			}
+		}
+		for (const EmpiresSnapshotPoint& r : snap.resources)
+			resources.push_back({ r.entIndex, r.origin, "resource", 0.0f });
+		for (const EmpiresSnapshotBuilding& b : snap.buildings)
+		{
+			if (b.health <= 0 || (b.team != EMP_TEAM_NF && b.team != EMP_TEAM_BE))
+				continue;
+			if (b.isRefinery)
+				refineries.push_back(b.origin);
+			const char* kind = "";
+			const int weight = WatchedWeight(b.className, kind);
+			if (b.team == team)
+			{
+				if (!b.fullyBuilt)
+					++unfinishedOwnBuildings;
+				if (weight > 0)
+				{
+					HealthSample& sample = state.health[b.entIndex];
+					const bool damaged = sample.serial == b.serial && b.health + 3 <= sample.health;
+					sample.serial = b.serial;
+					sample.health = b.health;
+					watched.push_back({ b.entIndex, b.origin, kind, weight, damaged });
+					const int core = CoreSlot(kind);
+					if (core >= 0 && b.fullyBuilt)
+						++coreCounts[core];
+					if (std::strcmp(kind, "refinery") == 0)
+						ownForward.push_back({ b.entIndex, b.origin, "own-refinery", 0.0f });
+					else if (std::strcmp(kind, "barracks") == 0)
+						ownBarracks.push_back({ b.entIndex, b.origin, "own-rax", 0.0f });
+				}
+			}
+			else if (b.team == enemyTeam)
+			{
+				if (fair)
+					intelPending.push_back({ b.edict, b.entIndex, b.origin, EmpiresTeamIntel::CONTACT_BUILDING, DISPATCH_BUILDING, b.fullyBuilt, kind, false });
+				else
+				{
+					if (!b.fullyBuilt)
+						enemyUnfinished.push_back(b.origin);
+					if (std::strcmp(kind, "refinery") == 0)
+						enemyTargets.push_back({ b.entIndex, b.origin, "enemy-refinery", 0.0f });
+					else if (std::strcmp(kind, "barracks") == 0)
+						enemyBarracks.push_back({ b.entIndex, b.origin, "enemy-rax", 0.0f });
+				}
+			}
+		}
+	}
+	else for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 	{
 		edict_t* e = engine->PEntityOfEntIndex(i);
 		if (e == nullptr || e->IsFree() || e->GetIServerEntity() == nullptr || e->GetClassName() == nullptr)
@@ -1417,6 +1557,9 @@ void CBotEmpires::tickTeamDirector()
 		int order = 0;
 		if (readEmpiresIntProperty(e, "m_iCommandType", order) && order != 0 && !EmpiresCommanderOrderIsOurs(team, i))
 			continue; // a human (or anyone else) ordered this bot: hands off
+		if (emp->hasActiveHumanCommanderOrder() || emp->hasActiveEmpiresMoveAnchor() ||
+			emp->isFollowingHumanSquadLeader())
+			continue; // Wave 2: Move-anchor hold and human-squadleader followers are hands-off for TeamDirector
 		clients[count] = i;
 		int squad = 0;
 		squads[count] = readEmpiresIntProperty(e, "m_iSquad", squad) ? squad : 0;
@@ -1970,96 +2113,13 @@ bool CBotEmpires::findNearestEmpiresSpawn(int team, const Vector& to, int& spawn
 	return spawnId >= 0;
 }
 
-// Kill-spawn (TODO 5.28): a defender on a base alert or a vehicle buyer far from the factory respawns
-// at a spawn much closer to the goal, only when every rule in KillSpawnBlock passes.
+// Kill-spawn removed for living bots in the open field (Wave 1 fair-play):
+// bots never vanish mid-field to buy vehicles or answer base defense alerts;
+// instead, base defenders return on foot/vehicle and the next naturally killed bot
+// spawns at the threatened base or VF.
 void CBotEmpires::tickEmpiresKillSpawn()
 {
-	if (gpGlobals == nullptr || engine == nullptr || helpers == nullptr || m_pEdict == nullptr || m_pEdict->IsFree())
-		return;
-	const float now = gpGlobals->curtime;
-	if (now < m_flKillSpawnNextCheck)
-		return;
-	m_flKillSpawnNextCheck = now + 1.0f;
-	if (!rcbot_empires_kill_spawn.GetBool())
-		return;
-	const int team = getTeam();
-	TeamState* state = team == EMP_TEAM_NF || team == EMP_TEAM_BE ? &s_team[team] : nullptr;
-	const Board* board = EmpiresTeamDirectorBoard(team);
-	if (state == nullptr || board == nullptr)
-		return;
-	const int client = engine->IndexOfEdict(m_pEdict);
-	if (client <= 0 || client >= kMaxClients)
-		return;
-	if (m_bKillSpawnMissed)
-	{
-		// The pre-selected spawn was not usable at the respawn: no further kill-spawns for this bot.
-		m_bKillSpawnMissed = false;
-		m_flKillSpawnLast = now + 600.0f;
-		RCBOT_DIAG("[RCBOT2] kill-spawn missed userid=%d cooldown=690\n", engine->GetPlayerUserId(m_pEdict));
-	}
-
-	// Occasion and goal.
-	const char* reason = nullptr;
-	Vector goal;
-	if (board->phase == PHASE_BASE_ALERT && board->role[client] == ROLE_DEFENSE && board->alert.valid())
-	{
-		reason = "base-alert";
-		goal = GoalVector(board->alert);
-	}
-	else if (m_vehicle.stage == EmpiresVehicleStage::GOTO_FACTORY)
-	{
-		edict_t* factory = nullptr;
-		int factoryIndex = -1;
-		if (findEmpiresVehicleFactory(team, factory, goal, factoryIndex))
-			reason = "vf-buyer";
-	}
-	else if (EmpiresLawlietBoardingGoal(team, client, goal))
-		reason = "lawliet-board";
-	if (reason == nullptr)
-		return;
-
-	KillSpawnInput in;
-	in.enabled = true;
-	in.alive = isAlive() && m_pPlayerInfo != nullptr && !m_pPlayerInfo->IsDead();
-	in.onFoot = EmpiresVehiclePlayerVehicle(this, m_pEdict) < 0 && m_iCommanderEntryStage == 0 &&
-		!commanderVehicleEntryActive();
-	in.busy = m_iBuildAssignStage != 0 || m_iReviveTarget != 0 || m_iCommanderBuildStage != 0 ||
-		m_hEmpiresBuildingActionTarget.get() != nullptr;
-	int order = 0;
-	in.foreignOrder = readEmpiresIntProperty(m_pEdict, "m_iCommandType", order) && order != 0 &&
-		!EmpiresCommanderOrderIsOurs(team, client);
-	const float real = engine->Time();
-	const float lastCombat = (std::max)(m_fLastHurtTime, m_fLastSeeEnemy);
-	in.sinceCombat = lastCombat > 0.0f ? real - lastCombat : 1.0e9f;
-	int spawnId = -1;
-	Vector spawnAt;
-	if (!findNearestEmpiresSpawn(team, goal, spawnId, spawnAt))
-		return;
-	const Vector origin = getOrigin();
-	in.savedDistance = Dist2D(origin, goal) - Dist2D(spawnAt, goal);
-	in.ticketsKnown = board->ticketsKnown;
-	in.tickets = board->tickets;
-	in.ticketsMax = board->ticketsMax;
-	in.sinceOwnKillSpawn = now - m_flKillSpawnLast;
-	in.sinceTeamKillSpawn = now - state->board.lastKillSpawn;
-	in.emergency = board->allDefend && std::strcmp(reason, "base-alert") == 0;
-	const char* block = KillSpawnBlock(in);
-	if (block != nullptr)
-	{
-		// Only the interesting refusals, once per 20 s per bot: a goal far enough away.
-		if (in.savedDistance >= kKillSpawnMinSaved && now >= m_flKillSpawnNextBlockLog)
-		{
-			m_flKillSpawnNextBlockLog = now + 20.0f;
-			RCBOT_DIAG("[RCBOT2] kill-spawn skip userid=%d reason=%s block=%s saved_dist=%.0f\n",
-				engine->GetPlayerUserId(m_pEdict), reason, block, in.savedDistance);
-		}
-		return;
-	}
-	m_flKillSpawnLast = now;
-	state->board.lastKillSpawn = now;
-	m_iKillSpawnId = spawnId;
-	m_flKillSpawnIdUntil = now + 30.0f;
-	RCBOT_DIAG("[RCBOT2] kill-spawn userid=%d team=%d reason=%s spawn_id=%d saved_dist=%.0f goal=(%.0f %.0f %.0f) tickets=%.0f\n",
-		engine->GetPlayerUserId(m_pEdict), team, reason, spawnId, in.savedDistance, goal.x, goal.y, goal.z, in.tickets);
-	helpers->ClientCommand(m_pEdict, "kill\n");
+	m_bKillSpawnMissed = false;
+	m_iKillSpawnId = -1;
+	m_flKillSpawnIdUntil = 0.0f;
 }

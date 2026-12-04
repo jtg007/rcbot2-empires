@@ -4,6 +4,7 @@
 #ifndef BOT_EMPIRES_VEHICLE_AIM_H
 #define BOT_EMPIRES_VEHICLE_AIM_H
 
+#include "bot_empires_combat_aim.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -446,6 +447,74 @@ inline bool CanDamageArmour(bool weaponsKnown, int activeArmourMask, bool heavyL
 	if (!weaponsKnown)
 		return true;
 	return activeArmourMask != 0 || heavyLeft;
+}
+
+// Wave 3 (Task 5): Human-like vehicle aim error using the bell-curve / settle helpers from
+// bot_empires_combat_aim.h. Larger on target switch, own/target movement, and distance; settles
+// while tracking; completely disabled when errorScale <= 0 or against stationary buildings so
+// K4 structure destruction stays exact.
+struct VehicleAimErrorInput
+{
+	float errorScale = 1.0f;
+	bool stationaryBuilding = false;
+	bool infantryTarget = false;
+	float range = 0.0f;
+	float timeOnTarget = 0.0f;
+	float ownSpeed = 0.0f;
+	float targetSpeed = 0.0f;
+	float aimSkill = 0.75f;
+	float bellYaw = 0.0f;   // EmpiresCombatAim::BellNoise in [-1, 1]
+	float bellPitch = 0.0f; // EmpiresCombatAim::BellNoise in [-1, 1]
+};
+
+struct VehicleAimErrorOffset
+{
+	float rightOffset = 0.0f;
+	float upOffset = 0.0f;
+};
+
+inline VehicleAimErrorOffset ComputeVehicleAimError(const VehicleAimErrorInput& in)
+{
+	VehicleAimErrorOffset out;
+	if (!(in.errorScale > 0.0f) || in.stationaryBuilding || !(in.range > 1.0f))
+		return out;
+
+	const float settle = EmpiresCombatAim::SettleFactor(in.timeOnTarget);
+	const float baseDeg = EmpiresCombatAim::BaseErrorDegrees(in.aimSkill, settle, false);
+	const float baseLinear = EmpiresCombatAim::BaseErrorLinear(baseDeg, in.range);
+
+	const float ownSpd = in.ownSpeed > 0.0f ? in.ownSpeed : 0.0f;
+	const float tgtSpd = in.targetSpeed > 0.0f ? in.targetSpeed : 0.0f;
+	const float relSpeed = (std::min)(2.5f, (tgtSpd + 0.5f * ownSpd) / 300.0f);
+	const float distFactor = (std::min)(1.5f, in.range / 700.0f);
+	const float halfSize = in.infantryTarget ? 22.0f : 38.0f;
+
+	const float moveYaw = EmpiresCombatAim::MovementError(in.bellYaw, relSpeed, distFactor, halfSize);
+	const float moveUp = EmpiresCombatAim::MovementError(in.bellPitch, relSpeed * 0.6f, distFactor, halfSize * 0.65f);
+
+	const float maxRight = (in.infantryTarget ? 55.0f : 85.0f) * in.errorScale;
+	const float maxUp = (in.infantryTarget ? 28.0f : 45.0f) * in.errorScale;
+	const float rawRight = (in.bellYaw * baseLinear + moveYaw) * in.errorScale;
+	const float rawUp = (in.bellPitch * baseLinear * 0.6f + moveUp) * in.errorScale;
+
+	out.rightOffset = (std::max)(-maxRight, (std::min)(maxRight, rawRight));
+	out.upOffset = (std::max)(-maxUp, (std::min)(maxUp, rawUp));
+	return out;
+}
+
+// Wave 3 (Task 5): Building/turret no-damage guard (e.g. shells blocked by fences, railings or
+// unseen world lips). Returns 0 = keep firing, 1 = reposition/flank, 2 = temporarily skip target.
+// Suppressed whenever active enemy repair is detected or HP actually dropped.
+inline int EvaluateStructureNoDamage(float firedSeconds, int hpStart, int hpNow,
+	bool activeEnemyRepair, int currentStage)
+{
+	if (activeEnemyRepair || hpStart <= 0 || hpNow < hpStart)
+		return 0;
+	if (currentStage == 0 && firedSeconds >= 4.0f)
+		return 1;
+	if (currentStage == 1 && firedSeconds >= 8.0f)
+		return 2;
+	return 0;
 }
 } // namespace EmpiresVehicleAim
 

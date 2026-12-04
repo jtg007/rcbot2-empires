@@ -3119,11 +3119,232 @@ namespace EmpiresAnalysis
 	{
 		g_recorder.recordSquadShadowEvent(bot, event);
 	}
-	void ObserveBot(CBot* bot) { g_recorder.observeBot(bot); }
+	void ObserveBot(CBot* bot)
+	{
+		EmpiresCpuProfile::Scope scope(EmpiresCpuProfile::Subsystem::Telemetry);
+		g_recorder.observeBot(bot);
+	}
 	const char* GetSessionId() { return g_recorder.sessionId(); }
 	const char* GetSessionPath() { return g_recorder.sessionPath(); }
 	const char* GetLastError() { return g_recorder.lastError(); }
 	int GetEventCount() { return g_recorder.eventCount(); }
 	int GetBotCount() { return g_recorder.botCount(); }
 	double GetDurationSeconds() { return g_recorder.duration(); }
+}
+
+namespace EmpiresCpuProfile
+{
+	namespace
+	{
+		using Clock = std::chrono::steady_clock;
+		constexpr int kSubCount = static_cast<int>(Subsystem::Count);
+		constexpr int kMaxStack = 32;
+
+		struct StackFrame
+		{
+			int sub = 0;
+			Clock::time_point start{};
+			long long childUs = 0;
+		};
+
+		const char* kSubNames[kSubCount] = {
+			"us_ent_scan",
+			"us_nav_astar",
+			"us_wall_wreck_detour",
+			"us_vehicle_steer",
+			"us_commander_place",
+			"us_vision_combat",
+			"us_repair_aim",
+			"us_team_director",
+			"us_telemetry"
+		};
+
+		StackFrame g_stack[kMaxStack];
+		int g_stackDepth = 0;
+		bool g_inFrame = false;
+
+		long long g_frameSubUs[kSubCount] = {};
+		int g_frameSubCalls[kSubCount] = {};
+
+		std::vector<std::uint32_t> g_allFrameUs;
+		long long g_cumTotalUs = 0;
+		long long g_cumThinkUs = 0;
+		long long g_cumMoveUs = 0;
+		long long g_maxTotalUs = 0;
+		int g_over15ms = 0;
+		int g_over5ms = 0;
+		int g_lastBots = 0;
+		long long g_cumSubUs[kSubCount] = {};
+		long long g_cumSubMaxUs[kSubCount] = {};
+		long long g_cumSubCalls[kSubCount] = {};
+		Clock::time_point g_lastDump{};
+		bool g_hasDump = false;
+
+		std::uint32_t Percentile(std::vector<std::uint32_t>& sorted, const double p)
+		{
+			if (sorted.empty())
+				return 0;
+			const std::size_t idx = static_cast<std::size_t>(
+				(std::min)(static_cast<double>(sorted.size() - 1),
+					(std::max)(0.0, p * static_cast<double>(sorted.size() - 1))));
+			return sorted[idx];
+		}
+
+		void DumpSummary(const char* tag)
+		{
+			if (g_allFrameUs.empty())
+				return;
+			std::vector<std::uint32_t> sorted = g_allFrameUs;
+			std::sort(sorted.begin(), sorted.end());
+			const std::size_t n = sorted.size();
+			const std::uint32_t med = Percentile(sorted, 0.50);
+			const std::uint32_t p95 = Percentile(sorted, 0.95);
+			const std::uint32_t p99 = Percentile(sorted, 0.99);
+			const double invN = 1.0 / static_cast<double>(n);
+			const double avgTotal = static_cast<double>(g_cumTotalUs) * invN;
+			const double avgThink = static_cast<double>(g_cumThinkUs) * invN;
+			const double avgMove = static_cast<double>(g_cumMoveUs) * invN;
+			RCBOT_DIAG("[RCBOT2] %s ticks=%zu bots=%d avg_us=%.1f median_us=%u p95_us=%u p99_us=%u max_us=%lld over15ms=%d over5ms=%d think_avg=%.1f move_avg=%.1f\n",
+				tag, n, g_lastBots, avgTotal, med, p95, p99, g_maxTotalUs,
+				g_over15ms, g_over5ms, avgThink, avgMove);
+
+			long long accountedUs = 0;
+			std::string line;
+			line.reserve(512);
+			char buf[128];
+			for (int i = 0; i < kSubCount; ++i)
+			{
+				accountedUs += g_cumSubUs[i];
+				const double avg = static_cast<double>(g_cumSubUs[i]) * invN;
+				const double pct = g_cumTotalUs > 0 ? (100.0 * static_cast<double>(g_cumSubUs[i]) / static_cast<double>(g_cumTotalUs)) : 0.0;
+				const double callsPerTick = static_cast<double>(g_cumSubCalls[i]) * invN;
+				snprintf(buf, sizeof(buf), " %s=%.1f(%.1f%%,max=%lld,c=%.1f)",
+					kSubNames[i], avg, pct, g_cumSubMaxUs[i], callsPerTick);
+				line += buf;
+			}
+			const long long otherUs = g_cumTotalUs > accountedUs ? (g_cumTotalUs - accountedUs) : 0;
+			const double otherAvg = static_cast<double>(otherUs) * invN;
+			const double otherPct = g_cumTotalUs > 0 ? (100.0 * static_cast<double>(otherUs) / static_cast<double>(g_cumTotalUs)) : 0.0;
+			snprintf(buf, sizeof(buf), " us_other=%.1f(%.1f%%)", otherAvg, otherPct);
+			line += buf;
+			RCBOT_DIAG("[RCBOT2] %s-sub%s\n", tag, line.c_str());
+		}
+	}
+
+	bool Enabled()
+	{
+		return rcbot_empires_frame_profile.GetBool();
+	}
+
+	void BeginFrame()
+	{
+		if (!Enabled())
+		{
+			g_inFrame = false;
+			return;
+		}
+		g_inFrame = true;
+		g_stackDepth = 0;
+		for (int i = 0; i < kSubCount; ++i)
+		{
+			g_frameSubUs[i] = 0;
+			g_frameSubCalls[i] = 0;
+		}
+	}
+
+	void EndFrame(const long long totalUs, const long long thinkUs, const long long moveUs, const int bots)
+	{
+		g_inFrame = false;
+		g_stackDepth = 0;
+		if (!Enabled() || bots <= 0)
+			return;
+		if (g_allFrameUs.capacity() < 32768)
+			g_allFrameUs.reserve(32768);
+		const std::uint32_t clamped = totalUs > 0 ?
+			static_cast<std::uint32_t>((std::min)(totalUs, static_cast<long long>((std::numeric_limits<std::uint32_t>::max)()))) : 0u;
+		g_allFrameUs.push_back(clamped);
+		g_cumTotalUs += totalUs;
+		g_cumThinkUs += thinkUs;
+		g_cumMoveUs += moveUs;
+		if (totalUs > g_maxTotalUs)
+			g_maxTotalUs = totalUs;
+		if (totalUs >= 15000)
+			++g_over15ms;
+		if (totalUs >= 5000)
+			++g_over5ms;
+		g_lastBots = bots;
+		for (int i = 0; i < kSubCount; ++i)
+		{
+			g_cumSubUs[i] += g_frameSubUs[i];
+			g_cumSubCalls[i] += g_frameSubCalls[i];
+			if (g_frameSubUs[i] > g_cumSubMaxUs[i])
+				g_cumSubMaxUs[i] = g_frameSubUs[i];
+		}
+
+		const Clock::time_point now = Clock::now();
+		if (!g_hasDump)
+		{
+			g_lastDump = now;
+			g_hasDump = true;
+		}
+		else if (std::chrono::duration_cast<std::chrono::seconds>(now - g_lastDump).count() >= 10)
+		{
+			g_lastDump = now;
+			DumpSummary("cpu-profile");
+		}
+	}
+
+	void Reset(const char* reason)
+	{
+		if (!g_allFrameUs.empty())
+			DumpSummary(reason != nullptr ? reason : "cpu-profile-final");
+		g_allFrameUs.clear();
+		g_cumTotalUs = 0;
+		g_cumThinkUs = 0;
+		g_cumMoveUs = 0;
+		g_maxTotalUs = 0;
+		g_over15ms = 0;
+		g_over5ms = 0;
+		g_lastBots = 0;
+		g_stackDepth = 0;
+		g_inFrame = false;
+		g_hasDump = false;
+		for (int i = 0; i < kSubCount; ++i)
+		{
+			g_frameSubUs[i] = 0;
+			g_frameSubCalls[i] = 0;
+			g_cumSubUs[i] = 0;
+			g_cumSubMaxUs[i] = 0;
+			g_cumSubCalls[i] = 0;
+		}
+	}
+
+	Scope::Scope(const Subsystem sub)
+	{
+		if (!g_inFrame || g_stackDepth >= kMaxStack)
+			return;
+		m_active = true;
+		m_slot = g_stackDepth++;
+		g_stack[m_slot].sub = static_cast<int>(sub);
+		g_stack[m_slot].start = Clock::now();
+		g_stack[m_slot].childUs = 0;
+	}
+
+	Scope::~Scope()
+	{
+		if (!m_active)
+			return;
+		const long long dt = std::chrono::duration_cast<std::chrono::microseconds>(
+			Clock::now() - g_stack[m_slot].start).count();
+		const long long selfUs = dt > g_stack[m_slot].childUs ? (dt - g_stack[m_slot].childUs) : 0;
+		const int sub = g_stack[m_slot].sub;
+		if (sub >= 0 && sub < kSubCount)
+		{
+			g_frameSubUs[sub] += selfUs;
+			++g_frameSubCalls[sub];
+		}
+		if (m_slot > 0)
+			g_stack[m_slot - 1].childUs += dt;
+		g_stackDepth = m_slot;
+	}
 }

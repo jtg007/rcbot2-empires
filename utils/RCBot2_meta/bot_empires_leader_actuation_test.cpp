@@ -278,6 +278,84 @@ void TestPollSettleWindow()
 	std::cout << "LAA-U7 PASS\n";
 }
 
+void TestUnifiedLeadershipHierarchy()
+{
+	auto makeMember = [](int uid, int idx, int pos, bool alive, bool human, int cls) {
+		SquadLeaderCandidate c;
+		c.userId = uid;
+		c.entIndex = idx;
+		c.position = pos;
+		c.positionKnown = pos >= 0;
+		c.connected = true;
+		c.alive = alive;
+		c.human = human;
+		c.classId = cls;
+		return c;
+	};
+
+	// 1. Human in squad while bot-engineer leads -> bot hands off to human.
+	{
+		std::vector<SquadLeaderCandidate> squad = {
+			makeMember(10, 1, 0, true, false, kEmpiresClassEngineer),
+			makeMember(12, 2, 1, true, true, 1)
+		};
+		int issuer = -1, target = -1;
+		const char* reason = nullptr;
+		Require(SelectPreferredSquadLeader(squad) == 12,
+			"LAA-U8 human outranks bot engineer");
+		Require(ShouldHandOffSquadLead(squad, issuer, target, &reason) &&
+			issuer == 10 && target == 12,
+			"LAA-U8 bot hands off squad lead to human");
+	}
+	// 2. Human already leads -> never hand off to a bot.
+	{
+		std::vector<SquadLeaderCandidate> squad = {
+			makeMember(12, 2, 0, true, true, 1),
+			makeMember(10, 1, 1, true, false, kEmpiresClassEngineer)
+		};
+		int issuer = -1, target = -1;
+		Require(!ShouldHandOffSquadLead(squad, issuer, target),
+			"LAA-U8 never takes lead away from a human");
+	}
+	// 3. Pure bot squad: non-engineer bot leads, engineer in squad -> hand off to engineer.
+	{
+		std::vector<SquadLeaderCandidate> squad = {
+			makeMember(20, 3, 0, true, false, 1),
+			makeMember(21, 4, 1, true, false, kEmpiresClassEngineer),
+			makeMember(22, 5, 2, true, false, 2)
+		};
+		int issuer = -1, target = -1;
+		const char* reason = nullptr;
+		Require(SelectPreferredSquadLeader(squad) == 21,
+			"LAA-U8 bot engineer outranks rifleman/grenadier in pure bot squad");
+		Require(ShouldHandOffSquadLead(squad, issuer, target, &reason) &&
+			issuer == 20 && target == 21,
+			"LAA-U8 rifleman bot hands off lead to bot engineer");
+	}
+	// 4. Pure bot squad: engineer already leads -> no handoff.
+	{
+		std::vector<SquadLeaderCandidate> squad = {
+			makeMember(21, 4, 0, true, false, kEmpiresClassEngineer),
+			makeMember(20, 3, 1, true, false, 1)
+		};
+		int issuer = -1, target = -1;
+		Require(!ShouldHandOffSquadLead(squad, issuer, target),
+			"LAA-U8 engineer already at pos 0 needs no handoff");
+	}
+	// 5. Human squadleader loose-follow gate (exclusions: CV, dead, direct commander order, cvar off).
+	Require(ShouldFollowHumanSquadLeader(true, true, true, true, false, false),
+		"LAA-U8 follow live human squadleader on foot");
+	Require(!ShouldFollowHumanSquadLeader(true, true, true, true, true, false),
+		"LAA-U8 do not follow human seated in CV");
+	Require(!ShouldFollowHumanSquadLeader(true, true, true, false, false, false),
+		"LAA-U8 do not follow dead human squadleader");
+	Require(!ShouldFollowHumanSquadLeader(true, true, true, true, false, true),
+		"LAA-U8 direct commander order overrides following human squadleader");
+	Require(!ShouldFollowHumanSquadLeader(false, true, true, true, false, false),
+		"LAA-U8 cvar off disables following human squadleader");
+	std::cout << "LAA-U8 PASS\n";
+}
+
 } // namespace
 
 int main()
@@ -289,6 +367,7 @@ int main()
 	TestStaleness();
 	TestReadback();
 	TestPollSettleWindow();
-	std::cout << "LAA-U1..U7 PASS; leader_actuation_behavior_changes=0\n";
+	TestUnifiedLeadershipHierarchy();
+	std::cout << "LAA-U1..U8 PASS; leader_actuation_behavior_changes=0\n";
 	return 0;
 }

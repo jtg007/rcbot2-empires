@@ -66,23 +66,25 @@ int main()
 			"RFRES-1 legacy: radar takes the start money while refineries have no site");
 		Require(NextBuild(start, 450.0f, pick, -1, true, true) == Decision::NoSite,
 			"RFRES-2 reserve: 450 - 2x100 < 400, the radar waits for the refineries");
-		Require(NextBuild(start, 650.0f, pick, -1, true, true) == Decision::Build && pick == Radar,
-			"RFRES-3 reserve: enough money above the reserve builds the radar");
+		Require(NextBuild(start, 650.0f, pick, -1, true, true) == Decision::NoSite,
+			"RFRES-3 opening rule: radar never spends ahead while refinery 1/2 still wait for a site");
 		start.count[Refinery] = 1;
-		Require(NextBuild(start, 450.0f, pick, -1, true, true) == Decision::NoSite,
-			"RFRES-4 one refinery: 450 - 100 < 400 still waits");
+		Require(NextBuild(start, 650.0f, pick, -1, true, true) == Decision::NoSite,
+			"RFRES-4 one refinery: radar still waits until refinery 2 is placed");
 		start.count[Refinery] = 2;
 		Require(NextBuild(start, 450.0f, pick, -1, true, true) == Decision::Build && pick == Radar,
-			"RFRES-5 two refineries: no reserve");
+			"RFRES-5 two refineries: radar proceeds once ref 1 and 2 are placed");
 		start.count[Refinery] = 0;
 		start.siteAvailable[Refinery] = true;
 		Require(NextBuild(start, 450.0f, pick, -1, true, true) == Decision::Build && pick == Refinery,
 			"RFRES-6 refinery site available: refinery first");
 	}
 	{
-		// TODO 25 lane barracks: own CV at (0,0), enemy CV at (10000,0).
+		// TODO 25 / Wave 1 lane barracks: own CV at (0,0), enemy CV at (10000,0).
 		Require(std::fabs(AxisFraction(0, 0, 10000, 0, 4500, 3000) - 0.45f) < 0.001f, "LANEB-1 fraction ignores the lateral offset");
 		Require(LaneBarracksSpotOk(AxisFraction(0, 0, 10000, 0, 4500, -2500)), "LANEB-2 45 % is a lane barracks spot");
+		Require(LaneBarracksSpotOk(AxisFraction(0, 0, 10000, 0, 5000, 1000)), "LANEB-2b 50 % is a lane barracks spot");
+		Require(kLaneBarracksTargetFraction >= 0.45f && kLaneBarracksTargetFraction <= 0.50f, "LANEB-2c target is 45-50 %");
 		Require(!LaneBarracksSpotOk(AxisFraction(0, 0, 10000, 0, 6000, 0)), "LANEB-3 past the middle is refused");
 		Require(!LaneBarracksSpotOk(AxisFraction(0, 0, 10000, 0, 1500, 0)), "LANEB-4 next to the base is no forward barracks");
 		Require(AxisFraction(0, 0, 0, 0, 5, 5) == 0.0f, "LANEB-5 unknown enemy base: fraction 0");
@@ -283,6 +285,35 @@ int main()
 			"UF-5 blocks forward second barracks under base attack");
 		Require(DecideBuildUnderFire(true, Repair, false, 1, 4, true, false, 500.0f) == UnderFireAction::HoldFunds,
 			"UF-6 holds funds when ML turret cap (4) reached");
+	}
+
+	// Wave 1: Pre-game / countdown gate.
+	{
+		Require(IsEmpiresMatchLiveState(false, 0, false, -1.0f, 10.0f), "PREG-1 missing params defaults live");
+		Require(!IsEmpiresMatchLiveState(true, 0, false, -1.0f, 10.0f), "PREG-2 phase 0 pregame blocks");
+		Require(!IsEmpiresMatchLiveState(true, 2, true, 65.0f, 30.0f), "PREG-3 vote phase countdown blocks");
+		Require(IsEmpiresPreGameCountdownState(true, 2, true, 65.0f, 30.0f), "PREG-4 vote phase reports countdown");
+		Require(!IsEmpiresMatchLiveState(true, 4, true, 65.0f, 60.0f), "PREG-5 active vote timer blocks");
+		Require(IsEmpiresMatchLiveState(true, 4, true, -1.0f, 65.0f), "PREG-6 phase 4 game live");
+		Require(!IsEmpiresPreGameCountdownState(true, 4, true, -1.0f, 65.0f), "PREG-7 phase 4 not pregame");
+		Require(!IsEmpiresMatchLiveState(true, 7, false, -1.0f, 500.0f), "PREG-8 phase 7 end blocks");
+		Require(!IsEmpiresPreGameCountdownState(true, 7, false, -1.0f, 500.0f), "PREG-9 phase 7 is not pregame");
+	}
+
+	// Wave 1: Rollout lag stagger across 22-31 bots over 3-4 seconds.
+	{
+		Require(RolloutStaggerDelay(1) == 0.0f, "STAG-1 first bot starts immediately");
+		Require(RolloutStaggerDelay(2) > 0.0f && RolloutStaggerDelay(2) < 0.5f, "STAG-2 second bot small delay");
+		float maxDelay = 0.0f;
+		int distinct = 0;
+		for (int i = 1; i <= 31; ++i)
+		{
+			const float d = RolloutStaggerDelay(i);
+			if (d > maxDelay) maxDelay = d;
+			if (i <= kRolloutStaggerBuckets) ++distinct;
+		}
+		Require(maxDelay >= 3.0f && maxDelay <= 4.0f, "STAG-3 spread stays within 3-4 s window");
+		Require(distinct >= 12, "STAG-4 spreads 22-31 bots across many buckets");
 	}
 
 	std::cout << "PASS commander economy policy\n";

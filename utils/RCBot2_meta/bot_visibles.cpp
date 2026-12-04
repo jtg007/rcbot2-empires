@@ -59,6 +59,7 @@ extern IVDebugOverlay *debugoverlay;
 ////////////////////////////////////////////
 
 byte CBotVisibles :: m_bPvs[MAX_MAP_CLUSTERS/8];
+static bool s_bPvsCachedForUpdate = false;
 
 ////////////////////////////////////////
 
@@ -202,8 +203,11 @@ void CBotVisibles::checkVisible(edict_t* pEntity, int* iTicks, bool* bVisible, c
             // update tick -- counts the number of PVS done (cpu intensive)
             *iTicks += 1;
 
-            clusterIndex = engine->GetClusterForOrigin(m_pBot->getOrigin());
-            engine->GetPVSForCluster(clusterIndex, sizeof m_bPvs, m_bPvs);
+            if (!s_bPvsCachedForUpdate)
+            {
+                clusterIndex = engine->GetClusterForOrigin(m_pBot->getOrigin());
+                engine->GetPVSForCluster(clusterIndex, sizeof m_bPvs, m_bPvs);
+            }
 
             // caxanga334: entityOrigin returns v(0,0,0) for brush entities.
             if (CBotGlobals::isBrushEntity(pEntity))
@@ -294,6 +298,26 @@ void CBotVisibles::updateVisibles()
 #endif
 
     iStartPlayerIndex = m_iCurPlayer;
+
+    // Wave 5: compute bot PVS once per updateVisibles() instead of once per checked entity
+    // (100% identical PVS bits; bot origin does not change during updateVisibles).
+    struct PvsUpdateGuard
+    {
+        explicit PvsUpdateGuard(CBot* bot)
+        {
+            if (rcbot_empires_world_snapshot_cache.GetBool() && bot != nullptr && engine != nullptr)
+            {
+                const int cluster = engine->GetClusterForOrigin(bot->getOrigin());
+                engine->GetPVSForCluster(cluster, sizeof CBotVisibles::m_bPvs, CBotVisibles::m_bPvs);
+                s_bPvsCachedForUpdate = true;
+            }
+            else
+            {
+                s_bPvsCachedForUpdate = false;
+            }
+        }
+        ~PvsUpdateGuard() { s_bPvsCachedForUpdate = false; }
+    } pvsGuard(m_pBot);
 
     if (m_pBot->moveToIsValid())
     {

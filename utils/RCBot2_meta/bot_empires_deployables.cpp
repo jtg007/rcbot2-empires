@@ -7,6 +7,7 @@
 // Each click goes through the kit's own GetBuildLocation (0x3cd800): ground within 150 of the eye, normal
 // z >= 0.7, no player or vehicle in a +-25 box. Success = a new own entity of the class near the spot.
 #include "bot_empires.h"
+#include "bot_empires_world_snapshot.h"
 #include "bot_globals.h"
 #include "bot_getprop.h"
 #include "bot_navmesh_api.h"
@@ -28,7 +29,7 @@ namespace
 constexpr float kSearchRange = 8000.0f;
 constexpr float kArrive = 40.0f;
 constexpr float kDetectCover = 900.0f;  // a camera/radar this close covers the refinery
-constexpr float kWallRadius[] = {420.0f, 480.0f, 370.0f}; // middle piece distance from the refinery
+constexpr float kWallRadius[] = {420.0f, 480.0f, 370.0f, 540.0f, 590.0f}; // middle piece distance from the refinery (540/590 clear an existing front turret)
 constexpr float kWallHalf = 110.0f;     // half of the middle piece; endpoints stay within the kit's 150
 constexpr float kWingBack = 140.0f;     // wings bend back toward the refinery ...
 constexpr float kWingOut = 100.0f;      // ... and outward
@@ -99,6 +100,25 @@ void SetMark(Mark* marks, int index, float until)
 void OwnNear(const char* cls, int team, const Vector& at, float radius, std::vector<int>& out)
 {
 	out.clear();
+	if (rcbot_empires_world_snapshot_cache.GetBool())
+	{
+		const EmpiresWorldSnapshot& snap = GetEmpiresWorldSnapshot();
+		const EmpiresPerf::SnapshotCategory cat = EmpiresPerf::ClassifyEntityClass(cls);
+		if (cat == EmpiresPerf::SnapshotCategory::EngineerWall)
+		{
+			for (const EmpiresSnapshotWall& w : snap.walls)
+				if (!w.isMapWall && w.team == team && std::strcmp(w.className, cls) == 0 && Dist2D(w.origin, at) < radius)
+					out.push_back(w.entIndex + w.serial * 4096);
+			return;
+		}
+		if (cat == EmpiresPerf::SnapshotCategory::Sensor)
+		{
+			for (const EmpiresSnapshotSensor& s : snap.sensors)
+				if (s.team == team && std::strcmp(s.className, cls) == 0 && Dist2D(s.origin, at) < radius)
+					out.push_back(s.entIndex + s.serial * 4096);
+			return;
+		}
+	}
 	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 	{
 		edict_t* e = engine->PEntityOfEntIndex(i);
@@ -113,6 +133,45 @@ edict_t* NewOwnNear(const char* cls, int team, const Vector& at, float radius, c
 	edict_t* best = nullptr;
 	float bestDist = radius;
 	int n = 0;
+	if (rcbot_empires_world_snapshot_cache.GetBool())
+	{
+		const EmpiresWorldSnapshot& snap = GetEmpiresWorldSnapshot();
+		const EmpiresPerf::SnapshotCategory cat = EmpiresPerf::ClassifyEntityClass(cls);
+		if (cat == EmpiresPerf::SnapshotCategory::EngineerWall)
+		{
+			for (const EmpiresSnapshotWall& w : snap.walls)
+			{
+				if (w.isMapWall || w.team != team || std::strcmp(w.className, cls) != 0)
+					continue;
+				if (std::find(before.begin(), before.end(), w.entIndex + w.serial * 4096) != before.end())
+					continue;
+				const float d = Dist2D(w.origin, at);
+				if (d >= radius)
+					continue;
+				++n;
+				if (d < bestDist) { bestDist = d; best = w.edict; }
+			}
+			if (count != nullptr) *count = n;
+			return best;
+		}
+		if (cat == EmpiresPerf::SnapshotCategory::Sensor)
+		{
+			for (const EmpiresSnapshotSensor& s : snap.sensors)
+			{
+				if (s.team != team || std::strcmp(s.className, cls) != 0)
+					continue;
+				if (std::find(before.begin(), before.end(), s.entIndex + s.serial * 4096) != before.end())
+					continue;
+				const float d = Dist2D(s.origin, at);
+				if (d >= radius)
+					continue;
+				++n;
+				if (d < bestDist) { bestDist = d; best = s.edict; }
+			}
+			if (count != nullptr) *count = n;
+			return best;
+		}
+	}
 	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 	{
 		edict_t* e = engine->PEntityOfEntIndex(i);
@@ -234,10 +293,13 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 {
 	EmpiresDeployJob& job = m_deploy;
 	const char* blocked = gpGlobals == nullptr || engine == nullptr || !rcbot_empires_engineer_deployables.GetBool() ||
-		!isEmpiresEngineerClass() || EmpiresIsEngibot(m_pEdict) ? "off" : m_iReviveTarget != 0 ? "revive" :
+		!isEmpiresEngineerClass() || EmpiresIsEngibot(m_pEdict) ? "off" :
+		(job.stage != 0 && job.item == 6 && !rcbot_empires_build_ref_walls.GetBool()) ? "ref-walls-off" :
+		m_iReviveTarget != 0 ? "revive" :
 		m_iBuildAssignStage > 0 ? "build-assign" : m_iTurretRefinery != 0 || m_iTurretBuilding != 0 ||
 		m_bTurretBuildArmed || m_iTurretUpgrade != 0 ? "turret" : m_iAmmoCrateStage != 0 ? "ammo-crate" :
 		(rcbot_empires_commander_refinery_wait_engineer.GetBool() && m_bEmpiresCommanderMoveTestActive) ? "commander-move" :
+		hasActiveHumanCommanderOrder() ? "human-order" :
 		commanderDutyBlocksSideTasks() ? "commander" : nullptr;
 	if (blocked != nullptr)
 	{
@@ -247,7 +309,11 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 				engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1, ItemName(job.item), job.refinery, job.segment,
 				blocked);
 			if (job.refinery > 0)
-				SetMark(s_claim, job.refinery, gpGlobals != nullptr ? gpGlobals->curtime + 20.0f : 0.0f);
+			{
+				const float claimSec = (std::strcmp(blocked, "turret") == 0 || std::strcmp(blocked, "build-assign") == 0)
+					? 1.0f : 20.0f;
+				SetMark(s_claim, job.refinery, gpGlobals != nullptr ? gpGlobals->curtime + claimSec : 0.0f);
+			}
 			job.stage = 0;
 		}
 		return false;
@@ -282,7 +348,7 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 		float resources = 0.0f;
 		// Engineer walls cost the team nothing (user 24.11.); resources are only logged.
 		EmpiresTeamResources(team, resources);
-		const bool wallsOn = (mode & 2) != 0;
+		const bool wallsOn = (mode & 2) != 0 && rcbot_empires_build_ref_walls.GetBool();
 		if (!detectFree && !wallsOn)
 			return false;
 
@@ -785,7 +851,46 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 				job.healthAt = now;
 			}
 			if (!job.aimAlt)
-				c = mid + Vector(0, 0, 40.0f);
+				c = mid + Vector(0, 0, 24.0f);
+			else
+			{
+				// Fallback to the entity's actual bounding-box center: move the stand beside it too,
+				// otherwise the bot can stay 200+ HU away at the nominal segment midpoint (20261204).
+				workAt = c + side * kStandOff;
+			}
+			// Probe the real 100-HU engineer-kit ray against this exact wall piece so unfinished
+			// half-height walls (at 25-55 HP) are hit cleanly instead of aiming over their top.
+			if (enginetrace != nullptr && e->GetIServerEntity() != nullptr)
+			{
+				const Vector q1 = seg2[0] * 0.75f + seg2[1] * 0.25f;
+				const Vector q3 = seg2[0] * 0.25f + seg2[1] * 0.75f;
+				const Vector probes[] = {
+					mid + Vector(0, 0, 18.0f),
+					mid + Vector(0, 0, 34.0f),
+					mid + Vector(0, 0, 8.0f),
+					mid + Vector(0, 0, 48.0f),
+					CBotGlobals::worldCenter(e),
+					Vector(q1.x, q1.y, mid.z + 18.0f),
+					Vector(q3.x, q3.y, mid.z + 18.0f),
+				};
+				for (const Vector& p : probes)
+				{
+					Vector dir = p - eyeNow;
+					const float len = dir.Length();
+					if (len < 1.0f || len > 135.0f)
+						continue;
+					dir *= (1.0f / len);
+					Ray_t ray;
+					ray.Init(eyeNow, eyeNow + dir * 100.0f);
+					trace_t tr;
+					enginetrace->ClipRayToEntity(ray, MASK_SHOT | CONTENTS_GRATE, e->GetIServerEntity(), &tr);
+					if ((tr.DidHit() || tr.startsolid) && (tr.endpos - eyeNow).Length() <= 98.0f)
+					{
+						c = tr.startsolid ? p : tr.endpos;
+						break;
+					}
+				}
+			}
 			// Also flip immediately when the build ray from our current eye hits emp_resource_point.
 			if (!job.sideFlip && (c - eyeNow).Length() <= 130.0f)
 			{
@@ -800,13 +905,15 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 					job.sideFlip = true;
 					job.aimAlt = false;
 					job.healthAt = now;
+					job.reachAt = now;
 					workAt = (seg2[0] + seg2[1]) * 0.5f * 2.0f - SegmentStand(seg2, job.aim[0]);
 					RCBOT_DIAG("[RCBOT2] deploy build-up-flip userid=%d entity=%d reason=resource-block flip=1\n",
 						userId, job.built);
 				}
 			}
 		}
-		if (Dist2D(getOrigin(), workAt) > 30.0f && (c - eyeNow).Length() > 80.0f)
+		const float distToWork = Dist2D(getOrigin(), workAt);
+		if (distToWork > 45.0f || (distToWork > 30.0f && (c - eyeNow).Length() > 80.0f))
 			setMoveTo(workAt);
 		if (m_iLookTask != LOOK_VECTOR)
 			m_fLookSetTime = 0.0f;
@@ -1167,4 +1274,51 @@ void EmpiresDeployablesLevelReset()
 		m = Mark();
 	for (Mark& m : s_walled)
 		m = Mark();
+}
+
+// Wave 2 (Stufe 2): exempt ONLY the specific emp_eng_walls entity(s) that this engineer is
+// actively building or repairing so dev_deploy.sh reliably completes all 3 refinery wall pieces
+// while every other bot (and unrelated walls) detour around solid walls > 52 HU.
+bool CBotEmpires::isActivelyBuildingWall(const edict_t* wall) const
+{
+	if (wall == nullptr || wall->IsFree() || engine == nullptr || m_pEdict == nullptr || m_pEdict->IsFree())
+		return false;
+	const char* cls = wall->GetClassName();
+	if (cls == nullptr || std::strncmp(cls, "emp_eng_wall", 12) != 0)
+		return false;
+	const int wallIndex = engine->IndexOfEdict(const_cast<edict_t*>(wall));
+	if (wallIndex <= 0)
+		return false;
+
+	if (m_iBuildAssignStage > 0 && const_cast<MyEHandle&>(m_hBuildAssignBuilding).get() == wall)
+		return true;
+	if (isEmpiresEngineerRepairActionActive() && m_pEmpiresEngineerRepairActionBuilding == wall)
+		return true;
+	if (m_bEmpiresEngineerSupportTaskIssued && m_iEmpiresEngineerSupportBuildingIndex == wallIndex)
+		return true;
+
+	if (m_deploy.stage > 0 && m_deploy.item == 6)
+	{
+		if (m_deploy.built == wallIndex)
+			return true;
+		const int key = Key(wallIndex, wall);
+		for (const auto& ps : m_deploy.pieceSeg)
+			if (ps.first == key)
+				return true;
+		// While placing/building the 3-piece chain, also exempt freshly spawned own pieces of this job.
+		const int team = CClassInterface::getTeam(m_pEdict);
+		if (CClassInterface::getTeam(const_cast<edict_t*>(wall)) == team &&
+			std::find(m_deploy.before.begin(), m_deploy.before.end(), key) == m_deploy.before.end() &&
+			Dist2D(CBotGlobals::entityOrigin(const_cast<edict_t*>(wall)), m_deploy.aim[0]) < 900.0f)
+			return true;
+	}
+	return false;
+}
+
+bool EmpiresBotIsBuildingWall(const CBot* bot, const edict_t* wallEdict)
+{
+	if (bot == nullptr || wallEdict == nullptr || CBotGlobals::getCurrentMod() == nullptr ||
+		CBotGlobals::getCurrentMod()->getBotType() != BOTTYPE_EMPIRES)
+		return false;
+	return static_cast<const CBotEmpires*>(bot)->isActivelyBuildingWall(wallEdict);
 }

@@ -35,6 +35,7 @@ struct SkirmishBandInput
 	bool enemyInVehicle = false;
 	bool grenadierRpgEnabled = true;
 	bool hasRocket = false;
+	float minDistOverride = 0.0f; // Wave 2: rcbot_empires_skirmish_min_dist (> 0 raises nearDist except shotguns)
 };
 
 struct SkirmishBandResult
@@ -67,6 +68,7 @@ inline SkirmishBandResult ComputeSkirmishBand(const SkirmishBandInput& in)
 	}
 
 	const float maxRange = in.weaponMaxRange > 0.0f ? in.weaponMaxRange : 1200.0f;
+	bool isShotgun = false;
 	if (in.weaponScoped || in.weaponMinRange >= 350.0f)
 	{
 		out.nearDist = 550.0f;
@@ -78,6 +80,7 @@ inline SkirmishBandResult ComputeSkirmishBand(const SkirmishBandInput& in)
 		out.nearDist = 110.0f;
 		out.farDist = 380.0f;
 		out.crouchChance = 0.10f;
+		isShotgun = true;
 	}
 	else if (maxRange <= 1800.0f)
 	{
@@ -98,14 +101,19 @@ inline SkirmishBandResult ComputeSkirmishBand(const SkirmishBandInput& in)
 		if (in.grenadierRpgEnabled && in.hasRocket)
 			out.nearDist = (std::max)(out.nearDist, 400.0f);
 	}
+	if (in.minDistOverride > 0.0f && !isShotgun)
+	{
+		out.nearDist = (std::max)(out.nearDist, in.minDistOverride);
+		out.farDist = (std::max)(out.farDist, out.nearDist + 150.0f);
+	}
 	return out;
 }
 
-// TODO 26 (Canyon 16v16 playtest 20261129-184942): fights ended after a median 2.5 s, 18x enemy-far and 9x
-// new-enemy, and each restart resumed the order, stopped again and ran to contact cover again (stop-and-go).
-// With continuity a fight ends on distance only after the enemy stayed beyond the leave distance this long,
-// and a new enemy switches the target without restarting the fight.
-constexpr float kSkirmishFarGrace = 2.0f;
+// TODO 26 / Wave 2: fights end on distance only after the enemy stays beyond the leave distance
+// (+250 HU hysteresis) for 2.5 s, and a new enemy switches the target seamlessly without restarting.
+constexpr float kSkirmishFarGrace = 2.5f;
+constexpr float kSkirmishFarHysteresisAdd = 250.0f;
+constexpr float kContactCoverCooldown = 12.0f;
 inline bool ShouldEndSkirmishFar(bool continuity, bool active, float farForSeconds)
 {
 	if (!continuity || !active)
@@ -117,10 +125,10 @@ inline bool ShouldSwitchSkirmishTarget(bool continuity, bool active, bool sameEn
 	return continuity && active && !sameEnemy;
 }
 
-// Hysteresis exit distance for handleEmpiresSkirmish (bounded so long-range bots never freeze).
+// Hysteresis exit distance for handleEmpiresSkirmish (+250 HU floor above band, bounded so long-range bots never freeze).
 inline float ComputeLeaveDist(float farDist, bool skirmishActive, bool scoutFlank, bool engineerRear)
 {
-	float leave = skirmishActive ? farDist * 1.25f : farDist;
+	float leave = skirmishActive ? (std::max)(farDist * 1.25f, farDist + kSkirmishFarHysteresisAdd) : farDist;
 	leave = (std::min)(leave, kMaxLeaveDist);
 	if (scoutFlank)
 		leave = (std::max)(leave, 1200.0f);
@@ -177,11 +185,13 @@ inline bool AddHurtDamage(HurtWindow& w, float now, float damage, float maxHealt
 	return true;
 }
 
-// 3.25b: Empires sends no player_hurt (not in modevents.res), so CBot::hurt never ran. The bot's own
-// health is compared once per think instead and a drop is fed into hurt().
-constexpr int kPolledHurtMinDamage = 3;                 // scrapes and tiny fall damage
+// 3.25b / Wave 2: Empires sends no player_hurt (not in modevents.res), so CBot::hurt never ran.
+// React immediately on ANY real damage tick (>= 1 HP loss) with hurt_look and releasing unprotected
+// local build/repair locks; if the shooter is beyond enemy_max_dist, seek cover immediately.
+// The 35% HP window (AddHurtDamage) remains responsible for full cover retreat within engagement range.
+constexpr int kPolledHurtMinDamage = 1;                 // any real damage tick (>= 1 HP)
 constexpr float kPolledHurtAttackerSeenSeconds = 1.5f;  // current enemy counts as attacker only if seen this recently
-constexpr float kPolledHurtEngineerInterruptShare = 0.2f; // unseen hit must cost 20 % to stop engineer work
+constexpr float kPolledHurtEngineerInterruptShare = 0.2f; // kept for compatibility; >= 1 HP releases unprotected lock
 constexpr float kBuildAssignCoverProtectDist = 450.0f;  // suppress hurt cover only once near/at the build site
 
 // An engineer actively building or already at the site keeps working through fire; on a long open walk
@@ -215,7 +225,8 @@ struct PolledHurtDecision
 	int damage = 0;
 	bool passAttacker = false;      // hand the current enemy to hurt() as attacker, else nullptr
 	bool allowCover = false;        // false -> hurt(..., bDontHide = true)
-	bool interruptEngineer = false; // allow interruptEmpiresEngineerSupportForCombat
+	bool interruptEngineer = false; // allow interruptEmpiresEngineerSupportForCombat / release unprotected lock
+	bool setHurtLook = false;       // immediately point hurt_look at shooter vector on any >= 1 HP hit
 };
 
 inline PolledHurtDecision DecidePolledHurt(const PolledHurtInput& in)
@@ -228,12 +239,19 @@ inline PolledHurtDecision DecidePolledHurt(const PolledHurtInput& in)
 	if (in.worldDamage || d.damage < kPolledHurtMinDamage)
 		return d;
 	d.fire = true;
+	d.setHurtLook = true;
 	d.passAttacker = in.enemySeenAgo >= 0.0f && in.enemySeenAgo <= kPolledHurtAttackerSeenSeconds;
 	d.allowCover = !in.buildAssigned;
-	const int maxHealth = in.maxHealth > 0 ? in.maxHealth : 100;
-	d.interruptEngineer = !in.buildAssigned &&
-		(d.passAttacker || static_cast<float>(d.damage) >= kPolledHurtEngineerInterruptShare * static_cast<float>(maxHealth));
+	// Wave 2: release unprotected local build/repair lock on any real damage tick (>= 1 HP).
+	d.interruptEngineer = !in.buildAssigned;
 	return d;
+}
+
+// Wave 2: if shot by an enemy beyond rcbot_empires_enemy_max_dist (whom the bot cannot target back),
+// seek cover immediately instead of ignoring the fire until 35% HP is lost.
+inline bool ShouldForceLongRangeHurtCover(bool damageOriginValid, float damageOriginDist, float enemyMaxDist)
+{
+	return damageOriginValid && enemyMaxDist > 0.0f && damageOriginDist > enemyMaxDist;
 }
 
 enum HurtCoverAction
@@ -303,11 +321,12 @@ struct OrderPauseInput
 	float leaveDist = 0.0f;
 	int classId = -1;
 	bool recentlyHurt = false;
+	bool humanOrderStrict = false; // Wave 2: strict human Move/Attack/Guard march never pauses for ranged skirmish
 };
 
 inline bool ShouldSkirmishPauseOrder(const OrderPauseInput& in)
 {
-	if (!in.enabled || !in.orderActive || in.busyAction || !in.enemyVisible)
+	if (!in.enabled || !in.orderActive || in.busyAction || !in.enemyVisible || in.humanOrderStrict)
 		return false;
 	if (in.enemyInVehicle && !in.rocketStandoff)
 		return false;
@@ -331,11 +350,12 @@ inline bool ShouldHurtSwitchFarTarget(bool enabled, bool hasCurrentEnemy, bool c
 }
 
 // 3. On initial contact (first skirmish decision), take nearby cover immediately when exposed
-//    outside close quarters instead of waiting until 35% HP is lost.
+//    outside close quarters instead of waiting until 35% HP is lost. Cooldown (~12 s) prevents
+//    re-triggering contact cover on every target switch or brief re-engagement.
 inline bool ShouldTryInitialContactCover(bool enabled, int steps, int covers,
-	float dist, float nearDist, bool rocketStandoff)
+	float dist, float nearDist, bool rocketStandoff, bool onCooldown = false)
 {
-	if (!enabled || steps > 0 || covers > 0 || rocketStandoff)
+	if (!enabled || onCooldown || steps > 0 || covers > 0 || rocketStandoff)
 		return false;
 	return dist >= nearDist + 80.0f && dist >= 240.0f;
 }

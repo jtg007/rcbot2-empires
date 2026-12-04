@@ -10,12 +10,14 @@
 // (UpdateSkills), so a newly chosen skill counts after the next respawn.
 #include "bot_empires.h"
 #include "bot_empires_binary.h"
+#include "bot_empires_vacancy_revive.h"
 #include "bot_globals.h"
 #include "bot_getprop.h"
 #include "bot_navmesh_api.h"
 #include "bot_schedule.h"
 #include "iplayerinfo.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include "bot_cvars.h"
@@ -23,10 +25,40 @@
 namespace
 {
 constexpr float kReviveSearchRange = 3000.0f;
-constexpr float kReviveSendRange = 120.0f;
+constexpr float kReviveSendRange = RCBotEmpiresVacancyRevive::kEngineerToolReviveMaxDist3D;
 constexpr float kReviveProgressWindow = 6.0f;
 constexpr float kReviveProgressDistance = 64.0f;
 constexpr int kReviveClip = 50;
+
+class ReviveLosFilter : public CTraceFilter
+{
+public:
+	ReviveLosFilter(const IHandleEntity* skip0, const IHandleEntity* skip1, const IHandleEntity* skip2)
+		: m_skip0(skip0), m_skip1(skip1), m_skip2(skip2) {}
+	bool ShouldHitEntity(IHandleEntity* entity, int) override
+	{
+		return entity != m_skip0 && entity != m_skip1 && entity != m_skip2;
+	}
+private:
+	const IHandleEntity* m_skip0;
+	const IHandleEntity* m_skip1;
+	const IHandleEntity* m_skip2;
+};
+
+bool HasReviveLineOfSight(edict_t* self, edict_t* target, edict_t* ragdoll, const Vector& eye, const Vector& body)
+{
+	if (enginetrace == nullptr)
+		return false;
+	const IHandleEntity* skip0 = self != nullptr && !self->IsFree() ? self->GetUnknown() : nullptr;
+	const IHandleEntity* skip1 = target != nullptr && !target->IsFree() ? target->GetUnknown() : nullptr;
+	const IHandleEntity* skip2 = ragdoll != nullptr && !ragdoll->IsFree() ? ragdoll->GetUnknown() : nullptr;
+	ReviveLosFilter filter(skip0, skip1, skip2);
+	trace_t hit;
+	Ray_t ray;
+	ray.Init(eye, body + Vector(0.0f, 0.0f, 16.0f));
+	enginetrace->TraceRay(ray, MASK_SOLID_BRUSHONLY, &filter, &hit);
+	return !hit.startsolid && hit.fraction >= 0.98f;
+}
 
 struct ReviveClaim
 {
@@ -119,7 +151,8 @@ bool CBotEmpires::handleEmpiresRevive()
 		if (ragdoll == nullptr || taken || stalled)
 		{
 			const bool alive = info != nullptr && info->IsConnected() && CBotGlobals::entityIsAlive(target);
-			RCBOT_DIAG("[RCBOT2] revive end userid=%d target=%d reason=%s sent=%d\n", userId, m_iReviveTarget,
+			RCBOT_DIAG("[RCBOT2] revive end kind=%s userid=%d target=%d reason=%s sent=%d\n",
+				RCBotEmpiresVacancyRevive::EngineerToolReviveLogTag(), userId, m_iReviveTarget,
 				taken ? "claimed" : !sameTeammate ? "target-gone" : alive ? (m_flReviveSent > 0.0f ? "revived" : "alive") : (ragdoll == nullptr ? "no-ragdoll" : "timeout"),
 				m_flReviveSent > 0.0f ? 1 : 0);
 			ReviveClaim& claim = s_reviveClaim[m_iReviveTarget];
@@ -216,16 +249,26 @@ bool CBotEmpires::handleEmpiresRevive()
 		m_flReviveNextNav = 0.0f;
 		m_flReviveSent = 0.0f;
 		const Vector at = RagdollOrigin(ragdoll, target);
-		RCBOT_DIAG("[RCBOT2] revive start userid=%d target=%d target_userid=%d at=(%.0f %.0f %.0f) dist=%.0f\n", userId,
+		RCBOT_DIAG("[RCBOT2] revive start kind=%s userid=%d target=%d target_userid=%d at=(%.0f %.0f %.0f) dist=%.0f\n",
+			RCBotEmpiresVacancyRevive::EngineerToolReviveLogTag(), userId,
 			m_iReviveTarget, engine->GetPlayerUserId(target), at.x, at.y, at.z, best);
 	}
 	s_reviveClaim[m_iReviveTarget] = {userId, now + 3.0f};
 
 	const Vector at = RagdollOrigin(ragdoll, target);
-	const float dist = (at - getOrigin()).Length();
-	if (dist > kReviveSendRange)
+	const Vector selfOrigin = getOrigin();
+	const float dist = (at - selfOrigin).Length();
+	const float absDz = std::fabs(at.z - selfOrigin.z);
+	const bool hasLos = dist <= kReviveSendRange && absDz <= RCBotEmpiresVacancyRevive::kEngineerToolReviveMaxHeightDiff &&
+		HasReviveLineOfSight(m_pEdict, target, ragdoll, getEyePosition(), at);
+	const bool inToolReach = RCBotEmpiresVacancyRevive::IsWithinEngineerToolReviveReach(dist, absDz, hasLos);
+	if (!inToolReach)
 	{
 		const bool idle = m_pSchedules == nullptr || m_pSchedules->isEmpty();
+		if (dist <= 160.0f && absDz <= RCBotEmpiresVacancyRevive::kEngineerToolReviveMaxHeightDiff && idle)
+		{
+			setMoveTo(at);
+		}
 		if (now >= m_flReviveNextNav && (idle || m_bReviveReplanned || now >= m_flReviveNextNav + 10.0f))
 		{
 			m_flReviveNextNav = now + 3.0f;
@@ -243,7 +286,8 @@ bool CBotEmpires::handleEmpiresRevive()
 				m_iReviveTarget = 0;
 				return false;
 			}
-			RCBOT_DIAG("[RCBOT2] revive walk userid=%d target=%d dist=%.0f\n", userId, m_iReviveTarget, dist);
+			RCBOT_DIAG("[RCBOT2] revive walk kind=%s userid=%d target=%d dist=%.0f dz=%.0f los=%d\n",
+				RCBotEmpiresVacancyRevive::EngineerToolReviveLogTag(), userId, m_iReviveTarget, dist, absDz, hasLos ? 1 : 0);
 		}
 		return true;
 	}
@@ -261,7 +305,8 @@ bool CBotEmpires::handleEmpiresRevive()
 	readEmpiresEntityIntProperty(weapon, "m_iClip1", clip);
 	if (clip < kReviveClip)
 	{
-		RCBOT_DIAG("[RCBOT2] revive end userid=%d target=%d reason=low-clip clip=%d sent=0\n", userId, m_iReviveTarget, clip);
+		RCBOT_DIAG("[RCBOT2] revive end kind=%s userid=%d target=%d reason=low-clip clip=%d sent=0\n",
+			RCBotEmpiresVacancyRevive::EngineerToolReviveLogTag(), userId, m_iReviveTarget, clip);
 		s_reviveClaim[m_iReviveTarget].until = 0.0f;
 		m_iReviveTarget = 0;
 		m_flReviveNextSearch = now + 15.0f;
@@ -274,7 +319,8 @@ bool CBotEmpires::handleEmpiresRevive()
 			static_cast<int>(at.y), static_cast<int>(at.z + 8.0f));
 		helpers->ClientCommand(m_pEdict, command);
 		m_flReviveSent = now;
-		RCBOT_DIAG("[RCBOT2] revive send userid=%d target=%d clip=%d dist=%.0f\n", userId, m_iReviveTarget, clip, dist);
+		RCBOT_DIAG("[RCBOT2] revive send kind=%s userid=%d target=%d clip=%d dist=%.0f dz=%.0f los=1\n",
+			RCBotEmpiresVacancyRevive::EngineerToolReviveLogTag(), userId, m_iReviveTarget, clip, dist, absDz);
 	}
 	return true;
 }

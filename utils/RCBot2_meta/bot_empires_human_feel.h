@@ -423,6 +423,107 @@ inline PersonalityWeights WeightsFor(Personality p, bool enabled)
 }
 
 // =============================================================================
+// Wave 4b: Weighted per-bot combat-tank purchase affinity & anti-spam cooldown
+// =============================================================================
+
+constexpr float kVehicleBuyRollCooldownMin = 45.0f;
+constexpr float kVehicleBuyRollCooldownMax = 60.0f;
+
+inline float VehicleBuyBaseAffinity(Personality p, bool personalitiesEnabled = true)
+{
+	if (!personalitiesEnabled)
+		return 0.50f;
+	switch (p)
+	{
+	case Personality::HUNTER:     return 0.80f;
+	case Personality::FRONTLINER: return 0.50f;
+	case Personality::FLANKER:    return 0.25f;
+	case Personality::BUILDER:    return 0.20f;
+	default:                      return 0.50f;
+	}
+}
+
+// Scales personality tank affinity dynamically by buyWeight (rcbot_empires_vehicle_buy_weight)
+// and team resources: lower when funds are tight (<= 700 res), baseline around 1400 res, and
+// ramping strongly toward 1.0 above 2200 res (reaching 1.0 by 3000 res) to prevent hoarding.
+inline float ComputeVehicleBuyChance(Personality p, float buyWeight, float teamPool,
+	bool personalitiesEnabled = true)
+{
+	if (buyWeight <= 0.0f)
+		return 0.0f;
+	float base = VehicleBuyBaseAffinity(p, personalitiesEnabled) * buyWeight;
+	if (base < 0.0f)
+		base = 0.0f;
+	if (base > 1.0f)
+		base = 1.0f;
+
+	if (teamPool < 0.0f)
+		return base;
+	if (teamPool <= 700.0f)
+		return base * 0.65f;
+	if (teamPool < 1400.0f)
+	{
+		const float t = (teamPool - 700.0f) / 700.0f;
+		return base * (0.65f + 0.35f * t);
+	}
+	const float at2200 = base + (0.90f - base) * 0.45f;
+	if (teamPool <= 2200.0f)
+	{
+		const float t = (teamPool - 1400.0f) / 800.0f;
+		return base + (at2200 - base) * t;
+	}
+	const float t = teamPool >= 3000.0f ? 1.0f : (teamPool - 2200.0f) / 800.0f;
+	const float out = at2200 + (1.0f - at2200) * t;
+	return out > 1.0f ? 1.0f : out;
+}
+
+struct VehicleBuyRollResult
+{
+	bool allowed = true;
+	bool bypassed = false;       // true for 1st Spawn-APC, explicit test forcing, or 0 team vehicles bought
+	bool onCooldown = false;     // true when suppressed by an active skip_infantry cooldown
+	bool rolledSkip = false;     // true on a fresh negative roll (caller logs and stores nextCooldownUntil)
+	float chance = 1.0f;
+	float nextCooldownUntil = 0.0f;
+};
+
+// Pure per-bot buy-roll evaluator preventing 10-Hz re-rolling via a 45..60 s cooldown on negative rolls.
+// roll01 in [0, 1): uniform sample; cooldownUnit01 in [0, 1]: interpolates 45..60 s cooldown.
+inline VehicleBuyRollResult EvaluateVehicleBuyRoll(float now, float currentCooldownUntil,
+	Personality personality, float buyWeight, float teamPool,
+	bool needFirstApc, bool explicitTestForcing, int teamVehiclesBought,
+	float roll01, float cooldownUnit01, bool personalitiesEnabled = true)
+{
+	VehicleBuyRollResult out;
+	out.nextCooldownUntil = currentCooldownUntil;
+	if (needFirstApc || explicitTestForcing || teamVehiclesBought <= 0)
+	{
+		out.allowed = true;
+		out.bypassed = true;
+		out.chance = 1.0f;
+		return out;
+	}
+	out.chance = ComputeVehicleBuyChance(personality, buyWeight, teamPool, personalitiesEnabled);
+	if (now < currentCooldownUntil)
+	{
+		out.allowed = false;
+		out.onCooldown = true;
+		return out;
+	}
+	if (roll01 < out.chance)
+	{
+		out.allowed = true;
+		return out;
+	}
+	out.allowed = false;
+	out.rolledSkip = true;
+	const float u = cooldownUnit01 < 0.0f ? 0.0f : (cooldownUnit01 > 1.0f ? 1.0f : cooldownUnit01);
+	out.nextCooldownUntil = now + kVehicleBuyRollCooldownMin +
+		u * (kVehicleBuyRollCooldownMax - kVehicleBuyRollCooldownMin);
+	return out;
+}
+
+// =============================================================================
 // 8.6 Throttled tactical team callouts (no chat spam)
 // =============================================================================
 

@@ -12,6 +12,7 @@
 #include "bot_globals.h"
 #include "bot_empires_native_placement.h"
 
+#include <chrono>
 #include <cmath>
 #include "bot_empires_spatial.h"
 #include "bot_navmesh_api.h"
@@ -22,6 +23,8 @@
 #include "server_class.h"
 #include "bot_empires_lawliet.h"
 #include "bot_empires_team_director.h"
+#include "bot_empires_telemetry.h"
+#include "bot_empires_world_snapshot.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -1017,13 +1020,28 @@ bool CBotEmpires::commanderDutyBlocksSideTasks()
 
 void CBotEmpires::tickCommanderEconomy()
 {
+	EmpiresCpuProfile::Scope cpuScope(EmpiresCpuProfile::Subsystem::CommanderPlace);
 	if (!rcbot_empires_auto_commander.GetBool() || engine == nullptr || gpGlobals == nullptr ||
-		helpers == nullptr || !isAlive() || isControlledTestOnly())
+		helpers == nullptr || !isAlive() || isControlledTestOnly() || !EmpiresIsMatchLive())
 		return;
 	const float now = engine->Time();
 	CommanderEconomyState& state = m_commanderEconomy;
 	if (now < state.nextTick)
 		return;
+	if (!EmpiresHeavyBudgetCanStart(false))
+		return; // defer heavy commander scan to next server tick (+15 ms) without advancing nextTick
+	const auto econStart = std::chrono::steady_clock::now();
+	struct EconBudgetGuard
+	{
+		std::chrono::steady_clock::time_point t0;
+		~EconBudgetGuard()
+		{
+			const long long us = std::chrono::duration_cast<std::chrono::microseconds>(
+				std::chrono::steady_clock::now() - t0).count();
+			if (us >= 250)
+				EmpiresHeavyBudgetConsume(us);
+		}
+	} econBudgetGuard{ econStart };
 	state.nextTick = now + kTickSeconds;
 	const int team = getTeam();
 	if (team != 2 && team != 3)
@@ -1031,7 +1049,19 @@ void CBotEmpires::tickCommanderEconomy()
 
 	// --- A human wants the seat: leave it to him. ---
 	edict_t* teamVehicle = nullptr;
-	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities && teamVehicle == nullptr; ++i)
+	if (rcbot_empires_world_snapshot_cache.GetBool())
+	{
+		const char* wantCv = team == 2 ? "emp_nf_commander" : "emp_imp_commander";
+		for (const EmpiresSnapshotVehicle& sv : GetEmpiresWorldSnapshot().vehicles)
+		{
+			if (std::strcmp(sv.className, wantCv) == 0)
+			{
+				teamVehicle = sv.edict;
+				break;
+			}
+		}
+	}
+	else for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities && teamVehicle == nullptr; ++i)
 	{
 		edict_t* e = engine->PEntityOfEntIndex(i);
 		if (IsClass(e, team == 2 ? "emp_nf_commander" : "emp_imp_commander"))
@@ -1438,6 +1468,7 @@ void CBotEmpires::tickCommanderEconomy()
 		// A turret job finishes first; so does a claimed vehicle repair call (run 122757: the
 		// econ assignment pulled engineer #8 off a 27/150 tank twice, the tank waited 160 s).
 		if (engineer->m_iBuildAssignStage == 0 && engineer->m_iTurretRefinery == 0 &&
+			!engineer->hasActiveHumanCommanderOrder() && !engineer->hasActiveEmpiresMoveAnchor() &&
 			!engineer->empiresVehicleRepairClaimed())
 			freeEngineers.push_back(engineer);
 	}
@@ -2367,10 +2398,12 @@ void CBotEmpires::tickCommanderEconomy()
 		inventory.siteAvailable[VehicleFactory] = false;
 
 	BuildType type = Refinery;
-	// TODO 25: keep the price of refinery 1/2 back during the opening (first 5 min) while they wait for a site.
+	// TODO 25 / Wave 1: while Refinery 1 and 2 are not yet placed (and free resource points exist),
+	// hold opening funds for them and do not spend ahead on Radar.
+	const bool wantRefineryReserve = rcbot_empires_commander_refinery_reserve.GetBool() &&
+		now < 300.0f && (!refinerySites.empty() || !escortSites.empty());
 	Decision decision = NextBuild(inventory, resources, type, rcbot_empires_commander_first.GetInt(),
-		rcbot_empires_commander_refinery_first.GetBool(),
-		rcbot_empires_commander_refinery_reserve.GetBool() && now < 300.0f);
+		rcbot_empires_commander_refinery_first.GetBool(), wantRefineryReserve);
 	// Forward barracks after the factory (user 2026-11-20): when no spot beside the empty factory site was
 	// free (Palmbay NF plateau: both barracks spots lay in the factory box), build it next to the placed
 	// factory; the search then knows the factory box and keeps its exit lane free.
@@ -2501,6 +2534,7 @@ void CBotEmpires::tickCommanderEconomy()
 	// nobody there the lane's engineer walks to the resource point of the lane nearest the 45 % mark first.
 	const bool refineryChosen = (decision == Decision::Build || decision == Decision::Saving) && type == Refinery;
 	if (!forwardBarracks && laneMode && !refineryChosen && inventory.count[Refinery] >= 2 &&
+		!(state.verifyPending && state.verifyType == Barracks) &&
 		now >= state.laneBarracksRetryAt)
 	{
 		state.laneBarracksRetryAt = now + 5.0f;
@@ -2878,6 +2912,7 @@ void CBotEmpires::tickCommanderEconomy()
 		}
 		RCBOT_DIAG("[RCBOT2] commander-econ refinery-site team=%d res_index=%d income=%.2f cv_distance=%.0f enemy_side=%d candidates=%zu\n",
 			team, site.resIndex, site.income, site.distance, site.enemySide ? 1 : 0, refinerySites.size());
+		setCommanderCameraFocus(site.origin, 12.0f);
 		snprintf(command, sizeof(command), "emp_build 0 %d 0\n", state.verifyResIndex);
 	}
 	else
@@ -3309,9 +3344,12 @@ void CBotEmpires::tickCommanderEconomy()
 		// sit where a human commander's do. Refineries use the resource point form and are not affected.
 		const float lift = !rcbot_empires_commander_build_lift.GetBool() ? 0.0f :
 			(type == MgTurret || type == MlTurret) ? 14.0f : 10.0f;
+		setCommanderCameraFocus(Vector(at.x, at.y, at.z), 12.0f);
 		snprintf(command, sizeof(command), "emp_build %d %.9g %.9g %.9g %.1f\n", int(type),
 			double(at.x), double(at.y), double(at.z + lift), double(yaw));
 	}
+	if (!EmpiresIsMatchLive())
+		return;
 	state.verifyBefore = allBuildings;
 	state.verifyType = int(type);
 	state.verifyResources = resources;

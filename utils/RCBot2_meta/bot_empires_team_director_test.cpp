@@ -168,17 +168,24 @@ int main()
 		Check(out[0] == ROLE_HOLD && out[1] == ROLE_PUSH, "free bot fills the push room");
 	}
 
-	// Kill-spawn rules.
+	// Kill-spawn rules (Wave 1 fair-play: living bots never kill-spawn in the open field or enemy sight).
 	KillSpawnInput ok;
 	ok.alive = true;
 	ok.onFoot = true;
+	ok.inOpenField = false;
+	ok.inEnemySight = false;
 	ok.sinceCombat = 10.0f;
 	ok.savedDistance = 5000.0f;
 	ok.ticketsKnown = true;
 	ok.tickets = 200.0f;
 	ok.ticketsMax = 300.0f;
-	Check(KillSpawnBlock(ok) == nullptr, "kill-spawn allowed");
+	Check(KillSpawnBlock(ok) == nullptr, "kill-spawn allowed when not in open field");
 	KillSpawnInput t = ok;
+	t.inOpenField = true;
+	Check(std::strcmp(KillSpawnBlock(t), "field-suicide-disabled") == 0, "open field suicide blocked");
+	t = ok; t.inEnemySight = true; t.emergency = true;
+	Check(std::strcmp(KillSpawnBlock(t), "enemy-sight") == 0, "emergency kill-spawn blocked in enemy sight");
+	t = ok;
 	t.enabled = false;
 	Check(std::strcmp(KillSpawnBlock(t), "cvar-off") == 0, "cvar off");
 	t = ok; t.sinceCombat = 3.0f;
@@ -201,6 +208,21 @@ int main()
 	Check(std::strcmp(KillSpawnBlock(t), "foreign-order") == 0, "human order");
 	t = ok; t.onFoot = false;
 	Check(std::strcmp(KillSpawnBlock(t), "not-on-foot") == 0, "in vehicle");
+
+	// Wave 1 live vehicle purchase proximity + out-of-sight rule.
+	Check(CanStartLiveVehicleBuy(900.0f, false), "live VF buy allowed < 1800 HU out of sight");
+	Check(!CanStartLiveVehicleBuy(1800.0f, false), "live VF buy blocked at >= 1800 HU");
+	Check(!CanStartLiveVehicleBuy(500.0f, true), "live VF buy blocked while in enemy sight/combat");
+
+	// Wave 1 server slot reservation for joining humans with spectators online.
+	Check(ReservedHumanJoinSlots(32) == 2, "32-slot server reserves 2 join slots");
+	Check(ReservedHumanJoinSlots(6) == 1, "6-slot server reserves 1 join slot");
+	Check(MaxNormalBotsWithSlotReserve(30, 32, 30, 28) == 28,
+		"32-slot server with 2 spectators caps bots to 28 (2 slots free)");
+	Check(MaxNormalBotsWithSlotReserve(10, 32, 12, 10) == 10,
+		"plenty of slots leaves desired target unchanged");
+	Check(MaxNormalBotsWithSlotReserve(20, 16, 16, 12) == 10,
+		"full 16-slot server with 4 humans/specs trims bots down to 10 (2 slots free)");
 
 	// Role goals.
 	{
@@ -405,11 +427,14 @@ int main()
 		Check(!AllDefendTriggered(3, true, false, 0.5f, 0.6f), "all armor sides left: no core damage yet");
 		Check(!AllDefendTriggered(3, true, true, 0.8f, 0.6f), "hull still at 80 %");
 		KillSpawnInput e;
-		e.alive = true; e.onFoot = true; e.sinceCombat = 100.0f; e.savedDistance = 2000.0f; e.ticketsKnown = true;
+		e.alive = true; e.onFoot = true; e.inOpenField = false; e.inEnemySight = false;
+		e.sinceCombat = 100.0f; e.savedDistance = 2000.0f; e.ticketsKnown = true;
 		e.tickets = 200.0f; e.ticketsMax = 300.0f; e.sinceTeamKillSpawn = 5.0f;
 		Check(KillSpawnBlock(e) != nullptr, "normal: 2000 saved and 5 s team cooldown block");
 		e.emergency = true;
-		Check(KillSpawnBlock(e) == nullptr, "emergency: 2000 saved and 5 s after the last are allowed");
+		Check(KillSpawnBlock(e) == nullptr, "emergency: 2000 saved and 5 s after the last are allowed off-field");
+		e.inOpenField = true;
+		Check(KillSpawnBlock(e) != nullptr, "emergency: blocked in open field (Wave 1 fair-play)");
 	}
 	{
 		// Dynamic team-needs class switching (rcbot_empires_dynamic_classes).
@@ -453,6 +478,27 @@ int main()
 		tiny.counts[0] = 2; tiny.counts[1] = 0; tiny.counts[2] = 0; tiny.counts[3] = 0;
 		d = DecideDynamicClassSwitch(tiny);
 		Check(d.toClass == -1, "tiny team (< 3): no dynamic switch");
+	}
+	{
+		// Wave 3 (Task 4): 25 s foot-walk fallback for CanStartLiveVehicleBuy (no kill-spawn).
+		Check(CanStartLiveVehicleBuy(900.0f, false, 0.0f, false),
+			"near VF (< 1800 HU) out of combat starts buy immediately");
+		Check(!CanStartLiveVehicleBuy(3500.0f, false, 10.0f, false),
+			"far from VF waits before 25 s fallback elapsed");
+		Check(CanStartLiveVehicleBuy(3500.0f, false, 25.0f, false),
+			"far from VF allowed after >= 25 s when no other far buyer is active");
+		Check(!CanStartLiveVehicleBuy(3500.0f, false, 40.0f, true),
+			"only ONE far buyer allowed at a time");
+		Check(!CanStartLiveVehicleBuy(3500.0f, true, 40.0f, false),
+			"enemy in sight / combat blocks 25 s foot-walk fallback");
+
+		// Wave 3 (Task 6): EngiBot build-rate duty cycle.
+		Check(EngibotBuildDutyActive(10.0f, 1.0f) && EngibotBuildDutyActive(10.95f, 1.0f),
+			"build_rate=1.0 is always active");
+		Check(EngibotBuildDutyActive(10.20f, 0.5f) && !EngibotBuildDutyActive(10.75f, 0.5f),
+			"build_rate=0.5 is active in first half of each 1 s cycle and idle in second half");
+		Check(EngibotBuildDutyActive(10.05f, 0.01f) && !EngibotBuildDutyActive(10.50f, 0.01f),
+			"very low build_rate clamps cleanly to minimum 0.1");
 	}
 	if (g_failures == 0)
 		std::printf("team director tests PASS\n");

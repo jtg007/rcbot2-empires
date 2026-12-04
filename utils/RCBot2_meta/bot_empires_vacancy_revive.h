@@ -355,6 +355,24 @@ namespace RCBotEmpiresVacancyRevive
 	{
 		return originalAlive;
 	}
+
+	// Unambiguous log kind tags separating Squad-Leader Mass-Revive (emp_menu_command 48 1)
+	// from Engineer-Tool Revive (emp_revive).
+	inline const char* SquadReviveLogTag() { return "squad-revive"; }
+	inline const char* EngineerToolReviveLogTag() { return "engineer-tool"; }
+
+	// Strict Engineer-Tool revive reach: real kit/melee distance (85-90 HU 3D),
+	// valid vertical offset, and clear line of sight.
+	constexpr float kEngineerToolReviveMaxDist3D = 88.0f;
+	constexpr float kEngineerToolReviveMaxHeightDiff = 56.0f;
+
+	inline bool IsWithinEngineerToolReviveReach(const float dist3D,
+		const float absHeightDiff, const bool hasLineOfSight)
+	{
+		return dist3D >= 0.0f && dist3D <= kEngineerToolReviveMaxDist3D &&
+			absHeightDiff >= 0.0f && absHeightDiff <= kEngineerToolReviveMaxHeightDiff &&
+			hasLineOfSight;
+	}
 }
 
 #endif // __RCBOT_EMPIRES_VACANCY_REVIVE_H__

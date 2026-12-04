@@ -147,6 +147,15 @@ void TestPolylineCurveSpeed()
 	const Point2D far90[] = {{1100, 0}, {1100, 600}, {1100, 1200}};
 	const float farCap = PolylineCurveSpeed({0, 0}, far90, 3, 0, apc);
 	Expect(farCap > apc90 + 150.0f, "distant corner allows higher speed until braking zone");
+
+	// Wave 4: Navmesh portal zigzag (+/-55 HU) along a straight road must NOT throttle cruising speed!
+	const Point2D zigzagStraight[] = {
+		{150, 55}, {300, -50}, {450, 55}, {600, -45}, {900, 20}, {1300, 0}, {1800, 0}
+	};
+	Expect(PolylineCurveSpeed({0, 0}, zigzagStraight, 7, 0, apc) == 0.0f,
+		"navmesh portal zigzag within half-lane stays at full cruising speed");
+	Expect(PolylineCurveSpeed({0, 0}, zigzagStraight, 7, 0, heavy) == 0.0f,
+		"heavy tank ignores small navmesh zigzag on straight road");
 }
 
 void TestPassageApproachSpeed()
@@ -210,6 +219,72 @@ void TestTwoStageBrakingAndHeadingCap()
 	Expect(RegulateCurveThrottle(0.5f, 35.0f, 160.0f, true) == 0.5f, "stuck speed (< 40) never drops throttle to 0 even at tight passage");
 	Expect(RegulateCurveThrottle(1.0f, 79.0f, 160.0f, true) == 1.0f, "below 80 u/s never coasts");
 }
+
+void TestRepairPadApproachAndRampClimb()
+{
+	// Pad at (0, 0), open entrance at (500, 0) along +X axis.
+	Expect(!PadEntryAligned(500.0f, 180.0f, 0.0f, 0.0f, 500.0f, 0.0f),
+		"off-axis approach 180 HU beside ramp entry does not flip padInside early");
+	Expect(PadEntryAligned(500.0f, 70.0f, 0.0f, 0.0f, 500.0f, 0.0f),
+		"aligned approach within 110 HU lateral enters pad cleanly");
+	Expect(PadEntryAligned(550.0f, 50.0f, 0.0f, 0.0f, 500.0f, 0.0f),
+		"close entry point (< 130 HU) enters pad");
+
+	// Ramp climb throttle: Medium/Heavy tank slow on ramp gets >= 0.85 climbing torque (never stalls at 0.3).
+	const float rampClimb = PadClimbThrottle(240.0f, 25.0f, 0.5f);
+	Expect(rampClimb >= 0.84f, "slow Medium Tank on pad ramp gets strong climbing throttle");
+	// Too fast near platform brakes gently.
+	const float rampOverspeed = PadClimbThrottle(170.0f, 220.0f, 0.8f);
+	Expect(rampOverspeed < 0.0f, "overspeed near pad platform brakes");
+	// On platform center: stop dead.
+	Expect(PadClimbThrottle(80.0f, 20.0f, 0.5f) == 0.0f, "on pad center at low speed holds throttle at 0");
+	Expect(PadClimbThrottle(80.0f, 120.0f, 0.5f) < 0.0f, "rolling fast across pad center actively brakes");
+}
+
+void TestTightPassageFilterAndCruiseBoost()
+{
+	// Wave 4: Single roadside tree 150 HU to the left with open space on the right is NOT a tight passage.
+	// APC width 140 (halfWidth 70), sideRayLen = 370.
+	Expect(!IsTightPassage(150.0f, 370.0f, 370.0f, 140.0f),
+		"lone roadside tree 150 HU beside an open lane does not trigger tight passage");
+	Expect(!IsTightPassage(370.0f, 180.0f, 370.0f, 180.0f),
+		"lone prop 180 HU beside a heavy tank with open opposite side stays uncapped");
+	// Genuine Crossroads gate (pillars on BOTH sides, total width 300 < 180+260) IS a tight passage.
+	Expect(IsTightPassage(140.0f, 160.0f, 390.0f, 180.0f),
+		"two-sided gate opening triggers tight passage safety");
+	// Single obstacle grazing right beside the hull (< halfWidth + 55) still triggers protection.
+	Expect(IsTightPassage(110.0f, 370.0f, 370.0f, 140.0f),
+		"obstacle grazing within halfWidth+55 triggers tight passage protection");
+	// Wide valley with walls 280 HU on each side (total 560 > 140+260=400) is NOT tight.
+	Expect(!IsTightPassage(280.0f, 280.0f, 370.0f, 140.0f),
+		"wide 560 HU corridor stays uncapped");
+
+	// Wave 4: Straight-line cruise boost gate.
+	CruiseBoostInput b;
+	b.enabled = true;
+	b.onRoute = true;
+	b.headingSafe = true;
+	b.absHeadingErrDeg = 4.0f;
+	b.throttleFraction = 1.0f;
+	b.forwardSpeed = 280.0f;
+	b.curveSpeedCap = 0.0f;
+	b.remainingRouteDist = 1400.0f;
+	Expect(ShouldCruiseBoost(b), "clear aligned long straight activates cruise boost");
+	b.atPassage = true;
+	Expect(!ShouldCruiseBoost(b), "approaching tight passage disables boost");
+	b.atPassage = false;
+	b.curveSpeedCap = 450.0f;
+	Expect(!ShouldCruiseBoost(b), "upcoming curve cap disables boost");
+	b.curveSpeedCap = 0.0f;
+	b.friendlyAhead = true;
+	Expect(!ShouldCruiseBoost(b), "friendly vehicle ahead disables boost");
+	b.friendlyAhead = false;
+	b.isCommanderCV = true;
+	Expect(!ShouldCruiseBoost(b), "commander CV does not cruise boost");
+	b.isCommanderCV = false;
+	b.absHeadingErrDeg = 18.0f;
+	Expect(!ShouldCruiseBoost(b), "misaligned heading disables boost");
+}
 } // namespace
 
 int main()
@@ -225,6 +300,8 @@ int main()
 	TestPolylineCurveSpeed();
 	TestPassageApproachSpeed();
 	TestTwoStageBrakingAndHeadingCap();
+	TestRepairPadApproachAndRampClimb();
+	TestTightPassageFilterAndCruiseBoost();
 	if (g_failures != 0)
 		return 1;
 	std::printf("context steer tests passed\n");

@@ -6,6 +6,7 @@
 // (requestEmpiresEngineerBuildOnce, Engineer kit primary input), which aims at
 // a ground point just ahead (kit trace 100 from the eye).
 #include "bot_empires.h"
+#include "bot_empires_world_snapshot.h"
 #include "bot_globals.h"
 #include "bot_getprop.h"
 #include "bot_navmesh_api.h"
@@ -127,8 +128,9 @@ bool CBotEmpires::handleEmpiresRefineryTurret()
 	const int team = getTeam();
 	const int userId = engine->GetPlayerUserId(m_pEdict);
 
-	// Commander-assigned building work and refinery escort move orders come first; the turret waits.
+	// Commander-assigned building work, refinery escort move orders and human commander orders come first; the turret waits.
 	if (m_iBuildAssignStage > 0 ||
+		(!commanderTurret && hasActiveHumanCommanderOrder()) ||
 		(!commanderTurret && rcbot_empires_commander_refinery_wait_engineer.GetBool() && m_bEmpiresCommanderMoveTestActive))
 		return false;
 
@@ -254,7 +256,34 @@ bool CBotEmpires::handleEmpiresRefineryTurret()
 		};
 		std::vector<edict_t*> refineries;
 		std::vector<StandingTurret> turrets;
-		for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+		if (rcbot_empires_world_snapshot_cache.GetBool())
+		{
+			const EmpiresWorldSnapshot& snap = GetEmpiresWorldSnapshot();
+			for (const EmpiresSnapshotBuilding& b : snap.buildings)
+			{
+				if (b.edict == nullptr || b.edict->IsFree())
+					continue;
+				if (b.isRefinery && (std::strcmp(b.className, "emp_building_refinery") == 0 ||
+					IsClassPrefix(b.edict, team == 2 ? "emp_building_nf_" : "emp_building_imp_", "refinery")))
+					refineries.push_back(b.edict);
+				else if (b.isTurret)
+					turrets.push_back({b.origin, b.team, b.isMlTurret});
+			}
+			for (const EmpiresSnapshotVehicle& v : snap.vehicles)
+			{
+				if (!haveHome && std::strcmp(v.className, cvClass) == 0)
+				{
+					home = v.origin;
+					haveHome = true;
+				}
+				else if (!haveEnemyHome && std::strcmp(v.className, enemyCvClass) == 0)
+				{
+					enemyHome = v.origin;
+					haveEnemyHome = true;
+				}
+			}
+		}
+		else for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 		{
 			edict_t* e = engine->PEntityOfEntIndex(i);
 			if (e == nullptr || e->IsFree() || e->GetClassName() == nullptr)

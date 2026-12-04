@@ -10,7 +10,9 @@
 #include "bot_cvars.h"
 #include "bot_empires.h"
 #include "bot_empires_team_director.h"
+#include "bot_getprop.h"
 #include "bot_globals.h"
+#include "server_class.h"
 
 #include <algorithm>
 #include <cstring>
@@ -87,8 +89,110 @@ struct Flow
 	std::unordered_map<int, Vehicle> vehicles;
 	bool cvSeen[4] = {};
 	Vector cvLast[4];
+	int paramsEntIndex = -1;
+	int paramsSerial = -1;
+	float matchLiveNextCheck = -1.0f;
+	bool matchLiveCached = true;
+	bool preGameCountdownCached = false;
+	int gamePhaseCached = 4;
+	float voteRemainingCached = 0.0f;
+	float matchLiveSince = -1.0f;
+	bool loggedPreGameGate = false;
 };
 Flow s_flow;
+
+edict_t* FindEmpParamsEdict()
+{
+	if (engine == nullptr || gpGlobals == nullptr)
+		return nullptr;
+	if (s_flow.paramsEntIndex > gpGlobals->maxClients && s_flow.paramsEntIndex < gpGlobals->maxEntities)
+	{
+		edict_t* cached = engine->PEntityOfEntIndex(s_flow.paramsEntIndex);
+		if (cached != nullptr && !cached->IsFree() && cached->m_NetworkSerialNumber == s_flow.paramsSerial &&
+			cached->GetClassName() != nullptr && std::strcmp(cached->GetClassName(), "emp_info_params") == 0)
+			return cached;
+	}
+	s_flow.paramsEntIndex = -1;
+	s_flow.paramsSerial = -1;
+	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+	{
+		edict_t* e = engine->PEntityOfEntIndex(i);
+		if (e == nullptr || e->IsFree() || e->GetClassName() == nullptr)
+			continue;
+		if (std::strcmp(e->GetClassName(), "emp_info_params") == 0)
+		{
+			s_flow.paramsEntIndex = i;
+			s_flow.paramsSerial = e->m_NetworkSerialNumber;
+			return e;
+		}
+	}
+	return nullptr;
+}
+
+bool ReadParamsIntProp(edict_t* e, const char* propName, int& outValue)
+{
+	if (e == nullptr || e->IsFree() || e->GetNetworkable() == nullptr || e->GetUnknown() == nullptr)
+		return false;
+	const ServerClass* sc = e->GetNetworkable()->GetServerClass();
+	CBaseEntity* base = e->GetUnknown()->GetBaseEntity();
+	unsigned offset = 0;
+	if (sc == nullptr || base == nullptr || !UTIL_FindSendPropInfo(sc, propName, &offset) || offset == 0)
+		return false;
+	outValue = *reinterpret_cast<const int*>(reinterpret_cast<const char*>(base) + offset);
+	return true;
+}
+
+bool ReadParamsFloatProp(edict_t* e, const char* propName, float& outValue)
+{
+	if (e == nullptr || e->IsFree() || e->GetNetworkable() == nullptr || e->GetUnknown() == nullptr)
+		return false;
+	const ServerClass* sc = e->GetNetworkable()->GetServerClass();
+	CBaseEntity* base = e->GetUnknown()->GetBaseEntity();
+	unsigned offset = 0;
+	if (sc == nullptr || base == nullptr || !UTIL_FindSendPropInfo(sc, propName, &offset) || offset == 0)
+		return false;
+	outValue = *reinterpret_cast<const float*>(reinterpret_cast<const char*>(base) + offset);
+	return true;
+}
+
+void RefreshEmpiresMatchGate()
+{
+	if (gpGlobals == nullptr || engine == nullptr)
+		return;
+	const float now = gpGlobals->curtime;
+	if (s_flow.matchLiveNextCheck > 0.0f && now < s_flow.matchLiveNextCheck && now >= s_flow.matchLiveNextCheck - 1.0f)
+		return;
+	s_flow.matchLiveNextCheck = now + 0.1f;
+
+	edict_t* params = FindEmpParamsEdict();
+	int gamePhase = 4;
+	const bool phaseKnown = params != nullptr && ReadParamsIntProp(params, "m_iGamePhase", gamePhase);
+	float voteEnd = -1.0f;
+	const bool voteEndKnown = params != nullptr && ReadParamsFloatProp(params, "m_flCommanderVoteEnd", voteEnd);
+
+	const bool live = EmpiresCommanderEconomy::IsEmpiresMatchLiveState(
+		phaseKnown, gamePhase, voteEndKnown, voteEnd, now);
+	const bool preGame = EmpiresCommanderEconomy::IsEmpiresPreGameCountdownState(
+		phaseKnown, gamePhase, voteEndKnown, voteEnd, now);
+
+	if (preGame && !s_flow.loggedPreGameGate)
+	{
+		s_flow.loggedPreGameGate = true;
+		RCBOT_DIAG("[RCBOT2] pregame-gate hold phase=%d vote_rem=%.1f curtime=%.1f\n",
+			gamePhase, voteEndKnown && voteEnd > now ? (voteEnd - now) : 0.0f, now);
+	}
+	else if (live && s_flow.matchLiveSince < 0.0f)
+	{
+		s_flow.matchLiveSince = now;
+		if (s_flow.loggedPreGameGate)
+			RCBOT_DIAG("[RCBOT2] pregame-gate live phase=%d curtime=%.1f\n", gamePhase, now);
+	}
+
+	s_flow.matchLiveCached = live;
+	s_flow.preGameCountdownCached = preGame;
+	s_flow.gamePhaseCached = gamePhase;
+	s_flow.voteRemainingCached = voteEndKnown && voteEnd > now ? (voteEnd - now) : 0.0f;
+}
 
 const char* ResearchText(int team)
 {
@@ -109,6 +213,28 @@ const char* ResearchText(int team)
 void EmpiresMatchFlowLevelReset()
 {
 	s_flow = Flow();
+}
+
+bool EmpiresIsMatchLive(int* outPhase, float* outVoteRemaining)
+{
+	RefreshEmpiresMatchGate();
+	if (outPhase != nullptr)
+		*outPhase = s_flow.gamePhaseCached;
+	if (outVoteRemaining != nullptr)
+		*outVoteRemaining = s_flow.voteRemainingCached;
+	return s_flow.matchLiveCached;
+}
+
+bool EmpiresIsPreGameCountdown()
+{
+	RefreshEmpiresMatchGate();
+	return s_flow.preGameCountdownCached;
+}
+
+float EmpiresMatchLiveStartTime()
+{
+	RefreshEmpiresMatchGate();
+	return s_flow.matchLiveSince;
 }
 
 void CBotEmpires::tickEmpiresMatchFlow()
@@ -276,6 +402,18 @@ void CBotEmpires::tickEmpiresMatchFlow()
 		RCBOT_DIAG("[RCBOT2] match-flow event=lost t=%.0f team=%d kind=%s ent=%d built=%d started=%d accepted=%d age=%.0f max_idle=%.0f\n",
 			t, b.team, kKindName[b.kind], it->first, b.built ? 1 : 0, b.started ? 1 : 0, b.accepted ? 1 : 0, t - b.placedAt,
 			b.maxIdle);
+		if (b.kind == BARRACKS)
+		{
+			// Immediately wake dead teammates' spawn validation so they never hang on a destroyed barracks.
+			for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
+			{
+				CBot* bot = CBots::getBot(slot);
+				if (bot == nullptr || !bot->inUse() || bot->getEdict() == nullptr)
+					continue;
+				if (CClassInterface::getTeam(bot->getEdict()) == b.team)
+					static_cast<CBotEmpires*>(bot)->m_flDeadSpawnValidateNext = 0.0f;
+			}
+		}
 		it = flow.buildings.erase(it);
 	}
 	// A destroyed CV ends the match (game over, then the server changes map). Name it so the

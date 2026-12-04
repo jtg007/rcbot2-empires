@@ -249,6 +249,24 @@ void TestNoNonterminalAfterNavigationTerminal()
 		cancelledAdapter.LastTerminalSnapshot().detailReason == DetailReason::CANCELLED,
 		"FAIL-U8 external cancel maps to CANCELLED");
 }
+
+void TestCancelClearsMoveAnchor()
+{
+	Capture capture;
+	CommanderMoveOrderAdapter adapter(CaptureEvent, &capture);
+	StartNavigation(adapter, 1020, 40, 50, 301.0, NavigationProvider::NAVMESH);
+	adapter.SetOrderMetadata(1, true);
+	Require(adapter.ObserveNavigationTerminal(Context(40, 50,
+		NavigationProvider::NAVMESH, NavigationTerminalResult::COMPLETE), 10.0),
+		"FAIL-U9 move finishes before anchor");
+	Require(adapter.BeginMoveAnchorHold(10.0, 28.0, Target(10.0f, 20.0f, 30.0f)),
+		"FAIL-U9 anchor hold starts");
+	Require(adapter.IsMoveAnchorHoldActive(14.0),
+		"FAIL-U9 anchor hold active before cancel");
+	Require(!adapter.ObserveAbort(DetailReason::CANCELLED, 15.0) &&
+		!adapter.IsMoveAnchorHoldActive(15.0),
+		"FAIL-U9 cancel clears post-move anchor hold cleanly");
+}
 }
 
 int main()
@@ -261,6 +279,7 @@ int main()
 	TestDeadlineExpiry();
 	TestDuplicateTerminalIgnored();
 	TestNoNonterminalAfterNavigationTerminal();
+	TestCancelClearsMoveAnchor();
 	std::puts("FAIL-U1 PASS");
 	std::puts("FAIL-U2 PASS");
 	std::puts("FAIL-U3 PASS");
@@ -269,7 +288,8 @@ int main()
 	std::puts("FAIL-U6 PASS");
 	std::puts("FAIL-U7 PASS");
 	std::puts("FAIL-U8 PASS");
-	std::puts("RESULT U 8/8 PASS");
+	std::puts("FAIL-U9 PASS");
+	std::puts("RESULT U 9/9 PASS");
 	// These are deterministic runtime-boundary acceptances: they exercise the
 	// same adapter callbacks used by CBotEmpires, without introducing a second
 	// navigation fixture or changing provider policy.

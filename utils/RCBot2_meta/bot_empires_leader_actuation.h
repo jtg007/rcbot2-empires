@@ -2,6 +2,7 @@
 #define __RCBOT_EMPIRES_LEADER_ACTUATION_H__
 
 #include <cstdint>
+#include <vector>
 
 namespace RCBotEmpiresLeadActuation
 {
@@ -258,6 +259,148 @@ namespace RCBotEmpiresLeadActuation
 	{
 		return PollLeadActuationRequest(request, issuerNow, targetNow,
 			kLeadActuationSettleSeconds);
+	}
+
+	// Wave 2 unified squad leadership rule: Human > Bot-Engineer > Rest.
+	// SDK-free so the policy is unit-tested alongside the actuation primitive.
+	static const int kEmpiresClassEngineer = 3;
+
+	struct SquadLeaderCandidate
+	{
+		int userId = -1;
+		int entIndex = -1;
+		int position = -1;
+		bool positionKnown = false;
+		bool connected = false;
+		bool alive = false;
+		bool human = false;
+		int classId = -1;
+		bool inCommandVehicle = false;
+	};
+
+	inline int SquadLeaderPriorityRank(const SquadLeaderCandidate& c)
+	{
+		if (!c.connected || c.userId <= 0)
+			return -1;
+		if (c.human)
+			return 2;
+		if (c.classId == kEmpiresClassEngineer)
+			return 1;
+		return 0;
+	}
+
+	// Picks the preferred leader userId according to Human > Bot-Engineer > Rest.
+	// Tie-breaks: alive > dead, currently at position 0 > other slot, lowest userId.
+	inline int SelectPreferredSquadLeader(
+		const std::vector<SquadLeaderCandidate>& members)
+	{
+		const SquadLeaderCandidate* best = nullptr;
+		int bestRank = -1;
+		for (std::size_t i = 0; i < members.size(); ++i)
+		{
+			const SquadLeaderCandidate& c = members[i];
+			const int rank = SquadLeaderPriorityRank(c);
+			if (rank < 0)
+				continue;
+			if (best == nullptr)
+			{
+				best = &c;
+				bestRank = rank;
+				continue;
+			}
+			if (rank != bestRank)
+			{
+				if (rank > bestRank)
+				{
+					best = &c;
+					bestRank = rank;
+				}
+				continue;
+			}
+			if (c.alive != best->alive)
+			{
+				if (c.alive)
+					best = &c;
+				continue;
+			}
+			const bool cPos0 = c.positionKnown && c.position == 0;
+			const bool bestPos0 = best->positionKnown && best->position == 0;
+			if (cPos0 != bestPos0)
+			{
+				if (cPos0)
+					best = &c;
+				continue;
+			}
+			if (c.userId < best->userId)
+				best = &c;
+		}
+		return best != nullptr ? best->userId : -1;
+	}
+
+	// Decides whether the current position-0 bot leader should hand squad lead to a higher-priority
+	// squadmate via emp_make_lead:
+	//  - If any connected human is in the squad and a bot holds position 0 -> hand off to the human.
+	//  - If pure bot squad (no human) and a non-engineer bot holds position 0 while a Bot-Engineer
+	//    is in the squad -> hand off to the Bot-Engineer (heal aura & squad revive).
+	//  - Never takes lead away from a human leader.
+	inline bool ShouldHandOffSquadLead(
+		const std::vector<SquadLeaderCandidate>& members,
+		int& outIssuerUserId, int& outTargetUserId,
+		const char** outReason = nullptr)
+	{
+		outIssuerUserId = -1;
+		outTargetUserId = -1;
+		if (outReason != nullptr)
+			*outReason = "none";
+
+		const SquadLeaderCandidate* currentLeader = nullptr;
+		for (std::size_t i = 0; i < members.size(); ++i)
+		{
+			const SquadLeaderCandidate& c = members[i];
+			if (c.connected && c.userId > 0 && c.positionKnown && c.position == 0)
+			{
+				currentLeader = &c;
+				break;
+			}
+		}
+		if (currentLeader == nullptr || currentLeader->human)
+			return false;
+
+		const int desiredUserId = SelectPreferredSquadLeader(members);
+		if (desiredUserId <= 0 || desiredUserId == currentLeader->userId)
+			return false;
+
+		const SquadLeaderCandidate* desired = nullptr;
+		for (std::size_t i = 0; i < members.size(); ++i)
+		{
+			if (members[i].userId == desiredUserId)
+			{
+				desired = &members[i];
+				break;
+			}
+		}
+		if (desired == nullptr)
+			return false;
+
+		const int currentRank = SquadLeaderPriorityRank(*currentLeader);
+		const int desiredRank = SquadLeaderPriorityRank(*desired);
+		if (desiredRank <= currentRank)
+			return false;
+
+		outIssuerUserId = currentLeader->userId;
+		outTargetUserId = desired->userId;
+		if (outReason != nullptr)
+			*outReason = desired->human ? "human" : "bot-engineer";
+		return true;
+	}
+
+	// Pure gate for following a human squadleader loosely offset.
+	inline bool ShouldFollowHumanSquadLeader(bool cvarEnabled,
+		bool leaderIsHuman, bool leaderConnected, bool leaderAlive,
+		bool leaderInCommandVehicle, bool botHasDirectCommanderOrder)
+	{
+		return cvarEnabled && leaderIsHuman && leaderConnected && leaderAlive &&
+			!leaderInCommandVehicle && !botHasDirectCommanderOrder;
 	}
 }
 

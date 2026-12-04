@@ -50,6 +50,7 @@
 #include "bot_empires.h"
 #include "bot_empires_lawliet.h"
 #include "bot_empires_telemetry.h"
+#include "bot_empires_world_snapshot.h"
 #include "bot_empires_team_director.h"
 
 #include <algorithm>
@@ -409,6 +410,8 @@ void CEmpiresMod::mapInit()
 	EmpiresTeamDirectorLevelReset();
 	EmpiresMatchFlowLevelReset();
 	EmpiresLawlietLevelReset();
+	EmpiresWorldSnapshotLevelReset();
+	EmpiresCpuProfile::Reset("cpu-profile-level-reset");
 	RCBOT_DIAG("[RCBOT2] empires level-reset\n");
 	m_CapturePoints.clear();
 	m_flNextCapturePointScan = 0.0f;

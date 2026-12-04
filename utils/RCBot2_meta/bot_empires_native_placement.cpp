@@ -1,6 +1,7 @@
 #include "bot_empires_native_placement.h"
 
 #include "bot.h"
+#include "bot_empires.h"
 #include "bot_globals.h"
 #include "bot_mods.h"
 #include "iserverunknown.h"
@@ -314,6 +315,8 @@ Result CanPlaceNative(const ContextIdentity& context, const Vector& origin, int 
 	if (CBotGlobals::getCurrentMod() == nullptr ||
 		CBotGlobals::getCurrentMod()->getBotType() != BOTTYPE_EMPIRES)
 		return Unavailable(diagnostics, UnavailableReason::WrongMod);
+	if (!EmpiresIsMatchLive())
+		return Result::Invalid;
 	if (engine == nullptr || gpGlobals == nullptr || servergamedll == nullptr ||
 		servergameents == nullptr || g_pCVar == nullptr)
 		return Unavailable(diagnostics, UnavailableReason::RuntimeUnavailable);

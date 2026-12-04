@@ -310,6 +310,27 @@ void TestVacancyEpochSquadIsolation()
 	std::cout << "VAC-U13 PASS\n";
 }
 
+void TestEngineerToolReviveReachAndTags()
+{
+	Require(std::string(SquadReviveLogTag()) == "squad-revive",
+		"VAC-U14 squad revive log tag");
+	Require(std::string(EngineerToolReviveLogTag()) == "engineer-tool",
+		"VAC-U14 engineer tool revive log tag");
+	Require(std::string(SquadReviveLogTag()) != std::string(EngineerToolReviveLogTag()),
+		"VAC-U14 distinct squad vs tool revive tags");
+	Require(kEngineerToolReviveMaxDist3D >= 85.0f && kEngineerToolReviveMaxDist3D <= 90.0f,
+		"VAC-U14 strict 85-90 HU kit reach");
+	Require(IsWithinEngineerToolReviveReach(80.0f, 24.0f, true),
+		"VAC-U14 close ragdoll with LOS allowed");
+	Require(!IsWithinEngineerToolReviveReach(110.0f, 10.0f, true),
+		"VAC-U14 110 HU too far for kit revive");
+	Require(!IsWithinEngineerToolReviveReach(70.0f, 80.0f, true),
+		"VAC-U14 excessive vertical offset rejected");
+	Require(!IsWithinEngineerToolReviveReach(70.0f, 10.0f, false),
+		"VAC-U14 blocked LOS rejected");
+	std::cout << "VAC-U14 PASS\n";
+}
+
 } // namespace
 
 int main()
@@ -327,6 +348,7 @@ int main()
 	TestVacancyEpochGoalLess();
 	TestVacancyEpochIgnoresGoalGeneration();
 	TestVacancyEpochSquadIsolation();
-	std::cout << "VAC-U1..U13 PASS; vacancy_revive_behavior_changes=0\n";
+	TestEngineerToolReviveReachAndTags();
+	std::cout << "VAC-U1..U14 PASS; vacancy_revive_behavior_changes=0\n";
 	return 0;
 }

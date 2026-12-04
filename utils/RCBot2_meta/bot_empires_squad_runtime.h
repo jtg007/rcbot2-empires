@@ -42,6 +42,7 @@ namespace RCBotEmpiresSquadRuntime
 	struct ParentOrderObservation
 	{
 		bool present = false;
+		bool fromSquadLeader = false;
 		OrderKey parentOrder;
 		TargetPosition target;
 		double deadline = 0.0;
@@ -112,6 +113,9 @@ namespace RCBotEmpiresSquadRuntime
 		bool semanticChange = false;
 		bool current = false;
 		bool autonomous = false;
+		bool hasHumanMember = false;
+		bool hasHumanSquadLeaderOrder = false;
+		RecipientId humanLeaderMemberId = 0;
 		SquadIdentity identity;
 		DecisionRevision decisionRevision = 0;
 		Fingerprint snapshotFingerprint = 0;

@@ -50,5 +50,11 @@ int main()
 	assert(Select(lane).squadId == 2); // SQJOIN-14 full lane squad -> next squad
 	lane.squads = { { 1, 2, false }, { 2, 1, false } };
 	assert(Select(lane).squadId == 2); // SQJOIN-15 fills the second lane squad
+
+	// Wave 2: pure bot squad prefers Engineer on lead; human squad never hands lead to a bot.
+	assert(ShouldBotEngineerTakeLead(false, 3, 1));  // SQJOIN-16 engineer takes lead from rifleman
+	assert(!ShouldBotEngineerTakeLead(false, 3, 3)); // already engineer
+	assert(!ShouldBotEngineerTakeLead(false, 1, 2)); // rifleman does not displace grenadier
+	assert(!ShouldBotEngineerTakeLead(true, 3, 1));  // human in squad -> never bot lead
 	return 0;
 }

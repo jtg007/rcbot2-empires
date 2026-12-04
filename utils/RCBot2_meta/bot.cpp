@@ -76,6 +76,7 @@
 #include "bot_fortress.h"
 #include "bot_synergy.h"
 #include "bot_empires.h"
+#include "bot_empires_team_director.h"
 #include "bot_visibles.h"
 #include "bot_weapons.h"
 #include "bot_profile.h"
@@ -83,6 +84,7 @@
 #include "bot_waypoint.h"
 #include "bot_squads.h"
 #include "bot_empires_telemetry.h"
+#include "bot_empires_world_snapshot.h"
 #include "bot_local_yielding.h"
 #include "bot_navmesh_provider.h"
 #include "bot_local_explorer.h"
@@ -1963,7 +1965,10 @@ void CBot :: selectWeaponName ( const char *szWeaponName ) const
 		CBotGlobals::getCurrentMod() != nullptr && CBotGlobals::getCurrentMod()->getBotType() == BOTTYPE_EMPIRES)
 	{
 		if (edict_t* owned = CWeapons::findWeapon(m_pEdict, szWeaponName))
+		{
+			static_cast<const CBotEmpires*>(this)->onEmpiresWeaponSelect(szWeaponName);
 			m_iSelectWeapon = ENTINDEX(owned);
+		}
 		return;
 	}
 	m_pController->SetActiveWeapon(szWeaponName);
@@ -2113,7 +2118,10 @@ void CBot :: think ()
 	if ( rcbot_debug_iglev.GetInt() != 3 )
 	{
 #endif
-	m_pVisibles->updateVisibles();
+	{
+		EmpiresCpuProfile::Scope scope(EmpiresCpuProfile::Subsystem::VisionCombat);
+		m_pVisibles->updateVisibles();
+	}
 #ifdef _DEBUG
 	}
 
@@ -2210,13 +2218,16 @@ void CBot :: think ()
 	{
 #endif
 	// update m_pEnemy with findEnemy()
-	m_pOldEnemy = m_pEnemy;
-	m_pEnemy = nullptr;
+	{
+		EmpiresCpuProfile::Scope scope(EmpiresCpuProfile::Subsystem::VisionCombat);
+		m_pOldEnemy = m_pEnemy;
+		m_pEnemy = nullptr;
 
-	if ( m_pOldEnemy )
-		findEnemy(m_pOldEnemy); // any better enemies than this one?
-	else
-		findEnemy();
+		if ( m_pOldEnemy )
+			findEnemy(m_pOldEnemy); // any better enemies than this one?
+		else
+			findEnemy();
+	}
 #ifdef _DEBUG
 	}
 #endif
@@ -2281,7 +2292,10 @@ void CBot :: think ()
 	setMoveLookPriority(MOVELOOK_ATTACK);
 
 	if ( !rcbot_debug_dont_shoot.GetBool() )
+	{
+		EmpiresCpuProfile::Scope scope(EmpiresCpuProfile::Subsystem::VisionCombat);
 		handleWeapons();
+	}
 
 	// deal with voice commands bot wants to say,
 	// incase that he wants to use it in between frames (e.g. during an event call)
@@ -5255,7 +5269,10 @@ void CBots :: botThink ()
 	// TODO 27 (start lag, Canyon 31-bot playtest 20261129-184942: game time ran at 58 % for 30 s when the bots
 	// left the spawn): time think and player move of every bot; a frame that needs >= 15 ms logs both totals
 	// and the three most expensive bots (bot-frame), so the next run shows which part and which bots.
+	EmpiresHeavyBudgetBeginTick();
 	const bool frameProfile = rcbot_empires_frame_profile.GetBool();
+	if (frameProfile)
+		EmpiresCpuProfile::BeginFrame();
 	using FrameClock = std::chrono::steady_clock;
 	long long frameThinkUs = 0, frameMoveUs = 0;
 	int frameBots = 0;
@@ -5346,6 +5363,8 @@ void CBots :: botThink ()
 			}
 		}
 	}
+	if (frameProfile)
+		EmpiresCpuProfile::EndFrame(frameThinkUs + frameMoveUs, frameThinkUs, frameMoveUs, frameBots);
 	if (frameProfile && frameThinkUs + frameMoveUs >= 15000)
 	{
 		std::sort(frameTop, frameTop + 3, [](const FrameTop& a, const FrameTop& b) { return a.us > b.us; });
@@ -5542,6 +5561,10 @@ bool CBots :: needToAddBot ()
 	}
 
 	const int iClients = CBotGlobals::numPlayersPlaying() - engibots;
+	const int maxSlots = gpGlobals != nullptr ? gpGlobals->maxClients : RCBOT_MAXPLAYERS;
+	const int reserve = EmpiresTeamDirector::ReservedHumanJoinSlots(maxSlots);
+	if (CBotGlobals::numClients() >= maxSlots - reserve)
+		return false;
 
 	if ((m_iMinBots!=-1 && iBots < m_iMinBots) || (iClients < m_iMaxBots && m_iMaxBots != -1)) {
 		return true;
@@ -5567,9 +5590,15 @@ bool CBots :: needToKickBot ()
 	const int engibots = CountEmpiresEngibots();
 	const int iClients = CBotGlobals::numPlayersPlaying() - engibots;
 	const int iBots = CBots::numBots() - engibots;
+	const int maxSlots = gpGlobals != nullptr ? gpGlobals->maxClients : RCBOT_MAXPLAYERS;
+	const int reserve = EmpiresTeamDirector::ReservedHumanJoinSlots(maxSlots);
 
 	if ( m_flAddKickBotTime < engine->Time() )
 	{
+		// Always keep 1-2 server slots free for joining humans even when spectators are present.
+		if (iBots > 0 && CBotGlobals::numClients() > maxSlots - reserve)
+			return true;
+
 		if ( m_iMinBots != -1 && iBots <= m_iMinBots )
 			return false;
 

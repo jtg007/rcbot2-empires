@@ -159,6 +159,20 @@ void TestHumanBoundaryAndFallback()
 	const Result humanResult = adapter.Observe(human);
 	Require(humanResult.status == Status::NOT_AUTONOMOUS,
 		"SRT-U8 human-containing squad is not autonomous");
+	Require(humanResult.hasHumanMember && humanResult.humanLeaderMemberId == 102,
+		"SRT-U12 human member identity is surfaced for loose-follow");
+
+	// When the human holds position 0, humanLeaderMemberId picks the human leader directly.
+	Input humanPos0 = BaseInput();
+	humanPos0.members[0].human = true;
+	humanPos0.members[0].state.isLeader = true;
+	humanPos0.members[0].state.squadPosition = 0;
+	humanPos0.parentOrder.fromSquadLeader = true;
+	const Result humanPos0Result = adapter.Observe(humanPos0);
+	Require(humanPos0Result.status == Status::NOT_AUTONOMOUS &&
+		humanPos0Result.hasHumanMember && humanPos0Result.humanLeaderMemberId == 101 &&
+		humanPos0Result.hasHumanSquadLeaderOrder,
+		"SRT-U12 position-0 human and explicit squadleader order are reported");
 
 	Adapter firstAdapter;
 	Adapter secondAdapter;

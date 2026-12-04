@@ -1,5 +1,9 @@
 #include "bot_empires.h"
+#include "bot_empires_team_director.h"
 #include "bot_empires_telemetry.h"
+#include "bot_empires_world_snapshot.h"
+#include "bot_cvars.h"
+#include "bot_navmesh_stuck_block.h"
 #include "bot_weapons.h"
 #include "in_buttons.h"
 #include "bot_buttons.h"
@@ -178,10 +182,24 @@ bool CBotEmpires::handleEmpiresBarracksRepair()
 	{
 		m_flEmpiresBarracksScanAt = now + 0.35f;
 		const bool ownOrder = EmpiresCommanderOrderIsOurs(getTeam(), engine->IndexOfEdict(m_pEdict));
-		if ((isEmpiresCommanderMoveActive() && !ownOrder) || m_bBootstrapOnly ||
+		if ((isEmpiresCommanderMoveActive() && !ownOrder) || hasActiveHumanCommanderOrder() || m_bBootstrapOnly ||
 			m_iReviveTarget != 0 || m_iAmmoCrateStage != 0 || m_deploy.stage >= 2)
 			return false;
-		for (CBaseEntity* e = servertools->FirstEntity(); e != nullptr; e = servertools->NextEntity(e))
+		if (rcbot_empires_world_snapshot_cache.GetBool())
+		{
+			const EmpiresWorldSnapshot& snap = GetEmpiresWorldSnapshot();
+			for (const EmpiresSnapshotBuilding& b : snap.buildings)
+			{
+				if (!b.isBarracks || b.team != getTeam() || !b.fullyBuilt || b.health <= 0 ||
+					b.maxHealth <= 0 || b.health >= b.maxHealth || b.edict == nullptr)
+					continue;
+				if (!inspect(b.edict) || health >= maxHealth)
+					continue;
+				barracks = b.edict;
+				break;
+			}
+		}
+		else for (CBaseEntity* e = servertools->FirstEntity(); e != nullptr; e = servertools->NextEntity(e))
 		{
 			auto* net = reinterpret_cast<IServerUnknown*>(e)->GetNetworkable();
 			edict_t* b = net != nullptr ? net->GetEdict() : nullptr;
@@ -246,6 +264,186 @@ bool CBotEmpires::handleEmpiresBarracksRepair()
 	return now < m_flEmpiresBarracksHoldUntil ? true : finish("hold-complete");
 }
 
+void CBotEmpires::noteEmpiresBlockedEnemyWall(edict_t* wall)
+{
+	if (wall == nullptr || wall->IsFree() || gpGlobals == nullptr || engine == nullptr || m_pEdict == nullptr)
+		return;
+	const float now = gpGlobals->curtime;
+	int classId = -1;
+	bool desired = false, desiredKnown = false;
+	const char* prop = nullptr;
+	if (!readEmpiresClass(m_pEdict, classId, desired, desiredKnown, prop))
+		classId = -1;
+	const bool inVehicle = EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0;
+	const RCBotNavStuckBlock::WallBreachRole role =
+		RCBotNavStuckBlock::ClassifyWallBreachRole(classId, inVehicle);
+	if (!RCBotNavStuckBlock::ShouldTriggerWallBreach(true, true, false, role))
+	{
+		// Riflemen and Scouts NEVER fire bullets at enemy walls.
+		if (now >= m_flWallBreachSkipLogAt)
+		{
+			m_flWallBreachSkipLogAt = now + 5.0f;
+			RCBOT_DIAG("[RCBOT2] wall-breach skip userid=%d wall=%d class=%d reason=non-breach-role\n",
+				engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(wall), classId);
+		}
+		return;
+	}
+	m_hEmpiresBreachWall = wall;
+	m_flEmpiresBreachWallUntil = now + 15.0f;
+	int hp = -1, maxHp = -1;
+	readEmpiresEntityIntProperty(wall, "m_iHealth", hp);
+	readEmpiresEntityIntProperty(wall, "m_iMaxHealth", maxHp);
+	RCBOT_DIAG("[RCBOT2] wall-breach target userid=%d wall=%d class=%d hp=%d/%d\n",
+		engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(wall), classId, hp, maxHp);
+}
+
+void EmpiresNotifyBlockedEnemyWall(CBot* bot, edict_t* wallEdict)
+{
+	if (bot == nullptr || wallEdict == nullptr || CBotGlobals::getCurrentMod() == nullptr ||
+		CBotGlobals::getCurrentMod()->getBotType() != BOTTYPE_EMPIRES)
+		return;
+	static_cast<CBotEmpires*>(bot)->noteEmpiresBlockedEnemyWall(wallEdict);
+}
+
+// Wave 2 (Block 1 Attack-Target & Block 4 Stufe 3 Walled-Off): Engineer kit PrimaryAttack
+// deconstructs enemy walls & structures at 100 HU trace range (verified in server_srv.so 0x3d0aa0)
+// when Seismic grenades are unavailable or too close.
+bool CBotEmpires::handleEmpiresWallDeconstruct()
+{
+	m_bEmpiresDeconstructAttacking = false;
+	if (gpGlobals == nullptr || engine == nullptr || !isAlive() || !isEmpiresEngineerClass() ||
+		EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0 || commanderDutyBlocksSideTasks() ||
+		m_iBuildAssignStage > 0 || m_iReviveTarget != 0 || m_iAmmoCrateStage != 0 ||
+		m_deploy.stage >= 2 || m_iEmpiresBuildingActionMode != 0)
+	{
+		m_hEmpiresDeconstructTarget = nullptr;
+		return false;
+	}
+
+	const float now = gpGlobals->curtime;
+	const int team = getTeam();
+	const int enemyTeam = team == EMP_TEAM_NF ? EMP_TEAM_BE : EMP_TEAM_NF;
+	const int userId = engine->GetPlayerUserId(m_pEdict);
+
+	auto isValidEnemyStructure = [&](edict_t* e, int& outHp) -> bool {
+		outHp = 0;
+		if (e == nullptr || e->IsFree() || e->GetClassName() == nullptr)
+			return false;
+		const char* cls = e->GetClassName();
+		const bool isWall = RCBotNavStuckBlock::IsEngineerWallClass(cls);
+		const bool isBuilding = std::strncmp(cls, "emp_building_", 13) == 0 &&
+			std::strstr(cls, "physbox") == nullptr && std::strstr(cls, "panel") == nullptr;
+		if (!isWall && !isBuilding)
+			return false;
+		int eTeam = CClassInterface::getTeam(e);
+		if (eTeam != EMP_TEAM_NF && eTeam != EMP_TEAM_BE)
+		{
+			if (!readEmpiresEntityIntProperty(e, "m_iTeamNum", eTeam))
+				eTeam = -1;
+		}
+		if (eTeam != enemyTeam)
+			return false;
+		return readEmpiresEntityIntProperty(e, "m_iHealth", outHp) && outHp > 0;
+	};
+
+	edict_t* target = m_hEmpiresDeconstructTarget.get();
+	int hp = 0;
+	if (target == nullptr || !isValidEnemyStructure(target, hp))
+	{
+		m_hEmpiresDeconstructTarget = nullptr;
+		// Priority 1: human Attack-Target (type 3) on an enemy structure/wall.
+		int hType = 0, hEnt = 0;
+		if (hasActiveHumanCommanderOrder(&hType, &hEnt) &&
+			hType == EmpiresPriority::kOrderAttackTarget && hEnt > 0 && hEnt < gpGlobals->maxEntities)
+		{
+			edict_t* cand = engine->PEntityOfEntIndex(hEnt);
+			if (isValidEnemyStructure(cand, hp) && (CBotGlobals::entityOrigin(cand) - getOrigin()).Length2D() <= 550.0f)
+				target = cand;
+		}
+		// Priority 2: walled-off enemy wall (Stufe 3).
+		if (target == nullptr && now < m_flEmpiresBreachWallUntil)
+		{
+			edict_t* cand = m_hEmpiresBreachWall.get();
+			if (isValidEnemyStructure(cand, hp) && (CBotGlobals::entityOrigin(cand) - getOrigin()).Length2D() <= 450.0f)
+				target = cand;
+		}
+		if (target == nullptr)
+			return false;
+		m_hEmpiresDeconstructTarget = target;
+		m_flEmpiresDeconstructStart = now;
+		m_flEmpiresDeconstructProgressAt = now;
+		m_iEmpiresDeconstructLastHealth = hp;
+		m_flEmpiresDeconstructNextNav = 0.0f;
+		RCBOT_DIAG("[RCBOT2] wall-breach deconstruct-start userid=%d target=%d class=%s hp=%d\n",
+			userId, engine->IndexOfEdict(target), target->GetClassName(), hp);
+	}
+
+	if (hp < m_iEmpiresDeconstructLastHealth)
+	{
+		m_iEmpiresDeconstructLastHealth = hp;
+		m_flEmpiresDeconstructProgressAt = now;
+	}
+	else if (now - m_flEmpiresDeconstructProgressAt > 12.0f || now - m_flEmpiresDeconstructStart > 35.0f)
+	{
+		RCBOT_DIAG("[RCBOT2] stall-escalate who=wall-breach stage=2 reason=deconstruct-no-progress userid=%d target=%d hp=%d\n",
+			userId, engine->IndexOfEdict(target), hp);
+		if (m_hEmpiresBreachWall.get() == target)
+		{
+			m_hEmpiresBreachWall = nullptr;
+			m_flEmpiresBreachWallUntil = 0.0f;
+		}
+		m_hEmpiresDeconstructTarget = nullptr;
+		return false;
+	}
+
+	Vector aimCenter = CBotGlobals::worldCenter(target);
+	const Vector eye = getEyePosition();
+	const float distToCenter = (aimCenter - eye).Length();
+	if (distToCenter > 105.0f)
+	{
+		if (now >= m_flEmpiresDeconstructNextNav)
+		{
+			m_flEmpiresDeconstructNextNav = now + 1.0f;
+			Vector dir = getOrigin() - CBotGlobals::entityOrigin(target);
+			dir.z = 0.0f;
+			if (dir.Length2D() > 1.0f)
+				dir.NormalizeInPlace();
+			else
+				dir = Vector(1.0f, 0.0f, 0.0f);
+			const Vector stand = CBotGlobals::entityOrigin(target) + dir * 55.0f;
+			setMoveTo(stand);
+		}
+		setLookVector(aimCenter);
+		setLookAtTask(LOOK_VECTOR, 0.3f);
+		return true;
+	}
+
+	const char* kit = team == EMP_TEAM_BE ? "weapon_emp_imp_engineer_kit" : "weapon_emp_nf_engineer_kit";
+	const edict_t* curWep = CClassInterface::getCurrentWeapon(m_pEdict);
+	const bool kitActive = curWep != nullptr && !curWep->IsFree() && curWep->GetClassName() != nullptr &&
+		std::strcmp(curWep->GetClassName(), kit) == 0;
+	if (!kitActive)
+	{
+		selectWeaponName(kit);
+		return true;
+	}
+	int item = -1;
+	readEmpiresDebugIntProperty(m_pEdict, "m_iEngineerBuildItem", item);
+	if (item != 0 && helpers != nullptr && now >= m_flEmpiresDeconstructDeselectAt)
+	{
+		m_flEmpiresDeconstructDeselectAt = now + 0.5f;
+		helpers->ClientCommand(m_pEdict, "engSelect 0\n");
+		return true;
+	}
+
+	stopMoving();
+	setLookVector(aimCenter);
+	setLookAtTask(LOOK_VECTOR, 0.3f);
+	m_bEmpiresDeconstructAttacking = true;
+	primaryAttack(true, 0.3f);
+	return true;
+}
+
 bool CBotEmpires::findEmpiresEngineerNearbySupportTarget(
 	int& buildingIndex) const
 {
@@ -282,6 +480,40 @@ bool CBotEmpires::findEmpiresEngineerNearbySupportTarget(
 	constexpr float kNearbySupportTraceWindow = 200.0f;
 	const Vector eye = getEyePosition();
 	float bestDistance = kNearbySupportTraceWindow;
+
+	if (rcbot_empires_world_snapshot_cache.GetBool())
+	{
+		const EmpiresWorldSnapshot& snap = GetEmpiresWorldSnapshot();
+		for (const EmpiresSnapshotBuilding& b : snap.buildings)
+		{
+			if (b.edict == nullptr || b.edict->IsFree() ||
+				!isEmpiresRepairableBuildingClass(b.className, team))
+				continue;
+			if (b.team > 0 && b.team != team)
+				continue;
+			if (b.health < 0 || b.maxHealth <= 0 || b.health >= b.maxHealth)
+				continue;
+			const ICollideable* pCollision = b.edict->GetCollideable();
+			if (pCollision == nullptr)
+				continue;
+			const Vector collisionOrigin = pCollision->GetCollisionOrigin();
+			const Vector mins = pCollision->OBBMins();
+			const float floorDelta = getOrigin().z - (collisionOrigin.z + mins.z);
+			if (floorDelta > 100.0f || floorDelta < -100.0f)
+				continue;
+			const matrix3x4_t& toWorld = pCollision->CollisionToWorldTransform();
+			Vector localEye, closest;
+			VectorITransform(eye, toWorld, localEye);
+			CalcClosestPointOnAABB(mins, pCollision->OBBMaxs(), localEye, closest);
+			const float distance = (closest - localEye).Length();
+			if (distance < bestDistance)
+			{
+				bestDistance = distance;
+				buildingIndex = b.entIndex;
+			}
+		}
+		return buildingIndex >= 0;
+	}
 
 	for (CBaseEntity* pEntity = servertools->FirstEntity(); pEntity != nullptr;
 		pEntity = servertools->NextEntity(pEntity))
@@ -375,6 +607,57 @@ bool CBotEmpires::findEmpiresEngineerSupportTarget(
 		engine->Time() < m_flEmpiresEngineerSupportRejectedUntil;
 
 	float bestScore = 1.0e30f;
+
+	if (rcbot_empires_world_snapshot_cache.GetBool())
+	{
+		const EmpiresWorldSnapshot& snap = GetEmpiresWorldSnapshot();
+		for (const EmpiresSnapshotBuilding& b : snap.buildings)
+		{
+			if (b.edict == nullptr || b.edict->IsFree() ||
+				!isEmpiresRepairableBuildingClass(b.className, team))
+				continue;
+			if (b.team > 0 && b.team != team)
+				continue;
+			if (b.health < 0 || b.maxHealth <= 0 || b.health >= b.maxHealth)
+				continue;
+			const ICollideable* pCollision = b.edict->GetCollideable();
+			if (pCollision == nullptr)
+				continue;
+			const Vector collisionOrigin = pCollision->GetCollisionOrigin();
+			const Vector mins = pCollision->OBBMins();
+			const Vector maxs = pCollision->OBBMaxs();
+			const Vector mid = (mins + maxs) * 0.5f;
+			const Vector targetPoints[] = {
+				collisionOrigin + mid,
+				collisionOrigin + Vector(mid.x, mid.y, maxs.z)
+			};
+			for (int candidateWaypoint = 0; candidateWaypoint < CWaypoints::numWaypoints(); ++candidateWaypoint)
+			{
+				CWaypoint* pWaypoint = CWaypoints::getWaypoint(candidateWaypoint);
+				if (pWaypoint == nullptr || !pWaypoint->isUsed() || !pWaypoint->forTeam(team))
+					continue;
+				if (rejectedRouteActive &&
+					b.entIndex == m_iEmpiresEngineerSupportRejectedBuildingIndex &&
+					candidateWaypoint == m_iEmpiresEngineerSupportRejectedWaypoint)
+					continue;
+				const Vector eye = pWaypoint->getOrigin() + Vector(0.0f, 0.0f, 28.0f);
+				for (const Vector& targetPoint : targetPoints)
+				{
+					const float traceDistance = (targetPoint - eye).Length();
+					if (traceDistance > kEmpiresEngineerSupportTraceWindow)
+						continue;
+					const float score = (getOrigin() - pWaypoint->getOrigin()).Length() + traceDistance;
+					if (score >= bestScore)
+						continue;
+					bestScore = score;
+					buildingIndex = b.entIndex;
+					waypointId = candidateWaypoint;
+					waypointOrigin = pWaypoint->getOrigin();
+				}
+			}
+		}
+		return buildingIndex >= 0 && waypointId >= 0;
+	}
 
 	for (CBaseEntity* pEntity = servertools->FirstEntity(); pEntity != nullptr;
 		pEntity = servertools->NextEntity(pEntity))
@@ -2408,6 +2691,11 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 		failEmpiresEngineerRepairAction("building-health-properties-unavailable");
 		return;
 	}
+	if (recyclingKnown && recycling)
+	{
+		failEmpiresEngineerRepairAction("building-recycling");
+		return;
+	}
 	if (health >= maxHealth && !m_bEmpiresEngineerRepairActionRequireFullHealth)
 	{
 		failEmpiresEngineerRepairAction("building-already-full-health");
@@ -2906,7 +3194,11 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 		m_bEmpiresEngineerRepairActionProgressLogged = true;
 		// Building to full health takes longer than one window; progress keeps it open.
 		if (m_bEmpiresEngineerRepairActionRequireFullHealth)
-			m_flEmpiresEngineerRepairActionDeadline = now + 12.0f;
+		{
+			const float rate = EmpiresIsEngibot(m_pEdict) ? rcbot_empires_engibot_build_rate.GetFloat() : 1.0f;
+			const float scale = rate < 0.99f ? (1.0f / (std::max)(0.2f, rate)) : 1.0f;
+			m_flEmpiresEngineerRepairActionDeadline = now + 12.0f * scale;
+		}
 	}
 
 	if (health > m_iEmpiresEngineerRepairActionHealthBefore &&
@@ -2952,6 +3244,14 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 	}
 
 	// The kit's normal primary path is a held attack; the engine controls the
-	// actual repair cadence and resource consumption.
+	// actual repair cadence and resource consumption. Wave 3 (Task 6): EngiBots
+	// duty-cycle PrimaryAttack according to rcbot_empires_engibot_build_rate.
+	if (EmpiresIsEngibot(m_pEdict) &&
+		!EmpiresTeamDirector::EngibotBuildDutyActive(now, rcbot_empires_engibot_build_rate.GetFloat()))
+	{
+		m_pButtons->letGo(IN_ATTACK);
+		m_iButtons &= ~IN_ATTACK;
+		return;
+	}
 	primaryAttack(true, 1.0f);
 }

@@ -167,4 +167,8 @@ bool VehicleClipBlocks(const Vector& from, const Vector& to, float width);
 void DebugNavScan(const Vector& from, const Vector& to, float half, float step, float vehicleWidth = 0.0f);
 }
 
+// Wave 2 wall handler bridges (implemented in bot_empires_deployables.cpp / bot_empires_engineer.cpp).
+bool EmpiresBotIsBuildingWall(const CBot* bot, const edict_t* wallEdict);
+void EmpiresNotifyBlockedEnemyWall(CBot* bot, edict_t* wallEdict);
+
 #endif

@@ -134,6 +134,21 @@ namespace
 		return false;
 	}
 
+	RecipientId FindHumanLeaderMemberId(const std::vector<MemberObservation>& members)
+	{
+		RecipientId fallback = 0;
+		for (const MemberObservation& observation : members)
+		{
+			if (!observation.human || !observation.state.connected)
+				continue;
+			if (observation.state.isLeader || observation.state.squadPosition == 0)
+				return observation.state.memberId;
+			if (fallback == 0 || observation.state.memberId < fallback)
+				fallback = observation.state.memberId;
+		}
+		return fallback;
+	}
+
 	std::vector<MemberObservation> CanonicalMembers(
 		const std::vector<MemberObservation>& members)
 	{
@@ -358,7 +373,11 @@ Result Adapter::Observe(const Input& rawInput, TelemetrySink sink,
 	result.identity.team = input.team;
 	result.identity.squadId = input.squadId;
 	result.identity.squadGeneration = membership.recipient.generation;
-	result.autonomous = !ContainsHuman(input.members);
+	result.hasHumanMember = ContainsHuman(input.members);
+	result.autonomous = !result.hasHumanMember;
+	result.humanLeaderMemberId = result.hasHumanMember ? FindHumanLeaderMemberId(input.members) : 0;
+	result.hasHumanSquadLeaderOrder = result.hasHumanMember &&
+		input.parentOrder.present && input.parentOrder.fromSquadLeader;
 	result.parentOrder = input.parentOrder.parentOrder;
 
 	if (!input.parentOrder.present)
