@@ -22,6 +22,7 @@ User IDs: the first bot normally has userid 2 in a fresh test server.
 | `buildengibot` (client console) / `/buildengibot`, `!buildengibot` (chat) | EngiBot purchase by a commander. |
 | `ref`, `rax`, `armory`, `vf`, `rep pad`, `rturrets`, `rwalls`, `rradar` (team chat, whole message) | Ask a bot commander for that building near you. The lines of the SquadControl Plus request menu work too. |
 | `targets`, `orders`, `research`, `rec` (team chat, whole message) | Ask a bot commander for a marked target, an order, research, or to recycle the own structure you look at. |
+| `say_squad revive` / `say_team ;revive` (squad chat only, SquadControl Plus) | While dead, ask a living Engineer bot in your squad to fire Squad Revive (4/6/8/10 points; temporarily promotes the Engineer and restores lead if you are SL). |
 
 Bot quota: `rcbot_bot_quota_interval`, `config/bot_quota.ini`, `min_bots`/`max_bots` ([Cvars](Cvars.md#related-cvars-not-rcbot_empires_)).
 
@@ -29,7 +30,7 @@ Bot quota: `rcbot_bot_quota_interval`, `config/bot_quota.ini`, `min_bots`/`max_b
 
 | Command | Access | Purpose |
 |---|---|---|
-| `!votebots [on\|off\|status]` / `!vb` (`sm_votebots`) | All players | Low-pop vote to turn normal bots ON (`humans <= sm_rcbot_votebots_max_humans`) or OFF anytime. |
+| `!votebots [on\|off\|status]` / `!vb` (`sm_votebots`) | All players | Low-pop vote to turn normal bots ON (`humans <= sm_rcbot_votebots_max_humans`) or OFF anytime. Disable completely in `cfg/sourcemod/rcbot2_empires.cfg` with `sm_rcbot_votebots_enabled 0`, require a vote popup even solo with `sm_rcbot_votebots_solo_instant 0`, or raise `sm_rcbot_votebots_min_humans`. |
 | `!botstatus` (`sm_botstatus`) | All players | Show humans, normal bots, EngiBots per team, fill mode, feature switches, and `!votebots` status. |
 | `!botmenu` / `!rcbot` (`sm_botmenu`) | Admin (`generic`) | Open interactive RCBot2 control panel (also registered under `!admin` → **RCBot2 Management**). |
 | `sm_addbot [class] [team] [name]` / `sm_addbots <count> [team] [class]` | Admin (`generic`) | Add one or more bots (`scout`/`rifle`/`gren`/`engi`, `nf`/`be`, or numbers). |

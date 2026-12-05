@@ -119,9 +119,13 @@ public:
 	void Hook_SetCommandClient(int index);
 	void Hook_SayTeamDispatch(const CCommand &args);
 	void Hook_SayDispatch(const CCommand &args);
+	void Hook_KickCommanderDispatch(const CCommand &args);
+	void Hook_VehicleHornDispatch(const CCommand &args);
 	void HookSayTeam(bool add);
-	ConCommand *m_pSayTeam = nullptr; // hooked game command
-	ConCommand *m_pSay = nullptr;     // hooked game command (Wave 6: !sl, drive/out, revive, ammo)
+	ConCommand *m_pSayTeam = nullptr;      // hooked game command
+	ConCommand *m_pSay = nullptr;          // hooked game command (Wave 6: !sl, drive/out, revive, ammo)
+	ConCommand *m_pKickCommander = nullptr;// hooked game command (emp_kick_commander, 0x64c530)
+	ConCommand *m_pVehicleHorn = nullptr;  // hooked game command (emp_activate_vehichorn, 0x64c480)
 #else
 	void Hook_ClientCommand(edict_t *pEntity);
 #endif

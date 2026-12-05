@@ -86,8 +86,9 @@
 #include <sourcehook.h>
 
 void EmpiresRecordInfantryAmmoCall(edict_t* player);
-void EmpiresHandleHumanChatCommand(edict_t* speaker, const char* text, bool teamOnly); // bot_empires.cpp
+void EmpiresHandleHumanChatCommand(edict_t* speaker, const char* text, bool teamOnly, bool squadChat); // bot_empires.cpp
 void EmpiresRecordHumanCommKickVote(edict_t* voter); // bot_empires.cpp
+void EmpiresRecordHumanHorn(edict_t* driver); // bot_empires_vehicle.cpp
 void EmpiresRecordHumanMedicCall(edict_t* player);
 void EmpiresRecordHumanRepairCall(edict_t* player);
 void EmpiresEngibotFrame(); // bot_empires_engibot.cpp
@@ -1047,6 +1048,18 @@ void RCBotPluginMeta::HookSayTeam(const bool add)
 			if (m_pSay != nullptr)
 				SH_ADD_HOOK_MEMFUNC(ConCommand, Dispatch, m_pSay, this, &RCBotPluginMeta::Hook_SayDispatch, false);
 		}
+		if (m_pKickCommander == nullptr)
+		{
+			m_pKickCommander = icvar->FindCommand("emp_kick_commander");
+			if (m_pKickCommander != nullptr)
+				SH_ADD_HOOK_MEMFUNC(ConCommand, Dispatch, m_pKickCommander, this, &RCBotPluginMeta::Hook_KickCommanderDispatch, false);
+		}
+		if (m_pVehicleHorn == nullptr)
+		{
+			m_pVehicleHorn = icvar->FindCommand("emp_activate_vehichorn");
+			if (m_pVehicleHorn != nullptr)
+				SH_ADD_HOOK_MEMFUNC(ConCommand, Dispatch, m_pVehicleHorn, this, &RCBotPluginMeta::Hook_VehicleHornDispatch, false);
+		}
 	}
 	else
 	{
@@ -1062,6 +1075,18 @@ void RCBotPluginMeta::HookSayTeam(const bool add)
 				SH_REMOVE_HOOK_MEMFUNC(ConCommand, Dispatch, m_pSay, this, &RCBotPluginMeta::Hook_SayDispatch, false);
 			m_pSay = nullptr;
 		}
+		if (m_pKickCommander != nullptr)
+		{
+			if (icvar->FindCommand("emp_kick_commander") == m_pKickCommander)
+				SH_REMOVE_HOOK_MEMFUNC(ConCommand, Dispatch, m_pKickCommander, this, &RCBotPluginMeta::Hook_KickCommanderDispatch, false);
+			m_pKickCommander = nullptr;
+		}
+		if (m_pVehicleHorn != nullptr)
+		{
+			if (icvar->FindCommand("emp_activate_vehichorn") == m_pVehicleHorn)
+				SH_REMOVE_HOOK_MEMFUNC(ConCommand, Dispatch, m_pVehicleHorn, this, &RCBotPluginMeta::Hook_VehicleHornDispatch, false);
+			m_pVehicleHorn = nullptr;
+		}
 	}
 }
 
@@ -1071,7 +1096,7 @@ void RCBotPluginMeta::Hook_SayTeamDispatch(const CCommand &args)
 	{
 		edict_t* speaker = engine->PEntityOfEntIndex(m_iClientCommandIndex);
 		EmpiresHandleTeamChat(speaker, args.ArgS());
-		EmpiresHandleHumanChatCommand(speaker, args.ArgS(), true);
+		EmpiresHandleHumanChatCommand(speaker, args.ArgS(), true, false);
 	}
 	RETURN_META(MRES_IGNORED);
 }
@@ -1079,10 +1104,74 @@ void RCBotPluginMeta::Hook_SayTeamDispatch(const CCommand &args)
 void RCBotPluginMeta::Hook_SayDispatch(const CCommand &args)
 {
 	if (args.ArgC() >= 2 && m_iClientCommandIndex > 0 && gpGlobals != nullptr && m_iClientCommandIndex <= gpGlobals->maxClients)
-		EmpiresHandleHumanChatCommand(engine->PEntityOfEntIndex(m_iClientCommandIndex), args.ArgS(), false);
+		EmpiresHandleHumanChatCommand(engine->PEntityOfEntIndex(m_iClientCommandIndex), args.ArgS(), false, false);
+	RETURN_META(MRES_IGNORED);
+}
+
+void RCBotPluginMeta::Hook_KickCommanderDispatch(const CCommand &args)
+{
+	(void)args;
+	if (m_iClientCommandIndex > 0 && gpGlobals != nullptr && m_iClientCommandIndex <= gpGlobals->maxClients)
+		EmpiresRecordHumanCommKickVote(engine->PEntityOfEntIndex(m_iClientCommandIndex));
+	RETURN_META(MRES_IGNORED);
+}
+
+void RCBotPluginMeta::Hook_VehicleHornDispatch(const CCommand &args)
+{
+	(void)args;
+	if (m_iClientCommandIndex > 0 && gpGlobals != nullptr && m_iClientCommandIndex <= gpGlobals->maxClients)
+		EmpiresRecordHumanHorn(engine->PEntityOfEntIndex(m_iClientCommandIndex));
 	RETURN_META(MRES_IGNORED);
 }
 #endif
+
+// Dispatches a server-side client ConCommand (such as emp_make_lead during an explicit human
+// "revive" chat request) for both fakeclients and real human players without raw offsets.
+bool EmpiresDispatchServerClientCommand(edict_t* player, const char* cmdLine)
+{
+	if (player == nullptr || player->IsFree() || cmdLine == nullptr || cmdLine[0] == '\0' ||
+		engine == nullptr || playerinfomanager == nullptr || gpGlobals == nullptr)
+		return false;
+	IPlayerInfo* info = playerinfomanager->GetPlayerInfo(player);
+	if (info == nullptr || !info->IsConnected())
+		return false;
+	if (info->IsFakeClient())
+	{
+		if (helpers == nullptr)
+			return false;
+		helpers->ClientCommand(player, cmdLine);
+		return true;
+	}
+#if SOURCE_ENGINE >= SE_ORANGEBOX
+	if (g_pCVar == nullptr || gameclients == nullptr)
+		return false;
+	const int entIdx = engine->IndexOfEdict(player);
+	if (entIdx <= 0 || entIdx > gpGlobals->maxClients)
+		return false;
+	char cleanCmd[128] = {};
+	std::size_t n = 0;
+	while (cmdLine[n] != '\0' && n + 1 < sizeof(cleanCmd))
+	{
+		if (cmdLine[n] == '\r' || cmdLine[n] == '\n')
+			break;
+		cleanCmd[n] = cmdLine[n];
+		++n;
+	}
+	cleanCmd[n] = '\0';
+	CCommand ccmd;
+	if (!ccmd.Tokenize(cleanCmd) || ccmd.ArgC() < 1)
+		return false;
+	ConCommand* cmd = g_pCVar->FindCommand(ccmd.Arg(0));
+	if (cmd == nullptr)
+		return false;
+	gameclients->SetCommandClient(entIdx - 1);
+	cmd->Dispatch(ccmd);
+	gameclients->SetCommandClient(-1);
+	return true;
+#else
+	return false;
+#endif
+}
 
 #if SOURCE_ENGINE >= SE_ORANGEBOX
 void RCBotPluginMeta::Hook_ClientCommand(edict_t *pEntity, const CCommand &args)
@@ -1123,17 +1212,29 @@ void RCBotPluginMeta::Hook_ClientCommand(edict_t *pEntity)
 		}
 	}
 
-	// Wave 6: track human commander kick votes so bots follow human majority instead of blocking quorum.
-	if (pcmd && std::strcmp(pcmd, "emp_vote") == 0 &&
+	// Wave 6 / TODO 11 fallbacks (primary hooks are ConCommand::Dispatch above since both are game-DLL ConCommands).
+	if (pcmd && std::strcmp(pcmd, "emp_kick_commander") == 0 &&
 		CBotGlobals::getCurrentMod() &&
 		CBotGlobals::getCurrentMod()->getBotType() == BOTTYPE_EMPIRES)
 	{
 		EmpiresRecordHumanCommKickVote(pEntity);
 	}
+	if (pcmd && std::strcmp(pcmd, "emp_activate_vehichorn") == 0 &&
+		CBotGlobals::getCurrentMod() &&
+		CBotGlobals::getCurrentMod()->getBotType() == BOTTYPE_EMPIRES)
+	{
+		EmpiresRecordHumanHorn(pEntity);
+	}
 
-	// Request menu of the SquadControl Plus plugin.
+	// Request menu & squad chat (say_squad) of the SquadControl Plus plugin.
 	if (pcmd && std::strcmp(pcmd, "sc_requestmenu") == 0 && args.ArgC() >= 2)
 		EmpiresHandleRequestMenu(pEntity, atoi(args.Arg(1)));
+	if (pcmd && std::strcmp(pcmd, "say_squad") == 0 && args.ArgC() >= 2 &&
+		CBotGlobals::getCurrentMod() != nullptr &&
+		CBotGlobals::getCurrentMod()->getBotType() == BOTTYPE_EMPIRES)
+	{
+		EmpiresHandleHumanChatCommand(pEntity, args.ArgS(), true, true);
+	}
 
 	CClient *pClient = CClients::get(pEntity);
 

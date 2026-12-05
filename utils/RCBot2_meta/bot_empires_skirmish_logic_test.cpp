@@ -376,6 +376,46 @@ int main()
 			"Retreating/reloading suppresses crouch-fire");
 	}
 
+	// User feedback 04.12.: engineer kit holstering, deconstruct combat abort, unseen hurt cover,
+	// and barracks-repair breakout under fire.
+	{
+		Expect(ShouldHolsterEngineerKit(true, true, true, false, false, false),
+			"walking engineer holsters kit back to firearm");
+		Expect(!ShouldHolsterEngineerKit(true, true, true, true, false, false),
+			"actively building engineer keeps kit when safe");
+		Expect(ShouldHolsterEngineerKit(true, true, true, true, true, false),
+			"engineer drops kit on visible enemy");
+		Expect(ShouldHolsterEngineerKit(true, true, true, true, false, true),
+			"engineer drops kit under fire");
+		Expect(!ShouldHolsterEngineerKit(false, true, true, false, true, true),
+			"cvar off disables kit holstering");
+
+		Expect(WallDeconstructAbortReason(false, 2000.0f, true, 0) != nullptr,
+			"deconstruct aborts under fire");
+		Expect(WallDeconstructAbortReason(true, 900.0f, false, 0) != nullptr,
+			"deconstruct aborts when enemy visible within 1400 HU");
+		Expect(WallDeconstructAbortReason(false, 2000.0f, false, 2) != nullptr,
+			"deconstruct skips structure defended by >= 2 enemies");
+		Expect(WallDeconstructAbortReason(false, 2000.0f, false, 1) == nullptr,
+			"safe deconstruct allowed");
+
+		HurtWindow w;
+		Expect(!AddHurtDamageEx(w, 10.0f, 20.0f, 100.0f, false),
+			"seen shooter still requires 35% HP for cover");
+		HurtWindow wUnseen;
+		Expect(AddHurtDamageEx(wUnseen, 10.0f, 20.0f, 100.0f, true),
+			"unseen shooter with valid origin triggers cover at >= 18% HP");
+		Expect(!AddHurtDamageEx(wUnseen, 12.0f, 25.0f, 100.0f, true),
+			"unseen shooter cover still respects 9 s cooldown");
+
+		Expect(ShouldBreakBarracksRepairUnderFire(45, false, 1000.0f),
+			"barracks repair breaks out below 50 HP");
+		Expect(ShouldBreakBarracksRepairUnderFire(85, true, 300.0f),
+			"barracks repair breaks out on close-range fire (< 450 HU)");
+		Expect(!ShouldBreakBarracksRepairUnderFire(85, true, 1200.0f),
+			"healthy barracks repair holds against distant grazing hit");
+	}
+
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "%d failure(s)\n", g_failures);

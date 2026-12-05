@@ -3,7 +3,7 @@
 Sources: `utils/RCBot2_meta/bot_cvars.cpp` (authoritative: definitions, defaults, help text), `utils/RCBot2_meta/bot_empires_vehicle.cpp`
 (more cvars defined there), `bot_empires.cpp` and `bot_navmesh_api.cpp`, the readers found with `grep`, [README.md](../README.md) (Settings), [AGENTS.md](../AGENTS.md). Refresh: grep `ConVar rcbot_empires_`.
 
-139 `rcbot_empires_*` cvars exist: 112 in `bot_cvars.cpp`, 23 in `bot_empires_vehicle.cpp`, 3 in `bot_navmesh_api.cpp` and 1 in `bot_empires.cpp`. The README documents the player-facing ones;
+218 `rcbot_empires_*` cvars exist: 188 in `bot_cvars.cpp`, 26 in `bot_empires_vehicle.cpp`, 3 in `bot_navmesh_api.cpp` and 1 in `bot_empires.cpp`. The README documents the player-facing ones;
 this page lists all of them, including test and development switches. Set them on the server console, in `server.cfg`, or with `DEV_PRE="cvar value;..."` in the dev harness.
 
 ## Bot names
@@ -32,7 +32,7 @@ this page lists all of them, including test and development switches. Set them o
 | `rcbot_empires_cv_max_climb` | 22 | Commander CV routes avoid navmesh areas steeper than this many degrees (0 = no limit). | `bot_empires_commander_economy.cpp`, `bot_navmesh_api.cpp` |
 | `rcbot_empires_cv_no_path_stop` | 1 | A commander CV drive with no vehicle path ends (`stall-escalate who=cv stage=3 reason=no-path`) instead of driving straight at the goal. | `bot_empires_vehicle.cpp` |
 | `rcbot_empires_research_doctrine` | -1 | Commander research doctrine (`-1` random per match among `1..3`, `0` legacy, `1` Bio+Chem, `2` Electrical+Rail/Homing, `3` Physics+Plasma/Fission); bots build custom tank loadouts matching unlocked tech. | `bot_empires_commander_economy.cpp/.h`, `bot_empires_vehicle_loadout.h` |
-| `rcbot_empires_vote_follow_humans` | 1 | Bots follow human `emp_vote` commander-kick majorities (`>= 50%` of connected humans on the team) and hold off re-entering the CV for 90 s. | `bot_empires.cpp`, `bot_empires_commander_economy.cpp`, `bot_plugin_meta.cpp` |
+| `rcbot_empires_vote_follow_humans` | 1 | Bots follow human `emp_kick_commander` kick-vote majorities (`>= 50%` of connected humans on the team) and hold off re-entering the CV for 90 s. | `bot_empires.cpp`, `bot_empires_commander_economy.cpp`, `bot_plugin_meta.cpp` |
 | `rcbot_empires_commander_first` | -1 | Test: building type built first (0 refinery, 1 barracks, 2 radar, 3 armory, 4 repair, 5 vehicle factory), -1 = normal order. | `bot_empires_commander_economy.cpp/.h` |
 
 ## Engineers and EngiBots
@@ -45,6 +45,7 @@ this page lists all of them, including test and development switches. Set them o
 | `rcbot_empires_engineer_max_share` | 40 | Most field engineers per team in percent of its players (10: 4, 15: 6), never below the auto quota; surplus engineers switch at their next death (`class-switch dynamic … reason=engineer-cap`). Only with `rcbot_empires_engineer_quota -1`; 0 = no limit. | `bot_empires_team_director.cpp` |
 | `rcbot_empires_use_build` | 1 | Soldiers build/repair an own unfinished building or turret within 1000 units with +use when no own engineer is within 450 units, at most 3 per building (`use-build`). | `bot_empires_use_build.cpp` |
 | `rcbot_empires_engineer_first_perk_now` | 1 | An engineer's slot-1 perk (repair/revive) is active from its first life, as if picked before spawning. | `bot_empires.cpp` |
+| `rcbot_empires_engineer_holster_kit` | 1 | Engineers holster the engineer kit/calculator back to an owned firearm while walking between tasks and immediately on spotting an enemy or taking fire (`0` = off). | `bot_empires.cpp`, `bot_empires_engineer.cpp`, `bot_empires_skirmish_logic.h` |
 | `rcbot_empires_vehicle_vf_grace` | 90 | Seconds after a team's first finished vehicle factory in a map before its bots start a vehicle purchase (infantry opening; base building, research and infantry go on). Once per map; a known living enemy vehicle or APC (fair intel, or all enemy vehicles with fair intel off) ends it at once; 0 = off. Vehicle test scripts run with 0. | `bot_empires_team_director.h/.cpp`, `bot_empires_vehicle.cpp` |
 | `rcbot_empires_tank_escort` | 1 | One free engineer per team follows an own driven tank within 3000 HU about 350 HU behind it and repairs it when it stands damaged. | `bot_empires_vehicle.cpp` |
 | `rcbot_empires_engineer_turrets` | 1 | Repair-role engineers build MG and ML turrets on the front side of own refineries. | `bot_empires_turret_build.cpp`, `bot_empires_commander_economy.cpp` |
@@ -66,10 +67,11 @@ this page lists all of them, including test and development switches. Set them o
 | `rcbot_empires_min_riflemen` | 0 | Minimum Riflemen per team (`0` = automatic). | `bot_empires_team_director.cpp/.h` |
 | `rcbot_empires_min_grenadiers` | 0 | Minimum Grenadiers per team (`0` = automatic). | `bot_empires_team_director.cpp/.h` |
 | `rcbot_empires_min_engineers` | 0 | Minimum Engineers per team (`0` = automatic). | `bot_empires_team_director.cpp/.h` |
-| `rcbot_empires_chat_revive` | 1 | Saying `revive`/`!revive` in chat prompts a living Engineer bot in the squad to fire Squad Revive (or report points still needed and retry for up to 20 s). | `bot_empires.cpp`, `bot_plugin_meta.cpp` |
+| `rcbot_empires_chat_revive` | 1 | Saying `revive`/`!revive` in **squad chat only** (SquadControl Plus `say_squad` or `say_team ;...`) while dead prompts a living Engineer bot in the squad to fire Squad Revive (4/6/8/10 points for 1–4 dead squadmates; temporarily promotes the Engineer and restores lead if the dead human is SL; reports points still needed in squad chat and retries up to 20 s). | `bot_empires.cpp`, `bot_empires_vacancy_revive.h`, `bot_plugin_meta.cpp` |
 | `rcbot_empires_bot_squad_cohesion` | 1 | Pure-bot squads stick together on unified team-director role/objective and regroup within `520 HU` of their bot squad leader. | `bot_empires.cpp`, `bot_empires_team_director.cpp`, `bot_empires_objective.cpp` |
 | `rcbot_empires_bot_squad_powers` | 1 | Bot squad leaders autonomously trigger class squad powers (Revive, Instant Heal, Armor, Charge, Damage, Recon) while keeping a 4-point reserve for human squadmates. | `bot_empires.cpp` |
 | `rcbot_empires_guard_drive_empty_tank` | 1 | Ordering a bot to Guard an empty friendly combat tank makes it reply vocally (`Roger that!`), enter as driver, and preserve the custom loadout. | `bot_empires_vehicle.cpp`, `bot_empires.cpp` |
+| `rcbot_empires_horn_boarding` | 1 | When a human driver honks (`emp_activate_vehichorn`), nearby bots on foot board free passenger seats (squad first, then team within `1400 HU`) and disembark at combat, hotspots, front stops, or low vehicle hull. | `bot_empires_vehicle.cpp`, `bot_empires_human_feel.h`, `bot_plugin_meta.cpp` |
 | `rcbot_empires_vehicle_human_handover` | 1 | Bot drivers leave their tank for a human passenger automatically after 5 s in unarmed 2nd-seat combat tanks, or immediately in any non-CV vehicle via chat (`drive`/`get out`/`swap`). | `bot_empires_vehicle.cpp`, `bot_empires.cpp`, `bot_empires_human_feel.h` |
 | `rcbot_empires_max_chassis_tier` | 3 | Highest vehicle chassis tier bots may purchase (`0`=Jeep/APC, `1`=Light/AFV, `2`=Medium, `3`=Heavy); respects native VF restrictions and falls back on chassis privilege blocks. | `bot_empires_vehicle.cpp`, `bot_empires_vehicle_loadout.h` |
 | `rcbot_empires_rifle_crouch_fire` | 1 | Riflemen crouch to stabilize LMG (`>= 220 HU`) and stationary mid/long-range rifle bursts (`>= 420 HU`). | `bot_empires_skirmish.cpp`, `bot_empires_skirmish_logic.h` |

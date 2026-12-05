@@ -68,4 +68,10 @@ Current checkout reads squad ID, leader marker, position, and mirrored points; m
 - Revive ordering/placement and actual health restoration; Instant Heal amount/eligibility; whether a distinct Mass Heal exists.
 - Active-state network exposure and persistence through join/leave/death/respawn; 2.0 s debounce vs prior runtime observation.
 
+## `emp_make_lead`, SquadControl Plus chat & minimap colors (2026-12-05)
+
+- **`Command_emp_make_lead` (`0x64c880`):** ConCommand registered with flags `0` (not `FCVAR_SERVER_CAN_EXECUTE`, so server-side invocation for a real human requires `SetCommandClient(entIdx - 1)` + `ConCommand::Dispatch`). Checks `curtime >= issuer->m_flFloodGate (+0x1534)` (shares `+0x1534` with `emp_menu_command` +2.0 s and sets `+emp_sv_invite_antispam`, default `"1"`), `args.ArgC() == 2`, resolves `UTIL_PlayerByIndex(atoi(Arg(1)))` (server **entity index**, not userid), checks same team, same `m_iSquad (+0x1508)`, and `issuer->m_bSquadLeader (+0x150c) != 0` (or commander), then calls `issuer->SetSquadLeader(false)` and `target->SetSquadLeader(true)` (`0x65f7e0` → `CEmpParams::SwapSquadLeader` `0x6429d0`).
+- **Squad chat channels:** Vanilla `server_srv.so` registers only `say` and `say_team`. SquadControl Plus (`squadcontrol.sp`) adds squad chat via `say_squad <msg>` (`AddCommandListener`) and `say_team ;<msg>` (leading semicolon).
+- **Minimap dot colors (`DT_PlayerResource` / `DT_PlayerResourceComm_NF`):** Networked player-resource tables expose team, class, squad, alive, and commander state only — there is no per-player color or custom minimap-icon SendProp; minimap colors are client-side only (cannot be customized per EngiBot from the server).
+
 

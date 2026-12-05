@@ -106,6 +106,60 @@ bool GroundBelow(const Vector& p, Vector& ground)
 	ground = hit.endpos;
 	return true;
 }
+
+// User feedback 04.12.: engineer-placed turrets must not sit inside a repair pad's drive-through
+// approaches (900 x 180 HU off both ends along local +-Y) or a vehicle factory exit lane.
+bool SpotInPadOrFactoryLane(const Vector& p)
+{
+	if (engine == nullptr || gpGlobals == nullptr)
+		return false;
+	auto pointInStrip = [&](const Vector& a, const Vector& b, const float halfW) -> bool {
+		const float vx = b.x - a.x;
+		const float vy = b.y - a.y;
+		const float len2 = vx * vx + vy * vy;
+		if (len2 < 1.0f)
+			return false;
+		const float t = ((p.x - a.x) * vx + (p.y - a.y) * vy) / len2;
+		if (t < 0.0f || t > 1.0f)
+			return false;
+		const float cx = a.x + vx * t;
+		const float cy = a.y + vy * t;
+		const float dx = p.x - cx;
+		const float dy = p.y - cy;
+		return dx * dx + dy * dy <= halfW * halfW;
+	};
+	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+	{
+		edict_t* e = engine->PEntityOfEntIndex(i);
+		if (e == nullptr || e->IsFree() || e->GetClassName() == nullptr)
+			continue;
+		const char* cls = e->GetClassName();
+		const bool pad = std::strstr(cls, "repairstation") != nullptr;
+		const bool factory = std::strstr(cls, "vehiclefactory") != nullptr &&
+			std::strstr(cls, "panel") == nullptr && std::strstr(cls, "physbox") == nullptr;
+		if (!pad && !factory)
+			continue;
+		ICollideable* c = e->GetCollideable();
+		if (c == nullptr)
+			continue;
+		const Vector centre = CBotGlobals::entityOrigin(e);
+		const float r = c->GetCollisionAngles().y * 3.14159265f / 180.0f;
+		const Vector x(std::cos(r), std::sin(r), 0.0f);
+		const Vector y(-std::sin(r), std::cos(r), 0.0f);
+		const Vector mins = c->OBBMins(), maxs = c->OBBMaxs();
+		if (pad)
+		{
+			if (pointInStrip(centre + y * maxs.y, centre + y * (maxs.y + 900.0f), 200.0f) ||
+				pointInStrip(centre + y * mins.y, centre + y * (mins.y - 900.0f), 200.0f))
+				return true;
+		}
+		else if (pointInStrip(centre + x * maxs.x, centre + x * (maxs.x + 1500.0f), 320.0f))
+		{
+			return true;
+		}
+	}
+	return false;
+}
 } // namespace
 
 bool CBotEmpires::handleEmpiresRefineryTurret()
@@ -371,7 +425,7 @@ bool CBotEmpires::handleEmpiresRefineryTurret()
 			bool covered = false;
 			for (const StandingTurret& t : turrets)
 				covered = covered || Dist2D(t.pos, spot) < 180.0f;
-			if (covered)
+			if (covered || SpotInPadOrFactoryLane(spot) || SpotInPadOrFactoryLane(spot + dir * 60.0f))
 			{
 				++nCovered;
 				continue;

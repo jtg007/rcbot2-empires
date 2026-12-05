@@ -373,6 +373,133 @@ namespace RCBotEmpiresVacancyRevive
 			absHeightDiff >= 0.0f && absHeightDiff <= kEngineerToolReviveMaxHeightDiff &&
 			hasLineOfSight;
 	}
+
+	// Human team-chat "revive" request evaluator (user feedback 04.12.):
+	// Counts ALL dead squad members (including bots), uses the exact 4/6/8/10
+	// cost table, drops once the requester respawns, replies with exact points/dead
+	// count when short, and supports temporary promotion of a living Engineer-Bot
+	// even when the dead human is the squad leader himself.
+	enum class ChatReviveAction : std::uint8_t
+	{
+		DROP_INVALID = 0,
+		DROP_ALIVE,
+		WAIT_NO_ENGINEER,
+		WAIT_POINTS,
+		PROMOTE_ENGINEER,
+		FIRE_NOW
+	};
+
+	struct ChatReviveInput
+	{
+		bool requesterConnected = false;
+		bool requesterSameSquad = false;
+		bool requesterAlive = false;
+		int deadSquadCount = 0;
+		bool pointsKnown = false;
+		int squadPoints = 0;
+		bool hasLivingEngineer = false;
+		bool engineerIsLeader = false;
+		bool leaderExists = false;
+	};
+
+	struct ChatReviveDecision
+	{
+		ChatReviveAction action = ChatReviveAction::DROP_INVALID;
+		int requiredCost = 4;
+		int deadCount = 0;
+	};
+
+	// Parses chat input and detects SquadControl Plus squad chat:
+	// either the `say_squad` command directly, or `say_team` with a leading `;` prefix.
+	// Returns the normalized lowercase message body (with quotes, leading `;`, and outer
+	// whitespace stripped) in `outBody` (capped to outSize-1) and sets `outIsSquadChat`.
+	inline bool ParseSquadChatReviveTrigger(const bool fromSaySquadCmd, const bool teamOnly,
+		const char* rawText, bool& outIsSquadChat, bool& outIsReviveCmd)
+	{
+		outIsSquadChat = false;
+		outIsReviveCmd = false;
+		if (rawText == nullptr)
+			return false;
+		const char* p = rawText;
+		while (*p == ' ' || *p == '\t' || *p == '"' || *p == '\'')
+			++p;
+		if (fromSaySquadCmd)
+		{
+			outIsSquadChat = true;
+		}
+		else if (teamOnly && *p == ';')
+		{
+			outIsSquadChat = true;
+			++p;
+			while (*p == ' ' || *p == '\t')
+				++p;
+		}
+		char buf[32] = {};
+		int n = 0;
+		while (*p != '\0' && n < 31)
+		{
+			char ch = *p++;
+			if (ch >= 'A' && ch <= 'Z')
+				ch = static_cast<char>(ch - 'A' + 'a');
+			buf[n++] = ch;
+		}
+		while (n > 0 && (buf[n - 1] == ' ' || buf[n - 1] == '\t' || buf[n - 1] == '\r' ||
+			buf[n - 1] == '\n' || buf[n - 1] == '"' || buf[n - 1] == '\''))
+		{
+			buf[--n] = '\0';
+		}
+		if (n == 0)
+			return false;
+		auto eq = [&](const char* lit) {
+			int i = 0;
+			while (lit[i] != '\0' && i < n)
+			{
+				if (buf[i] != lit[i])
+					return false;
+				++i;
+			}
+			return lit[i] == '\0' && i == n;
+		};
+		if (outIsSquadChat && (eq("revive") || eq("!revive") || eq("/revive") || eq("rev")))
+			outIsReviveCmd = true;
+		return true;
+	}
+
+	inline ChatReviveDecision EvaluateChatRevive(const ChatReviveInput& in)
+	{
+		ChatReviveDecision out;
+		if (!in.requesterConnected || !in.requesterSameSquad)
+		{
+			out.action = ChatReviveAction::DROP_INVALID;
+			return out;
+		}
+		if (in.requesterAlive)
+		{
+			out.action = ChatReviveAction::DROP_ALIVE;
+			return out;
+		}
+		const int dead = in.deadSquadCount > 0 ? in.deadSquadCount : 1;
+		out.deadCount = dead;
+		out.requiredCost = ReviveCostForTargets(dead);
+		if (!in.hasLivingEngineer)
+		{
+			out.action = ChatReviveAction::WAIT_NO_ENGINEER;
+			return out;
+		}
+		if (!in.pointsKnown || in.squadPoints < out.requiredCost)
+		{
+			out.action = ChatReviveAction::WAIT_POINTS;
+			return out;
+		}
+		if (in.engineerIsLeader)
+		{
+			out.action = ChatReviveAction::FIRE_NOW;
+			return out;
+		}
+		out.action = in.leaderExists ? ChatReviveAction::PROMOTE_ENGINEER :
+			ChatReviveAction::WAIT_NO_ENGINEER;
+		return out;
+	}
 }
 
 #endif // __RCBOT_EMPIRES_VACANCY_REVIVE_H__

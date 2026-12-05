@@ -234,6 +234,77 @@ int main()
 			"vehicle handover chat command matching");
 	}
 
+	// TODO 11: Human vehicle horn boarding (squad first, then team) & ride-along disembark.
+	{
+		Check(ChassisTotalSeats(0) == 4 && ChassisTotalSeats(8) == 2, "NF Jeep 4 seats, BE Jeep 2 seats");
+		Check(ChassisTotalSeats(1) == 8 && ChassisTotalSeats(9) == 8, "APCs have 8 seats");
+		Check(ChassisTotalSeats(10) == 4 && ChassisTotalSeats(2) == 2, "BE AFV 4 seats, NF Light 2 seats");
+		Check(ChassisTotalSeats(4) == 1 && ChassisTotalSeats(12) == 1, "artillery has 1 seat (no passengers)");
+		Check(ChassisTotalSeats(15) == 0 && ChassisTotalSeats(16) == 0, "CV excluded from horn boarding");
+
+		const HornBoardCandidate cands[] = {
+			{ 2, 20, false, 150.0f },  // closest teammate, different squad
+			{ 3, 30, true,  900.0f },  // farther squadmate
+			{ 4, 40, true,  400.0f },  // closer squadmate
+			{ 5, 50, false, 300.0f },  // second teammate
+			{ 6, 60, true,  1600.0f }, // squadmate out of range (> 1400)
+		};
+		int order[8] = {};
+		const int n3 = SelectHornBoarders(cands, 5, 3, order, 8);
+		Check(n3 == 3 && order[0] == 2 && order[1] == 1 && order[2] == 0,
+			"horn boarding picks squadmates first (closest->farthest), then closest team bot, skips >1400 HU");
+		const int n1 = SelectHornBoarders(cands, 5, 1, order, 8);
+		Check(n1 == 1 && order[0] == 2, "1 free seat goes to closest squadmate over closer non-squad bot");
+		Check(SelectHornBoarders(cands, 5, 0, order, 8) == 0, "0 free seats selects nobody");
+
+		RideAlongDisembarkInput ride;
+		ride.driverPresent = true;
+		ride.seatedSeconds = 1.0f;
+		ride.speed = 0.0f;
+		ride.enemyNear = true;
+		Check(RideAlongDisembarkReason(ride) == nullptr, "3 s boarding grace prevents instant re-exit");
+		ride.vehicleDying = true;
+		Check(std::strcmp(RideAlongDisembarkReason(ride), "dying") == 0, "dying vehicle bails immediately even in grace");
+		ride.vehicleDying = false;
+		ride.driverPresent = false;
+		Check(std::strcmp(RideAlongDisembarkReason(ride), "no-driver") == 0, "exits immediately when driver leaves");
+		ride.driverPresent = true;
+		ride.seatedSeconds = 6.0f;
+		ride.speed = 420.0f;
+		ride.enemyNear = true;
+		ride.nearHotspot = true;
+		Check(RideAlongDisembarkReason(ride) == nullptr, "stays aboard while driver speeds past at 420 HU/s");
+		ride.speed = 180.0f;
+		Check(std::strcmp(RideAlongDisembarkReason(ride), "combat") == 0, "dismounts for close combat when slowed");
+		ride.enemyNear = false;
+		ride.speed = 100.0f;
+		Check(std::strcmp(RideAlongDisembarkReason(ride), "hotspot") == 0, "dismounts at slowed hotspot/flag");
+		ride.nearHotspot = false;
+		ride.speed = 10.0f;
+		ride.stationarySeconds = 9.0f;
+		ride.distFromOwnCv = 800.0f;
+		Check(RideAlongDisembarkReason(ride) == nullptr, "stays aboard while parked in own base waiting for crew");
+		ride.distFromOwnCv = 4000.0f;
+		Check(std::strcmp(RideAlongDisembarkReason(ride), "parked-front") == 0,
+			"dismounts when parked >= 8 s at front away from base");
+	}
+
+	// TODO 14: Commander RTS camera position stepper.
+	{
+		float x = 0.0f, y = 0.0f, z = 0.0f;
+		ComputeCommanderCameraStep(0.0f, 0.0f, -80000.0f, true, 1200.0f, -5000.0f, -200.0f, 0.0f, false, 0.05f, x, y, z);
+		Check(std::fabs(x - 1200.0f) < 1.0f && std::fabs(y - (-5000.0f)) < 1.0f && std::fabs(z - 450.0f) < 1.0f,
+			"snaps immediately out of map origin / void to focus + 650 Z");
+		ComputeCommanderCameraStep(1200.0f, -5000.0f, 450.0f, true, 2200.0f, -5000.0f, -200.0f, 0.0f, false, 0.05f, x, y, z);
+		Check(x > 1250.0f && x < 1260.0f && std::fabs(z - 450.0f) < 1.0f,
+			"smoothly pans 55 HU over 0.05 s toward nearby focus");
+		ComputeCommanderCameraStep(1200.0f, -5000.0f, 450.0f, true, 1200.0f, -5000.0f, -200.0f, 200.0f, true, 0.05f, x, y, z);
+		Check(std::fabs(z - 136.0f) < 1.0f, "clamps camera below ceiling brush with 64 HU margin");
+		ComputeCommanderCameraStep(1200.0f, -5000.0f, 450.0f, true, 9000.0f, 3000.0f, 100.0f, 0.0f, false, 0.05f, x, y, z);
+		Check(std::fabs(x - 9000.0f) < 1.0f && std::fabs(y - 3000.0f) < 1.0f && std::fabs(z - 750.0f) < 1.0f,
+			"jumps directly when focus is > 4500 HU away (minimap click)");
+	}
+
 	if (g_failures == 0)
 		std::printf("human feel tests PASS\n");
 	return g_failures == 0 ? 0 : 1;

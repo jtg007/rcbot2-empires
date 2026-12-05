@@ -897,6 +897,37 @@ inline VehicleRetreatEval EvaluateVehicleRetreat(float hullFrac, float totalFrac
 	out.shouldRetreat = out.lowTotalOrHull || out.sideBreached;
 	return out;
 }
+
+// User feedback 04.12. (binary CEmpTank::DoRepairs 0x69a760, CEmpTank::UpdateLastDamageTime 0x691390):
+// Empires blocks ALL repair-pad hull/armor repairs for 10.0 s after non-biological vehicle damage.
+// Add 0.5 s safety margin so bots waiting on a pad after taking hits never trigger false timeouts.
+constexpr float kRepairPadDamageCooldown = 10.5f;
+
+inline bool PadDamageCooldownActive(float now, float lastDamageAt)
+{
+	return lastDamageAt > 0.0f && now >= lastDamageAt && (now - lastDamageAt) < kRepairPadDamageCooldown;
+}
+
+// Picks the next side to weld when rotating off a blocked or stalled side in REPAIR_ASSIST.
+// Follows clockwise order (0 front -> 3 right -> 1 rear -> 2 left) and skips sides whose armor
+// is already full when hull is full, preventing infinite 0->2(side-full)->0(blocked) ping-pong.
+inline int PickNextRepairSide(int currentSide, const bool sideDamaged[4], bool hullDamaged)
+{
+	static const int kNextSide[4] = { 3, 2, 0, 1 };
+	int cur = (currentSide >= 0 && currentSide < 4) ? currentSide : 0;
+	for (int step = 0; step < 3; ++step)
+	{
+		cur = kNextSide[cur];
+		if (sideDamaged[cur])
+			return cur;
+	}
+	if (hullDamaged)
+		return kNextSide[(currentSide >= 0 && currentSide < 4) ? currentSide : 0];
+	// All other sides are already full: stay on currentSide if still damaged, else clockwise fallback.
+	if (currentSide >= 0 && currentSide < 4 && sideDamaged[currentSide])
+		return currentSide;
+	return kNextSide[(currentSide >= 0 && currentSide < 4) ? currentSide : 0];
+}
 } // namespace EmpiresVehicleLoadout
 
 #endif

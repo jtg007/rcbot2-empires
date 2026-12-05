@@ -312,6 +312,65 @@ inline bool ShouldForceLongRangeHurtCover(bool damageOriginValid, float damageOr
 	return damageOriginValid && enemyMaxDist > 0.0f && damageOriginDist > enemyMaxDist;
 }
 
+// User feedback 04.12.: bots hit by an unseen shooter (e.g. sniper/flanker outside view cone)
+// previously ignored < 35% HP damage in 2 s and took no cover. Trigger navmesh cover at >= 18% HP
+// (still subject to the 9 s hurt-cover cooldown) whenever the shooter is unseen with a valid origin.
+constexpr float kUnseenHurtCoverShare = 0.18f;
+
+inline bool AddHurtDamageEx(HurtWindow& w, float now, float damage, float maxHealth,
+	bool unseenShooterWithOrigin)
+{
+	if (w.start < 0.0f || now - w.start > kHurtWindowSeconds)
+	{
+		w.start = now;
+		w.damage = 0.0f;
+	}
+	if (damage > 0.0f)
+		w.damage += damage;
+	if (now < w.cooldownUntil || !(maxHealth > 0.0f))
+		return false;
+	const float share = unseenShooterWithOrigin ? kUnseenHurtCoverShare : kHurtWindowShare;
+	if (w.damage < share * maxHealth)
+		return false;
+	w.cooldownUntil = now + kHurtCoverCooldown;
+	w.start = -1.0f;
+	w.damage = 0.0f;
+	return true;
+}
+
+// User feedback 04.12.: an engineer holding the calculator/kit while walking between jobs,
+// taking fire, or spotting an enemy switches immediately to an owned firearm.
+inline bool ShouldHolsterEngineerKit(bool enabled, bool isEngineer, bool holdingKit,
+	bool activeKitWork, bool enemyVisible, bool recentlyHurt)
+{
+	if (!enabled || !isEngineer || !holdingKit)
+		return false;
+	return !activeKitWork || enemyVisible || recentlyHurt;
+}
+
+// User feedback 04.12.: abort enemy structure/wall deconstruction (calculator rush) when
+// taking fire, facing a visible enemy within 1400 HU, or when >= 2 living enemies defend the target.
+inline const char* WallDeconstructAbortReason(bool enemyVisible, float enemyDist,
+	bool recentlyHurt, int enemiesNearTarget)
+{
+	if (recentlyHurt)
+		return "hurt-under-fire";
+	if (enemyVisible && enemyDist <= 1400.0f)
+		return "enemy-visible";
+	if (enemiesNearTarget >= 2)
+		return "enemies-defending";
+	return nullptr;
+}
+
+// User feedback 04.12.: an engineer repairing a barracks from inside still breaks out to fight
+// when badly hurt (< 50 HP) or shot at close range (< 450 HU, enemy inside/at doorway).
+inline bool ShouldBreakBarracksRepairUnderFire(int healthNow, bool damageOriginValid, float damageOriginDist)
+{
+	if (healthNow > 0 && healthNow < 50)
+		return true;
+	return damageOriginValid && damageOriginDist < 450.0f;
+}
+
 enum HurtCoverAction
 {
 	HURT_COVER_NONE = 0,

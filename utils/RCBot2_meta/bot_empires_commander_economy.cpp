@@ -1120,7 +1120,7 @@ bool CBotEmpires::commanderDutyBlocksSideTasks()
 		return false;
 	const int team = getTeam();
 	if ((team != 2 && team != 3) || engine->Time() < s_humanCommanderUntil[team] ||
-		EmpiresIsCommVoteOutHoldoff(team, engine->Time()) ||
+		(gpGlobals != nullptr && EmpiresIsCommVoteOutHoldoff(team, gpGlobals->curtime)) ||
 		m_commanderEconomy.entryAttempts >= 4)
 		return false;
 	return commanderSeatCandidate(team) == this;
@@ -1178,7 +1178,7 @@ void CBotEmpires::tickCommanderEconomy()
 	const char* humanReason = nullptr;
 	if (s_testYieldRequest[team])
 		humanReason = "test";
-	else if (EmpiresIsCommVoteOutHoldoff(team, now))
+	else if (EmpiresIsCommVoteOutHoldoff(team, gpGlobals->curtime))
 		humanReason = "comm-vote-out";
 	for (int i = 1; teamVehicle != nullptr && humanReason == nullptr && i <= gpGlobals->maxClients; ++i)
 	{
@@ -3635,14 +3635,19 @@ void CBotEmpires::tickCommanderEconomy()
 				int(type), reserveSkipped, state.site.x, state.site.y, state.site.z, failures);
 			return;
 		}
-		if (!laneFree && type == Repair &&
-			padBlocksLane(Vector(first.selected.origin.x, first.selected.origin.y, first.selected.origin.z)))
+		if (!laneFree && !lanes.empty())
 		{
-			const int failures = ++state.failures[type];
-			state.blockedUntil[type] = now + BackoffSeconds(failures);
-			RCBOT_DIAG("[RCBOT2] commander-econ result=NO_SPOT type=%d reason=drive-lane gap_skipped=%d failures=%d\n",
-				int(type), gapSkipped, failures);
-			return;
+			const Vector firstSpot(first.selected.origin.x, first.selected.origin.y, first.selected.origin.z);
+			const bool blocksAnyLane = type == Repair ? padBlocksLane(firstSpot) :
+				BlocksLane(firstSpot, yawAt(firstSpot, true), boxMins, boxMaxs, lanes);
+			if (blocksAnyLane)
+			{
+				const int failures = ++state.failures[type];
+				state.blockedUntil[type] = now + BackoffSeconds(failures);
+				RCBOT_DIAG("[RCBOT2] commander-econ result=NO_SPOT type=%d reason=drive-lane gap_skipped=%d failures=%d\n",
+					int(type), gapSkipped, failures);
+				return;
+			}
 		}
 		if (!laneFree)
 			at = first.selected.origin;

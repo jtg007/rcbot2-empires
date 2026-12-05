@@ -25,3 +25,16 @@ rejected only for fraction < 1.0 or start/allsolid (0x69c9e7–0x69ca08). Buildi
 checked: a free spot in a niche of a building counts as valid. Run 20261114-093847: the commander
 drove the CV onto the BE barracks (drive goal inside its footprint), got out into a niche and could
 not leave for ~10 minutes. The bot now keeps the CV drive goal 150 away from buildings.
+
+## Commander camera origin, kick vote & factory restrict (2026-12-05)
+
+- **Commander RTS camera origin (`CPlayerMove::FinishMove` `0x7f2c90`, `CPlayerInfo::RunPlayerMove` `0x7d7ea0`):**
+  - `CEmpPlayer::m_bInCommanderInterface` is confirmed at `+0x1449` (`DT_SDKPlayer` `0x658d5a`).
+  - `CEmpPlayer::CommanderInterface(true)` (`0x661d10`) sets `MOVETYPE_ISOMETRIC` (`1`), `FSOLID_NOT_SOLID`, `EF_NODRAW`, and `m_bInCommanderInterface = 1`.
+  - Empires extends `CUserCmd` with `comm_origin` at `+0x4c..+0x54` and `comm_velocity` at `+0x64..+0x6c` (`WriteUsercmd` `0x460ca4`, `ReadUsercmd` `0x4619e3`). Human clients send their RTS camera coordinates here.
+  - Inside `CPlayerMove::FinishMove` (`0x7f2d0d`), when `m_bInCommanderInterface != 0`, it calls `SetAbsOrigin(ucmd + 0x4c)` and `SetAbsVelocity(ucmd + 0x64)` (`0x7f2dc0`).
+  - `CPlayerInfo::RunPlayerMove(CBotCmd*)` (`0x7d7ed0`) constructs a stack `CUserCmd` with `+0x4c..+0x6c` zeroed, so every bot tick resets the commander origin to `(0, 0, 0)` (or falls under gravity in `FullWalkMove` if `m_bInCommanderInterface` is `0`). Re-applying `IBotController::SetAbsOrigin` immediately after `RunPlayerMove` (`debugAfterRunPlayerMove`) keeps the commander entity smoothly positioned above the base/active build site.
+- **Commander kick vote (`Command_emp_kick_commander` `0x64c530` -> `CEmpParams::KickCommander` `0x642ce0`):**
+  - The commander kick vote is a game-DLL `ConCommand` named `emp_kick_commander` (not `emp_vote`, which calls `CEmpParams::VoteKickPlayer` at `0x64a830`). Because it is a game-DLL `ConCommand`, `IServerGameClients::ClientCommand` never receives it; plugins must hook `ConCommand::Dispatch` via `icvar->FindCommand("emp_kick_commander")` + `SetCommandClient`.
+- **Vehicle factory restriction (`Command_emp_factory_restrict` `0x64e7a0`):**
+  - Sets `emp_params::m_bTeamRestrictFactory[team - 2]` (`SendPropArray3`, 1-byte bool at `CEmpParams + 0x368`, index `0` = NF, `1` = BE). `emp_eng_restrict` (`m_iRestrict_NF`/`m_iRestrict_Imp`) is unrelated (map brush for engineer turret/wall limits).

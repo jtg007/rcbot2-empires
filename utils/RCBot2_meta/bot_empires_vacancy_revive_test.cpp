@@ -331,6 +331,64 @@ void TestEngineerToolReviveReachAndTags()
 	std::cout << "VAC-U14 PASS\n";
 }
 
+void TestSquadChatReviveTriggerAndEvaluation()
+{
+	// Strictly SquadControl Plus squad chat only (`say_squad` or `say_team ;...`).
+	bool isSquad = false, isRev = false;
+	Require(ParseSquadChatReviveTrigger(true, true, "revive", isSquad, isRev) && isSquad && isRev,
+		"VAC-U15 say_squad revive triggers");
+	Require(ParseSquadChatReviveTrigger(true, true, "\"!revive\"", isSquad, isRev) && isSquad && isRev,
+		"VAC-U15 quoted say_squad !revive triggers");
+	Require(ParseSquadChatReviveTrigger(false, true, ";revive", isSquad, isRev) && isSquad && isRev,
+		"VAC-U15 say_team ;revive triggers");
+	Require(ParseSquadChatReviveTrigger(false, true, "\"; revive\"", isSquad, isRev) && isSquad && isRev,
+		"VAC-U15 say_team ; revive with space triggers");
+	Require(ParseSquadChatReviveTrigger(false, true, "revive", isSquad, isRev) && !isSquad && !isRev,
+		"VAC-U15 plain team chat revive does NOT trigger");
+	Require(ParseSquadChatReviveTrigger(false, false, ";revive", isSquad, isRev) && !isSquad && !isRev,
+		"VAC-U15 global chat ;revive does NOT trigger");
+	Require(ParseSquadChatReviveTrigger(false, false, "revive", isSquad, isRev) && !isSquad && !isRev,
+		"VAC-U15 global chat revive does NOT trigger");
+
+	// Exact 4/6/8/10 cost table + waiting + alive drop + dead human SL promotion.
+	ChatReviveInput in;
+	in.requesterConnected = true;
+	in.requesterSameSquad = true;
+	in.requesterAlive = false;
+	in.deadSquadCount = 1;
+	in.pointsKnown = true;
+	in.squadPoints = 3;
+	in.hasLivingEngineer = true;
+	in.engineerIsLeader = true;
+	in.leaderExists = true;
+	ChatReviveDecision d = EvaluateChatRevive(in);
+	Require(d.action == ChatReviveAction::WAIT_POINTS && d.requiredCost == 4 && d.deadCount == 1,
+		"VAC-U15 3/4 pts waits");
+
+	in.squadPoints = 4;
+	d = EvaluateChatRevive(in);
+	Require(d.action == ChatReviveAction::FIRE_NOW && d.requiredCost == 4,
+		"VAC-U15 4/4 pts with eng SL fires");
+
+	in.deadSquadCount = 3;
+	in.squadPoints = 7;
+	d = EvaluateChatRevive(in);
+	Require(d.action == ChatReviveAction::WAIT_POINTS && d.requiredCost == 8 && d.deadCount == 3,
+		"VAC-U15 7/8 pts for 3 dead waits");
+
+	in.squadPoints = 8;
+	in.engineerIsLeader = false;
+	d = EvaluateChatRevive(in);
+	Require(d.action == ChatReviveAction::PROMOTE_ENGINEER && d.requiredCost == 8,
+		"VAC-U15 8/8 pts promotes living engineer when non-eng/human is SL");
+
+	in.requesterAlive = true;
+	d = EvaluateChatRevive(in);
+	Require(d.action == ChatReviveAction::DROP_ALIVE,
+		"VAC-U15 drops pending request once requester respawns");
+	std::cout << "VAC-U15 PASS\n";
+}
+
 } // namespace
 
 int main()
@@ -349,6 +407,7 @@ int main()
 	TestVacancyEpochIgnoresGoalGeneration();
 	TestVacancyEpochSquadIsolation();
 	TestEngineerToolReviveReachAndTags();
-	std::cout << "VAC-U1..U14 PASS; vacancy_revive_behavior_changes=0\n";
+	TestSquadChatReviveTriggerAndEvaluation();
+	std::cout << "VAC-U1..U15 PASS; vacancy_revive_behavior_changes=0\n";
 	return 0;
 }

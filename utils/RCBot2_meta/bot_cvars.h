@@ -252,6 +252,8 @@ extern ConVar rcbot_empires_rifle_crouch_fire;
 extern ConVar rcbot_empires_nav_prop_avoid;
 extern ConVar rcbot_empires_bot_squad_cohesion;
 extern ConVar rcbot_empires_bot_squad_powers;
+extern ConVar rcbot_empires_horn_boarding;
+extern ConVar rcbot_empires_engineer_holster_kit;
 extern ConVar rcbot_empires_engineer_help_human;
 extern ConVar rcbot_empires_vehicle_drivers;
 extern ConVar rcbot_empires_vehicle_debug_team;

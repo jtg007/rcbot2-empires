@@ -6,6 +6,7 @@
 #include "bot_empires.h"
 #include "bot_empires_anti_vehicle.h"
 #include "bot_empires_binary.h"
+#include "bot_empires_skirmish_logic.h"
 #include "bot_empires_turret_plan.h"
 #include "bot_empires_world_snapshot.h"
 #include "bot_buttons.h"
@@ -345,13 +346,20 @@ bool CBotEmpires::handleEmpiresAntiVehicle()
 	m_flAvNext = now + kCheckSeconds;
 	if (engineer && !m_avWalls.empty())
 		m_bAvWallsLeft = true;
+	// SpikeOP 04.12.: allow engineers on a long open build walk (stage == 1, > 450 HU from site)
+	// to take cover from enemy vehicles instead of walking straight into cannon fire; only active
+	// on-site building blocks anti-vehicle cover (same rule as BuildAssignBlocksHurtCover).
+	const bool buildBlocksAv = EmpiresSkirmishLogic::BuildAssignBlocksHurtCover(
+		m_iBuildAssignStage, isEmpiresEngineerRepairActionActive(),
+		(m_vBuildAssignSpot - getOrigin()).Length2D());
+	const bool buildWalkOnly = (m_iBuildAssignStage == 1 && !buildBlocksAv);
 	const bool cover = rcbot_empires_infantry_avoid_vehicles.GetBool();
-	const bool wall = engineer && rcbot_empires_engineer_vehicle_walls.GetBool();
-	const bool turret = engineer && rcbot_empires_engineer_vehicle_turrets.GetBool() && rcbot_empires_engineer_turrets.GetBool();
+	const bool wall = !buildWalkOnly && engineer && rcbot_empires_engineer_vehicle_walls.GetBool();
+	const bool turret = !buildWalkOnly && engineer && rcbot_empires_engineer_vehicle_turrets.GetBool() && rcbot_empires_engineer_turrets.GetBool();
 	if (!cover && !wall && !turret)
 		return false;
 	// A human's order goes on; vehicles, the commander and jobs at a body or crate too.
-	if (hasActiveHumanCommanderOrder() || m_iBuildAssignStage > 0 || m_iReviveTarget != 0 || m_iHealTarget != 0 ||
+	if (hasActiveHumanCommanderOrder() || buildBlocksAv || m_iReviveTarget != 0 || m_iHealTarget != 0 ||
 		m_iAmmoCrateStage != 0 || m_iEmpiresBuildingActionMode != 0 || m_flEmpiresTurretRocketUntil > 0.0f ||
 		isEmpiresMortarActionActive() || isEmpiresMineActionActive() || commanderVehicleEntryActive() ||
 		commanderDutyBlocksSideTasks() || empiresVehicleOwnsBot() || isEmpiresVehicleActionActive() || m_iCommanderEntryStage != 0 ||

@@ -309,7 +309,9 @@ bool EmpiresCommanderOrderIsOurs(int team, int client); // bot_empires_commander
 bool EmpiresOrderIsFromSquadLeader(edict_t* e);         // bot_empires_commander_orders.cpp (+0x152d)
 // Wave 6: unified human chat commands (!sl, revive, ammo, vehicle handover) & comm kick vote.
 void EmpiresHandleHumanChatCommand(edict_t* speaker, const char* text, bool teamOnly);
+bool EmpiresDispatchServerClientCommand(edict_t* player, const char* cmdLine);
 void EmpiresRecordHumanCommKickVote(edict_t* voter);
+void EmpiresRecordHumanHorn(edict_t* driver); // TODO 11: bot_empires_vehicle.cpp
 bool EmpiresIsCommVoteOutHoldoff(int team, float now);
 void EmpiresRequestVehicleHandover(int vehicleEntIndex, int humanUserId, float now);
 bool EmpiresConsumeVehicleHandoverRequest(int vehicleEntIndex, float now);
@@ -357,12 +359,12 @@ struct EmpiresVehicleBrain
 	bool preserveCustomLoadout = false; // Wave 6: human Guard-assigned empty tank keeps custom weapons/armor/engine
 	int guardDriveAckVeh = -1;          // Wave 6: last vehicle entity index acknowledged with vocal Roger
 	float humanPassengerSince = 0.0f;   // Wave 6: when a human first entered passenger seat 1..7
+	bool hornRideAlong = false;         // TODO 11: riding/boarding human-driven vehicle after horn
+	int hornDriverUserId = -1;          // TODO 11: userid of the human driver who honked
+	float hornStationarySince = 0.0f;   // TODO 11: time vehicle has been stationary (< 45 HU/s) while riding
+	Vector hornRouteGoal = Vector(0, 0, 0); // TODO 11: last navmesh destination while chasing moving honker
 	int activeCannonWeaponId = 12;      // Wave 7: active cannon weapon ID for exact ballistics
 	int activeMissileWeaponId = 27;     // Wave 7: active missile weapon ID for exact ballistics
-	int targetBuildingEnt = -1;         // Wave 8: building/turret zero-damage reposition guard
-	int targetBuildingLastHp = -1;
-	float targetBuildingFireAt = 0.0f;
-	int targetBuildingNoDmgStalls = 0;
 	int purchaseStep = 0;
 	EmpiresVehicleLoadout::Loadout purchaseLoadout;
 	EmpiresVehicleLoadout::Loadout refitLoadout;
@@ -696,17 +698,25 @@ struct EmpiresVehicleBrain
 	Vector routeProgressGoal = Vector(0, 0, 0);
 	int padStalls = 0;        // pad-no-progress stalls in this retreat (TODO K6)
 	bool padGiveUp = false;   // end the retreat next tick (stage 3)
+	int skipPadStation = -1;  // pad skipped after no-path on all entrances (user feedback 04.12.)
+	float skipPadUntil = 0.0f;
+	int padNoPathCount = 0;
 	float refitNext = 0.0f;
 	Vector homePark = Vector(0, 0, 0);
 	Vector homeParkFor = Vector(0, 0, 0);
 	Vector park = Vector(0, 0, 0);
 	float lastHealthRise = 0.0f;
+	float lastDamageAt = -1.0f;       // last hull/armor drop (10 s pad repair cooldown, CEmpTank::DoRepairs)
+	bool padDamageWaitLogged = false;
 	float nextRepairCall = 0.0f;
 	float retreatCooldownUntil = 0.0f;
 	// Engineer repairing a team vehicle (REPAIR_ASSIST).
 	MyEHandle assistVehicle;
 	float nextAssistNav = 0.0f;
 	Vector assistNavGoal = Vector(0, 0, 0);
+	int assistSideRotations = 0;
+	float assistDeselectAt = 0.0f;
+	float assistNoProgressChatAt = 0.0f;
 	// Final command for this frame.
 	float forward = 0.0f;
 	float side = 0.0f;
@@ -777,6 +787,7 @@ public:
 	bool requestEmpiresVehicleFactoryDriveOnce();
 	// Vehicle use (bot_empires_vehicle.cpp).
 	void tickEmpiresVehicle();
+	static void handleHumanHorn(edict_t* driver);
 	void tickEmpiresVoidSuicide();
 	// Team director (bot_empires_team_director.cpp, TODO 5.4/5.8/5.28): team blackboard and kill-spawn.
 	void tickTeamDirector();
@@ -853,11 +864,16 @@ public:
 	float m_fCommanderEntryUseAt = 0.0f;      // when IN_USE was tapped (stage 2)
 	bool m_bCommanderEntryFarUseTried = false; // one USE from > 200 per approach
 	// Commander RTS camera focus: keeps the commander player entity above own base or active build site
-	// instead of floating at map origin (0,0,0) after entering CommanderInterface(true).
+	// instead of floating at map origin (0,0,0) / falling into void after entering CommanderInterface(true).
 	Vector m_vCommanderCamFocus = Vector(0.0f, 0.0f, 0.0f);
 	float m_flCommanderCamFocusUntil = 0.0f;
 	bool m_bCommanderCamFocusValid = false;
 	float m_flCommanderCamLastTick = 0.0f;
+	Vector m_vCommanderCamPos = Vector(0.0f, 0.0f, 0.0f);
+	QAngle m_aCommanderCamAngles = QAngle(65.0f, 0.0f, 0.0f);
+	bool m_bCommanderCamPosValid = false;
+	bool m_bCommanderCamApplyPostMove = false;
+	bool m_bCommanderCamDiagLogged = false;
 	void setCommanderCameraFocus(const Vector& focus, float holdSeconds = 10.0f);
 	void updateCommanderCamera(CBotCmd& command);
 	// Commander Engineer out of the CV to finish a building himself: 1 leaving the seat,
@@ -1157,6 +1173,7 @@ private:
 	void tickEmpiresTacticalReload();
 	bool empiresCombatFireReady(edict_t* pEnemy, CBotWeapon* pWeapon);
 	void handleEmpiresFootCombat();
+	bool holsterEmpiresEngineerKitIfNeeded(const char* reason, bool activeKitWork, bool forceCombat);
 	void tickEmpiresSprint();
 	EmpiresLookLogic::SpringAxis m_lookPitchSpring;
 	EmpiresLookLogic::SpringAxis m_lookYawSpring;
@@ -1527,6 +1544,7 @@ private:
 		float avoidSeconds);
 	int findEmpiresSquadLeader(int team, int squad) const;
 	void tickEmpiresSquadLeadershipPolicy();
+	void tickEmpiresDeadSquadLeadership();
 	bool handleEmpiresFollowHumanSquadLeader(bool regroupOnly);
 	float m_flEmpiresSquadLeadPolicyNext = 0.0f;
 	bool m_bEmpiresSquadLeadPolicyPending = false;

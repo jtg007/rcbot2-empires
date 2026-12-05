@@ -359,6 +359,32 @@ void TestDeadSpawnValidationAndFallbackPriority()
 	std::cout << "LT7 PASS\n";
 }
 
+void TestForwardBarracksDistributionAndBaseAlertPull()
+{
+	using namespace EmpiresBarracksExecution;
+	Require(ShouldBaseAlertPullSpawn(true, false, true, false),
+		"LT8 defenders always pulled by base alert");
+	Require(ShouldBaseAlertPullSpawn(false, true, false, true),
+		"LT8 unassigned engineer pulled by core-base alert");
+	Require(!ShouldBaseAlertPullSpawn(false, true, false, false),
+		"LT8 unassigned engineer NOT pulled by distant refinery alert");
+	Require(!ShouldBaseAlertPullSpawn(false, true, true, true),
+		"LT8 lane-assigned engineer stays on lane forward barracks");
+
+	ForwardSpawnOption opts[3];
+	opts[0] = { 10, 9500.0f, 800.0f, false, true };  // base barracks (ignored, cvDist < 2500)
+	opts[1] = { 33, 4200.0f, 5200.0f, false, true }; // forward rax 1
+	opts[2] = { 34, 4900.0f, 4800.0f, false, true }; // forward rax 2 (within +2000 HU band)
+	Require(SelectDistributedForwardSpawn(opts, 3, 2) == 33,
+		"LT8 even selector picks forward barracks 33");
+	Require(SelectDistributedForwardSpawn(opts, 3, 3) == 34,
+		"LT8 odd selector picks 2nd forward barracks 34");
+	opts[2].frontDist2D = 7500.0f; // outside +2000 HU band
+	Require(SelectDistributedForwardSpawn(opts, 3, 3) == -1,
+		"LT8 falls back to normal nearest when 2nd barracks is far behind");
+	std::cout << "LT8 PASS\n";
+}
+
 } // namespace
 
 int main()
@@ -370,6 +396,7 @@ int main()
 	TestJoinRecontextOnNewObservations();
 	TestRecipientFullRosterLossRetiresParent();
 	TestDeadSpawnValidationAndFallbackPriority();
-	std::cout << "LT1..LT7 PASS\n";
+	TestForwardBarracksDistributionAndBaseAlertPull();
+	std::cout << "LT1..LT8 PASS\n";
 	return 0;
 }

@@ -713,6 +713,164 @@ inline bool IsVehicleHandoverChatCommand(const char* rawText)
 		s == "exit" || s == "let me drive" || s == "swap";
 }
 
+// =============================================================================
+// TODO 11 / 3.11: Human vehicle horn boarding (squad first, then team) & ride-along
+// =============================================================================
+
+constexpr float kHornBoardMaxDist = 1400.0f;
+constexpr float kHornBoardAbortDist = 1850.0f;
+constexpr float kHornBoardAssignSeconds = 18.0f;
+constexpr float kHornRideGraceSeconds = 3.0f;
+constexpr float kHornRideCombatMaxSpeed = 220.0f;
+constexpr float kHornRideHotspotMaxSpeed = 140.0f;
+constexpr float kHornRideParkedMaxSpeed = 45.0f;
+constexpr float kHornRideParkedSeconds = 8.0f;
+constexpr float kHornRideFrontMinCvDist = 2500.0f;
+
+// Verified against Empires 2.39 scripts_000.vpk (vehicle_nf_*.txt / vehicle_imp_*.txt).
+// Returns total seats including driver seat 0; returns 0 for CVs (14..16) or invalid IDs.
+inline int ChassisTotalSeats(int chassis)
+{
+	static constexpr int kSeats[14] = {
+		4, // 0: NF Jeep
+		8, // 1: NF APC
+		2, // 2: NF Light Tank
+		2, // 3: NF Medium Tank
+		1, // 4: NF Artillery
+		2, // 5: NF Heavy Tank
+		0, // 6: unused
+		0, // 7: unused
+		2, // 8: BE Jeep
+		8, // 9: BE APC
+		4, // 10: BE AFV
+		2, // 11: BE Medium Tank
+		1, // 12: BE Artillery
+		2  // 13: BE Heavy Tank
+	};
+	if (chassis < 0 || chassis >= 14)
+		return 0;
+	return kSeats[chassis];
+}
+
+struct HornBoardCandidate
+{
+	int botIndex = -1;
+	int userId = -1;
+	bool sameSquad = false;
+	float dist2d = 1.0e9f;
+};
+
+// Pick up to `freeSeats` bots within kHornBoardMaxDist: squadmates strictly first,
+// then closest teammates. Writes chosen candidate indices (into `candidates`) to `outOrder`.
+inline int SelectHornBoarders(const HornBoardCandidate* candidates, int count, int freeSeats,
+	int* outOrder, int maxOut, float maxDist = kHornBoardMaxDist)
+{
+	if (candidates == nullptr || count <= 0 || freeSeats <= 0 || outOrder == nullptr || maxOut <= 0)
+		return 0;
+	const int cap = (std::min)(freeSeats, maxOut);
+	int eligible[64];
+	int n = 0;
+	for (int i = 0; i < count && n < 64; ++i)
+	{
+		if (candidates[i].botIndex <= 0 || candidates[i].dist2d > maxDist || candidates[i].dist2d < 0.0f)
+			continue;
+		eligible[n++] = i;
+	}
+	std::sort(eligible, eligible + n, [candidates](int a, int b) {
+		const HornBoardCandidate& ca = candidates[a];
+		const HornBoardCandidate& cb = candidates[b];
+		if (ca.sameSquad != cb.sameSquad)
+			return ca.sameSquad && !cb.sameSquad;
+		if (std::fabs(ca.dist2d - cb.dist2d) > 1.0f)
+			return ca.dist2d < cb.dist2d;
+		return ca.userId < cb.userId;
+	});
+	const int picked = (std::min)(n, cap);
+	for (int i = 0; i < picked; ++i)
+		outOrder[i] = eligible[i];
+	return picked;
+}
+
+struct RideAlongDisembarkInput
+{
+	bool driverPresent = false;
+	bool vehicleDying = false;
+	float seatedSeconds = 0.0f;
+	float speed = -1.0f;            // < 0 when not yet sampled
+	float stationarySeconds = 0.0f; // time vehicle stayed below kHornRideParkedMaxSpeed
+	float distFromOwnCv = 0.0f;
+	bool enemyNear = false;         // visible/fresh enemy within ~950 HU
+	bool nearHotspot = false;       // contested/enemy flag (<900 HU) or enemy building (<1200 HU)
+};
+
+// Returns non-null reason string when a horn ride-along passenger should exit; nullptr to keep riding.
+inline const char* RideAlongDisembarkReason(const RideAlongDisembarkInput& in)
+{
+	if (in.vehicleDying)
+		return "dying";
+	if (!in.driverPresent)
+		return "no-driver";
+	if (in.seatedSeconds < kHornRideGraceSeconds)
+		return nullptr;
+	if (in.enemyNear && (in.speed < 0.0f || in.speed < kHornRideCombatMaxSpeed))
+		return "combat";
+	if (in.nearHotspot && in.speed >= 0.0f && in.speed < kHornRideHotspotMaxSpeed)
+		return "hotspot";
+	if (in.distFromOwnCv > kHornRideFrontMinCvDist &&
+		in.speed >= 0.0f && in.speed < kHornRideParkedMaxSpeed &&
+		in.stationarySeconds >= kHornRideParkedSeconds)
+		return "parked-front";
+	return nullptr;
+}
+
+// =============================================================================
+// TODO 14: Bot commander RTS camera position stepper (off map origin (0,0,0))
+// =============================================================================
+
+inline void ComputeCommanderCameraStep(float curX, float curY, float curZ, bool hasCur,
+	float focusX, float focusY, float focusZ, float ceilingZ, bool hasCeiling, float dt,
+	float& outX, float& outY, float& outZ)
+{
+	float camZ = focusZ + 650.0f;
+	if (hasCeiling)
+		camZ = (std::min)(camZ, ceilingZ - 64.0f);
+	if (camZ < focusZ + 220.0f)
+		camZ = focusZ + 220.0f;
+
+	const float clampedDt = (std::max)(0.005f, (std::min)(dt, 0.1f));
+	const bool badCur = !hasCur || (curX * curX + curY * curY < 256.0f) || curZ < -16000.0f;
+	if (badCur)
+	{
+		outX = focusX;
+		outY = focusY;
+		outZ = camZ;
+		return;
+	}
+	const float dx = focusX - curX;
+	const float dy = focusY - curY;
+	const float dz = camZ - curZ;
+	const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+	if (dist > 4500.0f || std::fabs(dz) > 250.0f || dist <= 1.0f)
+	{
+		outX = focusX;
+		outY = focusY;
+		outZ = camZ;
+		return;
+	}
+	const float maxStep = 1100.0f * clampedDt;
+	if (dist <= maxStep)
+	{
+		outX = focusX;
+		outY = focusY;
+		outZ = camZ;
+		return;
+	}
+	const float scale = maxStep / dist;
+	outX = curX + dx * scale;
+	outY = curY + dy * scale;
+	outZ = curZ + dz * scale;
+}
+
 } // namespace EmpiresHumanFeel
 
 #endif // BOT_EMPIRES_HUMAN_FEEL_H

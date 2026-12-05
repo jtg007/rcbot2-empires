@@ -126,5 +126,70 @@ inline int SelectDeadFallbackSpawn(const SpawnFallbackCandidate* candidates, int
 		*outTier = kTierNames[bestTier];
 	return best->spawnId;
 }
+
+// User feedback 04.12. (2nd forward barracks unused): base-alert spawn pull only applies to
+// designated defenders (ROLE_DEFENSE) or unassigned engineers when the alert threatens the CV or
+// core base (<= 3500 HU from CV / not a distant field refinery).
+inline bool ShouldBaseAlertPullSpawn(bool isDefenseRole, bool isEngineer, bool hasAssignedLane,
+	bool alertIsCoreBase)
+{
+	if (isDefenseRole)
+		return true;
+	return isEngineer && !hasAssignedLane && alertIsCoreBase;
+}
+
+struct ForwardSpawnOption
+{
+	int spawnId = -1;
+	float frontDist2D = 1.0e9f;
+	float cvDist2D = 0.0f;
+	bool isCapPoint = false;
+	bool enabled = false;
+};
+
+// User feedback 04.12.: when multiple forward barracks exist (>= 2500 HU from own CV) within a
+// 2000-HU front band of the foremost one, distribute bots without a lane-specific spawn across
+// them by squad/client hash instead of stacking 100% on a single forward barracks.
+// Returns the chosen spawnId, or -1 if fewer than 2 eligible forward barracks exist.
+inline int SelectDistributedForwardSpawn(const ForwardSpawnOption* opts, int count, int selectorKey)
+{
+	if (opts == nullptr || count < 2)
+		return -1;
+	float bestFront = 1.0e9f;
+	for (int i = 0; i < count; ++i)
+	{
+		if (!opts[i].enabled || opts[i].isCapPoint || opts[i].spawnId < 0 || opts[i].cvDist2D < 2500.0f)
+			continue;
+		if (opts[i].frontDist2D < bestFront)
+			bestFront = opts[i].frontDist2D;
+	}
+	if (bestFront >= 1.0e8f)
+		return -1;
+	int eligible[16];
+	int n = 0;
+	for (int i = 0; i < count && n < 16; ++i)
+	{
+		if (!opts[i].enabled || opts[i].isCapPoint || opts[i].spawnId < 0 || opts[i].cvDist2D < 2500.0f)
+			continue;
+		if (opts[i].frontDist2D <= bestFront + 2000.0f)
+			eligible[n++] = opts[i].spawnId;
+	}
+	if (n < 2)
+		return -1;
+	// Deterministic ascending sort by spawnId so distribution does not depend on entity iteration order.
+	for (int a = 1; a < n; ++a)
+	{
+		const int key = eligible[a];
+		int b = a - 1;
+		while (b >= 0 && eligible[b] > key)
+		{
+			eligible[b + 1] = eligible[b];
+			--b;
+		}
+		eligible[b + 1] = key;
+	}
+	const int idx = (selectorKey >= 0 ? selectorKey : -selectorKey) % n;
+	return eligible[idx];
+}
 }
 #endif

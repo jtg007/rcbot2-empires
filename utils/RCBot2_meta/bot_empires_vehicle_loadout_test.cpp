@@ -353,6 +353,22 @@ int main()
 		const Loadout unblocked = ChoosePurchaseLoadout(true, false, allTech, 2000.0f, false, false, true, 3, blockHeavy);
 		Require(unblocked.chassis != 5 && !IsArtilleryChassis(unblocked.chassis),
 			"VL-W6-12 blocked chassis mask falls back cleanly without picking artillery");
+
+		// User feedback 04.12.: 10 s repair-pad post-damage cooldown (CEmpTank::DoRepairs 0x69a760).
+		Require(!PadDamageCooldownActive(50.0f, -1.0f), "VL-PAD-1 no prior damage -> not in cooldown");
+		Require(PadDamageCooldownActive(50.0f, 50.0f), "VL-PAD-2 just hit -> cooldown active");
+		Require(PadDamageCooldownActive(60.4f, 50.0f), "VL-PAD-3 10.4 s after hit -> cooldown active");
+		Require(!PadDamageCooldownActive(60.6f, 50.0f), "VL-PAD-4 10.6 s after hit -> cooldown ended");
+
+		// Repair-side rotation must skip already-full sides so blocked side 2 never ping-pongs back to full side 0.
+		const bool dmg0Full[4] = { false, true, true, true };
+		Require(PickNextRepairSide(2, dmg0Full, false) == 3,
+			"VL-REP-1 blocked side 2 skips full side 0 and picks damaged side 3");
+		const bool dmgOnly2[4] = { false, false, true, false };
+		Require(PickNextRepairSide(2, dmgOnly2, false) == 2,
+			"VL-REP-2 single remaining damaged side stays on 2 instead of jumping to full side 0");
+		Require(PickNextRepairSide(2, dmgOnly2, true) == 0,
+			"VL-REP-3 hull damaged allows rotating to side 0");
 	}
 
 	std::cout << "PASS vehicle loadout policy\n";

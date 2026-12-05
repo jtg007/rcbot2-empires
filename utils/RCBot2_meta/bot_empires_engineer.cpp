@@ -1,4 +1,5 @@
 #include "bot_empires.h"
+#include "bot_empires_skirmish_logic.h"
 #include "bot_empires_team_director.h"
 #include "bot_empires_telemetry.h"
 #include "bot_empires_world_snapshot.h"
@@ -325,6 +326,25 @@ bool CBotEmpires::handleEmpiresWallDeconstruct()
 	const int enemyTeam = team == EMP_TEAM_NF ? EMP_TEAM_BE : EMP_TEAM_NF;
 	const int userId = engine->GetPlayerUserId(m_pEdict);
 
+	// User feedback 04.12.: never charge into enemy fire or a defended structure holding the
+	// calculator/kit — drop deconstruction immediately, switch to firearm, and fight/cover.
+	const bool enemyVis = hasSomeConditions(CONDITION_SEE_CUR_ENEMY) && m_pEnemy.get() != nullptr &&
+		CBotGlobals::entityIsAlive(m_pEnemy.get());
+	const float enemyDist = enemyVis ? distanceFrom(m_pEnemy.get()) : 1.0e9f;
+	const bool recentlyHurt = m_flLastPolledHurtAt > 0.0f && now >= m_flLastPolledHurtAt &&
+		now - m_flLastPolledHurtAt < 3.0f;
+	if (const char* combatAbort = EmpiresSkirmishLogic::WallDeconstructAbortReason(enemyVis, enemyDist, recentlyHurt, 0))
+	{
+		if (m_hEmpiresDeconstructTarget.get() != nullptr)
+		{
+			RCBOT_DIAG("[RCBOT2] wall-breach deconstruct-abort userid=%d reason=%s dist=%.0f\n",
+				userId, combatAbort, enemyVis ? enemyDist : -1.0f);
+			m_hEmpiresDeconstructTarget = nullptr;
+		}
+		holsterEmpiresEngineerKitIfNeeded(combatAbort, false, true);
+		return false;
+	}
+
 	auto isValidEnemyStructure = [&](edict_t* e, int& outHp) -> bool {
 		outHp = 0;
 		if (e == nullptr || e->IsFree() || e->GetClassName() == nullptr)
@@ -369,6 +389,24 @@ bool CBotEmpires::handleEmpiresWallDeconstruct()
 		}
 		if (target == nullptr)
 			return false;
+		// User feedback 04.12.: do not charge an enemy structure defended by >= 2 living enemies.
+		int enemiesNearTarget = 0;
+		const Vector tgtOrg = CBotGlobals::entityOrigin(target);
+		for (int pi = 1; pi <= gpGlobals->maxClients; ++pi)
+		{
+			edict_t* ep = engine->PEntityOfEntIndex(pi);
+			if (ep == nullptr || ep->IsFree() || CClassInterface::getTeam(ep) != enemyTeam ||
+				!CBotGlobals::entityIsAlive(ep))
+				continue;
+			if ((CBotGlobals::entityOrigin(ep) - tgtOrg).Length2D() <= 700.0f)
+				++enemiesNearTarget;
+		}
+		if (const char* defendAbort = EmpiresSkirmishLogic::WallDeconstructAbortReason(false, 1.0e9f, false, enemiesNearTarget))
+		{
+			RCBOT_DIAG("[RCBOT2] wall-breach deconstruct-skip userid=%d target=%d reason=%s enemies=%d\n",
+				userId, engine->IndexOfEdict(target), defendAbort, enemiesNearTarget);
+			return false;
+		}
 		m_hEmpiresDeconstructTarget = target;
 		m_flEmpiresDeconstructStart = now;
 		m_flEmpiresDeconstructProgressAt = now;
