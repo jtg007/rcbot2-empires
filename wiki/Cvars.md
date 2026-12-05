@@ -144,6 +144,7 @@ Added 2026-11-23 in `bot_empires_skirmish.cpp` (item 3.25). Measured in two pair
 | `rcbot_empires_vehicle_route_stall` | 1 | Route drive without 150 HU less remaining route or goal distance (or 20° less heading error) in 10 s enters the stuck escalation (`reason=route-no-progress`); pauses during a planned stop at the destination; factory bays use their own stuck checks. | `bot_empires_vehicle.cpp` |
 | `rcbot_empires_vehicle_push_free` | 1 | Stuck vehicle: full throttle 3 s, then reverse up to 200 HU; detects blocked pivots (`reason=pivot-blocked`) and back-turn loops (`reason=back-turn-loop`). 0 = 1.5 s reverse. | `bot_empires_vehicle.cpp` |
 | `rcbot_empires_vehicle_edge_handbrake` | 1 | Rolling forward toward a drop while stopping or backing up (factory exit, back-turn): handbrake until slow. | `bot_empires_vehicle.cpp` |
+| `rcbot_empires_vehicle_steep_ground` | 1 | Heading/rear checks: steep ground (over about 37 degrees) below the vehicle is unsafe; uphill faces still count. | `bot_empires_vehicle.cpp` |
 | `rcbot_empires_vehicle_hold_brake` | 1 | Holding at a stand: brake to 250 u/s on the approach, stop actively, handbrake below 120 u/s. | `bot_empires_vehicle.cpp` |
 | `rcbot_empires_vehicle_crate_reach` | 1 | Ammo trip skips a crate whose vehicle route ends more than 850 HU from it (`reason=crate-unreachable`). | `bot_empires_vehicle.cpp` |
 | `rcbot_empires_vehicle_deep_water` | 1 | Steering edge checks treat water deeper than the vehicle can ford as a drop. | `bot_empires_vehicle.cpp` |

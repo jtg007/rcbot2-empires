@@ -75,6 +75,8 @@ ConVar rcbot_empires_vehicle_keep_route("rcbot_empires_vehicle_keep_route", "1",
 	"Vehicles: when replanning finds no path to the same goal, keep driving the last route instead of straight at the goal");
 ConVar rcbot_empires_vehicle_ctx_ground_slopes("rcbot_empires_vehicle_ctx_ground_slopes", "1", 0,
 	"9.8: context steering and its passage scan treat level-trace hits on drivable ground (normal z >= 0.7) as free; 0 = a rising slope counts as a wall");
+ConVar rcbot_empires_vehicle_steep_ground("rcbot_empires_vehicle_steep_ground", "1", 0,
+	"Vehicle heading/rear checks (SafeHeading: driving, back-turn, edge hold): world ground below the vehicle steeper than about 37 deg (normal z < 0.8) is no safe ground (uphill faces still count); a back-turn reversed onto the slope above the Palmbay north cliff and slid down (20261205-152016); 0 = any ground counts");
 ConVar rcbot_empires_vehicle_slope_ground("rcbot_empires_vehicle_slope_ground", "1", 0,
 	"Heading check: ground rising more than 80 HU within the look-ahead counts as ground when a drivable surface (normal z >= 0.7, rise <= 0.7 x distance) is found; 0 = rising slope reads as a drop");
 ConVar rcbot_empires_vehicle_push_free("rcbot_empires_vehicle_push_free", "1", 0,
@@ -710,7 +712,7 @@ struct DriveWaterDepthScope
 	~DriveWaterDepthScope() { g_driveWaterDepth = 0.0f; }
 };
 
-bool GroundAt(const Vector& p, float refZ, float maxRise = 0.0f)
+bool GroundAt(const Vector& p, float refZ, float maxRise = 0.0f, bool steepIsDrop = false)
 {
 	if (enginetrace == nullptr)
 		return true;
@@ -731,6 +733,12 @@ bool GroundAt(const Vector& p, float refZ, float maxRise = 0.0f)
 		return !top.startsolid && top.fraction < 1.0f && top.plane.normal.z >= 0.7f;
 	}
 	if (hit.fraction >= 1.0f || hit.allsolid)
+		return false;
+	// A steep face falling away below the vehicle is no ground it can stop or turn on (it slides down
+	// to the cliff below). A steep face above it is uphill: rising steep ground behind a fresh factory
+	// exit ended its back-turns (reason=rear) and the vehicle rolled down the other side (20261205-180930).
+	if (steepIsDrop && rcbot_empires_vehicle_steep_ground.GetBool() && !hit.startsolid && hit.plane.normal.z < 0.8f &&
+		hit.endpos.z < refZ - 16.0f)
 		return false;
 	// Sea floor is ground for the trace, but a body centre under water drowns the vehicle
 	// (20 HP/s, engine off). g_driveWaterDepth is the driven vehicle's ford depth.
@@ -828,10 +836,10 @@ bool SafeHeading(const Vector& origin, float yaw, float lookAhead)
 		PushAgainst(origin + dir * pushLook - side * 100.0f, yaw))
 		return false;
 	const float rise = rcbot_empires_vehicle_slope_ground.GetBool() ? 0.7f : 0.0f;
-	return GroundAt(origin + dir * (lookAhead * 0.5f), refZ, rise * lookAhead * 0.5f) &&
-		GroundAt(origin + dir * lookAhead, refZ, rise * lookAhead) &&
-		GroundAt(origin + dir * lookAhead + side * 80.0f, refZ, rise * lookAhead) &&
-		GroundAt(origin + dir * lookAhead - side * 80.0f, refZ, rise * lookAhead);
+	return GroundAt(origin + dir * (lookAhead * 0.5f), refZ, rise * lookAhead * 0.5f, true) &&
+		GroundAt(origin + dir * lookAhead, refZ, rise * lookAhead, true) &&
+		GroundAt(origin + dir * lookAhead + side * 80.0f, refZ, rise * lookAhead, true) &&
+		GroundAt(origin + dir * lookAhead - side * 80.0f, refZ, rise * lookAhead, true);
 }
 
 // Distance from p to the nearest drop in direction yaw (searched up to range).
@@ -4693,7 +4701,11 @@ void CBotEmpires::tickEmpiresVehicle()
 			Vector entrance, inside;
 			FactoryPoints(factory, entrance, inside);
 			ready = v.purchaseStep >= 1 && StandingInFactory(m_pEdict, factory);
-			if (!ready && v.purchaseStep == 1 && Dist2D(getOrigin(), inside) < 120.0f)
+			// A failed scan costs about 25 ms (2000 rays into the factory) and ran every frame while the bay
+			// stayed occupied (Palmbay 30 bots 20261205-151730: 94 frames over 15 ms from one buyer).
+			if (v.nextStandScan > now + rcbot_empires_factory_stand_retry.GetFloat() + 1.0f)
+				v.nextStandScan = 0.0f; // left from a previous map
+			if (!ready && v.purchaseStep == 1 && Dist2D(getOrigin(), inside) < 120.0f && now >= v.nextStandScan)
 			{
 				int candidates = 0;
 				Vector stand;
@@ -4705,7 +4717,9 @@ void CBotEmpires::tickEmpiresVehicle()
 					RCBOT_DIAG("[RCBOT2] vehicle factory-stand userid=%d spot=(%.0f %.0f %.0f) candidates=%d\n",
 						userId, stand.x, stand.y, stand.z, candidates);
 				}
-				else if (now >= v.nextLog)
+				else
+					v.nextStandScan = now + (std::max)(0.0f, rcbot_empires_factory_stand_retry.GetFloat());
+				if (v.purchaseStep == 1 && now >= v.nextLog && (now < v.nextStandScan || rcbot_empires_factory_stand_retry.GetFloat() <= 0.0f))
 				{
 					v.nextLog = now + 5.0f;
 					RCBOT_DIAG("[RCBOT2] vehicle factory-stand userid=%d none pos=(%.0f %.0f %.0f) %s\n", userId,

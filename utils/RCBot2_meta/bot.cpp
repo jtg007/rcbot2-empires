@@ -2148,7 +2148,10 @@ void CBot :: think ()
 	if ( rcbot_debug_iglev.GetInt() != 5 )
 	{
 #endif
-	getTasks();	
+	{
+		EmpiresCpuProfile::Scope scope(EmpiresCpuProfile::Subsystem::Tasks);
+		getTasks();
+	}
 	}
 #ifdef _DEBUG
 	}
@@ -2158,7 +2161,10 @@ void CBot :: think ()
 #endif
 	wantToInvestigateSound(true);
 	setMoveLookPriority(MOVELOOK_TASK);
-	m_pSchedules->execute(this);
+	{
+		EmpiresCpuProfile::Scope scope(EmpiresCpuProfile::Subsystem::Schedule);
+		m_pSchedules->execute(this);
+	}
 	if (m_navigationAttempt.IsActive() &&
 		(!m_navigationIntent.active ||
 			m_navigationIntent.provider == RCBotNavigation::Provider::WAYPOINT))
@@ -2255,7 +2261,10 @@ void CBot :: think ()
 	if ( rcbot_debug_iglev.GetInt() != 10 )
 	{
 #endif
-	modThink();
+	{
+		EmpiresCpuProfile::Scope scope(EmpiresCpuProfile::Subsystem::ModThink);
+		modThink();
+	}
 #ifdef _DEBUG
 	}
 #endif
@@ -2294,7 +2303,7 @@ void CBot :: think ()
 
 	if ( !rcbot_debug_dont_shoot.GetBool() )
 	{
-		EmpiresCpuProfile::Scope scope(EmpiresCpuProfile::Subsystem::VisionCombat);
+		EmpiresCpuProfile::Scope scope(EmpiresCpuProfile::Subsystem::Weapons);
 		handleWeapons();
 	}
 
@@ -5306,6 +5315,10 @@ void CBots :: botThink ()
 	int frameBots = 0;
 	struct FrameTop { int userId = -1; long long us = 0; long long thinkUs = 0; };
 	FrameTop frameTop[3];
+	// Subsystem self time of the most expensive bot of this frame, printed with bot-frame.
+	constexpr int kProfSubs = static_cast<int>(EmpiresCpuProfile::Subsystem::Count);
+	long long subBefore[kProfSubs] = {}, subAfter[kProfSubs] = {}, worstSub[kProfSubs] = {};
+	long long worstUs = -1;
 	for ( short i = 0; i < RCBOT_MAXPLAYERS; i ++ )
 	{
 		pBot = m_Bots[i];
@@ -5313,6 +5326,8 @@ void CBots :: botThink ()
 		if ( pBot->inUse() )
 		{
 			const FrameClock::time_point botStart = frameProfile ? FrameClock::now() : FrameClock::time_point();
+			if (frameProfile)
+				EmpiresCpuProfile::FrameSubSnapshot(subBefore);
 			long long botThinkUs = 0;
 			if (pBot->suppressBotThink())
 			{
@@ -5378,6 +5393,13 @@ void CBots :: botThink ()
 				frameThinkUs += botThinkUs;
 				frameMoveUs += botUs - botThinkUs;
 				++frameBots;
+				if (botUs > worstUs)
+				{
+					worstUs = botUs;
+					EmpiresCpuProfile::FrameSubSnapshot(subAfter);
+					for (int k = 0; k < kProfSubs; ++k)
+						worstSub[k] = subAfter[k] - subBefore[k];
+				}
 				int slot = -1;
 				for (int k = 0; k < 3; ++k)
 					if (botUs > frameTop[k].us && (slot < 0 || frameTop[k].us < frameTop[slot].us))
@@ -5396,10 +5418,22 @@ void CBots :: botThink ()
 	if (frameProfile && frameThinkUs + frameMoveUs >= 15000)
 	{
 		std::sort(frameTop, frameTop + 3, [](const FrameTop& a, const FrameTop& b) { return a.us > b.us; });
-		RCBOT_DIAG("[RCBOT2] bot-frame us=%lld think_us=%lld move_us=%lld bots=%d top=%d:%lld/%lld,%d:%lld/%lld,%d:%lld/%lld\n",
+		// Subsystems of the top bot with >= 1 ms self time; the rest of its think is unattributed.
+		char subText[256] = "";
+		std::size_t subLen = 0;
+		long long subSum = 0;
+		for (int k = 0; k < kProfSubs && subLen + 40 < sizeof(subText); ++k)
+		{
+			subSum += worstSub[k];
+			if (worstSub[k] >= 1000)
+				subLen += static_cast<std::size_t>(snprintf(subText + subLen, sizeof(subText) - subLen, "%s%s:%lld",
+					subLen > 0 ? "," : "", EmpiresCpuProfile::SubName(k) + 3, worstSub[k]));
+		}
+		RCBOT_DIAG("[RCBOT2] bot-frame us=%lld think_us=%lld move_us=%lld bots=%d top=%d:%lld/%lld,%d:%lld/%lld,%d:%lld/%lld top_sub=%s top_other=%lld\n",
 			frameThinkUs + frameMoveUs, frameThinkUs, frameMoveUs, frameBots,
 			frameTop[0].userId, frameTop[0].us, frameTop[0].thinkUs, frameTop[1].userId, frameTop[1].us, frameTop[1].thinkUs,
-			frameTop[2].userId, frameTop[2].us, frameTop[2].thinkUs);
+			frameTop[2].userId, frameTop[2].us, frameTop[2].thinkUs, subLen > 0 ? subText : "-",
+			(std::max)(0LL, frameTop[0].us - subSum));
 	}
 
 #ifdef _DEBUG

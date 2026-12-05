@@ -376,61 +376,127 @@ bool FindNearFactorySite(const EmpiresNativePlacement::ContextIdentity& context,
 // Remote factory site (TODO 5.8c, emp_palmbay NF): ground scan around the CV for a spot where the factory
 // box is free (native obstruction flags without the CV-distance flag 0x8). Prefers a cluster of free points
 // (at least 3 free neighbours within 450), nearest to the CV; spots near excluded ones are skipped.
-bool FindRemoteFactorySite(const EmpiresNativePlacement::ContextIdentity& context, const Vector& cv,
-	const Vector& enemyCv, const std::vector<Vector>& excluded, Vector& site)
+// The ground scan below takes 70-90 ms on Palmbay (about 3400 columns, run 20261205-153303). It runs as a
+// resumable scan: each step stops after budgetUs (0 = to the end), and the caller resumes it next server frame.
+struct RemoteFactoryScan
 {
-	if (enginetrace == nullptr)
-		return false;
-	// 11500 covers Palmbay BE's SE plateau (~10000 from BE CV) and 2400 down reaches the
-	// beach/valley (~750 below the CV plateau, where the old 1500 ray stopped short).
-	constexpr float kScanRadius = 11500.0f, kScanStep = 350.0f;
-	constexpr float kNeighbourRadius = kScanStep * 1.55f;
-	CTraceFilterWorldOnly filter;
+	bool active = false;
+	bool ready = false;
+	bool found = false;
+	EmpiresNativePlacement::ContextIdentity context;
+	Vector cv = Vector(0, 0, 0);
+	Vector enemyCv = Vector(0, 0, 0);
+	std::vector<Vector> excluded;
+	Vector site = Vector(0, 0, 0);
+	Vector cvOnMesh = Vector(0, 0, 0);
+	bool cvMesh = false;
+	int column = 0; // next (dx, dy) column, row-major
+	int offMesh = 0;
+	int steps = 0;
+	long long us = 0;
+	float startedAt = 0.0f;
 	std::vector<Vector> clear;
+
+	bool SameInputs(const Vector& c, const Vector& e, const std::vector<Vector>& ex) const
+	{
+		if ((cv - c).LengthSqr() > 1.0f || (enemyCv - e).LengthSqr() > 1.0f || excluded.size() != ex.size())
+			return false;
+		for (std::size_t i = 0; i < ex.size(); ++i)
+			if ((excluded[i] - ex[i]).LengthSqr() > 1.0f)
+				return false;
+		return true;
+	}
+};
+
+constexpr float kRemoteScanRadius = 11500.0f, kRemoteScanStep = 350.0f;
+constexpr int kRemoteScanSide = static_cast<int>(2.0f * kRemoteScanRadius / kRemoteScanStep) + 1;
+
+void StartRemoteFactoryScan(RemoteFactoryScan& scan, const EmpiresNativePlacement::ContextIdentity& context,
+	const Vector& cv, const Vector& enemyCv, const std::vector<Vector>& excluded, float now)
+{
+	scan = RemoteFactoryScan();
+	scan.active = true;
+	scan.context = context;
+	scan.cv = cv;
+	scan.enemyCv = enemyCv;
+	scan.excluded = excluded;
+	scan.startedAt = now;
 	// The site needs walkable, reachable ground: Palmbay BE picked a navmesh-less rock plateau
 	// (-1168 -7628) ringed by cliffs; the engineer never got there and no vehicle could leave.
-	Vector cvOnMesh;
-	const bool cvMesh = RCBotNavMesh::ClosestPointOnMesh(cv, 600.0f, cvOnMesh);
-	int offMesh = 0;
-	for (float dx = -kScanRadius; dx <= kScanRadius; dx += kScanStep)
-		for (float dy = -kScanRadius; dy <= kScanRadius; dy += kScanStep)
+	scan.cvMesh = RCBotNavMesh::ClosestPointOnMesh(cv, 600.0f, scan.cvOnMesh);
+}
+
+// Remote factory site (TODO 5.8c, emp_palmbay NF): ground scan around the CV for a spot where the factory
+// box is free (native obstruction flags without the CV-distance flag 0x8). Prefers a cluster of free points
+// (at least 3 free neighbours within 450), nearest to the CV; spots near excluded ones are skipped.
+// Returns true when the scan is complete (result in scan.found / scan.site).
+bool StepRemoteFactoryScan(RemoteFactoryScan& scan, long long budgetUs)
+{
+	if (enginetrace == nullptr)
+	{
+		scan.active = false;
+		scan.ready = true;
+		scan.found = false;
+		return true;
+	}
+	// 11500 covers Palmbay BE's SE plateau (~10000 from BE CV) and 2400 down reaches the
+	// beach/valley (~750 below the CV plateau, where the old 1500 ray stopped short).
+	constexpr float kScanRadius = kRemoteScanRadius, kScanStep = kRemoteScanStep;
+	constexpr float kNeighbourRadius = kScanStep * 1.55f;
+	const auto stepStart = std::chrono::steady_clock::now();
+	++scan.steps;
+	CTraceFilterWorldOnly filter;
+	const Vector& cv = scan.cv;
+	int sinceCheck = 0;
+	for (; scan.column < kRemoteScanSide * kRemoteScanSide; ++scan.column)
+	{
+		if (budgetUs > 0 && ++sinceCheck >= 16)
 		{
-			if (dx * dx + dy * dy > kScanRadius * kScanRadius)
-				continue;
-			const Vector top(cv.x + dx, cv.y + dy, cv.z + 800.0f);
-			Ray_t ray;
-			ray.Init(top, top - Vector(0, 0, 2400.0f));
-			trace_t hit;
-			enginetrace->TraceRay(ray, MASK_PLAYERSOLID_BRUSHONLY, &filter, &hit);
-			if (hit.startsolid || hit.fraction >= 1.0f)
-				continue;
-			const Vector at = hit.endpos + Vector(0, 0, 1.0f);
-			// Own half only: closer to our CV than to the enemy's (no factory mid-map or at the enemy).
-			bool skip = (at - cv).Length2D() >= (at - enemyCv).Length2D();
-			for (const Vector& bad : excluded)
-				skip = skip || (at - bad).Length2D() < 1500.0f;
-			if (skip)
-				continue;
-			Vector mesh;
-			if (cvMesh && (!RCBotNavMesh::ClosestPointOnMesh(at, 150.0f, mesh) || std::fabs(mesh.z - at.z) > 64.0f ||
-				!RCBotNavMesh::CanReachComponent(cvOnMesh, mesh)))
-			{
-				++offMesh;
-				continue;
-			}
-			if (EmpiresNativePlacement::CanPlaceNative(context, at, 5, nullptr, true) == EmpiresNativePlacement::Result::Valid)
-				clear.push_back(at);
+			sinceCheck = 0;
+			if (std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - stepStart).count() >= budgetUs)
+				break;
 		}
+		const float dx = -kScanRadius + (scan.column / kRemoteScanSide) * kScanStep;
+		const float dy = -kScanRadius + (scan.column % kRemoteScanSide) * kScanStep;
+		if (dx * dx + dy * dy > kScanRadius * kScanRadius)
+			continue;
+		const Vector top(cv.x + dx, cv.y + dy, cv.z + 800.0f);
+		Ray_t ray;
+		ray.Init(top, top - Vector(0, 0, 2400.0f));
+		trace_t hit;
+		enginetrace->TraceRay(ray, MASK_PLAYERSOLID_BRUSHONLY, &filter, &hit);
+		if (hit.startsolid || hit.fraction >= 1.0f)
+			continue;
+		const Vector at = hit.endpos + Vector(0, 0, 1.0f);
+		// Own half only: closer to our CV than to the enemy's (no factory mid-map or at the enemy).
+		bool skip = (at - cv).Length2D() >= (at - scan.enemyCv).Length2D();
+		for (const Vector& bad : scan.excluded)
+			skip = skip || (at - bad).Length2D() < 1500.0f;
+		if (skip)
+			continue;
+		Vector mesh;
+		if (scan.cvMesh && (!RCBotNavMesh::ClosestPointOnMesh(at, 150.0f, mesh) || std::fabs(mesh.z - at.z) > 64.0f ||
+			!RCBotNavMesh::CanReachComponent(scan.cvOnMesh, mesh)))
+		{
+			++scan.offMesh;
+			continue;
+		}
+		if (EmpiresNativePlacement::CanPlaceNative(scan.context, at, 5, nullptr, true) == EmpiresNativePlacement::Result::Valid)
+			scan.clear.push_back(at);
+	}
+	scan.us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - stepStart).count();
+	if (scan.column < kRemoteScanSide * kRemoteScanSide)
+		return false;
 	bool found = false;
 	float bestDistance = 0.0f;
 	// Prefer a strong cluster (>= 3 neighbours); fall back to >= 1 neighbour so small flat clearings
 	// still work while filtering out lone measurement-noise samples.
 	for (int minNeighbours : {3, 1})
 	{
-		for (const Vector& candidate : clear)
+		for (const Vector& candidate : scan.clear)
 		{
 			int neighbours = 0;
-			for (const Vector& other : clear)
+			for (const Vector& other : scan.clear)
 				if (&other != &candidate && (other - candidate).Length2D() < kNeighbourRadius)
 					++neighbours;
 			if (neighbours < minNeighbours)
@@ -438,7 +504,7 @@ bool FindRemoteFactorySite(const EmpiresNativePlacement::ContextIdentity& contex
 			const float d = (candidate - cv).Length2D();
 			if (!found || d < bestDistance)
 			{
-				site = candidate;
+				scan.site = candidate;
 				bestDistance = d;
 				found = true;
 			}
@@ -446,10 +512,16 @@ bool FindRemoteFactorySite(const EmpiresNativePlacement::ContextIdentity& contex
 		if (found)
 			break;
 	}
-	RCBOT_DIAG("[RCBOT2] commander-econ factory-site scan clear=%zu off_mesh=%d found=%d site=(%.0f %.0f %.0f) cv_distance=%.0f\n",
-		clear.size(), offMesh, found ? 1 : 0, found ? site.x : 0.0f, found ? site.y : 0.0f, found ? site.z : 0.0f, found ? bestDistance : 0.0f);
-	return found;
+	scan.found = found;
+	scan.active = false;
+	scan.ready = true;
+	RCBOT_DIAG("[RCBOT2] commander-econ factory-site scan clear=%zu off_mesh=%d found=%d site=(%.0f %.0f %.0f) cv_distance=%.0f us=%lld steps=%d\n",
+		scan.clear.size(), scan.offMesh, found ? 1 : 0, found ? scan.site.x : 0.0f, found ? scan.site.y : 0.0f,
+		found ? scan.site.z : 0.0f, found ? bestDistance : 0.0f, scan.us, scan.steps);
+	return true;
 }
+
+static RemoteFactoryScan s_remoteFactoryScan[4];
 
 // 3.20: where the team knows an enemy is (fair intel); with rcbot_empires_fair_intel off the live position.
 // Valid spots around an asking player, nearest first, on rings 200 apart. The navmesh candidates of the base
@@ -1134,6 +1206,30 @@ void CBotEmpires::tickCommanderEconomy()
 		return;
 	const float now = engine->Time();
 	CommanderEconomyState& state = m_commanderEconomy;
+	{
+		// A remote factory-site scan in progress: one budgeted step per server frame, the economy tick
+		// runs again (and takes the result) once it is complete.
+		const int scanTeam = getTeam();
+		RemoteFactoryScan* scan = scanTeam >= 0 && scanTeam < 4 ? &s_remoteFactoryScan[scanTeam] : nullptr;
+		if (scan != nullptr && scan->active && scan->context.userid == engine->GetPlayerUserId(m_pEdict))
+		{
+			if (now < scan->startedAt || now - scan->startedAt > 10.0f)
+				scan->active = false;
+			else
+			{
+				if (!EmpiresHeavyBudgetCanStart(false))
+					return;
+				const auto stepStart = std::chrono::steady_clock::now();
+				const bool done = StepRemoteFactoryScan(*scan,
+					static_cast<long long>((std::max)(0, rcbot_empires_frame_heavy_budget_us.GetInt())));
+				EmpiresHeavyBudgetConsume(std::chrono::duration_cast<std::chrono::microseconds>(
+					std::chrono::steady_clock::now() - stepStart).count());
+				if (done)
+					state.nextTick = now;
+				return;
+			}
+		}
+	}
 	if (now < state.nextTick)
 		return;
 	if (!EmpiresHeavyBudgetCanStart(false))
@@ -3413,6 +3509,7 @@ void CBotEmpires::tickCommanderEconomy()
 			RCBOT_DIAG("[RCBOT2] commander-econ factory-fallback team=%d teammate_centers=%zu\n", team, teammateCenters.size());
 			return !teammateCenters.empty();
 		};
+		const auto ringStart = std::chrono::steady_clock::now();
 		for (int ring = 0; !laneFree && (wished ? ring < 1 : ring < 5 || (ring == 5 && extendToTeammates()) ||
 			ring < 5 + int(teammateCenters.size())); ++ring)
 		{
@@ -3431,10 +3528,11 @@ void CBotEmpires::tickCommanderEconomy()
 			request.invalidSkipRadius = kInvalidSkipRadius;
 			search = wished ? FindWishSpots(context, wishAt, int(type)) : EmpiresSpatial::SearchBarracksCandidates(context, request);
 			if (type == VehicleFactory)
-				RCBOT_DIAG("[RCBOT2] commander-econ factory-search team=%d ring=%d cv=(%.1f %.1f %.1f) center=(%.1f %.1f %.1f) result=%s areas=%u generated=%u plausible=%u queries=%u invalid=%u can_build_pass=%u truncated=%d\n",
+				RCBOT_DIAG("[RCBOT2] commander-econ factory-search team=%d ring=%d cv=(%.1f %.1f %.1f) center=(%.1f %.1f %.1f) result=%s areas=%u generated=%u plausible=%u queries=%u invalid=%u can_build_pass=%u truncated=%d us=%lld\n",
 					team, ring, vehicleOrigin.x, vehicleOrigin.y, vehicleOrigin.z, center.x, center.y, center.z,
 					EmpiresSpatial::Name(search.status), search.areasInspected, search.generated, search.plausible,
-					search.nativeQueries, search.invalid, search.canBuildAtPassed, search.truncated);
+					search.nativeQueries, search.invalid, search.canBuildAtPassed, search.truncated,
+					static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - ringStart).count()));
 			if (search.status == EmpiresSpatial::Status::Unavailable)
 				break;
 			if (search.status != EmpiresSpatial::Status::Found || !search.hasSelected)
@@ -3575,7 +3673,23 @@ void CBotEmpires::tickCommanderEconomy()
 					state.siteScanOrigin = home;
 					state.siteScanOriginSet = true;
 				}
-				state.siteValid = FindRemoteFactorySite(context, state.siteScanOrigin, EnemyCommanderOrigin(state.siteScanOrigin, team), state.siteExcluded, state.site);
+				const Vector enemyCv = EnemyCommanderOrigin(state.siteScanOrigin, team);
+				RemoteFactoryScan& scan = s_remoteFactoryScan[team];
+				const long long scanBudget = rcbot_empires_factory_site_steps.GetBool() ?
+					static_cast<long long>((std::max)(0, rcbot_empires_frame_heavy_budget_us.GetInt())) : 0LL;
+				const bool haveResult = scan.ready && scan.context.matches(context) && now >= scan.startedAt &&
+					now - scan.startedAt < 10.0f && scan.SameInputs(state.siteScanOrigin, enemyCv, state.siteExcluded);
+				if (!haveResult)
+				{
+					StartRemoteFactoryScan(scan, context, state.siteScanOrigin, enemyCv, state.siteExcluded, now);
+					StepRemoteFactoryScan(scan, scanBudget);
+					if (!scan.ready)
+						return; // resumed at the top of tickCommanderEconomy, one step per server frame
+				}
+				scan.ready = false;
+				state.siteValid = scan.found;
+				if (scan.found)
+					state.site = scan.site;
 			}
 			if (state.siteValid)
 			{

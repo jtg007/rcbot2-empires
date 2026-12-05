@@ -782,6 +782,7 @@ int BlockDropsUnderFloor(const Vector &floorPoint, const float radius)
 
 // bot.h cannot be included next to the navmesh headers; bot_navmesh_provider.cpp defines it.
 int ObserverTeam(CBot* bot);
+int ObserverUserId(const CBot* bot);
 
 struct DangerCircle
 {
@@ -1099,6 +1100,9 @@ namespace
 constexpr float kMaxClimbHeight = 40.0f;
 constexpr float kMaxDropHeight = 200.0f;
 
+// Cost-functor calls of the current BuildPath search (nav-path-slow).
+long long s_learnedCostCalls = 0;
+
 class LearnedNavMeshCost
 {
 public:
@@ -1118,6 +1122,7 @@ public:
 		const CNavLadder* ladder, const CFuncElevator* elevator,
 		const float length) const
 	{
+		++s_learnedCostCalls;
 		const float baseCost = m_base(area, fromArea, ladder, elevator, length);
 		if (baseCost < 0.0f || fromArea == nullptr || area == nullptr)
 			return baseCost;
@@ -1963,7 +1968,7 @@ namespace
 {
 struct DetourGridCache
 {
-	int bx0, by0, bx1, by1, planeZ, half, sig;
+	int bx0, by0, bx1, by1, planeZ, half, sig, ceiling;
 	float until;
 	int width, height;
 	float originX, originY;
@@ -2007,9 +2012,14 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 	// Walls stand on open, uneven ground: rising ground beside them counted as a wall at the one planning height and
 	// left no way out (20-bot match 20261204-140137, refinery (4085 9984): 111 no-exit). On foot only.
 	const float groundRise = planeZ + (walls && g_detourHalf < 17.0f ? 64.0f : 0.0f);
+	// A start inside the box (bots spawning in a barracks) used to plan alone every time, 15-30 ms per plan
+	// (Palmbay 30 bots, run 20261205-153303). Its ceiling, rounded to 4 units, is part of the grid key, so
+	// bots spawning at the same height share one grid.
+	const bool shareInside = rcbot_empires_nav_detour_share_inside.GetBool();
+	const float startTop = (std::min)(planeZ + 128.0f, from.z + kDetourFloorClearance);
 	const float ceiling = InPaddedBox(from, box, 0.0f) ?
-		(std::max)(groundRise, (std::min)(planeZ + 128.0f, from.z + kDetourFloorClearance)) : groundRise;
-	const bool shareable = ceiling <= groundRise + 0.1f;
+		(std::max)(groundRise, shareInside ? std::floor(startTop / 4.0f + 0.5f) * 4.0f : startTop) : groundRise;
+	const bool shareable = ceiling <= groundRise + 0.1f || shareInside;
 	DetourGridCache local;
 	DetourGridCache* grid = nullptr;
 	const float now = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
@@ -2018,13 +2028,13 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 	constexpr float kGridSeconds = 15.0f;
 	if (shareable)
 	{
-		const int key[7] = {int(box.mins.x), int(box.mins.y), int(box.maxs.x), int(box.maxs.y), int(std::floor(planeZ)),
-			int(g_detourHalf), sig};
+		const int key[8] = {int(box.mins.x), int(box.mins.y), int(box.maxs.x), int(box.maxs.y), int(std::floor(planeZ)),
+			int(g_detourHalf), sig, int(std::floor(ceiling))};
 		g_detourGridCache.erase(std::remove_if(g_detourGridCache.begin(), g_detourGridCache.end(),
 			[&](const DetourGridCache& c) { return now >= c.until || now < c.until - kGridSeconds; }), g_detourGridCache.end());
 		for (DetourGridCache& c : g_detourGridCache)
 			if (c.bx0 == key[0] && c.by0 == key[1] && c.bx1 == key[2] && c.by1 == key[3] && c.planeZ == key[4] &&
-				c.half == key[5] && c.sig == key[6] && c.width == width && c.height == height)
+				c.half == key[5] && c.sig == key[6] && c.ceiling == key[7] && c.width == width && c.height == height)
 			{
 				grid = &c;
 				break;
@@ -2033,7 +2043,7 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 		{
 			if (g_detourGridCache.size() >= 48)
 				g_detourGridCache.erase(g_detourGridCache.begin());
-			g_detourGridCache.push_back({key[0], key[1], key[2], key[3], key[4], key[5], key[6], now + kGridSeconds,
+			g_detourGridCache.push_back({key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7], now + kGridSeconds,
 				width, height, originX, originY, std::vector<signed char>(width * height, -1),
 				std::vector<float>(width * height, planeZ)});
 			grid = &g_detourGridCache.back();
@@ -2041,7 +2051,7 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 	}
 	else
 	{
-		local = {0, 0, 0, 0, 0, 0, 0, 0.0f, width, height, originX, originY,
+		local = {0, 0, 0, 0, 0, 0, 0, 0, 0.0f, width, height, originX, originY,
 			std::vector<signed char>(width * height, -1), std::vector<float>(width * height, planeZ)};
 		grid = &local;
 	}
@@ -2615,6 +2625,81 @@ void LogIslandSnap(const char* what, const CNavArea* oldArea, const CNavArea* ne
 }
 }
 
+namespace
+{
+// A foot search that fails has visited every area reachable from its start (open list empty). Any later
+// start inside that set reaches only areas inside it, so a goal outside it is unreachable as well. The cost
+// functor only adds blocks over time except timed blocks that expire, hence the short lifetime.
+struct UnreachableRegion
+{
+	std::vector<bool> reached;
+	float until = 0.0f;
+};
+std::vector<UnreachableRegion> s_unreachableRegions;
+std::string s_unreachableMap;
+int s_unreachableAreas = -1;
+std::uint64_t s_unreachableHits = 0;
+
+float UnreachableSeconds()
+{
+	return (std::max)(0.0f, rcbot_empires_nav_unreachable_cache.GetFloat());
+}
+
+bool KnownUnreachable(const CNavArea* start, const CNavArea* goal)
+{
+	if (UnreachableSeconds() <= 0.0f || gpGlobals == nullptr || start == nullptr || goal == nullptr)
+		return false;
+	const char* map = STRING(gpGlobals->mapname);
+	if (map == nullptr || s_unreachableMap != map || s_unreachableAreas != TheNavAreas.Count())
+	{
+		s_unreachableRegions.clear();
+		s_unreachableMap = map != nullptr ? map : "";
+		s_unreachableAreas = TheNavAreas.Count();
+		return false;
+	}
+	const float now = gpGlobals->curtime;
+	const std::size_t s = start->GetID(), g = goal->GetID();
+	for (const UnreachableRegion& region : s_unreachableRegions)
+		if (now < region.until && now >= region.until - UnreachableSeconds() - 0.01f &&
+			s < region.reached.size() && region.reached[s] && (g >= region.reached.size() || !region.reached[g]))
+		{
+			++s_unreachableHits;
+			return true;
+		}
+	return false;
+}
+
+// Right after a failed NavAreaBuildPath: its search marks are still current.
+void RememberUnreachable(const CNavArea* start)
+{
+	if (UnreachableSeconds() <= 0.0f || gpGlobals == nullptr || start == nullptr || !start->IsMarked())
+		return;
+	const float now = gpGlobals->curtime;
+	s_unreachableRegions.erase(std::remove_if(s_unreachableRegions.begin(), s_unreachableRegions.end(),
+		[&](const UnreachableRegion& r) { return now >= r.until || now < r.until - UnreachableSeconds() - 0.01f; }),
+		s_unreachableRegions.end());
+	if (s_unreachableRegions.size() >= 8)
+		s_unreachableRegions.erase(s_unreachableRegions.begin());
+	UnreachableRegion region;
+	unsigned maxId = 0;
+	FOR_EACH_VEC(TheNavAreas, i)
+		if (TheNavAreas[i] != nullptr)
+			maxId = (std::max)(maxId, TheNavAreas[i]->GetID());
+	region.reached.assign(static_cast<std::size_t>(maxId) + 1, false);
+	FOR_EACH_VEC(TheNavAreas, i)
+	{
+		const CNavArea* area = TheNavAreas[i];
+		if (area != nullptr && area->IsMarked())
+			region.reached[area->GetID()] = true;
+	}
+	region.until = now + UnreachableSeconds();
+	RCBOT_DIAG("[RCBOT2] nav-unreachable remember start_area=%u reached=%zu regions=%zu hits=%llu\n", start->GetID(),
+		static_cast<std::size_t>(std::count(region.reached.begin(), region.reached.end(), true)),
+		s_unreachableRegions.size() + 1, static_cast<unsigned long long>(s_unreachableHits));
+	s_unreachableRegions.push_back(std::move(region));
+}
+}
+
 PathResult BuildPath(const Vector &from, const Vector &to, Path &path,
 	CBot* observer)
 {
@@ -2632,6 +2717,33 @@ PathResult BuildPath(const Vector &from, const Vector &to, Path &path,
 					std::chrono::steady_clock::now() - t0).count());
 		}
 	} heavyGuard{ countHeavy, heavyStart };
+	// A path search that takes >= 20 ms logs its phases (nav-path-slow): Palmbay 30 bots, run
+	// 20261205-145755, single BuildPath calls of 110-360 ms caused most frames over 15 ms.
+	struct SlowPathLog
+	{
+		std::chrono::steady_clock::time_point t0;
+		const Vector& from;
+		const Vector& to;
+		const CBot* observer;
+		long long nearestUs = -1, astarUs = -1, detourUs = -1;
+		long long calls = 0;
+		int result = -1, startId = -1, goalId = -1;
+		bool astarOk = false;
+		long long Since() const
+		{
+			return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+		}
+		~SlowPathLog()
+		{
+			const long long total = Since();
+			if (total < 20000)
+				return;
+			RCBOT_DIAG("[RCBOT2] nav-path-slow us=%lld nearest_us=%lld astar_us=%lld detour_us=%lld cost_calls=%lld astar_ok=%d result=%d start_area=%d goal_area=%d from=(%.0f %.0f %.0f) to=(%.0f %.0f %.0f) dist=%.0f userid=%d\n",
+				total, nearestUs, astarUs, detourUs, calls, astarOk ? 1 : 0, result, startId, goalId,
+				from.x, from.y, from.z, to.x, to.y, to.z, (to - from).Length(),
+				ObserverUserId(observer));
+		}
+	} slowLog{ heavyStart, from, to, observer };
 	path.clear();
 
 	if (!IsLoaded())
@@ -2681,10 +2793,23 @@ PathResult BuildPath(const Vector &from, const Vector &to, Path &path,
 	}
 	path.goalAreaId = static_cast<int>(goalArea->GetID());
 
-	CNavArea *closestArea = nullptr;
-	if (!NavAreaBuildPath(startArea, goalArea, &to,
-		LearnedNavMeshCost(observer), &closestArea))
+	slowLog.nearestUs = slowLog.Since();
+	slowLog.startId = static_cast<int>(startArea->GetID());
+	slowLog.goalId = static_cast<int>(goalArea->GetID());
+	if (KnownUnreachable(startArea, goalArea))
 		return PathResult::NO_PATH;
+	CNavArea *closestArea = nullptr;
+	s_learnedCostCalls = 0;
+	const bool astarFound = NavAreaBuildPath(startArea, goalArea, &to,
+		LearnedNavMeshCost(observer), &closestArea);
+	slowLog.astarUs = slowLog.Since() - slowLog.nearestUs;
+	slowLog.calls = s_learnedCostCalls;
+	slowLog.astarOk = astarFound && closestArea == goalArea;
+	if (!astarFound)
+	{
+		RememberUnreachable(startArea);
+		return PathResult::NO_PATH;
+	}
 	if (closestArea != goalArea)
 		return PathResult::NO_PATH;
 
@@ -2790,7 +2915,12 @@ PathResult BuildPath(const Vector &from, const Vector &to, Path &path,
 	else
 		AppendPoint(path, to);
 
-	ApplyBuildingDetours(path, false, nullptr, observer);
+	{
+		const long long beforeDetour = slowLog.Since();
+		ApplyBuildingDetours(path, false, nullptr, observer);
+		slowLog.detourUs = slowLog.Since() - beforeDetour;
+	}
+	slowLog.result = 0;
 
 	for (std::size_t i = 1; i < path.points.size(); ++i)
 		path.length += (path.points[i] - path.points[i - 1]).Length();

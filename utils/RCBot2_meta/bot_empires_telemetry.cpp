@@ -3156,7 +3156,11 @@ namespace EmpiresCpuProfile
 			"us_vision_combat",
 			"us_repair_aim",
 			"us_team_director",
-			"us_telemetry"
+			"us_telemetry",
+			"us_weapons",
+			"us_tasks",
+			"us_schedule",
+			"us_mod_think"
 		};
 
 		StackFrame g_stack[kMaxStack];
@@ -3292,6 +3296,17 @@ namespace EmpiresCpuProfile
 			g_lastDump = now;
 			DumpSummary("cpu-profile");
 		}
+	}
+
+	void FrameSubSnapshot(long long* out)
+	{
+		for (int i = 0; i < kSubCount; ++i)
+			out[i] = g_frameSubUs[i];
+	}
+
+	const char* SubName(const int sub)
+	{
+		return sub >= 0 && sub < kSubCount ? kSubNames[sub] : "us_unknown";
 	}
 
 	void Reset(const char* reason)

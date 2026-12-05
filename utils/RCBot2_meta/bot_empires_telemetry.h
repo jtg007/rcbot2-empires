@@ -186,6 +186,11 @@ namespace EmpiresCpuProfile
 		RepairAim,
 		TeamDirector,
 		Telemetry,
+		// Split out of the unattributed rest (us_other, 55 % on Palmbay with 30 bots, run 20261205-133034).
+		Weapons,
+		Tasks,
+		Schedule,
+		ModThink,
 		Count
 	};
 
@@ -193,6 +198,9 @@ namespace EmpiresCpuProfile
 	void BeginFrame();
 	void EndFrame(long long totalUs, long long thinkUs, long long moveUs, int bots);
 	void Reset(const char* reason = nullptr);
+	// Self time of every subsystem so far in this frame (Count entries), for the per-bot breakdown of a slow frame.
+	void FrameSubSnapshot(long long* out);
+	const char* SubName(int sub);
 
 	class Scope
 	{

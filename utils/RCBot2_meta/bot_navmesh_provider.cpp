@@ -661,6 +661,10 @@ int ObserverTeam(CBot* bot)
 {
 	return bot != nullptr ? bot->getTeam() : -1;
 }
+int ObserverUserId(const CBot* bot)
+{
+	return bot != nullptr && engine != nullptr ? engine->GetPlayerUserId(const_cast<CBot*>(bot)->getEdict()) : -1;
+}
 }
 
 namespace RCBotNavMeshProvider

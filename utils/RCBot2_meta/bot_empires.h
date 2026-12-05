@@ -423,6 +423,7 @@ struct EmpiresVehicleBrain
 	float nextTargetPick = 0.0f;
 	float aimSince = 0.0f;
 	float nextLog = 0.0f;
+	float nextStandScan = 0.0f;   // failed factory stand-spot scan: next try (25 ms per scan, was every frame)
 	Vector goal = Vector(0, 0, 0);
 	bool goalValid = false;
 	// Navmesh route to the drive goal (vehicle path search).
