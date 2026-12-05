@@ -414,6 +414,7 @@ When the following cases recur, compare the relevant trace and route.
   tasks, consistent with the existing late-respawn recovery. Revisit if a bot
   remains idle after its next spawn opportunity.
 - Vehicle bail-out before a fall: rare false triggers; the Bill Nye jeep still falls off alone.
+- Palmbay: vehicles can slide backwards down a steep, narrow slope north of the NF plateau (around 11400 5800) while driving uphill; vehicle routes only add cost for areas too narrow for the vehicle. Vehicles that roll toward a drop while braking or backing up now pull the handbrake (`rcbot_empires_vehicle_edge_handbrake`; east cliff of the NF plateau: 2 falls in 7 factory exits without it, 0 in 4 with it, one match each).
 - Repair-pad entry blocked when the CV stands in it.
 - A bot hangs at a map wall on `emp_rainbowroad` (-7461 -911); a parked vehicle is not
   blocked for infantry routes; an abandoned vehicle blocks the NF base for minutes.

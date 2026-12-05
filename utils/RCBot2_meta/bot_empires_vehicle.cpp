@@ -85,6 +85,8 @@ ConVar rcbot_empires_vehicle_crate_reach("rcbot_empires_vehicle_crate_reach", "1
 	"Ammo trip: a crate whose vehicle route ends more than 850 HU from it (or has none) is skipped for the rest of the trip");
 ConVar rcbot_empires_vehicle_hold_brake("rcbot_empires_vehicle_hold_brake", "1", 0,
 	"Vehicle holding at a stand (front, park, staging): brake to 250 u/s on the last arrive+500 HU, stop actively inside, handbrake below 120 u/s; 0 = coast and roll");
+ConVar rcbot_empires_vehicle_edge_handbrake("rcbot_empires_vehicle_edge_handbrake", "1", 0,
+	"Vehicle still rolling forward toward a drop while it wants to stop or reverse (factory exit, back-turn): pull the handbrake until slow; reverse is locked for a while after the factory spawn (palmbay 20261205-133034: vehicles rolled off the cliff east of the NF factory); 0 = reverse throttle only");
 ConVar rcbot_empires_cv_no_path_stop("rcbot_empires_cv_no_path_stop", "1", 0,
 	"9.8: a commander CV drive with no vehicle path (and no last route to keep) ends with reason=no-path instead of driving straight at the goal across slopes and shore");
 ConVar rcbot_empires_vehicle_deep_water("rcbot_empires_vehicle_deep_water", "1", 0,
@@ -8529,6 +8531,9 @@ void CBotEmpires::tickEmpiresVehicle()
 					(safe && forwardSpeed < 120.0f ? kMaxMove * 0.35f : 0.0f);
 			v.side = 0.0f;
 			v.buttons = safe ? 0 : 0x08000000;
+			// Reverse is locked right after the spawn: on a downhill exit toward a drop only the handbrake stops it.
+			if (rcbot_empires_vehicle_edge_handbrake.GetBool() && dropBeyondExit && v.forward < 0.0f && forwardSpeed > 60.0f)
+				v.buttons |= 0x08000000;
 			v.view = QAngle(0, heading, 0);
 			if (now >= v.nextLog)
 			{
@@ -10074,6 +10079,17 @@ void CBotEmpires::tickEmpiresVehicle()
 		buttons |= 0x08000000;
 	if (forward == 0.0f && std::fabs(forwardSpeed) < 80.0f && !rearSafe && (!found || !headingSafe))
 		buttons |= 0x08000000; // handbrake: hold still at the edge
+	// Rolling toward a drop while braking or backing (back-turn after the factory exit, palmbay
+	// 20261205-133034: full reverse for 3 s, still 14 -> 173 u/s downhill and over the cliff). Reverse
+	// throttle only brakes and is locked for a while after the spawn; the handbrake holds. Straight
+	// (one-sided at |side| > 100), the back-turn steers once the vehicle has stopped.
+	// Looks further than headingSafe at low speed: the slope keeps accelerating the vehicle.
+	if (rcbot_empires_vehicle_edge_handbrake.GetBool() && forward < 0.0f && forwardSpeed > 40.0f && !v.billNye &&
+		(!headingSafe || !SafeHeading(origin, heading, (std::max)(500.0f, forwardSpeed * 1.5f + 300.0f))))
+	{
+		buttons |= 0x08000000;
+		side = 0.0f;
+	}
 	if (v.retreating && forward == 0.0f && std::fabs(forwardSpeed) < 120.0f)
 		buttons |= 0x08000000; // parked for repairs
 	if (holdBrake && std::fabs(forwardSpeed) < 120.0f)
