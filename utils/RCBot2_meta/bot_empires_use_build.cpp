@@ -195,10 +195,13 @@ bool CBotEmpires::handleEmpiresUseBuild()
 		}
 		if (building == nullptr)
 			return false;
+		const int buildingEnt = engine->IndexOfEdict(building);
+		std::vector<Vector> avoidSpots;
+		collectEmpiresBuildingHelperSpots(buildingEnt, avoidSpots);
 		Vector spot;
-		if (!findEmpiresBuildStandSpot(building, spot))
+		if (!findEmpiresBuildStandSpot(building, spot, avoidSpots.empty() ? nullptr : &avoidSpots))
 		{
-			m_iUseBuildSkip = engine->IndexOfEdict(building);
+			m_iUseBuildSkip = buildingEnt;
 			m_flUseBuildSkipUntil = now + kUseBuildSkip;
 			RCBOT_DIAG("[RCBOT2] use-build skip userid=%d building=%d reason=no-spot\n", userId, m_iUseBuildSkip);
 			return false;
@@ -313,8 +316,11 @@ bool CBotEmpires::handleEmpiresUseBuild()
 		if (now - m_flUseBuildProgressAt > kUseBuildApproachWindow)
 		{
 			// Stage 1: another stand spot once; stage 2: give the building up for a while.
+			std::vector<Vector> avoidSpots;
+			collectEmpiresBuildingHelperSpots(m_iUseBuildTarget, avoidSpots);
+			avoidSpots.push_back(m_vUseBuildSpot);
 			Vector spot;
-			if (m_iUseBuildStage == 0 && findEmpiresBuildStandSpot(building, spot) && Dist2D(spot, m_vUseBuildSpot) > 64.0f)
+			if (m_iUseBuildStage == 0 && findEmpiresBuildStandSpot(building, spot, &avoidSpots) && Dist2D(spot, m_vUseBuildSpot) > 64.0f)
 			{
 				RCBOT_DIAG("[RCBOT2] stall-escalate who=use-build stage=1 reason=no-approach userid=%d building=%d spot_dist=%.0f\n",
 					userId, m_iUseBuildTarget, spotDist);
@@ -353,7 +359,8 @@ bool CBotEmpires::handleEmpiresUseBuild()
 		return true;
 	}
 
-	// A teammate (or anything else) between eye and surface takes the use: step aside.
+	// A teammate (or anything else) between eye and surface takes the use: step aside,
+	// or relocate to an uncluttered side of the building if blocked without progress (TODO 40).
 	if (edict_t* blocker = UseLineBlocker(m_pEdict, building, eye, aim))
 	{
 		const bool player = engine->IndexOfEdict(blocker) > 0 && engine->IndexOfEdict(blocker) <= gpGlobals->maxClients;
@@ -368,6 +375,25 @@ bool CBotEmpires::handleEmpiresUseBuild()
 		{
 			cancelNavigationAttempt("use-build-blocked");
 			m_pSchedules->freeMemory();
+		}
+		if (player && m_iUseBuildStage < 2 && (now - m_flUseBuildProgressAt) > 2.5f)
+		{
+			std::vector<Vector> avoidSpots;
+			collectEmpiresBuildingHelperSpots(m_iUseBuildTarget, avoidSpots);
+			avoidSpots.push_back(m_vUseBuildSpot);
+			avoidSpots.push_back(getOrigin());
+			Vector newSpot;
+			if (findEmpiresBuildStandSpot(building, newSpot, &avoidSpots) && Dist2D(newSpot, m_vUseBuildSpot) > 64.0f)
+			{
+				m_iUseBuildStage = 1;
+				m_bUseBuildInReach = false;
+				m_bUseBuildNavIssued = false;
+				m_vUseBuildSpot = newSpot;
+				m_flUseBuildBestDistance = Dist2D(getOrigin(), newSpot);
+				m_flUseBuildProgressAt = now;
+				m_flUseBuildNextNav = 0.0f;
+				return true;
+			}
 		}
 		lookEmpiresHealTarget(aim);
 		m_vUseBuildAim = aim;
@@ -397,8 +423,11 @@ bool CBotEmpires::handleEmpiresUseBuild()
 	if (now - m_flUseBuildProgressAt > kUseBuildNoProgress)
 	{
 		// Stage 1: let go, aim anew from another stand spot; stage 2: give the building up for a while.
+		std::vector<Vector> avoidSpots;
+		collectEmpiresBuildingHelperSpots(m_iUseBuildTarget, avoidSpots);
+		avoidSpots.push_back(m_vUseBuildSpot);
 		Vector spot;
-		if (m_iUseBuildStage < 2 && findEmpiresBuildStandSpot(building, spot))
+		if (m_iUseBuildStage < 2 && findEmpiresBuildStandSpot(building, spot, &avoidSpots))
 		{
 			RCBOT_DIAG("[RCBOT2] stall-escalate who=use-build stage=1 reason=no-progress userid=%d building=%d hp=%d aim_dist=%.0f\n",
 				userId, m_iUseBuildTarget, health, aimDist);

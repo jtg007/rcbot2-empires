@@ -742,6 +742,118 @@ inline float RolloutStaggerDelay(int clientIndex)
 	return (kRolloutStaggerWindowSeconds / static_cast<float>(kRolloutStaggerBuckets)) *
 		static_cast<float>(bucket);
 }
+
+// TODO 40: Conservative effective build rate for non-engineer +use helpers (diminishing returns
+// from stamina drain and crowding; never assumes ideal 2.0 HP/s * N).
+inline float UseBuildEffectiveRate(int activeProgressingHelpers)
+{
+	if (activeProgressingHelpers <= 0)
+		return 0.0f;
+	const int extra = activeProgressingHelpers > 3 ? 2 : (activeProgressingHelpers - 1);
+	return 1.6f + 0.8f * static_cast<float>(extra);
+}
+
+// TODO 40: Decide whether commander-econ may defer dispatching an Engineer because +use helpers
+// are already finishing the building on site. Core spawn/production structures (Barracks / VF)
+// always dispatch at least one real Engineer unless already >= 80 % built, and helpers only count
+// when actually in reach and making recent HP progress.
+inline bool ShouldDeferBuildForUseHelpers(bool isBarracksOrFactory, int assignedEngineers,
+	int health, int maxHealth, int activeProgressingHelpers, float walkSeconds, float* outRemainingSeconds = nullptr)
+{
+	if (activeProgressingHelpers <= 0 || maxHealth <= 0 || health >= maxHealth)
+		return false;
+	if (isBarracksOrFactory && assignedEngineers <= 0 && health * 5 < maxHealth * 4)
+		return false;
+	const float rate = UseBuildEffectiveRate(activeProgressingHelpers);
+	if (rate <= 0.0f)
+		return false;
+	const float remaining = static_cast<float>((std::max)(0, maxHealth - health)) / rate;
+	if (outRemainingSeconds != nullptr)
+		*outRemainingSeconds = remaining;
+	return walkSeconds > remaining * 1.25f;
+}
+
+// TODO 41: Forward barracks corridor bypass scoring. A candidate spot that leaves < 380 HU
+// clearance on BOTH sides perpendicular to the front corridor blocks Heavy Tanks (~284 HU)
+// and is heavily penalized; spots tucked cleanly along one edge with >= 420 HU bypass on the
+// open side receive a bonus.
+constexpr float kForwardBarracksMinBypass = 380.0f;
+constexpr float kForwardBarracksIdealBypass = 420.0f;
+
+struct ForwardBarracksClearanceResult
+{
+	bool blocksCorridor = false;
+	float bestSide = 0.0f;
+	float minSide = 0.0f;
+	float score = 0.0f;
+};
+
+inline ForwardBarracksClearanceResult ScoreForwardBarracksClearance(
+	float clearLeft, float clearRight, float distToAnchor)
+{
+	ForwardBarracksClearanceResult res;
+	const float l = clearLeft < 0.0f ? 0.0f : clearLeft;
+	const float r = clearRight < 0.0f ? 0.0f : clearRight;
+	res.bestSide = l > r ? l : r;
+	res.minSide = l < r ? l : r;
+	res.blocksCorridor = res.bestSide < kForwardBarracksMinBypass;
+	if (!res.blocksCorridor)
+	{
+		const float edgeTuckBonus = (res.bestSide >= kForwardBarracksIdealBypass && res.minSide <= 220.0f) ? 220.0f : 0.0f;
+		res.score = res.bestSide + edgeTuckBonus - distToAnchor * 0.12f;
+	}
+	else
+	{
+		res.score = -2000.0f + res.bestSide * 3.0f - distToAnchor * 0.10f;
+	}
+	return res;
+}
+
+// Remote factory site-drive CV staging spot safety & scoring.
+// Prevents projecting the CV drive goal onto steep cliff lips or ocean edges
+// (e.g. Palmbay NF CV driven to (10686, 5633, -2221) on a >45 deg drop above the sea).
+struct SiteDriveGoalCandidate
+{
+	bool onMesh = false;
+	bool reachable = false;
+	bool inWater = false;
+	bool areaNarrowForCv = false;
+	float z = 0.0f;
+	float siteZ = 0.0f;
+	float groundNormalZ = 1.0f;
+	float maxRingDrop = 0.0f;
+	float minRingNormalZ = 1.0f;
+	bool ringHasWater = false;
+	float standoffDist = 0.0f;
+	float dotTowardCv = 0.0f; // [-1, +1], +1 = straight toward CV
+};
+
+inline bool IsSiteDriveGoalSafe(const SiteDriveGoalCandidate& in)
+{
+	if (!in.onMesh || !in.reachable || in.inWater || in.areaNarrowForCv)
+		return false;
+	if (in.groundNormalZ < 0.90f) // steeper than ~25.8 deg
+		return false;
+	const float dz = in.z >= in.siteZ ? (in.z - in.siteZ) : (in.siteZ - in.z);
+	if (dz > 120.0f)
+		return false;
+	if (in.ringHasWater || in.maxRingDrop > 96.0f || in.minRingNormalZ < 0.85f)
+		return false;
+	return true;
+}
+
+inline float ScoreSiteDriveGoalCandidate(const SiteDriveGoalCandidate& in)
+{
+	if (!IsSiteDriveGoalSafe(in))
+		return -1.0e9f;
+	// Prefer a wide, flat plateau spot ~1000-1600 HU from the factory site in the CV's direction
+	// so the CV stays clear of the build footprint without parking on a cliff lip.
+	const float idealDist = 1200.0f;
+	const float distErr = in.standoffDist >= idealDist ?
+		(in.standoffDist - idealDist) : (idealDist - in.standoffDist);
+	return 1000.0f + in.dotTowardCv * 300.0f - distErr * 0.25f - in.maxRingDrop * 2.0f +
+		(in.minRingNormalZ - 0.85f) * 400.0f;
+}
 }
 
 #endif

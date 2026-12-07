@@ -5,6 +5,7 @@
 #include <map>
 #include "bot_navmesh_api.h"
 #include "bot_navmesh_stuck_block.h"
+#include "bot_empires_vehicle_context_steer.h"
 
 #include <algorithm>
 #include <chrono>
@@ -163,14 +164,18 @@ std::set<std::pair<unsigned, unsigned>> s_blockedEdges;
 std::map<std::pair<unsigned, unsigned>, float> s_timedBlockedEdges; // until gpGlobals->curtime
 // Links temporarily blocked for infantry by a transient vehicle (soft cost penalty, never blocks vehicles).
 std::map<std::pair<unsigned, unsigned>, float> s_infantryBlockedEdges;
+// Links permanently blocked for infantry only (e.g. <20 HU steep pedestrian curbs where infantry has
+// on_ground=0 and cannot jump, while vehicles roll right over them; never closes vehicle base gates).
+std::set<std::pair<unsigned, unsigned>> s_infantryPermanentBlockedEdges;
 // Links a vehicle got stuck on (infantry may still use them).
 std::map<std::pair<unsigned, unsigned>, float> s_vehicleBlockedEdges;
 // Areas whose water reaches head height (a player there swims and can drown; palmbay
 // flag 131: bots drowned on a route over the sea floor). Filled on demand per map.
 std::unordered_map<unsigned, float> s_waterDepth;
-// Areas where a vehicle of s_narrowWidth does not fit on the mesh around the area centre (cached per map).
-std::unordered_map<unsigned, bool> s_vehicleNarrow;
-float s_narrowWidth = 0.0f;
+// Areas where a vehicle of a given width bucket (20-HU steps) does not fit on the mesh around the
+// area centre (cached per map, per width bucket so APC/Tank/CV planning never thrashes the cache —
+// playtest 20261206-162152 had 25-58 ms nav_astar spikes from clearing a single global map).
+std::unordered_map<int, std::unordered_map<unsigned, bool>> s_vehicleNarrowByBucket;
 constexpr float kWaterDepthStep = 8.0f;
 constexpr float kWaterDepthMax = 256.0f;
 
@@ -237,7 +242,7 @@ int OpenExitCount(const unsigned areaId, const unsigned exceptToAreaId)
 			if (other == nullptr || other->GetID() == exceptToAreaId)
 				continue;
 			const std::pair<unsigned, unsigned> key{areaId, other->GetID()};
-			if (s_blockedEdges.count(key) != 0)
+			if (s_blockedEdges.count(key) != 0 || s_infantryPermanentBlockedEdges.count(key) != 0)
 				continue;
 			const auto timed = s_timedBlockedEdges.find(key);
 			if (timed != s_timedBlockedEdges.end() && gpGlobals != nullptr && gpGlobals->curtime < timed->second)
@@ -695,7 +700,7 @@ int BlockUnsupportedBrushEdges(const Vector &mins, const Vector &maxs, const flo
 }
 
 int BlockEdgesThroughBox(const Vector &mins, const Vector &maxs, const float seconds, const bool learned,
-	const Vector *keepEscapeFrom, const int keepFromArea)
+	const Vector *keepEscapeFrom, const int keepFromArea, const bool infantryOnly)
 {
 	if (!IsLoaded())
 		return 0;
@@ -741,7 +746,14 @@ int BlockEdgesThroughBox(const Vector &mins, const Vector &maxs, const float sec
 					if (!crosses(*keepEscapeFrom + Vector(0, 0, 20), portal + Vector(0, 0, 20)))
 						continue;
 				}
-				BlockEdge(area->GetID(), other->GetID(), seconds, learned);
+				if (infantryOnly && seconds <= 0.0f)
+				{
+					if (learned)
+						++s_blockGeneration;
+					s_infantryPermanentBlockedEdges.insert({area->GetID(), other->GetID()});
+				}
+				else
+					BlockEdge(area->GetID(), other->GetID(), seconds, learned);
 				++count;
 			}
 	}
@@ -835,9 +847,10 @@ void ClearBlockedEdges()
 	s_blockedEdges.clear();
 	s_timedBlockedEdges.clear();
 	s_infantryBlockedEdges.clear();
+	s_infantryPermanentBlockedEdges.clear();
 	s_vehicleBlockedEdges.clear();
 	s_waterDepth.clear();
-	s_vehicleNarrow.clear();
+	s_vehicleNarrowByBucket.clear();
 	for (DangerCircle &circle : s_teamDanger)
 		circle.radius = 0.0f;
 }
@@ -1127,7 +1140,8 @@ public:
 		if (baseCost < 0.0f || fromArea == nullptr || area == nullptr)
 			return baseCost;
 		// Generated meshes also link ledges that can only be dropped down from.
-		if (s_blockedEdges.count({fromArea->GetID(), area->GetID()}) != 0)
+		const std::pair<unsigned, unsigned> edgeKey{fromArea->GetID(), area->GetID()};
+		if (s_blockedEdges.count(edgeKey) != 0 || s_infantryPermanentBlockedEdges.count(edgeKey) != 0)
 			return -1.0f;
 		const auto timed = s_timedBlockedEdges.find({fromArea->GetID(), area->GetID()});
 		if (timed != s_timedBlockedEdges.end() && gpGlobals != nullptr && gpGlobals->curtime < timed->second)
@@ -2964,21 +2978,62 @@ bool FindDirectionTo(const CNavArea* from, const CNavArea* to, NavDirType& dir)
 	return false;
 }
 
-// True when a square of the vehicle's width around the area centre leaves the mesh (gap between walls,
-// rocks or fences that only infantry fits through). Same idea as the narrow mask of tools/nav_overview.py
-// (emp_coast (2150 4550): the NF tank reversed 12 times in such a gap on its way to the centre flag).
+// Forward declaration for AreaVehicleNarrow static-prop choking check (TODO 45).
+struct StaticObstacle { Vector pos; float radius; };
+const std::vector<StaticObstacle>& StaticPropObstacles();
+
+static bool PropChokesVehicleArea(const CNavArea* area, float width)
+{
+	if (area == nullptr)
+		return false;
+	const std::vector<StaticObstacle>& props = StaticPropObstacles();
+	if (props.empty())
+		return false;
+	static std::unordered_map<long long, std::vector<const StaticObstacle*>> s_grid;
+	static const StaticObstacle* s_gridData = nullptr;
+	static std::size_t s_gridSize = 0;
+	constexpr float kCell = 512.0f;
+	auto cellKey = [](int cx, int cy) { return (static_cast<long long>(cx) << 32) ^ static_cast<unsigned>(cy); };
+	if (s_gridData != props.data() || s_gridSize != props.size())
+	{
+		s_grid.clear();
+		s_gridData = props.data();
+		s_gridSize = props.size();
+		for (const StaticObstacle& prop : props)
+			s_grid[cellKey(static_cast<int>(std::floor(prop.pos.x / kCell)),
+				static_cast<int>(std::floor(prop.pos.y / kCell)))].push_back(&prop);
+	}
+	const Vector c = area->GetCenter();
+	const int cx = static_cast<int>(std::floor(c.x / kCell));
+	const int cy = static_cast<int>(std::floor(c.y / kCell));
+	const float halfClear = width * 0.42f;
+	for (int dx = -1; dx <= 1; ++dx)
+		for (int dy = -1; dy <= 1; ++dy)
+		{
+			const auto it = s_grid.find(cellKey(cx + dx, cy + dy));
+			if (it == s_grid.end())
+				continue;
+			for (const StaticObstacle* prop : it->second)
+				if (std::fabs(prop->pos.z - c.z) < 180.0f &&
+					(prop->pos - c).Length2D() < prop->radius + halfClear)
+					return true;
+		}
+	return false;
+}
+
+// True when a square of the vehicle's width around the area centre leaves the mesh or clips a solid
+// static prop (gap between walls, rocks or fences that only infantry fits through). Same idea as the
+// narrow mask of tools/nav_overview.py (emp_coast (2150 4550); Crossroads BE/NF cliff ramps TODO 45).
 bool AreaVehicleNarrow(const CNavArea* area, float width)
 {
-	if (std::fabs(width - s_narrowWidth) > 20.0f)
-	{
-		s_vehicleNarrow.clear();
-		s_narrowWidth = width;
-	}
-	const auto it = s_vehicleNarrow.find(area->GetID());
-	if (it != s_vehicleNarrow.end())
+	const int bucket = static_cast<int>(std::lround((std::max)(80.0f, width) / 20.0f));
+	const float bucketWidth = static_cast<float>(bucket) * 20.0f;
+	std::unordered_map<unsigned, bool>& cache = s_vehicleNarrowByBucket[bucket];
+	const auto it = cache.find(area->GetID());
+	if (it != cache.end())
 		return it->second;
 	const Vector centre = area->GetCenter();
-	const float h = width * 0.5f;
+	const float h = bucketWidth * 0.5f;
 	static const float kDirs[][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {0.7f, 0.7f}, {0.7f, -0.7f}, {-0.7f, 0.7f}, {-0.7f, -0.7f}};
 	bool narrow = false;
 	for (const auto& d : kDirs)
@@ -2991,7 +3046,9 @@ bool AreaVehicleNarrow(const CNavArea* area, float width)
 			break;
 		}
 	}
-	s_vehicleNarrow[area->GetID()] = narrow;
+	if (!narrow && PropChokesVehicleArea(area, bucketWidth))
+		narrow = true;
+	cache[area->GetID()] = narrow;
 	return narrow;
 }
 
@@ -3102,9 +3159,10 @@ class VehicleNavMeshCost
 public:
 	VehicleNavMeshCost(float width, float maxWaterDepth, const std::vector<BuildingBox>& clips,
 		const std::unordered_set<unsigned>* occupied,
-		const CNavArea* startArea = nullptr, const std::unordered_set<unsigned>* blockedStartExits = nullptr)
+		const CNavArea* startArea = nullptr, const std::unordered_set<unsigned>* blockedStartExits = nullptr,
+		bool strictNarrow = false, const Vector& from = Vector(0, 0, 0), const Vector& to = Vector(0, 0, 0))
 		: m_width(width), m_maxWaterDepth(maxWaterDepth), m_clips(clips), m_occupied(occupied), m_startArea(startArea),
-		m_blockedStartExits(blockedStartExits) {}
+		m_blockedStartExits(blockedStartExits), m_strictNarrow(strictNarrow), m_from(from), m_to(to) {}
 	float operator()(CNavArea* area, CNavArea* fromArea, const CNavLadder* ladder,
 		const CFuncElevator* elevator, const float length) const
 	{
@@ -3138,9 +3196,24 @@ public:
 		const float heightChange = fromArea->ComputeAdjacentConnectionHeightChange(area);
 		if (heightChange > kVehicleMaxStep || heightChange < -kVehicleMaxDrop)
 			return -1.0f;
-		if (s_vehicleMaxClimbTan > 0.0f && area->GetCenter().z > fromArea->GetCenter().z + 4.0f &&
-			AreaInclineTan(area) > s_vehicleMaxClimbTan)
+		const bool climbing = area->GetCenter().z > fromArea->GetCenter().z + 4.0f;
+		const float climbIncline = climbing ? AreaInclineTan(area) : 0.0f;
+		if (s_vehicleMaxClimbTan > 0.0f && climbing && climbIncline > s_vehicleMaxClimbTan)
 			return -1.0f;
+		const bool areaNarrow = AreaVehicleNarrow(area, m_width);
+		// TODO 45: Strict primary pass hard-blocks narrow infantry ramps / prop-choked gaps and
+		// steep > 33 deg walls; BuildVehiclePath() falls back to soft costs only if no wide route exists.
+		if (m_strictNarrow)
+		{
+			EmpiresContextSteer::VehicleNavStepCheck step;
+			step.areaNarrow = areaNarrow;
+			step.fromAreaNarrow = AreaVehicleNarrow(fromArea, m_width);
+			step.distToStart2D = (area->GetCenter() - m_from).Length2D();
+			step.distToGoal2D = (area->GetCenter() - m_to).Length2D();
+			step.climbInclineTan = climbIncline;
+			if (EmpiresContextSteer::ShouldHardBlockVehicleStep(step))
+				return -1.0f;
+		}
 		const float dist = length > 0.0f ? length : (area->GetCenter() - fromArea->GetCenter()).Length();
 		float cost = dist + fromArea->GetCostSoFar();
 		// Cover craters (user 29.11.: on many maps, small and large): driving in is easy, the climb out over
@@ -3148,12 +3221,11 @@ public:
 		// south of the base, floor -89, rim 0..20). Climbing into a steep area costs extra, downhill stays free,
 		// nothing is closed, so a route only crosses a crater or a real steep slope when there is no way around.
 		const float slopeCost = rcbot_empires_vehicle_slope_cost.GetFloat();
-		if (slopeCost > 0.0f && area->GetCenter().z > fromArea->GetCenter().z + 4.0f)
+		if (slopeCost > 0.0f && climbing)
 		{
-			const float incline = AreaInclineTan(area);
-			if (incline > 0.577f) // > 30 deg
+			if (climbIncline > 0.577f) // > 30 deg
 				cost += dist * 20.0f * slopeCost;
-			else if (incline > 0.364f) // > 20 deg
+			else if (climbIncline > 0.364f) // > 20 deg
 				cost += dist * 6.0f * slopeCost;
 		}
 		NavDirType dir;
@@ -3173,7 +3245,7 @@ public:
 		if ((std::min)(area->GetSizeX(), area->GetSizeY()) < m_width * 0.6f)
 			cost += dist * 1.5f;
 		// No room for the vehicle: strongly prefer the way around (kept open, it may be the only one).
-		if (AreaVehicleNarrow(area, m_width))
+		if (areaNarrow)
 			cost += dist * 8.0f + rcbot_empires_vehicle_narrow_cost.GetFloat();
 		if (waterDepth > 0.0f)
 			cost += dist * (waterDepth > m_maxWaterDepth ? 4.0f : 0.5f);
@@ -3195,6 +3267,9 @@ private:
 	const std::unordered_set<unsigned>* m_occupied;
 	const CNavArea* m_startArea;
 	const std::unordered_set<unsigned>* m_blockedStartExits;
+	bool m_strictNarrow;
+	Vector m_from;
+	Vector m_to;
 };
 
 // Areas the vehicle cannot use because of a building (real collision model, the box only filters):
@@ -3600,12 +3675,10 @@ std::unordered_set<unsigned> StartExitsThroughBuildings(const edict_t* drivenVeh
 	return blocked;
 }
 
-// Thin solid static props (palm trunks, dock poles) are no entities and the mesh only has a tiny hole there:
-// the big areas next to it are drivable, but a route through them can pass within a vehicle half width of the
-// trunk (Palmbay NF, 20.11.: CV stuck 85-167 ahead of palm01d (8704 8448), three of four stuck poses).
-// Positions come from the map's game lump 'sprp'; read once per map.
-struct StaticObstacle { Vector pos; float radius; };
-
+// Solid static props (trees, rocks, boulders, crates, barriers, pipes, poles) are no entities and the
+// mesh often leaves only a small hole or none at all. Positions come from the map's game lump 'prps'
+// (read once per map, TODO 45: all solid>=2 props near the navmesh verified by live collision probe at
+// vehicle height instead of the old 3-word palm/trees/polecluster whitelist).
 const std::vector<StaticObstacle>& StaticPropObstacles()
 {
 	static std::vector<StaticObstacle> props;
@@ -3627,6 +3700,8 @@ const std::vector<StaticObstacle>& StaticPropObstacles()
 	{
 		return std::fseek(file, offset, SEEK_SET) == 0 && std::fread(out, 1, size, file) == size;
 	};
+	struct RawProp { Vector pos; float floorZ; bool isThinTree; };
+	std::vector<RawProp> rawProps;
 	struct Lump { int32_t offset, length, version, ident; };
 	Lump gameLump{};
 	if (readAt(8 + 16 * 35, &gameLump, sizeof(gameLump)) && gameLump.length > 4)
@@ -3679,61 +3754,88 @@ const std::vector<StaticObstacle>& StaticPropObstacles()
 				std::memcpy(origin, e, 12);
 				std::memcpy(&type, e + 24, 2);
 				const uint8_t solid = static_cast<uint8_t>(e[30]);
-				if (solid >= 2 && type < thin.size() && thin[type])
-					props.push_back({Vector(origin[0], origin[1], origin[2]), 48.0f});
+				if (solid < 2 || type >= thin.size())
+					continue;
+				const Vector pos(origin[0], origin[1], origin[2]);
+				const bool isTree = thin[type];
+				float floorZ = pos.z;
+				if (!isTree && TheNavMesh != nullptr)
+				{
+					// Skip decorative/skybox/roof props far from any playable navmesh area.
+					const CNavArea* nearArea = TheNavMesh->GetNearestNavArea(pos, 400.0f, false, false);
+					if (nearArea == nullptr)
+						continue;
+					floorZ = nearArea->GetZ(pos);
+					if (std::fabs(floorZ - pos.z) > 220.0f)
+						continue;
+				}
+				rawProps.push_back({pos, floorZ, isTree});
 			}
 			break;
 		}
 	}
 	std::fclose(file);
-	// Palms lean: at hull height the trunk stands well off its foot (Palmbay 20261120-214534: tanks hit
-	// "**studio**" head-on ~220 from the nearest palm foot, route kept 157 from it). Feel each prop at
-	// vehicle height with world traces from 8 sides and use the centre and radius of the hits.
+	// Feel every candidate solid static prop at vehicle body height (+36/+88 above floor) with 8 radial
+	// StaticPropsOnly rays. Only vertical faces (normal.z < 0.7) count so flat drivable bridge props or
+	// high overhead lights are never flagged; thin trees keep their fallback if sparse rays miss a trunk.
 	int probed = 0;
 	float maxShift = 0.0f;
-	if (enginetrace != nullptr)
-		for (StaticObstacle& prop : props)
+	struct StaticPropsOnly : public CTraceFilter
+	{
+		bool ShouldHitEntity(IHandleEntity* handle, int) override
 		{
-			Vector sum(0, 0, 0);
-			std::vector<Vector> hits;
-			for (const float height : {48.0f, 110.0f})
-				for (int k = 0; k < 8; ++k)
-				{
-					const float angle = k * 0.785398f;
-					const Vector dir(std::cos(angle), std::sin(angle), 0.0f);
-					const Vector top(prop.pos.x, prop.pos.y, prop.pos.z + height);
-					Ray_t ray;
-					ray.Init(top + dir * 360.0f, top);
-					// Static props reach the trace through the filter; CTraceFilterWorldOnly drops them.
-					struct StaticPropsOnly : public CTraceFilter
-					{
-						bool ShouldHitEntity(IHandleEntity* handle, int) override
-						{
-							return staticpropmgr != nullptr && staticpropmgr->IsStaticProp(handle);
-						}
-						TraceType_t GetTraceType() const override { return TRACE_EVERYTHING; }
-					} propsOnly;
-					trace_t hit;
-					enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &propsOnly, &hit);
-					if (hit.startsolid || hit.fraction >= 1.0f || (hit.endpos - top).Length2D() > 250.0f)
-						continue; // nothing, or a neighbouring prop first
-					hits.push_back(hit.endpos);
-					sum += hit.endpos;
-				}
-			if (hits.size() < 3)
-				continue;
+			return staticpropmgr != nullptr && staticpropmgr->IsStaticProp(handle);
+		}
+		TraceType_t GetTraceType() const override { return TRACE_EVERYTHING; }
+	} propsOnly;
+	for (const RawProp& raw : rawProps)
+	{
+		if (enginetrace == nullptr)
+		{
+			if (raw.isThinTree)
+				props.push_back({raw.pos, 48.0f});
+			continue;
+		}
+		Vector sum(0, 0, 0);
+		std::vector<Vector> hits;
+		const float baseZ = raw.isThinTree ? raw.pos.z : raw.floorZ;
+		const float h0 = raw.isThinTree ? 48.0f : 36.0f;
+		const float h1 = raw.isThinTree ? 110.0f : 88.0f;
+		for (const float height : {h0, h1})
+			for (int k = 0; k < 8; ++k)
+			{
+				const float angle = k * 0.785398f;
+				const Vector dir(std::cos(angle), std::sin(angle), 0.0f);
+				const Vector top(raw.pos.x, raw.pos.y, baseZ + height);
+				Ray_t ray;
+				ray.Init(top + dir * 360.0f, top);
+				trace_t hit;
+				enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &propsOnly, &hit);
+				if (hit.startsolid || hit.fraction >= 1.0f || hit.plane.normal.z >= 0.7f ||
+					(hit.endpos - top).Length2D() > 260.0f)
+					continue; // nothing, drivable flat surface, or a distant neighbouring prop
+				hits.push_back(hit.endpos);
+				sum += hit.endpos;
+			}
+		if (hits.size() >= 2)
+		{
 			Vector centre = sum / static_cast<float>(hits.size());
-			centre.z = prop.pos.z;
+			centre.z = baseZ;
 			float radius = 0.0f;
 			for (const Vector& h : hits)
 				radius = (std::max)(radius, (h - centre).Length2D());
-			maxShift = (std::max)(maxShift, (centre - prop.pos).Length2D());
-			prop.pos = centre;
-			prop.radius = (std::max)(48.0f, (std::min)(radius + 16.0f, 200.0f));
+			maxShift = (std::max)(maxShift, (centre - raw.pos).Length2D());
+			const float minR = raw.isThinTree ? 48.0f : 36.0f;
+			props.push_back({centre, (std::max)(minR, (std::min)(radius + 16.0f, 220.0f))});
 			++probed;
 		}
-	RCBOT_DIAG("[RCBOT2] vehicle-nav static-props map=%s thin-solid=%zu probed=%d max_shift=%.0f\n", map, props.size(),
-		probed, maxShift);
+		else if (raw.isThinTree)
+		{
+			props.push_back({raw.pos, 48.0f});
+		}
+	}
+	RCBOT_DIAG("[RCBOT2] vehicle-nav static-props map=%s candidates=%zu solid-obstacles=%zu probed=%d max_shift=%.0f\n",
+		map, rawProps.size(), props.size(), probed, maxShift);
 	return props;
 }
 
@@ -3881,6 +3983,16 @@ bool VehicleClipBlocks(const Vector& from, const Vector& to, float width)
 	return hit.DidHit() && (!hit.startsolid || hit.allsolid);
 }
 
+bool IsVehicleAreaNarrowAt(const Vector &point, float width)
+{
+	if (!IsLoaded())
+		return false;
+	const CNavArea* area = TheNavMesh->GetNavArea(point + Vector(0.0f, 0.0f, 32.0f), 160.0f);
+	if (area == nullptr)
+		area = TheNavMesh->GetNearestNavArea(point, 200.0f, false, false);
+	return area == nullptr || AreaVehicleNarrow(area, width);
+}
+
 PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, float width, bool allowPartial,
 	float maxWaterDepth, const edict_t* drivenVehicle, float maxClimbDeg)
 {
@@ -3944,16 +4056,37 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 	const std::unordered_set<unsigned> blockedStartExits = drivenVehicle != nullptr ?
 		StartExitsThroughBuildings(drivenVehicle, from, startArea, width) : std::unordered_set<unsigned>();
 	bool full = false;
+	// TODO 45: Pass 1 (strictNarrow = true) hard-blocks narrow infantry ramps / prop-choked gaps so
+	// vehicles take real vehicle gates even on long detours. Only if Pass 1 fails completely do we
+	// fall back to Pass 2 (soft narrow penalties) so vehicles are never stranded in tight pockets.
 	if (!blockedStartExits.empty())
 	{
 		full = NavAreaBuildPath(startArea, goalArea, &to, VehicleNavMeshCost(width, maxWaterDepth, clips, &occupied,
-			startArea, &blockedStartExits), &closestArea) && closestArea == goalArea;
-		RCBOT_DIAG("[RCBOT2] vehicle-nav start-exits-blocked=%zu full=%d\n", blockedStartExits.size(), full ? 1 : 0);
+			startArea, &blockedStartExits, true, from, to), &closestArea) && closestArea == goalArea;
+		RCBOT_DIAG("[RCBOT2] vehicle-nav start-exits-blocked=%zu full=%d strict=1\n", blockedStartExits.size(), full ? 1 : 0);
 	}
-	// Every free exit failed: plan as before (the detour planner may still find a way).
 	if (!full)
-		full = NavAreaBuildPath(startArea, goalArea, &to, VehicleNavMeshCost(width, maxWaterDepth, clips, &occupied), &closestArea) &&
-			closestArea == goalArea;
+		full = NavAreaBuildPath(startArea, goalArea, &to, VehicleNavMeshCost(width, maxWaterDepth, clips, &occupied,
+			startArea, nullptr, true, from, to), &closestArea) && closestArea == goalArea;
+	// Emergency fallback when no wide vehicle path exists on the map between start and goal.
+	bool usedNarrowFallback = false;
+	if (!full && !blockedStartExits.empty())
+	{
+		full = NavAreaBuildPath(startArea, goalArea, &to, VehicleNavMeshCost(width, maxWaterDepth, clips, &occupied,
+			startArea, &blockedStartExits, false, from, to), &closestArea) && closestArea == goalArea;
+		if (full)
+			usedNarrowFallback = true;
+	}
+	if (!full)
+	{
+		full = NavAreaBuildPath(startArea, goalArea, &to, VehicleNavMeshCost(width, maxWaterDepth, clips, &occupied,
+			startArea, nullptr, false, from, to), &closestArea) && closestArea == goalArea;
+		if (full)
+			usedNarrowFallback = true;
+	}
+	if (usedNarrowFallback && drivenVehicle != nullptr)
+		RCBOT_DIAG("[RCBOT2] vehicle-nav narrow-fallback width=%.0f from=(%.0f %.0f) to=(%.0f %.0f)\n",
+			width, from.x, from.y, to.x, to.y);
 	Vector goal = to;
 	if (!full)
 	{
@@ -4064,14 +4197,21 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 			}
 			approach.z = area->GetZ(approach);
 			{
-				// The straight run to the entry must be clear for most of the hull.
+				// The straight run to the entry must be clear for most of the hull (world + solid static props).
 				const float probe = width * 0.4f;
 				Ray_t ray;
 				ray.Init(approach + Vector(0.0f, 0.0f, 40.0f), entry + Vector(0.0f, 0.0f, 40.0f),
 					Vector(-probe, -probe, 0.0f), Vector(probe, probe, 32.0f));
-				CTraceFilterWorldOnly filter;
+				struct WorldAndStaticProps : public CTraceFilter
+				{
+					bool ShouldHitEntity(IHandleEntity* handle, int) override
+					{
+						return staticpropmgr != nullptr && staticpropmgr->IsStaticProp(handle);
+					}
+					TraceType_t GetTraceType() const override { return TRACE_EVERYTHING; }
+				} filter;
 				trace_t hit;
-				enginetrace->TraceRay(ray, MASK_PLAYERSOLID_BRUSHONLY, &filter, &hit);
+				enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &filter, &hit);
 				if (hit.startsolid || hit.fraction < 1.0f)
 				{
 					++rejTrace;

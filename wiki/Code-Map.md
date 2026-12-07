@@ -36,10 +36,11 @@ Synergy, FF ... files that Empires does not use). `scripts/` and `tools/` are co
 | `bot_empires_doors.h` | SDK-free BSP door/button link parser and live built-state helpers for destructible map models/ramps (`scripts/run_doors_tests.sh`). |
 | `bot_empires_match_flow.cpp` | Match-flow telemetry (debug log only): team status every 30 game seconds and building/vehicle events, checked by `scripts/match_flow.py` against `MATCH_FLOW.md`. |
 | `bot_empires_team_economy.h` | Shared money picture (reserve, buyer choice). Pure logic. |
-| `bot_empires_vehicle.cpp` / `bot_empires_vehicle_loadout.h` / `_aim.h` / `_context_steer.h` / `_wreck_clear.h` | Everything vehicles: buy, enter, drive, fight, retreat/repair, ammo, adopt, Bill Nye, test hooks (`tickEmpiresVehicle`). Loadout choice, turret aim geometry, tight-passage context steering, and factory wreck-clearing logic live in the headers. |
+| `bot_empires_vehicle.cpp` / `bot_empires_vehicle_{acquire,combat,drive,exit,repair}.cpp` / `bot_empires_vehicle_loadout.h` / `_aim.h` / `_context_steer.h` / `_wreck_clear.h` | Everything vehicles: buy, enter, drive, fight, retreat/repair, ammo, adopt, Bill Nye, test hooks (`tickEmpiresVehicle`). Loadout choice, turret aim geometry, tight-passage context steering, and factory wreck-clearing logic live in the headers. |
 | `bot_empires_lawliet.cpp` / `.h` | Lawliet APC rush: team coordinator (about 0.5 s), crew tasks, UserCmd overrides. Policy in header (unit tested). |
 | `bot_empires_engineer.cpp` | Engineer support targets, repair/build/resupply actions, interruption for combat. |
-| `bot_empires_engibot.cpp` | EngiBot purchase via chat, limit/leash, cleanup; team resource ledger read/write. |
+| `bot_empires_engibot.h` / `.cpp` | EngiBot chat purchase, free-ticket refund, round-start spawning, limit/leash, cleanup; team resource ledger and ticket balance read/write (`scripts/run_engibot_tests.sh`). |
+| `bot_empires_action_owner.h` | Central per-tick action/capability arbitration across infantry, engineer, commander, and vehicle modes (`scripts/run_action_owner_tests.sh`). |
 | `bot_empires_build_request.h/.cpp` | Team-chat building requests to a bot commander (words, queue, answers) and renaming bots; placement in `bot_empires_commander_economy.cpp`. |
 | `bot_empires_turret_build.cpp` / `bot_empires_turret_plan.h` | Refinery MG/ML turret placement and rank-30+ upgrades (`scripts/run_turret_plan_tests.sh`). |
 | `bot_empires_deployables.cpp` | Refinery three-part wall and radar/camera behind it (engineer kit items 4/5/6). |

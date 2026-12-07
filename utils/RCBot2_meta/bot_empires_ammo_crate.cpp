@@ -6,6 +6,7 @@
 // vehicles within 1000 every second (RE vehicle-driving.md "Vehicle ammo"); the driver then picks
 // it as its nearest source (step 2). Cooldown: m_flEngineerNextSupply.
 #include "bot_empires.h"
+#include "bot_buttons.h"
 #include "bot_empires_world_snapshot.h"
 #include "bot_globals.h"
 #include "bot_getprop.h"
@@ -240,11 +241,34 @@ void EmpiresRecordInfantryAmmoCall(edict_t* player)
 	call->until = gpGlobals->curtime + 40.0f;
 }
 
+void CBotEmpires::abortEmpiresAmmoCrate(const char* reason)
+{
+	const char* why = (reason != nullptr && reason[0] != '\0') ? reason : "preempted";
+	if (m_iAmmoCrateStage != 0)
+	{
+		const int userId = (engine != nullptr && m_pEdict != nullptr && !m_pEdict->IsFree())
+			? engine->GetPlayerUserId(m_pEdict) : -1;
+		EmpiresAmmoRequest* r = EmpiresAmmoRequestForVehicle(getTeam(), m_iAmmoCrateVehicle, false);
+		if (r != nullptr && r->engineerUserId == userId)
+			r->engineerUserId = -1;
+		RCBOT_DIAG("[RCBOT2] ammo-crate end userid=%d veh=%d reason=preempted-%s tries=%d\n",
+			userId, m_iAmmoCrateVehicle, why, m_iAmmoCrateTries);
+		if (m_iAmmoCrateStage >= 3 && m_pButtons != nullptr)
+			m_pButtons->letGo(IN_ATTACK);
+		m_iAmmoCrateStage = 0;
+		m_iAmmoCrateVehicle = -1;
+		m_bAmmoCrateMove = false;
+	}
+	if (isEmpiresEngineerResupplyActionActive())
+		failEmpiresEngineerResupplyAction(why);
+}
+
 bool CBotEmpires::handleEmpiresAmmoRequest()
 {
 	const char* busy = gpGlobals == nullptr || engine == nullptr || m_pPlayerInfo == nullptr || m_pPlayerInfo->IsDead() ||
 		!isEmpiresEngineerClass() ? "" : empiresVehicleOwnsBot() ? "vehicle" : m_iReviveTarget != 0 ? "revive" :
-		m_iBuildAssignStage > 0 ? "build-assign" : commanderDutyBlocksSideTasks() ? "commander" : m_bTurretBuildArmed || m_iTurretBuilding > 0 ? "turret" : nullptr;
+		m_iBuildAssignStage > 0 ? "build-assign" : m_deploy.stage >= 2 ? "deploy" :
+		commanderDutyBlocksSideTasks() ? "commander" : m_bTurretBuildArmed || m_iTurretBuilding > 0 ? "turret" : nullptr;
 	if (busy != nullptr)
 	{
 		float openDist = 0.0f;
@@ -255,13 +279,7 @@ bool CBotEmpires::handleEmpiresAmmoRequest()
 			RCBOT_DIAG("[RCBOT2] ammo-crate busy userid=%d reason=%s\n", engine->GetPlayerUserId(m_pEdict), busy);
 		}
 		if (m_iAmmoCrateStage != 0)
-		{
-			EmpiresAmmoRequest* r = EmpiresAmmoRequestForVehicle(getTeam(), m_iAmmoCrateVehicle, false);
-			if (r != nullptr && r->engineerUserId == engine->GetPlayerUserId(m_pEdict))
-				r->engineerUserId = -1;
-			m_iAmmoCrateStage = 0;
-			m_iAmmoCrateVehicle = -1;
-		}
+			abortEmpiresAmmoCrate(busy[0] != '\0' ? busy : "ineligible");
 		return false;
 	}
 	const float now = gpGlobals->curtime;
@@ -304,6 +322,7 @@ bool CBotEmpires::handleEmpiresAmmoRequest()
 			m_flAmmoCrateNextSearch = now + 2.0f;
 			return false; // cooldown: another engineer may take it
 		}
+		releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::AMMO_CRATE_PLACE, "ammo-crate");
 		m_iAmmoCrateStage = 1;
 		m_iAmmoCrateVehicle = req->vehicle;
 		m_iAmmoCrateTries = 0;

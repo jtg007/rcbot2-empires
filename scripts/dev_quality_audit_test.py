@@ -45,6 +45,8 @@ def main():
                 "[RCBOT2] goal-roam fail userid=9 type=defend entity=444 class=emp_building_armory reason=route-ended\n"
                 "[RCBOT2] goal-roam fail userid=9 type=defend entity=444 class=emp_building_armory reason=route-ended\n"
                 "[RCBOT2] goal-roam fail userid=9 type=defend entity=444 class=emp_building_armory reason=route-ended\n"
+                "[RCBOT_DIAG] owner-conflict userid=2 phase=handleWeapons winner=build_assignment second=turret_refinery count=2 active=build_assignment+turret_refinery suppressed=0\n"
+                "[RCBOT_DIAG] cmd-clobber userid=4 owner=commander_move reason=attack-stripped before_btn=0x1 after_btn=0x0 stripped=0x1 move=(320,0)->(320,0) view=(0.0,90.0)->(0.0,90.0) enemy=1 ladder=0 conflict=0 suppressed=0\n"
             )
         # Snapshots: 2 bots pass within 200 HU without either dying + 2 friendly vehicles clumped + origin hover.
         with open(os.path.join(ses_dir, "snapshots.jsonl"), "w") as f:
@@ -76,6 +78,10 @@ def main():
         expect(levels["goal_roam_loops"] == "FAIL", "detects goal-roam fail loop")
         expect(levels["stuck_share"] == "FAIL", "detects high stuck share")
         expect(levels["idle_share"] == "FAIL", "detects high idle share")
+        expect(levels["owner_conflicts"] == "FAIL", "detects owner-conflict")
+        expect(levels["cmd_clobbers"] == "FAIL", "detects severe cmd-clobber")
+        expect(bad["owner_conflicts"] == 1 and bad["cmd_clobbers"] == 1 and bad["cmd_clobbers_severe"] == 1,
+               "counts owner-conflicts and severe cmd-clobbers")
         expect(levels["camera_origin_hover"] == "WARN", "detects origin-hovering commander")
         expect(levels["vehicle_clumping_<320HU"] == "WARN", "detects vehicle clumping")
         expect(bad["snapshots"]["close_encounters"] == 1 and bad["snapshots"]["close_no_death"] == 1,
@@ -95,6 +101,25 @@ def main():
             )
         good = qa.audit_run(good_dir)
         expect(good["fail_count"] == 0, f"clean run has 0 FAILs (got {good['fail_count']})")
+        good_levels = {c["name"]: c["level"] for c in good["checks"]}
+        expect(good_levels["owner_conflicts"] == "PASS" and good_levels["cmd_clobbers"] == "PASS",
+               "clean run passes arbitration checks")
+
+        # 2b. Non-severe cmd-clobber (e.g. view-overridden) warns without failing.
+        warn_dir = os.path.join(tmp, "warn-clobber-run")
+        os.makedirs(warn_dir)
+        with open(os.path.join(warn_dir, "summary.txt"), "w") as f:
+            f.write("TOTAL  6000  650000  12  1  30  300  15  18  2  0\nCrashes: none\n")
+        with open(os.path.join(warn_dir, "server.log"), "w") as f:
+            f.write(
+                "[RCBOT_DIAG] cmd-clobber userid=3 owner=vehicle reason=view-overridden before_btn=0x0 after_btn=0x0 stripped=0x0 move=(0,0)->(0,0) view=(-5.7,137.1)->(0.0,0.0) enemy=0 ladder=0 conflict=0 suppressed=0\n"
+            )
+        warn_res = qa.audit_run(warn_dir)
+        warn_levels = {c["name"]: c["level"] for c in warn_res["checks"]}
+        expect(warn_levels["owner_conflicts"] == "PASS", "no owner-conflict passes")
+        expect(warn_levels["cmd_clobbers"] == "WARN", "non-severe cmd-clobber warns")
+        expect(warn_res["cmd_clobbers"] == 1 and warn_res["cmd_clobbers_severe"] == 0,
+               "tracks non-severe cmd-clobber counts")
 
         # 3. Team plan package (TODO 25-32): lanes, build-up, fight flow, frames, lane spawns, all-in defense.
         plan_dir = os.path.join(tmp, "plan-run")

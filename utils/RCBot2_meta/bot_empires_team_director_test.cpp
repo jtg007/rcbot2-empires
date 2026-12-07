@@ -532,6 +532,62 @@ int main()
 		const DynamicClassDecision d2 = DecideDynamicClassSwitch(in);
 		Check(d2.toClass != 2, "disallowed Grenadier is never selected");
 	}
+	// TODO 42: Initial auto-class selection applies engineer_quota right from spawn 0.
+	{
+		InitialClassInput init;
+		init.engineerQuotaSetting = -1;
+		init.engineerMaxSharePct = 40;
+		init.needAutoCommander = true;
+		int picked[4] = {};
+		for (int i = 0; i < 14; ++i)
+		{
+			// Once the first engineer joins and takes commander, needAutoCommander clears.
+			if (i == 1)
+				init.needAutoCommander = false;
+			const int cls = ChooseInitialAutoClass(init);
+			Check(cls >= 0 && cls <= 3, "ChooseInitialAutoClass returns valid class");
+			++picked[cls];
+			++init.counts[cls];
+			++init.totalPlayers;
+		}
+		Check(picked[3] >= 4, "14-player team spawns with >= 4 engineers at match start");
+		Check(picked[0] >= 1, "14-player team spawns with scouts (no parity bug)");
+		Check(picked[1] >= 3, "14-player team spawns with riflemen");
+		Check(picked[2] >= 2, "14-player team spawns with grenadiers");
+
+		// Respects allowed_classes mask when Engineer is disallowed.
+		InitialClassInput noEng;
+		noEng.allowed[3] = false;
+		Check(ChooseInitialAutoClass(noEng) != 3, "ChooseInitialAutoClass respects disallowed Engineer");
+	}
+	// TODO 39: Dense bot-squad lane rank, lane-preserving hold role, least-populated fallback, relaxed sector leash.
+	{
+		const int twoLanes[2] = { FLANK_A, FLANK_B };
+		Check(SquadMapLaneByRank(0, false, twoLanes, 2) == FLANK_A &&
+			SquadMapLaneByRank(1, false, twoLanes, 2) == FLANK_B,
+			"dense bot squad ranks 0/1 spread cleanly across A and B even with sparse squad IDs");
+		Check(SquadMapLaneByRank(0, true, twoLanes, 2) == FLANK_NONE, "human-led squad gets FLANK_NONE");
+
+		// Flank B squad has NO hold goal on side B (only own-rax on side A), but has a push goal on side B -> stays PUSH!
+		const int holdSides[1] = { FLANK_A };
+		const int pushSides[2] = { FLANK_A, FLANK_B };
+		Check(ResolveLaneHoldRole(ROLE_HOLD, FLANK_B, holdSides, 1, pushSides, 2, -1) == ROLE_PUSH,
+			"flank B does not abandon side B to hold side A's barracks");
+		Check(ResolveLaneHoldRole(ROLE_HOLD, FLANK_A, holdSides, 1, pushSides, 2, -1) == ROLE_HOLD,
+			"flank A holds its own lane's barracks");
+		Check(ResolveLaneHoldRole(ROLE_HOLD, FLANK_B, holdSides, 1, pushSides, 2, 0) == ROLE_HOLD,
+			"active BASE_ALERT on hold goal still allows hold response");
+
+		const int counts[3] = { 5, 1, 3 };
+		Check(PickLeastPopulatedGoal(counts, 3) == 1, "unassigned bots fill least-populated lane goal");
+
+		Check(SectorOrderLeashRadius(2, false, ROLE_HOLD, false, 240.0f) == 500.0f,
+			"human commander Attack-Location keeps 500 HU leash");
+		Check(SectorOrderLeashRadius(2, true, ROLE_HOLD, false, 240.0f) >= 1300.0f,
+			"bot director ROLE_HOLD widens leash beyond 500 HU");
+		Check(SectorOrderLeashRadius(2, true, ROLE_HOLD, true, 240.0f) >= 1900.0f,
+			"bot director ROLE_HOLD does not yank during active combat");
+	}
 	if (g_failures == 0)
 		std::printf("team director tests PASS\n");
 	return g_failures == 0 ? 0 : 1;

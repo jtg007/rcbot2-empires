@@ -361,6 +361,7 @@ bool CBotEmpires::armEmpiresSeismicThrow(const float now, const int userId, cons
 		return false;
 	}
 	++m_iSeismicBurstThrows;
+	releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::OBJECTIVE_ATTACK, "seismic");
 	cancelNavigationAttempt("seismic");
 	m_pSchedules->freeMemory();
 	if (m_bEmpiresNavGoalActive)

@@ -10,6 +10,7 @@ namespace RCBotEmpiresSquadJoin
 	// observations come from m_iSquad; no maximum squad ID is exposed by the
 	// current game/SDK interface.
 	static const int kEmpiresSquadCapacity = 5;
+	static const int kHumanPresentSquadCapacity = 4; // leave 1 slot free when any human is on the server
 	static const int kMaximumJoinAttempts = 3;
 
 	struct SquadObservation
@@ -35,20 +36,22 @@ namespace RCBotEmpiresSquadJoin
 		int lowestUnassignedUserId = 0;
 		int currentUserId = 0;
 		int targetSize = kEmpiresSquadCapacity; // TODO 32: fill a bot squad only up to this size
+		bool humanPresent = false; // playtest 06.12.: cap bot squads at 4 when a human is on the server
 		std::vector<SquadObservation> squads;
 	};
 
 	// TODO 32 (user 29.11.: why are the bots not in squads?): bots filled one squad up to 5, so a team with 4-5
 	// free bots had a single squad and no lanes. One squad per lane instead: 4-5 free bots -> 2 squads, from
-	// 6 -> 3, each at most 5 (Empires limit) and at least 2.
-	inline int LaneSquadSize(int freeBots)
+	// 6 -> 3, each at most 5 (or 4 when a human is on the server) and at least 2.
+	inline int LaneSquadSize(int freeBots, bool humanPresent = false)
 	{
+		const int cap = humanPresent ? kHumanPresentSquadCapacity : kEmpiresSquadCapacity;
 		const int squads = freeBots >= 6 ? 3 : (freeBots >= 4 ? 2 : 1);
 		int size = (freeBots + squads - 1) / squads;
 		if (size < 2)
 			size = 2;
-		if (size > kEmpiresSquadCapacity)
-			size = kEmpiresSquadCapacity;
+		if (size > cap)
+			size = cap;
 		return size;
 	}
 
@@ -72,13 +75,15 @@ namespace RCBotEmpiresSquadJoin
 				return a.id < b.id;
 			});
 
+		const int cap = input.humanPresent ? kHumanPresentSquadCapacity : kEmpiresSquadCapacity;
+		const int maxFill = (std::min)(input.targetSize, cap);
 		int highestSquadId = 0;
 		for (const SquadObservation& squad : squads)
 		{
 			if (squad.id <= 0)
 				continue;
 			highestSquadId = (std::max)(highestSquadId, squad.id);
-			if (!squad.humanOwned && squad.members < (std::min)(input.targetSize, kEmpiresSquadCapacity))
+			if (!squad.humanOwned && squad.members < maxFill)
 				return { Status::JOIN, squad.id };
 		}
 

@@ -59,6 +59,18 @@ RE_JUMP_COUNT = re.compile(
 RE_STALL_ESCALATE = re.compile(
     r"\[RCBOT2\] stall-escalate\b(.*)"
 )
+RE_OWNER_CONFLICT = re.compile(
+    r"\[RCBOT_DIAG\] owner-conflict\b(.*)"
+)
+RE_CMD_CLOBBER = re.compile(
+    r"\[RCBOT_DIAG\] cmd-clobber\b(.*)"
+)
+SEVERE_CLOBBER_REASONS = frozenset({
+    "ladder-btn-stripped",
+    "attack-stripped",
+    "allowed-btn-stripped",
+    "seated-foot-btn-leak",
+})
 RE_PAIR = re.compile(r"(\w+)=([^\s]+)")
 RE_US = re.compile(r"\bus=(\d+)\b")
 RE_TOTAL_ROW = re.compile(
@@ -291,6 +303,11 @@ def audit_run(run_dir, session_override=None, short_scenario=False):
         "cpu_spikes_15ms": 0,
         "stall_escalate_total": 0,
         "stall_escalate_by_who": {},
+        "owner_conflicts": 0,
+        "owner_conflicts_by_pair": {},
+        "cmd_clobbers": 0,
+        "cmd_clobbers_severe": 0,
+        "cmd_clobbers_by_reason": {},
         "match_flow_deviations": [],
         # 29.11. playtest 184942 package (TODO 25-32)
         "buildup_done": {},
@@ -335,6 +352,8 @@ def audit_run(run_dir, session_override=None, short_scenario=False):
                         metrics["session_dir"] = cand
 
     stall_counts = collections.Counter()
+    owner_conflict_counts = collections.Counter()
+    cmd_clobber_counts = collections.Counter()
     reload_streak = {}  # uid -> (weapon, clip, count)
     reload_looped = set()
     roam_fail_counts = collections.Counter()  # (uid, entity) -> count
@@ -493,6 +512,22 @@ def audit_run(run_dir, session_override=None, short_scenario=False):
             key = f"{fields.get('who', '?')}:{fields.get('reason', '?')}"
             stall_counts[key] += 1
 
+        m = RE_OWNER_CONFLICT.search(line)
+        if m:
+            metrics["owner_conflicts"] += 1
+            fields = dict(RE_PAIR.findall(m.group(1)))
+            owner_conflict_counts[fields.get("active", "?")] += 1
+
+        m = RE_CMD_CLOBBER.search(line)
+        if m:
+            metrics["cmd_clobbers"] += 1
+            fields = dict(RE_PAIR.findall(m.group(1)))
+            reason = fields.get("reason", "?")
+            owner = fields.get("owner", "?")
+            if reason in SEVERE_CLOBBER_REASONS:
+                metrics["cmd_clobbers_severe"] += 1
+            cmd_clobber_counts[f"{owner}:{reason}"] += 1
+
         if ("[RCBOT2] nav-detour " in line or "[RCBOT2] vehicle-nav " in line or "[RCBOT2] threat-map " in line):
             um = RE_US.search(line)
             if um:
@@ -507,6 +542,8 @@ def audit_run(run_dir, session_override=None, short_scenario=False):
     metrics.pop("skirmish_secs", None)
     metrics["goal_roam_fail_loops"] = sum(1 for _, c in roam_fail_counts.items() if c >= 5)
     metrics["stall_escalate_by_who"] = dict(stall_counts.most_common(12))
+    metrics["owner_conflicts_by_pair"] = dict(owner_conflict_counts.most_common(12))
+    metrics["cmd_clobbers_by_reason"] = dict(cmd_clobber_counts.most_common(12))
 
     # Match flow rules (MATCH_FLOW.md) — only meaningful in full matches, not short scenarios.
     flow_path = os.path.join(REPO_ROOT, "MATCH_FLOW.md")
@@ -621,10 +658,19 @@ def audit_run(run_dir, session_override=None, short_scenario=False):
         else:
             check("economy", "match_flow", "PASS", "0 deviations")
 
-    # 5. Realism & escalations
+    # 5. Realism, arbitration smoke detectors & escalations
     check("realism", "field_class_switch_suicide",
           "FAIL" if metrics["class_switch_field_kills"] > 0 else "PASS",
           f"total={metrics['class_switch_kills']} in_field={metrics['class_switch_field_kills']}")
+    conflict_top = ", ".join(f"{k}={v}" for k, v in list(metrics["owner_conflicts_by_pair"].items())[:4])
+    check("arbitration", "owner_conflicts",
+          "FAIL" if metrics["owner_conflicts"] > 0 else "PASS",
+          f"{metrics['owner_conflicts']} event(s)" + (f" ({conflict_top})" if conflict_top else ""))
+    clobber_top = ", ".join(f"{k}={v}" for k, v in list(metrics["cmd_clobbers_by_reason"].items())[:4])
+    check("arbitration", "cmd_clobbers",
+          "FAIL" if metrics["cmd_clobbers_severe"] > 0 else ("WARN" if metrics["cmd_clobbers"] > 0 else "PASS"),
+          f"total={metrics['cmd_clobbers']} severe={metrics['cmd_clobbers_severe']}" +
+          (f" ({clobber_top})" if clobber_top else ""))
 
     # 6. Performance
     check("perf", "cpu_spikes_>=15ms",
@@ -693,6 +739,8 @@ def print_compare(a, b):
         ("field class-kill", a["class_switch_field_kills"], b["class_switch_field_kills"], False),
         ("vehicle give-ups", a["vehicle_give_ups"], b["vehicle_give_ups"], False),
         ("goal-roam loops", a["goal_roam_fail_loops"], b["goal_roam_fail_loops"], False),
+        ("owner-conflicts", a.get("owner_conflicts", 0), b.get("owner_conflicts", 0), False),
+        ("cmd-clobbers", a.get("cmd_clobbers", 0), b.get("cmd_clobbers", 0), False),
         ("CPU max (ms)", round(a["cpu_max_us"] / 1000.0, 1), round(b["cpu_max_us"] / 1000.0, 1), False),
         ("bot frames>=15ms", a.get("bot_frames_15ms", 0), b.get("bot_frames_15ms", 0), False),
         ("skirmish median s", a.get("skirmish_median_secs", 0.0), b.get("skirmish_median_secs", 0.0), True),

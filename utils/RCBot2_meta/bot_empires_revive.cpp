@@ -111,11 +111,31 @@ Vector RagdollOrigin(edict_t* ragdoll, edict_t* player)
 }
 } // namespace
 
+void CBotEmpires::abortEmpiresRevive(const char* reason)
+{
+	if (m_iReviveTarget == 0)
+		return;
+	const int userId = (engine != nullptr && m_pEdict != nullptr && !m_pEdict->IsFree())
+		? engine->GetPlayerUserId(m_pEdict) : -1;
+	RCBOT_DIAG("[RCBOT2] revive end kind=%s userid=%d target=%d reason=preempted-%s sent=%d\n",
+		RCBotEmpiresVacancyRevive::EngineerToolReviveLogTag(), userId, m_iReviveTarget,
+		(reason != nullptr && reason[0] != '\0') ? reason : "preempted",
+		m_flReviveSent > 0.0f ? 1 : 0);
+	if (m_iReviveTarget > 0 && m_iReviveTarget <= MAX_PLAYERS &&
+		s_reviveClaim[m_iReviveTarget].engineerUserId == userId)
+		s_reviveClaim[m_iReviveTarget].until = 0.0f;
+	m_iReviveTarget = 0;
+	m_flReviveSent = 0.0f;
+}
+
 bool CBotEmpires::handleEmpiresRevive()
 {
 	if (gpGlobals == nullptr || engine == nullptr || playerinfomanager == nullptr || helpers == nullptr ||
 		!isEmpiresEngineerClass())
+	{
+		abortEmpiresRevive("ineligible");
 		return false;
+	}
 	// Revive skill active: the byte Command_emp_revive checks on the reviver.
 	const CBaseEntity* self = BaseOf(m_pEdict);
 	if (self == nullptr || !EmpiresBinaryOffsetsTrusted() || reinterpret_cast<const char*>(self)[0x121f] == 0)
@@ -248,6 +268,11 @@ bool CBotEmpires::handleEmpiresRevive()
 			}
 			return false;
 		}
+		releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::HEAL_REVIVE, "revive");
+		if (m_iBuildAssignStage > 0)
+			abortEmpiresBuildAssignment("revive");
+		if (m_iHealTarget != 0 || m_bHealAttacking)
+			endEmpiresHeal("revive", 0.0f);
 		m_iReviveTarget = engine->IndexOfEdict(target);
 		m_iReviveTargetUserId = engine->GetPlayerUserId(target);
 		m_flReviveUntil = now + kReviveProgressWindow;

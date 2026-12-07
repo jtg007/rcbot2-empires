@@ -96,8 +96,12 @@ bool BlockInfantryEdgeNearestOnPath(const Vector &position, const std::vector<un
 // Blocks every area link whose line between the area centres passes through the box
 // (a closed door covers several links). Returns how many links were blocked.
 // keepFromArea >= 0: links leaving that area stay open (the bot stands in it, TODO 8.1a).
+// infantryOnly=true: when seconds <= 0, stores links in infantry-only permanent blocks so
+// low infantry curbs (< 20 HU) never shut down wide vehicle base gates.
 int BlockEdgesThroughBox(const Vector &mins, const Vector &maxs, float seconds, bool learned = true,
-	const Vector *keepEscapeFrom = nullptr, int keepFromArea = -1);
+	const Vector *keepEscapeFrom = nullptr, int keepFromArea = -1, bool infantryOnly = false);
+// True when the navmesh area at point is too narrow (or prop-choked) for a vehicle of width.
+bool IsVehicleAreaNarrowAt(const Vector &point, float width);
 // Links of areas under the box whose shared edge lies behind it, seen from 'from'.
 int BlockEdgesBehindBox(const Vector &from, const Vector &mins, const Vector &maxs, float seconds);
 // True iff edict is a built, solid emp_eng_map_brush or emp_eng_map_model (unbuilt holograms return false).

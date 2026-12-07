@@ -176,10 +176,14 @@ struct Loadout
 	int chassis = 2;
 	int cannonSlot = 0;       // -1 when none (jeep)
 	int cannonWeapon = kWeaponStdCannon;
+	int cannonSlot2 = -1;     // BE Heavy second large cannon slot (scripts/vehicle_imp_heavy_tank.txt slot 1)
+	int cannonWeapon2 = -1;
 	int mgSlot = 1;           // -1 when none (jeep)
 	int mgWeapon = kWeaponStdMg;
 	int missileSlot = -1;     // 3.10f: missile launcher slot, -1 when none
 	int missileWeapon = -1;
+	int missileSlot2 = -1;    // NF Heavy second large missile slot (scripts/vehicle_nf_heavy_tank.txt slot 3)
+	int missileWeapon2 = -1;
 	int armorType = kArmorPlain;
 	int armorLevels[4] = {2, 2, 2, 2}; // front, rear, left, right
 	int engine = kEngineLightStd;
@@ -197,6 +201,7 @@ struct ChassisProfile
 	int chassisCost;
 	int maxWeight;
 	int cannonSlot;
+	int cannonSlot2; // second type-1 cannon slot (BE Heavy slot 1), else -1
 	int mgSlot;
 	int mgWeapon;
 	int mgCost;
@@ -206,31 +211,31 @@ struct ChassisProfile
 	int stdEngineCost;
 	int gasEngine;
 	int gasEngineCost;
-	int missileSlot; // first type-3 weapon_slot (scripts/vehicle_*.txt)
+	int missileSlot;  // first type-3 weapon_slot (scripts/vehicle_*.txt)
+	int missileSlot2; // second type-3 missile slot (NF Heavy slot 3), else -1
 };
 
 inline ChassisProfile ProfileForChassis(bool nf, int chassis)
 {
 	// NF: 2 Light, 3 Med, 5 Heavy. BE: 10 AFV, 11 Med, 13 Heavy.
-	// Slot types from scripts/vehicle_*.txt:
-	//   NF Light (2):  slot 0 cannon (s1), slot 1 MG (s1)
-	//   BE AFV   (10): slot 0 MG (s1),     slot 1 cannon (s1)
-	//   NF Med   (3):  slot 0 cannon (s2), slot 1 MG (s2)
-	//   BE Med   (11): slot 0 cannon (s2), slot 1 MG (s2)
-	//   NF Heavy (5):  slot 0 cannon (s3), slot 1 MG (s3)
-	//   BE Heavy (13): slot 0 cannon (s3), slot 1 cannon (s3), slot 2 MG (s3)
-	// Missile launcher (type 3): slot 2 on all of them, slot 3 on the BE Heavy.
+	// Slot types from scripts/vehicle_*.txt (VPK verified):
+	//   NF Light (2):  slot 0 cannon (s1), slot 1 MG (s1), slot 2 missile (s1)
+	//   BE AFV   (10): slot 0 MG (s1),     slot 1 cannon (s1), slot 2 missile (s1)
+	//   NF Med   (3):  slot 0 cannon (s2), slot 1 MG (s2), slot 2 missile (s2)
+	//   BE Med   (11): slot 0 cannon (s2), slot 1 MG (s2), slot 2 missile (s2)
+	//   NF Heavy (5):  slot 0 cannon (s3), slot 1 MG (s3), slot 2 missile (s3), slot 3 missile (s3)
+	//   BE Heavy (13): slot 0 cannon (s3), slot 1 cannon (s3), slot 2 MG (s3), slot 3 missile (s3)
 	if (chassis == 5)
-		return {5, 820, 580, 0, 1, kWeaponMedChainGun, 60, 50, {6, 4, 5, 5}, kEngineHeavyStd, 40, kEngineHeavyGas, 150, 2};
+		return {5, 820, 580, 0, -1, 1, kWeaponMedChainGun, 60, 50, {6, 4, 5, 5}, kEngineHeavyStd, 40, kEngineHeavyGas, 150, 2, 3};
 	if (chassis == 13)
-		return {13, 850, 550, 0, 2, kWeaponMedChainGun, 60, 50, {6, 4, 5, 5}, kEngineHeavyStd, 40, kEngineHeavyGas, 150, 3};
+		return {13, 850, 550, 0, 1, 2, kWeaponMedChainGun, 60, 50, {6, 4, 5, 5}, kEngineHeavyStd, 40, kEngineHeavyGas, 150, 3, -1};
 	if (chassis == 3)
-		return {3, 170, 435, 0, 1, kWeaponMedChainGun, 60, 50, {4, 3, 3, 3}, kEngineMedStd, 30, kEngineMedGas, 90, 2};
+		return {3, 170, 435, 0, -1, 1, kWeaponMedChainGun, 60, 50, {4, 3, 3, 3}, kEngineMedStd, 30, kEngineMedGas, 90, 2, -1};
 	if (chassis == 11)
-		return {11, 220, 380, 0, 1, kWeaponMedChainGun, 60, 50, {4, 3, 3, 3}, kEngineMedStd, 30, kEngineMedGas, 90, 2};
+		return {11, 220, 380, 0, -1, 1, kWeaponMedChainGun, 60, 50, {4, 3, 3, 3}, kEngineMedStd, 30, kEngineMedGas, 90, 2, -1};
 	if (chassis == 10 || (!nf && chassis != 2))
-		return {10, 60, 320, 1, 0, kWeaponStdMg, 30, 30, {2, 2, 2, 2}, kEngineLightStd, 20, kEngineLightGas, 75, 2};
-	return {2, 110, 260, 0, 1, kWeaponStdMg, 30, 30, {2, 2, 2, 2}, kEngineLightStd, 20, kEngineLightGas, 75, 2};
+		return {10, 60, 320, 1, -1, 0, kWeaponStdMg, 30, 30, {2, 2, 2, 2}, kEngineLightStd, 20, kEngineLightGas, 75, 2, -1};
+	return {2, 110, 260, 0, -1, 1, kWeaponStdMg, 30, 30, {2, 2, 2, 2}, kEngineLightStd, 20, kEngineLightGas, 75, 2, -1};
 }
 
 inline Loadout MakeJeepLoadout(bool nf)
@@ -269,9 +274,51 @@ inline Loadout MakeApcLoadout(bool nf)
 	return out;
 }
 
-// withMissile (3.10f) adds the Standard Missile Launcher. When that exceeds the chassis weight
-// (NF light tank: 270 > 260 with plain engine), rear plates are dropped down to one; if it still
-// does not fit, the missile is left out.
+// Trim armor plates symmetrically (rear first, then sides, then front down to min plates)
+// until totalWeight <= maxWeight so every loadout obeys exact VPK chassis weight limits.
+inline void TrimLoadoutArmorToWeight(Loadout& out, int plateCost, int plateWt)
+{
+	if (plateWt <= 0 || out.totalWeight <= out.maxWeight)
+		return;
+	// Prefer trimming rear down toward 2, then left/right in pairs, then rear->1, then front->2, then front->1.
+	const int phases[4][4] = {
+		{ 1, 2, 3, -1 }, // rear + sides (keep left/right balanced)
+		{ 1, 0, 2, 3 },  // allow front to drop slightly once rear/sides are trimmed
+		{ 2, 3, 1, 0 },
+		{ 0, 1, 2, 3 }
+	};
+	const int minPlates[4][4] = {
+		{ 6, 2, 2, 2 },
+		{ 4, 2, 2, 2 },
+		{ 2, 1, 1, 1 },
+		{ 1, 1, 1, 1 }
+	};
+	for (int phase = 0; phase < 4 && out.totalWeight > out.maxWeight; ++phase)
+	{
+		for (int pass = 0; pass < 6 && out.totalWeight > out.maxWeight; ++pass)
+		{
+			bool trimmed = false;
+			for (int k = 0; k < 4 && out.totalWeight > out.maxWeight; ++k)
+			{
+				const int side = phases[phase][k];
+				if (side < 0 || side > 3)
+					continue;
+				if (out.armorLevels[side] > minPlates[phase][side])
+				{
+					--out.armorLevels[side];
+					out.totalWeight -= plateWt;
+					out.estimatedCost -= plateCost;
+					trimmed = true;
+				}
+			}
+			if (!trimmed)
+				break;
+		}
+	}
+}
+
+// withMissile (3.10f) adds the Standard Missile Launcher. Heavy tanks mount their second heavy
+// weapon slot too (BE Heavy: 2nd cannon in slot 1; NF Heavy: 2nd missile in slot 3 when armed).
 inline Loadout BuildTankLoadout(const ChassisProfile& p, bool useGasEngine, bool useCompositeArmor,
 	bool withMissile = false)
 {
@@ -295,6 +342,17 @@ inline Loadout BuildTankLoadout(const ChassisProfile& p, bool useGasEngine, bool
 	out.estimatedCost = p.chassisCost + 50 + p.mgCost + engineCost + plates * armorPlateCost;
 	out.totalWeight = 50 + p.mgWeight + engineWeight + plates * 15;
 	out.maxWeight = p.maxWeight;
+	if (p.cannonSlot2 >= 0)
+	{
+		Loadout dual = out;
+		dual.cannonSlot2 = p.cannonSlot2;
+		dual.cannonWeapon2 = kWeaponStdCannon;
+		dual.estimatedCost += 50;
+		dual.totalWeight += 50;
+		TrimLoadoutArmorToWeight(dual, armorPlateCost, 15);
+		if (dual.totalWeight <= dual.maxWeight)
+			out = dual;
+	}
 	if (withMissile && p.missileSlot >= 0)
 	{
 		Loadout armed = out;
@@ -302,31 +360,44 @@ inline Loadout BuildTankLoadout(const ChassisProfile& p, bool useGasEngine, bool
 		armed.missileWeapon = kWeaponStdMissile;
 		armed.estimatedCost += kMissileCost;
 		armed.totalWeight += kMissileWeight;
+		if (p.missileSlot2 >= 0)
+		{
+			armed.missileSlot2 = p.missileSlot2;
+			armed.missileWeapon2 = kWeaponStdMissile;
+			armed.estimatedCost += kMissileCost;
+			armed.totalWeight += kMissileWeight;
+		}
 		while (armed.totalWeight > armed.maxWeight && armed.armorLevels[1] > 1)
 		{
 			--armed.armorLevels[1];
 			armed.totalWeight -= 15;
 			armed.estimatedCost -= armorPlateCost;
 		}
+		TrimLoadoutArmorToWeight(armed, armorPlateCost, 15);
 		if (armed.totalWeight <= armed.maxWeight)
 			return armed;
 	}
 	return out;
 }
 
-// Wave 7: Build a tank loadout with explicit weapon/engine/armor selections and automatic
-// weight-trimming so totalWeight never exceeds maxWeight.
+// Wave 7 + Playtest 06.12.: Build a tank loadout with explicit weapon/engine/armor selections,
+// dual Heavy Tank weapons (BE Heavy 2x Cannon, NF Heavy 2x Missile), and strict weight-trimming
+// so totalWeight never exceeds maxWeight.
 inline Loadout BuildCustomTankLoadout(const ChassisProfile& p, int cannonWeapon, int mgWeapon,
-	int missileWeapon, int engineId, int armorType)
+	int missileWeapon, int engineId, int armorType, bool includeSecondSlot = true)
 {
 	Loadout out;
 	out.chassis = p.chassis;
 	out.cannonSlot = p.cannonSlot;
 	out.cannonWeapon = cannonWeapon;
+	out.cannonSlot2 = (includeSecondSlot && p.cannonSlot2 >= 0) ? p.cannonSlot2 : -1;
+	out.cannonWeapon2 = out.cannonSlot2 >= 0 ? cannonWeapon : -1;
 	out.mgSlot = p.mgSlot;
 	out.mgWeapon = mgWeapon;
 	out.missileSlot = (missileWeapon >= 0 && p.missileSlot >= 0) ? p.missileSlot : -1;
 	out.missileWeapon = out.missileSlot >= 0 ? missileWeapon : -1;
+	out.missileSlot2 = (includeSecondSlot && out.missileSlot >= 0 && p.missileSlot2 >= 0) ? p.missileSlot2 : -1;
+	out.missileWeapon2 = out.missileSlot2 >= 0 ? missileWeapon : -1;
 	out.armorType = armorType;
 	out.engine = engineId;
 	out.maxWeight = p.maxWeight;
@@ -344,27 +415,110 @@ inline Loadout BuildCustomTankLoadout(const ChassisProfile& p, int cannonWeapon,
 		WeaponSpecs(out.missileWeapon, misCost, misWt);
 	EngineSpecs(out.engine, engCost, engWt);
 	ArmorSpecs(out.armorType, plateCost, plateWt);
-	out.estimatedCost = p.chassisCost + cannonCost + mgCost + misCost + engCost + plates * plateCost;
-	out.totalWeight = cannonWt + mgWt + misWt + engWt + plates * plateWt;
+	const int cannonCount = out.cannonSlot2 >= 0 ? 2 : 1;
+	const int missileCount = out.missileSlot >= 0 ? (out.missileSlot2 >= 0 ? 2 : 1) : 0;
+	out.estimatedCost = p.chassisCost + cannonCount * cannonCost + mgCost +
+		missileCount * misCost + engCost + plates * plateCost;
+	out.totalWeight = cannonCount * cannonWt + mgWt + missileCount * misWt + engWt + plates * plateWt;
 
-	// Trim rear plates first, then left/right sides (down to 1 plate min) if overweight.
-	const int trimOrder[3] = { 1, 2, 3 };
-	for (int pass = 0; pass < 4 && out.totalWeight > out.maxWeight; ++pass)
+	// Legacy NF light tank with Std Missile drops rear plate first.
+	while (out.totalWeight > out.maxWeight && out.armorLevels[1] > 1 && out.armorLevels[0] <= 2)
 	{
-		for (int side : trimOrder)
-		{
-			if (out.totalWeight > out.maxWeight && out.armorLevels[side] > 1)
-			{
-				--out.armorLevels[side];
-				out.totalWeight -= plateWt;
-				out.estimatedCost -= plateCost;
-			}
-		}
+		--out.armorLevels[1];
+		out.totalWeight -= plateWt;
+		out.estimatedCost -= plateCost;
 	}
-	// If still overweight with a missile pod, drop the missile pod and restore plates.
+	TrimLoadoutArmorToWeight(out, plateCost, plateWt);
+
+	// Fallback if even minimum armor cannot fit: drop 2nd heavy slot first, then missile pod.
+	if (out.totalWeight > out.maxWeight && includeSecondSlot &&
+		(out.cannonSlot2 >= 0 || out.missileSlot2 >= 0))
+		return BuildCustomTankLoadout(p, cannonWeapon, mgWeapon, missileWeapon, engineId, armorType, false);
 	if (out.totalWeight > out.maxWeight && out.missileSlot >= 0)
-		return BuildCustomTankLoadout(p, cannonWeapon, mgWeapon, -1, engineId, armorType);
+		return BuildCustomTankLoadout(p, cannonWeapon, mgWeapon, -1, engineId, armorType, includeSecondSlot);
 	return out;
+}
+
+// Playtest 06.12.: Clean 2+2 vehicle fire-group layout:
+//   - With missiles:
+//       Group 1 (g0=1, Anti-Tank): Cannon(s) on Primary (mode=0) + Missile(s) on Secondary (mode=1)
+//       Group 2 (g1=1, Allround):  Cannon(s) on Primary (mode=0) + MG on Secondary (mode=1)
+//   - Without missiles (tank):
+//       Group 1 (g0=1): Cannon(s) on Primary (mode=0) + MG on Secondary (mode=1)
+//   - APC (MG only):
+//       Group 1 (g0=1): MG on Primary (mode=0)
+//   - debugMixed (dev_mixed.sh): puts MG onto Primary (mode=0) with Cannon to test mixed-button refit.
+struct WeaponCommandSpec
+{
+	int slot = -1;
+	int weapon = -1;
+	int g0 = 0;
+	int g1 = 0;
+	int mode = 0;        // emp_vehicle_weapon mode: 0 = Primary (Left-Click), 1 = Secondary (Right-Click)
+	bool cannonStep = false;
+};
+
+struct WeaponCommandList
+{
+	WeaponCommandSpec items[4];
+	int count = 0;
+};
+
+inline WeaponCommandList BuildLoadoutWeaponCommands(const Loadout& l, bool debugMixed = false)
+{
+	WeaponCommandList list;
+	if (l.isJeep())
+		return list;
+	auto push = [&](int slot, int weapon, int g0, int g1, int mode, bool cannonStep) {
+		if (slot < 0 || weapon < 0 || list.count >= 4)
+			return;
+		list.items[list.count++] = { slot, weapon, g0, g1, mode, cannonStep };
+	};
+	const bool hasMissile = l.missileSlot >= 0 && l.missileWeapon >= 0;
+	const bool hasCannon = l.cannonSlot >= 0 && l.cannonWeapon >= 0;
+	if (hasCannon)
+	{
+		const int g1 = hasMissile ? 1 : 0;
+		push(l.cannonSlot, l.cannonWeapon, 1, g1, 0, true);
+		if (l.cannonSlot2 >= 0 && l.cannonWeapon2 >= 0)
+			push(l.cannonSlot2, l.cannonWeapon2, 1, g1, 0, true);
+	}
+	if (l.mgSlot >= 0 && l.mgWeapon >= 0)
+	{
+		if (!hasCannon)
+			push(l.mgSlot, l.mgWeapon, 1, 0, 0, false); // APC: MG on Primary
+		else if (debugMixed)
+			push(l.mgSlot, l.mgWeapon, 1, hasMissile ? 1 : 0, 0, false); // intentional collision with Cannon
+		else if (hasMissile)
+			push(l.mgSlot, l.mgWeapon, 0, 1, 1, false); // Group 2 Secondary only (2+2 layout)
+		else
+			push(l.mgSlot, l.mgWeapon, 1, 0, 1, false); // Tank without missiles: Group 1 Secondary
+	}
+	if (hasMissile)
+	{
+		push(l.missileSlot, l.missileWeapon, 1, 0, 1, false); // Group 1 Secondary (Anti-Tank)
+		if (l.missileSlot2 >= 0 && l.missileWeapon2 >= 0)
+			push(l.missileSlot2, l.missileWeapon2, 1, 0, 1, false);
+	}
+	return list;
+}
+
+// Playtest 06.12.: Do not force an APC as the team's very first vehicle at match start. Wait until
+// combat tanks are already fielded (or later in the match after at least one vehicle has been bought),
+// and block simultaneous double-APC purchases while another teammate is already buying one.
+inline bool ShouldPrioritizeFirstApc(bool hasAliveApc, bool hasPendingApcBuyer,
+	bool apcSpawnResearched, int aliveCombatTanks, int teamVehiclesBought,
+	float matchElapsedSec)
+{
+	if (hasAliveApc || hasPendingApcBuyer || !apcSpawnResearched)
+		return false;
+	if (aliveCombatTanks >= 2)
+		return true;
+	if (aliveCombatTanks >= 1 && (teamVehiclesBought >= 2 || matchElapsedSec >= 240.0f))
+		return true;
+	if (teamVehiclesBought >= 1 && matchElapsedSec >= 300.0f)
+		return true;
+	return false;
 }
 
 inline int SelectBestEngineForChassis(int chassis,
@@ -462,20 +616,16 @@ inline int SelectBestMgForChassis(const ChassisProfile& p,
 {
 	if (researchDone == nullptr)
 		return p.mgWeapon;
+	// TODO 43 (scripts/vehicle_weapons.txt verified): combat tanks already carry cannon + missiles
+	// against armor, so the secondary MG slot MUST stay an anti-infantry Bullet MG:
+	//   - .50 Cal MG (id 2, size 2, High Caliber Rounds): 20 dmg / 0.06s = 333 DPS, 0.01 spread, 5500 range
+	//   - Med Chain Gun (id 7, size 2, p.mgWeapon on Medium/Heavy): 17 dmg / 0.045s = 378 DPS, 2000 range
+	//   - Std MG (id 0, size 1, p.mgWeapon on Light/AFV): 17 dmg / 0.1s = 170 DPS, 0.015 spread, 3000 range
+	// Anti-armor MGs (Plasma HMG 5 dmg/50 DPS, DU MG 4 dmg/44 DPS, Bio MG 4 dmg/33 DPS, HE MG 3 dmg/22 DPS
+	// with 43% infantry resist) barely scratch infantry and must not replace the anti-infantry MG slot.
 	const int slotSize = SlotSizeForChassis(p.chassis);
-	if (slotSize >= 3 && researchDone[EmpiresCommanderEconomy::kResearchPlasmaTippedRounds])
-		return kWeaponPlasmaHmg;
-	if (slotSize >= 2)
-	{
-		if (researchDone[EmpiresCommanderEconomy::kResearchDepletedUraniumRounds])
-			return kWeaponDuMg;
-		if (researchDone[EmpiresCommanderEconomy::kResearchExplosiveTippedBullets])
-			return kWeaponHeMg;
-		if (researchDone[EmpiresCommanderEconomy::kResearchHighCaliberRounds])
-			return kWeapon50CalMg;
-		if (researchDone[EmpiresCommanderEconomy::kResearchBiologicalProjectile])
-			return kWeaponBioMg;
-	}
+	if (slotSize >= 2 && researchDone[EmpiresCommanderEconomy::kResearchHighCaliberRounds])
+		return kWeapon50CalMg;
 	return p.mgWeapon;
 }
 
@@ -665,6 +815,22 @@ inline int ArmorMaxAfterPlateChange(int seenMax, int oldPlate, int newPlate, int
 	if (oldPlate <= 0 || newPlate <= 0 || oldPlate == newPlate)
 		return seenMax;
 	return levels >= 0 ? levels * newPlate : (seenMax * newPlate + oldPlate / 2) / oldPlate;
+}
+
+// Etappe 4: Keep a repair-pad retreat open briefly once hull/armor reach full inside the
+// pad's 600-HU healing aura while the tank is finishing its final roll onto the center to refit
+// (restores ammo + tech upgrades). Bounded by stalls (< 2) and time since health stopped rising
+// (<= 20 s) so a blocked pad still releases cleanly.
+inline bool ShouldHoldRepairForPadRefit(bool refitDone, bool preserveCustomLoadout,
+	bool loadoutRefit, bool activeRefit, bool onFinishedPadApproach, int padStalls,
+	float secondsSinceHealthRise)
+{
+	if (refitDone)
+		return false;
+	if (loadoutRefit || activeRefit)
+		return true;
+	return !preserveCustomLoadout && onFinishedPadApproach &&
+		padStalls < 2 && secondsSinceHealthRise <= 20.0f;
 }
 
 // Choose a refit loadout for an existing vehicle on a repair pad (chassis cannot change).

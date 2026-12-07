@@ -360,6 +360,24 @@ int main()
 		Require(PadDamageCooldownActive(60.4f, 50.0f), "VL-PAD-3 10.4 s after hit -> cooldown active");
 		Require(!PadDamageCooldownActive(60.6f, 50.0f), "VL-PAD-4 10.6 s after hit -> cooldown ended");
 
+		// Etappe 4: Pad-final refit hold prevents 600-HU repair aura from ending retreat with refit_sent=0.
+		Require(ShouldHoldRepairForPadRefit(false, false, false, false, true, 0, 2.0f),
+			"VL-PAD-5 final pad approach holds repaired until refit sends");
+		Require(!ShouldHoldRepairForPadRefit(true, false, false, false, true, 0, 2.0f),
+			"VL-PAD-6 already refitted releases immediately");
+		Require(!ShouldHoldRepairForPadRefit(false, true, false, false, true, 0, 2.0f),
+			"VL-PAD-7 preserveCustomLoadout does not hold for refit");
+		Require(!ShouldHoldRepairForPadRefit(false, false, false, false, true, 2, 2.0f),
+			"VL-PAD-8 repeated pad stalls release repaired instead of hanging");
+		Require(!ShouldHoldRepairForPadRefit(false, false, false, false, true, 0, 25.0f),
+			"VL-PAD-9 >20s without health rise releases repaired (blocked pad bound)");
+		Require(!ShouldHoldRepairForPadRefit(false, false, false, false, false, 0, 1.0f),
+			"VL-PAD-10 non-pad repair (engineer at CV) does not hold for refit");
+		Require(ShouldHoldRepairForPadRefit(false, false, true, false, false, 2, 30.0f),
+			"VL-PAD-11 explicit loadoutRefit still holds");
+		Require(ShouldHoldRepairForPadRefit(false, false, false, true, false, 2, 30.0f),
+			"VL-PAD-12 mid-flight activeRefit still holds");
+
 		// Repair-side rotation must skip already-full sides so blocked side 2 never ping-pongs back to full side 0.
 		const bool dmg0Full[4] = { false, true, true, true };
 		Require(PickNextRepairSide(2, dmg0Full, false) == 3,
@@ -369,6 +387,119 @@ int main()
 			"VL-REP-2 single remaining damaged side stays on 2 instead of jumping to full side 0");
 		Require(PickNextRepairSide(2, dmgOnly2, true) == 0,
 			"VL-REP-3 hull damaged allows rotating to side 0");
+	}
+	// TODO 43: Combat tanks keep anti-infantry Bullet MGs (.50 Cal / Med Chain Gun / Std MG),
+	// never swapping into anti-armor Plasma HMG / DU MG / Bio MG / HE MG.
+	{
+		bool apMgTech[EmpiresCommanderEconomy::kResearchItemCount] = {};
+		apMgTech[EmpiresCommanderEconomy::kResearchHeavyTank] = true;
+		apMgTech[EmpiresCommanderEconomy::kResearchMediumTank] = true;
+		apMgTech[EmpiresCommanderEconomy::kResearchPlasmaTippedRounds] = true;
+		apMgTech[EmpiresCommanderEconomy::kResearchDepletedUraniumRounds] = true;
+		apMgTech[EmpiresCommanderEconomy::kResearchExplosiveTippedBullets] = true;
+		apMgTech[EmpiresCommanderEconomy::kResearchBiologicalProjectile] = true;
+		const Loadout heavyNo50 = ChoosePurchaseLoadout(false, false, apMgTech, 2500.0f, false, false, true, 3, 0U);
+		Require(heavyNo50.chassis == 13 && heavyNo50.mgWeapon == kWeaponMedChainGun,
+			"VL-43-1 BE Heavy keeps Med Chain Gun instead of Plasma HMG / DU MG / HE MG");
+
+		apMgTech[EmpiresCommanderEconomy::kResearchHighCaliberRounds] = true;
+		const Loadout heavyWith50 = ChoosePurchaseLoadout(false, false, apMgTech, 2500.0f, false, false, true, 3, 0U);
+		Require(heavyWith50.chassis == 13 && heavyWith50.mgWeapon == kWeapon50CalMg,
+			"VL-43-2 BE Heavy upgrades to .50 Cal MG when High Caliber Rounds researched");
+
+		const Loadout medWith50 = ChoosePurchaseLoadout(true, false, apMgTech, 800.0f, false, false, true, 2, 0U);
+		Require(medWith50.chassis == 3 && medWith50.mgWeapon == kWeapon50CalMg,
+			"VL-43-3 NF Medium upgrades to .50 Cal MG over DU MG");
+	}
+
+	// Playtest 06.12.: BE Heavy gets 2x big cannons, NF Heavy gets 2x big missiles, strict weight fit,
+	// clean 2+2 fire groups (Group 1 Anti-Tank: Cannon Primary + Missile Secondary; Group 2 Allround:
+	// Cannon Primary + MG Secondary), and delayed first APC.
+	{
+		bool allTech[EmpiresCommanderEconomy::kResearchItemCount] = {};
+		for (int i = 0; i < EmpiresCommanderEconomy::kResearchItemCount; ++i)
+			allTech[i] = true;
+
+		const Loadout beHeavy = ChoosePurchaseLoadout(false, false, allTech, 5000.0f, false, true, true, 3, 0U);
+		Require(beHeavy.chassis == 13 &&
+			beHeavy.cannonSlot == 0 && beHeavy.cannonWeapon == kWeaponRailgun &&
+			beHeavy.cannonSlot2 == 1 && beHeavy.cannonWeapon2 == kWeaponRailgun &&
+			beHeavy.mgSlot == 2 && beHeavy.mgWeapon == kWeapon50CalMg &&
+			beHeavy.missileSlot == 3 && beHeavy.missileWeapon == kWeaponSalvoHoming &&
+			beHeavy.missileSlot2 == -1 &&
+			beHeavy.totalWeight <= beHeavy.maxWeight && beHeavy.maxWeight == 550,
+			"VL-P06-1 BE Heavy mounts 2x Railgun + .50 Cal MG + Salvo Homing within 550 max weight");
+
+		const Loadout nfHeavy = ChoosePurchaseLoadout(true, false, allTech, 5000.0f, false, true, true, 3, 0U);
+		Require(nfHeavy.chassis == 5 &&
+			nfHeavy.cannonSlot == 0 && nfHeavy.cannonWeapon == kWeaponRailgun &&
+			nfHeavy.cannonSlot2 == -1 &&
+			nfHeavy.mgSlot == 1 && nfHeavy.mgWeapon == kWeapon50CalMg &&
+			nfHeavy.missileSlot == 2 && nfHeavy.missileWeapon == kWeaponSalvoHoming &&
+			nfHeavy.missileSlot2 == 3 && nfHeavy.missileWeapon2 == kWeaponSalvoHoming &&
+			nfHeavy.totalWeight <= nfHeavy.maxWeight && nfHeavy.maxWeight == 580,
+			"VL-P06-2 NF Heavy mounts Railgun + .50 Cal MG + 2x Salvo Homing within 580 max weight");
+
+		// Heavy weight invariant under heavy Reactive armor (18 wt/plate) and Standard engine (30 wt).
+		bool heavyReactive[EmpiresCommanderEconomy::kResearchItemCount] = {};
+		heavyReactive[kResearchHeavyTank] = true;
+		heavyReactive[kResearchRailgun] = true;
+		heavyReactive[kResearchSalvoHomingMissiles] = true;
+		heavyReactive[kResearchReactiveArmor] = true;
+		const Loadout beHeavyReact = ChoosePurchaseLoadout(false, false, heavyReactive, 5000.0f, false, true, true, 3, 0U);
+		Require(beHeavyReact.chassis == 13 && beHeavyReact.cannonSlot2 == 1 &&
+			beHeavyReact.totalWeight <= beHeavyReact.maxWeight,
+			"VL-P06-3 BE Heavy dual Railgun + Reactive armor trims plates cleanly <= 550");
+
+		// 2+2 weapon group commands: Group 1 = Cannon(s) Primary + Missile(s) Secondary (no MG);
+		// Group 2 = Cannon(s) Primary + MG Secondary (no Missile).
+		const WeaponCommandList beCmds = BuildLoadoutWeaponCommands(beHeavy, false);
+		Require(beCmds.count == 4, "VL-P06-4 BE Heavy sends 4 weapon commands");
+		int g1Primary = 0, g1Secondary = 0, g2Primary = 0, g2Secondary = 0;
+		for (int i = 0; i < beCmds.count; ++i)
+		{
+			const WeaponCommandSpec& w = beCmds.items[i];
+			if (w.g0) { if (w.mode == 0) ++g1Primary; else ++g1Secondary; }
+			if (w.g1) { if (w.mode == 0) ++g2Primary; else ++g2Secondary; }
+			if (w.slot == beHeavy.mgSlot)
+				Require(w.g0 == 0 && w.g1 == 1 && w.mode == 1, "VL-P06-5 MG only in Group 2 Secondary");
+			if (w.slot == beHeavy.missileSlot)
+				Require(w.g0 == 1 && w.g1 == 0 && w.mode == 1, "VL-P06-6 Missile only in Group 1 Secondary");
+		}
+		Require(g1Primary == 2 && g1Secondary == 1 && g2Primary == 2 && g2Secondary == 1,
+			"VL-P06-7 BE Heavy Group 1 = 2x Cannon Prim + 1x Missile Sec, Group 2 = 2x Cannon Prim + 1x MG Sec");
+
+		const WeaponCommandList nfCmds = BuildLoadoutWeaponCommands(nfHeavy, false);
+		Require(nfCmds.count == 4, "VL-P06-8 NF Heavy sends 4 weapon commands");
+		int nfG1Sec = 0, nfG2Sec = 0;
+		for (int i = 0; i < nfCmds.count; ++i)
+		{
+			const WeaponCommandSpec& w = nfCmds.items[i];
+			if (w.g0 && w.mode == 1) ++nfG1Sec;
+			if (w.g1 && w.mode == 1) ++nfG2Sec;
+		}
+		Require(nfG1Sec == 2 && nfG2Sec == 1,
+			"VL-P06-9 NF Heavy Group 1 has 2x Missile Sec, Group 2 has 1x MG Sec");
+
+		// debugMixed (dev_mixed.sh) collides MG on Primary (mode=0) with Cannon.
+		const WeaponCommandList mixCmds = BuildLoadoutWeaponCommands(beHeavy, true);
+		bool mgMixedPrimary = false;
+		for (int i = 0; i < mixCmds.count; ++i)
+			if (mixCmds.items[i].slot == beHeavy.mgSlot && mixCmds.items[i].mode == 0 && mixCmds.items[i].g0 == 1)
+				mgMixedPrimary = true;
+		Require(mgMixedPrimary, "VL-P06-10 debugMixed places MG on Primary in Group 1");
+
+		// Delayed first APC policy: no APC at match start before combat tanks, and no simultaneous double-APC buy.
+		Require(!ShouldPrioritizeFirstApc(false, false, true, 0, 0, 30.0f),
+			"VL-P06-11 match start (0 tanks) does NOT prioritize APC");
+		Require(!ShouldPrioritizeFirstApc(false, false, true, 1, 1, 60.0f),
+			"VL-P06-12 early match (only 1 tank) still buys combat tank before APC");
+		Require(ShouldPrioritizeFirstApc(false, false, true, 2, 2, 90.0f),
+			"VL-P06-13 with 2 alive combat tanks, team prioritizes 1st APC");
+		Require(!ShouldPrioritizeFirstApc(false, true, true, 2, 2, 90.0f),
+			"VL-P06-14 pending APC buyer prevents simultaneous double-APC buy");
+		Require(ShouldPrioritizeFirstApc(false, false, true, 1, 1, 310.0f),
+			"VL-P06-15 later match (>= 5 min, 1+ vehicle bought) allows APC");
 	}
 
 	std::cout << "PASS vehicle loadout policy\n";

@@ -322,6 +322,7 @@ struct TurretWeaponSummary
 
 	// Active-group button masks (caller passes IN_ATTACK / IN_ATTACK2 bit values).
 	int mgPure = 0;
+	int antiInfMgPure = 0; // TODO 43: pure Bullet anti-infantry MG (Std MG / .50 Cal / Chain Gun / Med Chain Gun)
 	int mgMixed = 0;
 	int heavyInf = 0;
 	int armour = 0;
@@ -341,6 +342,7 @@ struct TurretWeaponSummary
 	bool heavyLeft = false;
 	int heavyTotal = 0;
 	bool anyMgLeft = false;
+	bool anyAntiInfMgLeft = false;
 	int activeCannonWeaponId = 12;
 	int activeMissileWeaponId = 27;
 };
@@ -353,6 +355,11 @@ inline bool IsMgWeaponId(int id)
 inline bool IsArmourPiercingMgId(int id)
 {
 	return id == 1 || id == 4 || id == 5 || (id >= 8 && id <= 11);
+}
+
+inline bool IsAntiInfantryMgId(int id)
+{
+	return IsMgWeaponId(id) && !IsArmourPiercingMgId(id);
 }
 
 inline bool IsCannonWeaponId(int id)
@@ -382,6 +389,7 @@ inline TurretWeaponSummary SummarizeTurretWeapons(const std::int32_t weapons[8],
 	out.activeGroup = activeGroup;
 	int otherMask = 0;
 	int mgLoadedMask = 0;
+	int antiInfMgLoadedMask = 0;
 
 	for (int i = 0; i < 8; ++i)
 	{
@@ -412,7 +420,11 @@ inline TurretWeaponSummary SummarizeTurretWeapons(const std::int32_t weapons[8],
 		if (IsMgWeaponId(id))
 		{
 			if (hasLeft)
+			{
 				out.anyMgLeft = true;
+				if (IsAntiInfantryMgId(id))
+					out.anyAntiInfMgLeft = true;
+			}
 		}
 		else if (IsCannonWeaponId(id))
 		{
@@ -437,7 +449,11 @@ inline TurretWeaponSummary SummarizeTurretWeapons(const std::int32_t weapons[8],
 		if (IsMgWeaponId(id))
 		{
 			if (loaded)
+			{
 				mgLoadedMask |= button;
+				if (IsAntiInfantryMgId(id))
+					antiInfMgLoadedMask |= button;
+			}
 			if (hasLeft)
 				out.activeMgLeft = true;
 		}
@@ -463,6 +479,7 @@ inline TurretWeaponSummary SummarizeTurretWeapons(const std::int32_t weapons[8],
 	}
 
 	out.mgPure = mgLoadedMask & ~otherMask;
+	out.antiInfMgPure = antiInfMgLoadedMask & ~otherMask;
 	out.mgMixed = mgLoadedMask & otherMask;
 	out.heavyPresent = out.cannonPresent || out.missilePresent;
 	out.heavyLeft = out.cannonLeft || out.missileLeft;
@@ -483,6 +500,65 @@ inline bool CanDamageArmour(bool weaponsKnown, int activeArmourMask, bool heavyL
 	if (!weaponsKnown)
 		return true;
 	return activeArmourMask != 0 || heavyLeft;
+}
+
+// TODO 43: Infantry target scoring with target-finish hysteresis so tanks finish low-HP soldiers
+// (2-5 HP) instead of hopping between targets in 0.2-0.4 s bursts. Lower score is better.
+inline float ScoreInfantryTargetForVehicle(float dist, bool isCurrentTarget, int targetHp, int targetMaxHp)
+{
+	float score = dist;
+	if (isCurrentTarget)
+		score -= 450.0f;
+	if (targetHp > 0 && targetMaxHp > 0 && targetHp < targetMaxHp)
+	{
+		const float missingFrac = static_cast<float>(targetMaxHp - targetHp) / static_cast<float>(targetMaxHp);
+		score -= 350.0f * missingFrac;
+	}
+	return score;
+}
+
+// TODO 43: Select the best weapon button against an infantry target.
+// - True anti-infantry Bullet MG (Std MG, .50 Cal, Chain Gun, Med Chain Gun) is always preferred.
+// - If the vehicle has NO anti-infantry MG left (e.g. human-built tank with Plasma HMG / DU MG
+//   only, or anti-infantry MG empty), use loaded Cannon/HE splash at safe standoff (220..1800 HU)
+//   rather than tickling infantry for 4-5 dmg with an anti-armor MG.
+inline int SelectInfantryWeaponButton(bool weaponsKnown, int antiInfMgPure, int mgPure, int mgMixed,
+	bool mgLeft, bool anyAntiInfMgLeft, int heavyInf, float distance, float mgRange,
+	int fallbackAttackButton, const char*& outWhy)
+{
+	if (!weaponsKnown)
+	{
+		if (distance < mgRange + 200.0f)
+		{
+			outWhy = "fallback";
+			return fallbackAttackButton;
+		}
+		outWhy = "out-of-range";
+		return 0;
+	}
+	if (antiInfMgPure != 0 && distance < mgRange + 200.0f)
+	{
+		outWhy = "mg";
+		return antiInfMgPure;
+	}
+	if (!anyAntiInfMgLeft)
+	{
+		if (heavyInf != 0 && distance >= 220.0f && distance < 1800.0f)
+		{
+			outWhy = "cannon-inf";
+			return heavyInf;
+		}
+		if (mgPure != 0 && distance < mgRange + 200.0f)
+		{
+			outWhy = "mg-ap-fallback";
+			return mgPure;
+		}
+	}
+	if (mgMixed != 0)
+		outWhy = "mg-mixed";
+	else
+		outWhy = mgLeft ? "mg-reloading" : "no-weapon";
+	return 0;
 }
 
 // Wave 3 (Task 5): Human-like vehicle aim error using the bell-curve / settle helpers from
@@ -551,6 +627,57 @@ inline int EvaluateStructureNoDamage(float firedSeconds, int hpStart, int hpNow,
 	if (currentStage == 1 && firedSeconds >= 8.0f)
 		return 2;
 	return 0;
+}
+
+// Playtest 06.12. (162152): When no enemy forward building has been spotted yet, the nearest known
+// enemy building is in the enemy main base (e.g. Crossroads BE barracks y=13024), so staging 2500 HU
+// before it drove a lone Spawn APC deep inside the enemy base. Clamp enemy-building APC anchors back
+// toward midfield unless friendly units/buildings are actively besieging near the enemy CV.
+inline bool ClampApcEnemyAnchor2D(float ownCvX, float ownCvY, float enemyCvX, float enemyCvY,
+	float frontX, float frontY, bool friendlySiegeNearEnemyCv, float& outX, float& outY)
+{
+	outX = frontX;
+	outY = frontY;
+	if (friendlySiegeNearEnemyCv)
+		return false;
+	const float dx = enemyCvX - ownCvX;
+	const float dy = enemyCvY - ownCvY;
+	const float span = std::sqrt(dx * dx + dy * dy);
+	if (span < 3000.0f)
+		return false;
+	const float ax = dx / span;
+	const float ay = dy / span;
+	const float relX = frontX - ownCvX;
+	const float relY = frontY - ownCvY;
+	const float frac = (relX * ax + relY * ay) / span;
+	const float lat = relX * (-ay) + relY * ax;
+	const float toEnemyCv = std::sqrt((frontX - enemyCvX) * (frontX - enemyCvX) +
+		(frontY - enemyCvY) * (frontY - enemyCvY));
+	const float minEnemyCvDist = (std::min)(5500.0f, span * 0.30f);
+	if (frac <= 0.72f && toEnemyCv >= minEnemyCvDist)
+		return false;
+	const float clampedFrac = frac >= 0.85f ? 0.50f : 0.55f;
+	const float maxLat = span * 0.40f;
+	const float clampedLat = (std::max)(-maxLat, (std::min)(maxLat, lat * 0.5f));
+	outX = ownCvX + ax * (span * clampedFrac) + (-ay) * clampedLat;
+	outY = ownCvY + ay * (span * clampedFrac) + ax * clampedLat;
+	return true;
+}
+
+inline bool ApcSpotTooCloseToEnemyBase2D(float ownCvX, float ownCvY, float enemyCvX, float enemyCvY,
+	float spotX, float spotY, bool friendlySiegeNearEnemyCv)
+{
+	if (friendlySiegeNearEnemyCv)
+		return false;
+	const float dx = enemyCvX - ownCvX;
+	const float dy = enemyCvY - ownCvY;
+	const float span = std::sqrt(dx * dx + dy * dy);
+	if (span < 3000.0f)
+		return false;
+	const float toEnemyCv = std::sqrt((spotX - enemyCvX) * (spotX - enemyCvX) +
+		(spotY - enemyCvY) * (spotY - enemyCvY));
+	const float minDist = (std::min)(4500.0f, span * 0.28f);
+	return toEnemyCv < minDist;
 }
 } // namespace EmpiresVehicleAim
 

@@ -326,6 +326,22 @@ bool CBotEmpires::handleCustomLookAtTask(const eLookTask lookTask, const float f
 
 bool CBotEmpires::applyCustomLookAngles(const QAngle& requiredAngles, QAngle& viewAngles)
 {
+	// Etappe 4: Apply mortar & turret-rocket precision aim at the look layer so outgoing
+	// commands already carry the exact ballistic angles before alterOutgoingUserCmd().
+	if (m_flEmpiresTurretRocketUntil > 0.0f)
+	{
+		viewAngles.x = EmpiresActionArbitration::NormalizePitchDeg(m_qEmpiresTurretRocketAim.x);
+		viewAngles.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(m_qEmpiresTurretRocketAim.y);
+		viewAngles.z = 0.0f;
+		return true;
+	}
+	if (isEmpiresMortarActionActive() && m_bEmpiresMortarAimRequested && m_bEmpiresMortarAimComputed)
+	{
+		viewAngles.x = EmpiresActionArbitration::NormalizePitchDeg(m_qEmpiresMortarAimAngles.x);
+		viewAngles.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(m_qEmpiresMortarAimAngles.y);
+		viewAngles.z = 0.0f;
+		return true;
+	}
 	if (!rcbot_empires_smooth_look.GetBool() || !empiresInfantryLookContext() || engine == nullptr)
 		return false;
 
@@ -356,12 +372,12 @@ bool CBotEmpires::applyCustomLookAngles(const QAngle& requiredAngles, QAngle& vi
 		targetPitch = EmpiresLookLogic::ClampFloat(targetPitch + dPitch, -89.0f, 89.0f);
 	}
 
-	// Keep casual vertical looks level, but the kit must reach close repair surfaces
-	// even when aiming down from inside a barracks (Canyon 20261129-220544).
-	// Placing a wall or camera aims at ground 46-48 units away: 7 of 16 dev_deploy runs ended aim-blocked with a level
-	// view (20261204-1422* to -1424*).
-	const bool placing = m_deploy.stage >= 2 || m_iAmmoCrateStage != 0;
-	const bool freezePitch = !combat && !urgent && !onLadder() && !isEmpiresEngineerRepairActionActive() && !placing &&
+	// Keep casual vertical looks level, while precision close-range actions (kit repair/build,
+	// deployable/crate placement, turret upgrade, mortar/RPG, objective attack, vehicle repair assist)
+	// receive unrestricted pitch via the central EffectiveCapabilities profile.
+	const EmpiresActionArbitration::EvaluationResult actionEval = evaluateEmpiresActionOwner();
+	const bool freezePitch = !combat && !urgent && !onLadder() &&
+		!actionEval.capabilities.requiresPrecisionPitch &&
 		m_iLookTask != LOOK_GROUND && (m_vLookAt - getEyePosition()).Length2D() < 48.0f;
 
 	float pitch = viewAngles.x;

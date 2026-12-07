@@ -44,12 +44,21 @@ int main()
 	// TODO 32 lane squads: 4 free bots -> squads of 2, so the third bot opens squad 2.
 	assert(LaneSquadSize(4) == 2 && LaneSquadSize(5) == 3 && LaneSquadSize(6) == 2 && LaneSquadSize(10) == 4);
 	assert(LaneSquadSize(15) == 5 && LaneSquadSize(2) == 2); // SQJOIN-13 sizes
+	assert(LaneSquadSize(15, true) == 4 && LaneSquadSize(12, true) == 4 && LaneSquadSize(4, true) == 2); // human-present cap 4
 	Input lane;
 	lane.targetSize = LaneSquadSize(4);
 	lane.squads = { { 1, 2, false } };
 	assert(Select(lane).squadId == 2); // SQJOIN-14 full lane squad -> next squad
 	lane.squads = { { 1, 2, false }, { 2, 1, false } };
 	assert(Select(lane).squadId == 2); // SQJOIN-15 fills the second lane squad
+	// Playtest 06.12.: with a human on the server, bots cap squads at 4 even if targetSize==5.
+	Input humanServer;
+	humanServer.humanPresent = true;
+	humanServer.targetSize = 5;
+	humanServer.squads = { { 1, 4, false } };
+	assert(Select(humanServer).status == Status::JOIN && Select(humanServer).squadId == 2);
+	humanServer.squads = { { 1, 4, false }, { 2, 3, false } };
+	assert(Select(humanServer).status == Status::JOIN && Select(humanServer).squadId == 2);
 
 	// Wave 2: pure bot squad prefers Engineer on lead; human squad never hands lead to a bot.
 	assert(ShouldBotEngineerTakeLead(false, 3, 1));  // SQJOIN-16 engineer takes lead from rifleman

@@ -747,6 +747,70 @@ inline int SquadMapLane(int squad, bool humanLed, const int* lanes, int laneCoun
 	return lanes[(squad - 1) % laneCount];
 }
 
+// TODO 39: Map active bot squads using their dense ordinal rank (0, 1, 2, ...) instead of raw
+// (squad - 1) % laneCount so a human-led Alpha squad or sparse squad IDs (e.g. Bravo=2, Delta=4)
+// never collide onto the same lane and leave another flank empty.
+inline int SquadMapLaneByRank(int botSquadRank, bool humanLed, const int* lanes, int laneCount)
+{
+	if (botSquadRank < 0 || humanLed || laneCount <= 0 || lanes == nullptr)
+		return FLANK_NONE;
+	return lanes[botSquadRank % laneCount];
+}
+
+// TODO 39: Never pull a lane-assigned squad across the map to sit on another lane's single
+// forward barracks (e.g. flank=B pulled to hold own-rax on side=A while side=B has an active
+// push target). Unless a BASE_ALERT targets a hold goal, keep that bot/squad pushing its own lane.
+inline int ResolveLaneHoldRole(int assignedRole, int botFlank,
+	const int* holdSide, int holdCount, const int* pushSide, int pushCount, int alertHold)
+{
+	if (assignedRole != ROLE_HOLD || botFlank == FLANK_NONE || alertHold >= 0)
+		return assignedRole;
+	bool ownLaneHasHold = false;
+	for (int g = 0; g < holdCount; ++g)
+		if (holdSide[g] == botFlank)
+			ownLaneHasHold = true;
+	if (ownLaneHasHold)
+		return ROLE_HOLD;
+	bool ownLaneHasPush = false;
+	for (int g = 0; g < pushCount; ++g)
+		if (pushSide[g] == botFlank)
+			ownLaneHasPush = true;
+	return ownLaneHasPush ? ROLE_PUSH : ROLE_HOLD;
+}
+
+// TODO 39: Assign unassigned/fallback bots to the least-populated goal so squads + free bots
+// balance across all active lanes instead of stacking on goal[0].
+inline int PickLeastPopulatedGoal(const int* goalCounts, int goalCount)
+{
+	if (goalCount <= 0 || goalCounts == nullptr)
+		return -1;
+	int best = 0;
+	for (int g = 1; g < goalCount; ++g)
+		if (goalCounts[g] < goalCounts[best])
+			best = g;
+	return best;
+}
+
+// TODO 39: Sector-order leash distance for commander-order rearm. Human Commander / SL orders
+// keep their tight 500 HU Attack-Location leash; own Bot Director sector orders give ROLE_HOLD
+// and ROLE_PUSH enough room to advance, screen forward around a forward barracks, and finish
+// fights without rubber-banding every 5 s.
+inline float SectorOrderLeashRadius(int commandType, bool ownBotDirectorOrder, int directorRole,
+	bool combatActive, float guardFollowTriggerDist)
+{
+	if (commandType == 4)
+		return guardFollowTriggerDist;
+	if (commandType != 2)
+		return 300.0f;
+	if (!ownBotDirectorOrder)
+		return 500.0f;
+	if (directorRole == ROLE_HOLD)
+		return combatActive ? 2000.0f : 1350.0f;
+	if (directorRole == ROLE_PUSH)
+		return combatActive ? 1800.0f : 1100.0f;
+	return combatActive ? 1400.0f : 900.0f;
+}
+
 // Build-up is done once every lane has an own refinery (or no free point left on its side) and the forward
 // barracks target stands: 1 from 2 lanes on, then 2 (user: "mindestens 1 forward barrack, dann 2", refineries
 // first). kBuildupMaxSeconds bounds it so a blocked lane never stops the push for good.
@@ -921,6 +985,64 @@ inline void ParseAllowedClassesMask(const char* spec, bool out[4])
 	}
 	if (!any)
 		out[0] = out[1] = out[2] = out[3] = true;
+}
+
+// TODO 42: Initial auto-class selection at bot join / first spawn (/botmenu, addbot without class).
+// Replaces the parity-broken `(edictIndex + team) & 3` hash (which yielded 0 Engineers and 0 Scouts
+// when teams alternated even/odd slots) and applies engineer_quota right from spawn 0.
+struct InitialClassInput
+{
+	int counts[4] = {};        // existing non-commander team players per class 0..3 (incl. planned bots)
+	int totalPlayers = 0;      // existing playing team members (excl. EngiBots)
+	bool allowed[4] = { true, true, true, true };
+	int engineerQuotaSetting = -1; // rcbot_empires_engineer_quota (-1=auto, 0=off, >0=fixed)
+	int engineerMaxSharePct = 40;  // rcbot_empires_engineer_max_share
+	bool needAutoCommander = false; // auto_commander enabled && team has no commander yet
+};
+
+inline int ChooseInitialAutoClass(const InitialClassInput& in)
+{
+	const int futurePlayers = (std::max)(1, in.totalPlayers + 1);
+	int engCap = 1000;
+	if (in.allowed[3] && in.engineerQuotaSetting != 0)
+	{
+		const int baseQuota = in.engineerQuotaSetting > 0
+			? in.engineerQuotaSetting
+			: (std::max)(1, (futurePlayers + 2) / 4);
+		const int extraCmd = in.needAutoCommander ? 1 : 0;
+		int targetEng = baseQuota + extraCmd;
+		if (in.engineerQuotaSetting < 0)
+			engCap = EngineerCap(futurePlayers, baseQuota, in.engineerMaxSharePct) + extraCmd;
+		if (targetEng > engCap)
+			targetEng = engCap;
+		if (in.counts[3] < targetEng)
+			return 3;
+	}
+
+	// Balanced fill for remaining roles: Rifleman 35%, Grenadier 25%, Engineer 25% (up to cap), Scout 15%.
+	static constexpr float kWeights[4] = { 0.15f, 0.35f, 0.25f, 0.25f };
+	static constexpr int kTieOrder[4] = { 1, 2, 0, 3 }; // Rifleman -> Grenadier -> Scout -> Engineer
+	int bestClass = -1;
+	float bestScore = 1.0e9f;
+	for (int cls : kTieOrder)
+	{
+		if (!in.allowed[cls])
+			continue;
+		if (cls == 3 && in.engineerQuotaSetting != 0 && in.counts[3] >= engCap)
+			continue;
+		const float score = (static_cast<float>(in.counts[cls]) + 0.5f) / kWeights[cls];
+		if (score < bestScore - 1.0e-4f)
+		{
+			bestScore = score;
+			bestClass = cls;
+		}
+	}
+	if (bestClass >= 0)
+		return bestClass;
+	for (int cls : kTieOrder)
+		if (in.allowed[cls])
+			return cls;
+	return 1;
 }
 
 // Dynamic class switching based on team needs (rcbot_empires_dynamic_classes).

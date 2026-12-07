@@ -295,9 +295,12 @@ bool CBotEmpires::handleEmpiresSkirmish()
 		endEmpiresSkirmish(valid ? "not-soldier" : "enemy-lost");
 		return false;
 	}
-	if (now < m_flSkirmishDisabledUntil || EmpiresIsEngibot(m_pEdict) || m_iAmmoCrateStage != 0 ||
-		m_iEmpiresBuildingActionMode != 0 || m_iReviveTarget != 0 || m_iHealTarget != 0 ||
-		lawlietBlocksWeapons())
+	const EmpiresActionOwner curOwner = evaluateEmpiresActionOwner().owner;
+	const bool ownerBlocksSkirmish =
+		curOwner != EmpiresActionOwner::NONE &&
+		curOwner != EmpiresActionOwner::SKIRMISH_COMBAT &&
+		curOwner != EmpiresActionOwner::COMMANDER_MOVE;
+	if (now < m_flSkirmishDisabledUntil || EmpiresIsEngibot(m_pEdict) || ownerBlocksSkirmish)
 	{
 		endEmpiresSkirmish("busy");
 		return false;
@@ -1272,7 +1275,8 @@ bool CBotEmpires::handleEmpiresScoutBinoculars()
 		return true;
 	}
 	if (!rcbot_empires_scout_binoculars.GetBool() || gpGlobals == nullptr || engine == nullptr ||
-		playerinfomanager == nullptr || m_bSkirmishActive || m_pPlayerInfo == nullptr)
+		playerinfomanager == nullptr || m_bSkirmishActive || m_pPlayerInfo == nullptr ||
+		m_bEmpiresCoverScheduleActive || hasActiveHumanCommanderOrder())
 		return false;
 	const float now = gpGlobals->curtime;
 	if (now < m_flNextBinocularSpot)

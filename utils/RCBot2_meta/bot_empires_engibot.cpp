@@ -6,6 +6,7 @@
 #include "bot.h"
 #include "bot_cvars.h"
 #include "bot_empires.h"
+#include "bot_empires_engibot.h"
 #include "bot_empires_native_placement.h"
 #include "bot_empires_team_director.h"
 #include "bot_getprop.h"
@@ -13,6 +14,7 @@
 #include "bot_plugin_meta.h"
 #include "bot_navmesh_api.h"
 #include "bot_schedule.h"
+#include "server_class.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -49,7 +51,7 @@ struct EngibotTurretJob
 
 namespace
 {
-constexpr int kMaxEngibots = 8; // per team, upper bound of the cvar
+constexpr int kMaxEngibots = EmpiresEngibot::kMaxPerTeam; // per team, upper bound of the cvar
 
 
 struct EngibotTeam
@@ -63,9 +65,17 @@ struct EngibotTeam
 	EngibotTurretJob turret[kMaxEngibots];
 	bool wasAlive[kMaxEngibots] = {};
 	float respawnGateUntil[kMaxEngibots] = {};
+	EmpiresEngibot::EngibotLifeTicketState ticketState[kMaxEngibots];
 	int count = 0;
+	int startSpawned = 0;             // free round-start EngiBots spawned this round/map
+	bool lastTicketsKnown = false;
+	float lastTickets = 0.0f;
 };
 EngibotTeam s_engibots[4];
+int s_teamEdictIndex[4] = {};
+float s_nextStartSpawnTime = 0.0f;
+float s_lastFrameCurtime = 0.0f;
+int s_lastGamePhase = -1;
 int s_testSpeaker = -1;
 
 bool StartsWithCommand(const char* text, const char* command)
@@ -179,9 +189,310 @@ void Prune(int team)
 		t.turret[kept] = t.turret[i];
 		t.wasAlive[kept] = t.wasAlive[i];
 		t.respawnGateUntil[kept] = t.respawnGateUntil[i];
+		t.ticketState[kept] = t.ticketState[i];
 		++kept;
 	}
 	t.count = kept;
+}
+
+bool ReadPlayerLifeState(const edict_t* player, int& lifeState)
+{
+	edict_t* e = const_cast<edict_t*>(player);
+	if (e == nullptr || e->IsFree() || e->GetUnknown() == nullptr || e->GetNetworkable() == nullptr)
+		return false;
+	CBaseEntity* base = e->GetUnknown()->GetBaseEntity();
+	ServerClass* cls = e->GetNetworkable()->GetServerClass();
+	if (base == nullptr || cls == nullptr)
+		return false;
+	static const ServerClass* s_cachedClass = nullptr;
+	static unsigned s_cachedOffset = 0;
+	if (cls != s_cachedClass)
+	{
+		s_cachedOffset = 0;
+		if (!UTIL_FindSendPropInfo(cls, "m_lifeState", &s_cachedOffset))
+			s_cachedOffset = 0;
+		s_cachedClass = cls;
+	}
+	if (s_cachedOffset == 0)
+		return false;
+	lifeState = static_cast<int>(*reinterpret_cast<const unsigned char*>(
+		reinterpret_cast<const char*>(base) + s_cachedOffset));
+	return true;
+}
+
+// Resolves CEmpTeam's networked tickets_balance float pointer with cached edict index and SendProp
+// offsets (Linux & Windows; raw +0x3a8/+0x3cc fallback only when binary offsets are trusted).
+bool ResolveTeamTicketsPointer(int team, edict_t*& outEdict, float*& outPtr)
+{
+	outEdict = nullptr;
+	outPtr = nullptr;
+	if ((team != 2 && team != 3) || engine == nullptr || gpGlobals == nullptr)
+		return false;
+	static const ServerClass* s_cachedTeamClass = nullptr;
+	static unsigned s_ticketsOffset = 0;
+	static unsigned s_teamNumOffset = 0;
+	auto tryCandidate = [&](int entIndex) -> bool
+	{
+		if (entIndex <= gpGlobals->maxClients || entIndex >= gpGlobals->maxEntities)
+			return false;
+		edict_t* e = engine->PEntityOfEntIndex(entIndex);
+		if (e == nullptr || e->IsFree() || e->GetNetworkable() == nullptr || e->GetUnknown() == nullptr)
+			return false;
+		ServerClass* cls = e->GetNetworkable()->GetServerClass();
+		if (cls == nullptr || std::strcmp(cls->GetName(), "CEmpTeam") != 0)
+			return false;
+		CBaseEntity* base = e->GetUnknown()->GetBaseEntity();
+		if (base == nullptr)
+			return false;
+		if (cls != s_cachedTeamClass)
+		{
+			s_ticketsOffset = 0;
+			s_teamNumOffset = 0;
+			SendProp* prop = cls->m_pTable != nullptr ? UTIL_FindSendProp(cls->m_pTable, "tickets_balance") : nullptr;
+			if (prop != nullptr && prop->GetType() == DPT_Float)
+				UTIL_FindSendPropInfo(cls, "tickets_balance", &s_ticketsOffset);
+			UTIL_FindSendPropInfo(cls, "m_iTeamNum", &s_teamNumOffset);
+			s_cachedTeamClass = cls;
+		}
+		char* raw = reinterpret_cast<char*>(base);
+		int number = -1;
+		if (s_teamNumOffset != 0)
+			number = *reinterpret_cast<const int*>(raw + s_teamNumOffset);
+		else if (EmpiresBinaryOffsetsTrusted())
+			number = *reinterpret_cast<const int*>(raw + 0x3a8);
+		if (number != team)
+			return false;
+		unsigned ticketsOff = s_ticketsOffset;
+		if (ticketsOff == 0 && EmpiresBinaryOffsetsTrusted())
+			ticketsOff = 0x3cc;
+		if (ticketsOff == 0)
+			return false;
+		float* ptr = reinterpret_cast<float*>(raw + ticketsOff);
+		if (!std::isfinite(*ptr) || *ptr < 0.0f || *ptr >= 1.0e6f)
+			return false;
+		outEdict = e;
+		outPtr = ptr;
+		s_teamEdictIndex[team] = entIndex;
+		return true;
+	};
+	if (s_teamEdictIndex[team] > gpGlobals->maxClients && tryCandidate(s_teamEdictIndex[team]))
+		return true;
+	s_teamEdictIndex[team] = 0;
+	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+		if (tryCandidate(i))
+			return true;
+	return false;
+}
+
+bool ReadTeamTicketsBalance(int team, float& tickets)
+{
+	edict_t* e = nullptr;
+	float* ptr = nullptr;
+	if (!ResolveTeamTicketsPointer(team, e, ptr))
+		return false;
+	tickets = *ptr;
+	return true;
+}
+
+bool ModifyTeamTicketsBalance(int team, float delta, float& before, float& after)
+{
+	edict_t* e = nullptr;
+	float* ptr = nullptr;
+	if (!ResolveTeamTicketsPointer(team, e, ptr))
+		return false;
+	before = *ptr;
+	if (!std::isfinite(before) || before + delta < 0.0f)
+		return false;
+	after = before + delta;
+	*ptr = after;
+	e->m_fStateFlags |= FL_EDICT_CHANGED | FL_FULL_EDICT_CHANGED;
+	return true;
+}
+
+int NonEngibotPlayersOnTeam(int team)
+{
+	if (engine == nullptr || gpGlobals == nullptr || playerinfomanager == nullptr)
+		return 0;
+	int n = 0;
+	for (int i = 1; i <= gpGlobals->maxClients; ++i)
+	{
+		edict_t* e = engine->PEntityOfEntIndex(i);
+		if (e == nullptr || e->IsFree())
+			continue;
+		IPlayerInfo* info = playerinfomanager->GetPlayerInfo(e);
+		if (info == nullptr || !info->IsConnected() || info->IsHLTV())
+			continue;
+		if (CBot* bot = CBots::getBotPointer(e); bot != nullptr && bot->isControlledTestOnly())
+			continue;
+		if (EmpiresIsEngibot(e))
+			continue;
+		if (CClassInterface::getTeam(e) == team)
+			++n;
+	}
+	return n;
+}
+
+// Creates and registers one EngiBot on `team`. When `chargeResources` is true, deducts `cost`
+// from the team's resource pool (kicking the newly created bot if deduction fails).
+bool SpawnTrackedEngibot(int team, bool chargeResources, float cost,
+	int& outSlot, int& outUserId, char* outName, std::size_t outNameSize, const char*& outReason)
+{
+	outSlot = -1;
+	outUserId = -1;
+	outReason = nullptr;
+	EngibotTeam& t = s_engibots[team];
+	const char* existingNames[kMaxEngibots] = {};
+	int existingCount = 0;
+	for (int i = 0; i < t.count && existingCount < kMaxEngibots; ++i)
+	{
+		edict_t* e = PlayerByUserId(t.userIds[i]);
+		IPlayerInfo* info = e != nullptr && playerinfomanager != nullptr ? playerinfomanager->GetPlayerInfo(e) : nullptr;
+		existingNames[existingCount++] = (info != nullptr && info->GetName() != nullptr) ? info->GetName() : "";
+	}
+	char name[48];
+	EmpiresEngibot::PickEngibotName(team, rcbot_empires_engibot_names.GetString(),
+		existingNames, existingCount, name, sizeof(name));
+	int slot = -1;
+	if (!CBots::createBot("3", team == 2 ? "2" : "3", name, &slot) || slot < 0 ||
+		CBots::getBot(slot) == nullptr || CBots::getBot(slot)->getEdict() == nullptr)
+	{
+		outReason = "create-failed";
+		return false;
+	}
+	if (chargeResources && !EmpiresModifyTeamResources(team, -cost))
+	{
+		// Never hand out a free bought bot: take it back.
+		char command[32];
+		snprintf(command, sizeof(command), "kickid %d\n", engine->GetPlayerUserId(CBots::getBot(slot)->getEdict()));
+		engine->ServerCommand(command);
+		outReason = "pay-failed";
+		return false;
+	}
+	const int userId = engine->GetPlayerUserId(CBots::getBot(slot)->getEdict());
+	t.userIds[t.count] = userId;
+	t.claim[t.count] = 0;
+	t.claimUntil[t.count] = 0.0f;
+	t.nextTick[t.count] = 0.0f;
+	t.homeKnown[t.count] = false;
+	t.turret[t.count] = EngibotTurretJob();
+	t.wasAlive[t.count] = false;
+	t.respawnGateUntil[t.count] = 0.0f;
+	t.ticketState[t.count] = EmpiresEngibot::EngibotLifeTicketState();
+	++t.count;
+	outSlot = slot;
+	outUserId = userId;
+	if (outName != nullptr && outNameSize > 0)
+		snprintf(outName, outNameSize, "%s", name);
+	return true;
+}
+
+void TickEngibotTickets()
+{
+	if (engine == nullptr || gpGlobals == nullptr)
+		return;
+	const bool freeTickets = rcbot_empires_engibot_free_tickets.GetBool();
+	for (int team = 2; team <= 3; ++team)
+	{
+		EngibotTeam& t = s_engibots[team];
+		float ticketsNow = 0.0f;
+		const bool ticketsNowKnown = ReadTeamTicketsBalance(team, ticketsNow);
+		int triggeredUserIds[kMaxEngibots] = {};
+		int triggeredCount = 0;
+		for (int i = 0; i < t.count; ++i)
+		{
+			edict_t* e = PlayerByUserId(t.userIds[i]);
+			const bool onOwnTeam = e != nullptr && !e->IsFree() && CClassInterface::getTeam(e) == team;
+			int lifeState = -1;
+			const bool lifeKnown = onOwnTeam && ReadPlayerLifeState(e, lifeState);
+			if (EmpiresEngibot::ObserveEngibotRespawnTick(t.ticketState[i], onOwnTeam, lifeKnown, lifeState) &&
+				triggeredCount < kMaxEngibots)
+			{
+				triggeredUserIds[triggeredCount++] = t.userIds[i];
+			}
+		}
+		EmpiresEngibot::TicketRefundInput in;
+		in.enabled = freeTickets;
+		in.ticketsBeforeKnown = t.lastTicketsKnown;
+		in.ticketsBefore = t.lastTickets;
+		in.ticketsNowKnown = ticketsNowKnown;
+		in.ticketsNow = ticketsNow;
+		in.engibotRespawns = triggeredCount;
+		const int refund = EmpiresEngibot::ComputeTeamTicketRefund(in);
+		if (refund > 0)
+		{
+			float before = 0.0f;
+			float after = 0.0f;
+			if (ModifyTeamTicketsBalance(team, static_cast<float>(refund), before, after))
+			{
+				ticketsNow = after;
+				RCBOT_DIAG("[RCBOT2] engibot ticket-refund team=%d userid=%d count=%d before=%.0f after=%.0f\n",
+					team, triggeredUserIds[0], refund, before, after);
+			}
+		}
+		t.lastTicketsKnown = ticketsNowKnown;
+		t.lastTickets = ticketsNow;
+	}
+}
+
+void TickEngibotStartSpawns(bool roundOver)
+{
+	if (engine == nullptr || gpGlobals == nullptr || playerinfomanager == nullptr)
+		return;
+	const float now = gpGlobals->curtime;
+	if (now < s_nextStartSpawnTime)
+		return;
+	const int rawStart = rcbot_empires_engibot_start_count.GetInt();
+	if (rawStart <= 0)
+		return;
+	const int limit = EmpiresEngibot::ClampEngibotLimit(rcbot_empires_engibot_limit.GetInt());
+	const int target = EmpiresEngibot::ClampStartEngibotCount(rawStart, limit);
+	if (target <= 0)
+		return;
+	const bool enabled = rcbot_empires_engibot.GetBool();
+	const bool suppressed = CBots::automaticBotsSuppressed();
+	const int maxHumans = rcbot_empires_engibot_max_humans.GetInt();
+	const int humans = maxHumans > 0 ? ConnectedHumans() : 0;
+	const bool waitForHumanTeam = rcbot_wait_for_human_team.GetBool();
+	const int freeSlots = (std::max)(0, gpGlobals->maxClients - ConnectedClients());
+	for (int team = 2; team <= 3; ++team)
+	{
+		EngibotTeam& t = s_engibots[team];
+		if (t.count > 0)
+			Prune(team);
+		EmpiresEngibot::StartSpawnInput in;
+		in.enabled = enabled;
+		in.suppressed = suppressed;
+		in.roundOver = roundOver;
+		in.startCount = rawStart;
+		in.limit = limit;
+		in.maxHumans = maxHumans;
+		in.connectedHumans = humans;
+		in.waitForHumanTeam = waitForHumanTeam;
+		in.nonEngibotPlayersOnTeam = waitForHumanTeam ? NonEngibotPlayersOnTeam(team) : 0;
+		in.currentTeamEngibots = t.count;
+		in.alreadyStartSpawned = t.startSpawned;
+		in.freeServerSlots = freeSlots;
+		if (EmpiresEngibot::ComputeStartEngibotSpawnsNeeded(in) <= 0)
+			continue;
+		int slot = -1;
+		int userId = -1;
+		char name[48] = {};
+		const char* failReason = nullptr;
+		if (SpawnTrackedEngibot(team, false, 0.0f, slot, userId, name, sizeof(name), failReason))
+		{
+			++t.startSpawned;
+			RCBOT_DIAG("[RCBOT2] engibot start-spawn team=%d slot=%d userid=%d name=\"%s\" count=%d/%d start=%d/%d\n",
+				team, slot, userId, name, t.count, limit, t.startSpawned, target);
+			s_nextStartSpawnTime = now + 0.25f;
+		}
+		else
+		{
+			RCBOT_DIAG("[RCBOT2] engibot start-spawn-failed team=%d reason=%s count=%d/%d\n",
+				team, failReason != nullptr ? failReason : "unknown", t.count, limit);
+			s_nextStartSpawnTime = now + 2.0f;
+		}
+		break; // at most one fake-client creation per interval
+	}
 }
 } // namespace
 
@@ -279,71 +590,11 @@ void HandleEngibotRequest(edict_t* speaker, const int speakerId, const bool test
 	if (reason == nullptr)
 	{
 		int slot = -1;
-		char name[48];
-		// Comma-separated names from rcbot_empires_engibot_names; further ones fall back to numbered names.
-		snprintf(name, sizeof(name), "EngiBot %s %d", team == 2 ? "NF" : "BE", s_engibots[team].count + 1);
-		const char* rawNames = rcbot_empires_engibot_names.GetString();
-		if (rawNames != nullptr)
+		int userId = -1;
+		char name[48] = {};
+		if (SpawnTrackedEngibot(team, true, cost, slot, userId, name, sizeof(name), reason))
 		{
-			const char* p = rawNames;
-			while (*p != '\0')
-			{
-				const char* comma = std::strchr(p, ',');
-				const char* end = comma != nullptr ? comma : p + std::strlen(p);
-				const char* a = p;
-				while (a < end && (*a == ' ' || *a == '\t'))
-					++a;
-				const char* b = end;
-				while (b > a && (b[-1] == ' ' || b[-1] == '\t'))
-					--b;
-				if (b > a)
-				{
-					char candidate[48];
-					const std::size_t len = (std::min)(sizeof(candidate) - 1, static_cast<std::size_t>(b - a));
-					std::memcpy(candidate, a, len);
-					candidate[len] = '\0';
-					bool used = false;
-					for (int i = 0; i < s_engibots[team].count && !used; ++i)
-					{
-						edict_t* e = PlayerByUserId(s_engibots[team].userIds[i]);
-						IPlayerInfo* info = e != nullptr && playerinfomanager != nullptr ? playerinfomanager->GetPlayerInfo(e) : nullptr;
-						used = info != nullptr && info->GetName() != nullptr && std::strstr(info->GetName(), candidate) != nullptr;
-					}
-					if (!used)
-					{
-						snprintf(name, sizeof(name), "%s", candidate);
-						break;
-					}
-				}
-				if (comma == nullptr)
-					break;
-				p = comma + 1;
-			}
-		}
-		if (!CBots::createBot("3", team == 2 ? "2" : "3", name, &slot) || slot < 0 || CBots::getBot(slot) == nullptr ||
-			CBots::getBot(slot)->getEdict() == nullptr)
-			reason = "create-failed";
-		else if (!EmpiresModifyTeamResources(team, -cost))
-		{
-			// Never hand out a free bot: take it back.
-			char command[32];
-			snprintf(command, sizeof(command), "kickid %d\n", engine->GetPlayerUserId(CBots::getBot(slot)->getEdict()));
-			engine->ServerCommand(command);
-			reason = "pay-failed";
-		}
-		else
-		{
-			EngibotTeam& t = s_engibots[team];
-			const int userId = engine->GetPlayerUserId(CBots::getBot(slot)->getEdict());
-			t.userIds[t.count] = userId;
-			t.claim[t.count] = 0;
-			t.claimUntil[t.count] = 0.0f;
-			t.nextTick[t.count] = 0.0f;
-			t.homeKnown[t.count] = false;
-			t.turret[t.count] = EngibotTurretJob();
-			t.wasAlive[t.count] = false;
-			t.respawnGateUntil[t.count] = 0.0f;
-			++t.count;
+			const EngibotTeam& t = s_engibots[team];
 			float after = -1.0f;
 			EmpiresTeamResources(team, after);
 			RCBOT_DIAG("[RCBOT2] engibot buy team=%d speaker=%d cost=%.0f res_before=%.0f res_after=%.0f slot=%d userid=%d count=%d/%d\n",
@@ -388,10 +639,48 @@ void EmpiresEngibotLevelReset()
 			RCBOT_DIAG("[RCBOT2] engibot kick userid=%d reason=level-reset\n", t.userIds[i]);
 		}
 		t.count = 0;
+		t.startSpawned = 0;
+		t.lastTicketsKnown = false;
+		t.lastTickets = 0.0f;
 	}
+	for (int& idx : s_teamEdictIndex)
+		idx = 0;
+	s_nextStartSpawnTime = 0.0f;
+	s_lastFrameCurtime = 0.0f;
+	s_lastGamePhase = -1;
 	s_testSpeaker = -1;
 	s_requestCount = 0;
 	g_empiresTestHumanCommanderTeam = 0;
+}
+
+void EmpiresEngibotRoundReset()
+{
+	for (EngibotTeam& t : s_engibots)
+	{
+		t.startSpawned = 0;
+		t.lastTicketsKnown = false;
+		t.lastTickets = 0.0f;
+	}
+	s_nextStartSpawnTime = 0.0f;
+}
+
+void EmpiresOnEngibotSpawnEvent(edict_t* player)
+{
+	if (player == nullptr || player->IsFree() || engine == nullptr)
+		return;
+	const int userId = engine->GetPlayerUserId(player);
+	const int curTeam = CClassInterface::getTeam(player);
+	if (curTeam != 2 && curTeam != 3)
+		return;
+	EngibotTeam& t = s_engibots[curTeam];
+	for (int i = 0; i < t.count; ++i)
+	{
+		if (t.userIds[i] == userId)
+		{
+			t.ticketState[i].spawnEventSeen = true;
+			return;
+		}
+	}
 }
 
 // Test only (rcbotd empires_test_engibot <speaker userid>): the speaker says /buildengibot in
@@ -530,6 +819,7 @@ bool CBotEmpires::tickEngibotRecycleOrder(const int team, const int order, const
 		if (kitActive && buildItem == 0 &&
 			EmpiresTeamDirector::EngibotBuildDutyActive(gpGlobals->curtime, rcbot_empires_engibot_build_rate.GetFloat()))
 		{
+			releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::WRECK_DECONSTRUCT, "engibot-wreck");
 			primaryAttack(true, 0.25f);
 			m_bWreckClearAttacking = true;
 		}
@@ -972,10 +1262,40 @@ bool CBotEmpires::tickEngibotTurretOrder(EngibotTurretJob& job, const int team, 
 	return false;
 }
 
+void EmpiresEngibotTickTickets()
+{
+	const bool empiresRunning = CBotGlobals::IsMapRunning() && CBotGlobals::getCurrentMod() != nullptr &&
+		CBotGlobals::getCurrentMod()->getBotType() == BOTTYPE_EMPIRES;
+	if (!empiresRunning || gpGlobals == nullptr)
+		return;
+	const float now = gpGlobals->curtime;
+	if (s_lastFrameCurtime > now + 5.0f)
+	{
+		s_nextStartSpawnTime = 0.0f;
+		for (EngibotTeam& t : s_engibots)
+			t.lastTicketsKnown = false;
+	}
+	s_lastFrameCurtime = now;
+	int gamePhase = -1;
+	EmpiresIsMatchLive(&gamePhase, nullptr);
+	if (s_lastGamePhase >= 7 && gamePhase >= 0 && gamePhase < 7)
+		EmpiresEngibotRoundReset();
+	if (gamePhase >= 0)
+		s_lastGamePhase = gamePhase;
+	// Refund tickets immediately after CServerGameDLL::GameFrame, before CBots::botThink() can
+	// mutate m_lifeState via synchronous ClientCommands (e.g. changeclass / kill).
+	TickEngibotTickets();
+}
+
 // Every 10 s from the plugin frame: drop EngiBots that left or switched team, and log each
 // one's distance to its anchor (diagnosis).
 void EmpiresEngibotFrame()
 {
+	const bool empiresRunning = CBotGlobals::IsMapRunning() && CBotGlobals::getCurrentMod() != nullptr &&
+		CBotGlobals::getCurrentMod()->getBotType() == BOTTYPE_EMPIRES;
+	int gamePhase = -1;
+	if (empiresRunning)
+		EmpiresIsMatchLive(&gamePhase, nullptr);
 	// Chat requests from the last frames, now outside any event/command hook.
 	const int requests = s_requestCount;
 	s_requestCount = 0;
@@ -1003,6 +1323,8 @@ void EmpiresEngibotFrame()
 			t.count = 0;
 		}
 	}
+	if (empiresRunning)
+		TickEngibotStartSpawns(gamePhase >= 7);
 	// Wave 3 (Task 6): Custom EngiBot respawn delay (rcbot_empires_engibot_respawn_time >= 0).
 	const float customRespawn = rcbot_empires_engibot_respawn_time.GetFloat();
 	if (customRespawn >= 0.0f && engine != nullptr && gpGlobals != nullptr)
@@ -1063,8 +1385,9 @@ void EmpiresEngibotFrame()
 			if (e == nullptr || (cv == nullptr && !t.homeKnown[i]))
 				continue;
 			const Vector anchor = cv != nullptr ? CBotGlobals::entityOrigin(cv) : t.home[i];
-			RCBOT_DIAG("[RCBOT2] engibot report userid=%d team=%d dist_anchor=%.0f claim=%d alive=%d\n", t.userIds[i], team,
-				(CBotGlobals::entityOrigin(e) - anchor).Length2D(), t.claim[i], CBotGlobals::entityIsAlive(e) ? 1 : 0);
+			RCBOT_DIAG("[RCBOT2] engibot report userid=%d team=%d dist_anchor=%.0f claim=%d alive=%d tickets=%.0f\n", t.userIds[i], team,
+				(CBotGlobals::entityOrigin(e) - anchor).Length2D(), t.claim[i], CBotGlobals::entityIsAlive(e) ? 1 : 0,
+				t.lastTicketsKnown ? t.lastTickets : -1.0f);
 		}
 	}
 }

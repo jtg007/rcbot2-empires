@@ -20,6 +20,7 @@
 #include "bot_empires_leader_actuation.h"
 #include "bot_empires_vacancy_revive.h"
 #include "bot_empires_priority.h"
+#include "bot_empires_action_owner.h"
 #include "bot_empires_perf_cache.h"
 #include "bot_navigator.h"
 #include "bot_navmesh_api.h"
@@ -270,6 +271,8 @@ enum class EmpiresScoutBinocularActionState
 };
 
 bool parseEmpiresBootstrapClass(const char* requested, int& classId, const char*& canonicalName);
+
+struct EmpiresVehicleTickContext;
 
 // Production vehicle use (bot_empires_vehicle.cpp): buy at the team's vehicle
 // factory, enter, drive with edge avoidance, fight, run over infantry.
@@ -643,10 +646,12 @@ struct EmpiresVehicleBrain
 	bool ammoTrip = false;         // 3.10b: the loadout trip is for empty cannon/missiles
 	bool weaponsKnown = false;
 	int weaponMgPure = 0;     // buttons firing only machine guns that have rounds loaded
+	int weaponAntiInfMgPure = 0; // TODO 43: buttons firing only true anti-infantry Bullet MGs
 	int weaponMgMixed = 0;    // buttons with a loaded machine gun that also fire another weapon
 	int weaponHeavyInf = 0;   // buttons with a loaded cannon or grenade launcher
 	int weaponArmour = 0;     // buttons with a loaded weapon that hurts armour
 	bool weaponMgLeft = false; // a machine gun in the group still has magazine or reserve rounds
+	bool weaponAntiInfMgLeft = false; // TODO 43: any true anti-infantry Bullet MG has ammo/clips
 	bool weaponHeavyPresent = false; // any group has a cannon or missile launcher (3.10b; 3.10f: all groups)
 	bool weaponHeavyLeft = false;    // one of them still has magazine or reserve rounds
 	bool weaponCannonLeft = false;   // 3.10f: a cannon (any group) has rounds left
@@ -786,8 +791,24 @@ public:
 	bool requestNormalPathOnce(int startWaypoint = -1,
 		int destinationWaypoint = -1, bool terminalAfterStop = false);
 	bool requestEmpiresVehicleFactoryDriveOnce();
-	// Vehicle use (bot_empires_vehicle.cpp).
+	// Vehicle use (bot_empires_vehicle.cpp + bot_empires_vehicle_{acquire,drive,combat,repair,exit}.cpp).
 	void tickEmpiresVehicle();
+	void setEmpiresVehicleStage(EmpiresVehicleStage stage, float timeout);
+	void takeEmpiresVehicleMovement(bool directorOrder);
+	bool tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx);
+	bool tickEmpiresVehicleFactoryExit(EmpiresVehicleTickContext& ctx);
+	bool tickEmpiresVehicleExitStages(EmpiresVehicleTickContext& ctx);
+	bool tickEmpiresVehicleRepairAssist(EmpiresVehicleTickContext& ctx);
+	bool tickEmpiresVehicleDrivingInit(EmpiresVehicleTickContext& ctx);
+	void tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx);
+	bool tickEmpiresVehicleDriveGoal(EmpiresVehicleTickContext& ctx);
+	void tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx);
+	bool tickEmpiresVehicleRoute(EmpiresVehicleTickContext& ctx);
+	bool tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx);
+	bool tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& ctx);
+	void tickEmpiresVehicleControls(EmpiresVehicleTickContext& ctx);
+	void tickEmpiresVehicleCombatFire(EmpiresVehicleTickContext& ctx);
+	void tickEmpiresVehicleDrivingFinalize(EmpiresVehicleTickContext& ctx);
 	static void handleHumanHorn(edict_t* driver);
 	void tickEmpiresVoidSuicide();
 	// Team director (bot_empires_team_director.cpp, TODO 5.4/5.8/5.28): team blackboard and kill-spawn.
@@ -1004,7 +1025,13 @@ public:
 		bool insideBarracks = false) const;
 	float m_fBuildAssignNextLog = 0.0f;
 	Vector m_vEmpiresKitAim = Vector(0.0f, 0.0f, 0.0f);
-	bool findEmpiresBuildStandSpot(edict_t* building, Vector& spot) const;
+	bool findEmpiresBuildStandSpot(edict_t* building, Vector& spot,
+		const std::vector<Vector>* avoidSpots = nullptr) const;
+	void collectEmpiresBuildingHelperSpots(int buildingEnt, std::vector<Vector>& out);
+	bool isEmpiresUseBuildingActive(int buildingEnt, float now) const
+	{
+		return m_iUseBuildTarget == buildingEnt && m_bUseBuildInReach && (now - m_flUseBuildProgressAt) <= 5.0f;
+	}
 	// Test-only input bridge for the same consumer used by the public
 	// Empires Commander MOVE SendProps.  It does not teleport or write game
 	// Commander state.
@@ -1073,6 +1100,22 @@ public:
 		int targetAUserId, int targetBUserId, int firingTargetUserId);
 	static void clearEmpiresScoutPriorityFixture(const char* reason);
 	void alterOutgoingUserCmd(CBotCmd& command) override;
+
+	// Central action ownership, capabilities, preemption, and smoke-detector diagnostics.
+	EmpiresActionArbitration::ShadowDiagState m_actionOwnerDiag;
+	EmpiresActionArbitration::StateSnapshot captureEmpiresActionOwnerSnapshot();
+	EmpiresActionArbitration::EvaluationResult evaluateEmpiresActionOwner();
+	void observeEmpiresActionOwnerShadow(const char* phase);
+	void haltEmpiresFootLocomotion(const char* reason);
+	void releaseCompetingEmpiresEngineerModes(EmpiresActionOwner newOwner, const char* reason,
+		bool preserveTurretHandoff = false);
+	void abortEmpiresDeployablePlace(const char* reason);
+	void abortEmpiresRefineryTurret(const char* reason);
+	void completeEmpiresRefineryTurretHandoff(edict_t* building, bool complete, int health, int maxHealth);
+	void abortEmpiresAmmoCrate(const char* reason);
+	void abortEmpiresRevive(const char* reason);
+	void abortEmpiresWreckAndWallDeconstruct(const char* reason);
+	void abortEmpiresBuildAssignment(const char* reason);
 
 	bool readBootstrapPlayerState(EmpiresBootstrapPlayerState& state) const;
 	bool requestBootstrapTeam(int requestedTeam);
@@ -1413,6 +1456,15 @@ private:
 	float m_flTurretUpgradeUntil = 0.0f;
 	float m_flTurretUpgradeAimSince = 0.0f;
 	float m_flTurretUpgradeNextSend = 0.0f;
+	// Metadata for a placed/upgraded turret handed off to build-assignment so turret_refinery
+	// releases its own ownership fields immediately while completion logging stays intact.
+	struct EmpiresTurretBuildHandoff
+	{
+		int turretIndex = 0;
+		int refineryIndex = 0;
+		int buildItem = 1;
+		float yaw = 0.0f;
+	} m_turretHandoff;
 	bool handleEmpiresTurretUpgrade();
 	// Engineer deployables (bot_empires_deployables.cpp): camera/radar (kit items 4/5) at own refineries,
 	// a three-part wall (item 6) on a refinery's enemy side.

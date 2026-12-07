@@ -235,6 +235,8 @@ extern ConVar rcbot_empires_engibot_max_humans;
 extern ConVar rcbot_empires_engibot_names;
 extern ConVar rcbot_empires_engibot_respawn_time;
 extern ConVar rcbot_empires_engibot_build_rate;
+extern ConVar rcbot_empires_engibot_free_tickets;
+extern ConVar rcbot_empires_engibot_start_count;
 extern ConVar rcbot_empires_cv_repair_threshold;
 extern ConVar rcbot_empires_vehicle_save_tier;
 extern ConVar rcbot_empires_vehicle_aim_error;

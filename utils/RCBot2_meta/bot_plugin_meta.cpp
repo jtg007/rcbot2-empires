@@ -91,6 +91,7 @@ void EmpiresRecordHumanCommKickVote(edict_t* voter); // bot_empires.cpp
 void EmpiresRecordHumanHorn(edict_t* driver); // bot_empires_vehicle.cpp
 void EmpiresRecordHumanMedicCall(edict_t* player);
 void EmpiresRecordHumanRepairCall(edict_t* player);
+void EmpiresEngibotTickTickets(); // bot_empires_engibot.cpp
 void EmpiresEngibotFrame(); // bot_empires_engibot.cpp
 void EmpiresBotNamesFrame(); // bot_empires_build_request.cpp
 void EmpiresBuildRequestFrame(); // bot_empires_build_request.cpp
@@ -1410,6 +1411,7 @@ void RCBotPluginMeta::Hook_GameFrame(const bool simulating)
 	{
 		static CBotMod *currentmod;
 
+		EmpiresEngibotTickTickets();
 		CBots::botThink();
 		// The alternative provider writes its next target after normal task
 		// execution. CBot::doMove()/RunPlayerMove consumes that target on the

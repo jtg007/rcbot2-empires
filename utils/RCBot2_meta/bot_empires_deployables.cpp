@@ -293,6 +293,40 @@ Vector WallPointStand(const Vector pts[4], int k, const Vector& refinery, float 
 }
 } // namespace
 
+void CBotEmpires::abortEmpiresDeployablePlace(const char* reason)
+{
+	EmpiresDeployJob& job = m_deploy;
+	const char* why = (reason != nullptr && reason[0] != '\0') ? reason : "preempted";
+	if (job.stage != 0)
+	{
+		RCBOT_DIAG("[RCBOT2] deploy end userid=%d item=%s refinery=%d segment=%d reason=preempted-%s\n",
+			engine != nullptr && m_pEdict != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
+			ItemName(job.item), job.refinery, job.segment, why);
+		if (job.refinery > 0)
+		{
+			const float claimSec = (std::strcmp(why, "turret") == 0 || std::strcmp(why, "build-assign") == 0)
+				? 1.0f : 20.0f;
+			SetMark(s_claim, job.refinery, gpGlobals != nullptr ? gpGlobals->curtime + claimSec : 0.0f);
+		}
+		if (job.stage >= 3 && m_pButtons != nullptr)
+			m_pButtons->letGo(IN_ATTACK);
+		if (job.av)
+		{
+			if (m_pButtons != nullptr)
+				m_pButtons->letGo(IN_DUCK);
+			job.av = false;
+			job.pieceSeg.clear();
+			m_bAvWall = false;
+		}
+		job.stage = 0;
+		job.built = 0;
+	}
+	if (isEmpiresEngineerBuildSelectionActive())
+		failEmpiresEngineerBuildSelection(why);
+	if (isEmpiresEngineerBuildActionActive() && !m_bTurretBuildArmed)
+		failEmpiresEngineerBuildAction(why);
+}
+
 bool CBotEmpires::handleEmpiresEngineerDeployables()
 {
 	EmpiresDeployJob& job = m_deploy;
@@ -308,18 +342,7 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 	if (blocked != nullptr)
 	{
 		if (job.stage != 0)
-		{
-			RCBOT_DIAG("[RCBOT2] deploy end userid=%d item=%s refinery=%d segment=%d reason=preempted-%s\n",
-				engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1, ItemName(job.item), job.refinery, job.segment,
-				blocked);
-			if (job.refinery > 0)
-			{
-				const float claimSec = (std::strcmp(blocked, "turret") == 0 || std::strcmp(blocked, "build-assign") == 0)
-					? 1.0f : 20.0f;
-				SetMark(s_claim, job.refinery, gpGlobals != nullptr ? gpGlobals->curtime + claimSec : 0.0f);
-			}
-			job.stage = 0;
-		}
+			abortEmpiresDeployablePlace(blocked);
 		return false;
 	}
 	const float now = gpGlobals->curtime;
@@ -608,6 +631,7 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 			job.stand = pickStand;
 			job.aim[0] = pickTarget;
 		}
+		releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::DEPLOYABLE_PLACE, "deploy");
 		job.stage = 1;
 		job.stageAt = now;
 		job.progressAt = now;

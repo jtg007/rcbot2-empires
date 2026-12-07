@@ -152,6 +152,7 @@ bool CBotEmpires::startEmpiresAvTurret(edict_t* vehicle, const Vector& at, const
 			return false;
 		}
 	}
+	releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::TURRET_REFINERY, "av-turret");
 	takeEmpiresMovement("av-turret");
 	if (m_bEmpiresNavGoalActive)
 		endEmpiresNavmeshGoal("drop", "av-turret", 0.0f);
@@ -179,6 +180,7 @@ bool CBotEmpires::startEmpiresAvWall(edict_t* vehicle, const Vector& at, const f
 	if (dir.Length() < 1.0f)
 		return false;
 	dir = dir.Normalized();
+	releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::DEPLOYABLE_PLACE, "av-wall");
 	takeEmpiresMovement("av-wall");
 	if (m_bEmpiresNavGoalActive)
 		endEmpiresNavmeshGoal("drop", "av-wall", 0.0f);
@@ -589,6 +591,11 @@ bool CBotEmpires::handleEmpiresMortarSoldier()
 		isEmpiresMortarActionActive() || isEmpiresMineActionActive() || m_iAmmoCrateStage != 0 || lawlietBlocksWeapons() ||
 		empiresVehicleOwnsBot() || EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0 || now < m_flMeshCoverUntil || m_bShakenActive)
 		return false;
+	const EmpiresActionArbitration::EvaluationResult curEval = evaluateEmpiresActionOwner();
+	if (curEval.owner != EmpiresActionOwner::NONE &&
+		curEval.capabilities.priorityRank <
+			EmpiresActionArbitration::CapabilitiesFor(EmpiresActionOwner::MORTAR_OR_GUIDED_RPG).priorityRank)
+		return false;
 	int rockets = 0;
 	for (const int id : {13, 27}) // weapon_emp_nf_rpg / weapon_emp_imp_rpg: same ammo as the mortar
 	{
@@ -628,7 +635,8 @@ bool CBotEmpires::handleEmpiresMortarSoldier()
 		cancelNavigationAttempt("mortar-soldier");
 		m_bEmpiresCommanderMoveFailed = true;
 		m_bEmpiresCommanderMoveStuck = true;
-		m_fEmpiresCommanderMoveRetryAt = engine->Time() + 3.0f;
+		m_fEmpiresCommanderMoveRetryAt = engine->Time() + 8.0f;
+		m_fEmpiresCommanderOrderRearmAt = engine->Time() + 8.0f;
 	}
 	takeEmpiresMovement("mortar-soldier");
 	stopMoving();

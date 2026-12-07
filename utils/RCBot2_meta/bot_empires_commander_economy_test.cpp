@@ -339,6 +339,73 @@ int main()
 		Require(ResearchTotalCost(kResearchRailgun) > 0.0f, "DOC-11 railgun has cost");
 		Require(ResearchTotalCost(kResearchPlasmaCannon) > 0.0f, "DOC-12 plasma cannon has cost");
 	}
+	// TODO 40: ShouldDeferBuildForUseHelpers never starves Barracks/VF of its first Engineer
+	// below 80% HP and requires real active progress + conservative rate.
+	{
+		float rem = 0.0f;
+		Require(!ShouldDeferBuildForUseHelpers(true, 0, 50, 250, 3, 60.0f, &rem),
+			"TODO40-1 barracks with 0 engineers at 50/250 never defers even with 3 use-build helpers");
+		Require(!ShouldDeferBuildForUseHelpers(true, 0, 180, 250, 3, 60.0f, &rem),
+			"TODO40-2 barracks with 0 engineers at 72% never defers");
+		Require(ShouldDeferBuildForUseHelpers(true, 0, 220, 250, 2, 60.0f, &rem),
+			"TODO40-3 barracks at 88% with 2 active helpers defers a 60s engineer walk");
+		Require(!ShouldDeferBuildForUseHelpers(false, 0, 100, 150, 0, 90.0f, &rem),
+			"TODO40-4 zero active progressing helpers never defers");
+		Require(!ShouldDeferBuildForUseHelpers(false, 0, 50, 150, 1, 50.0f, &rem),
+			"TODO40-5 refinery 100 HP left with 1 helper (~62.5s) does not defer 50s walk");
+		Require(ShouldDeferBuildForUseHelpers(false, 0, 120, 150, 2, 30.0f, &rem),
+			"TODO40-6 refinery nearly done (30 HP left, ~12.5s) defers 30s engineer walk");
+	}
+	// TODO 41: Forward barracks corridor bypass scoring penalizes spots blocking narrow corridors.
+	{
+		const ForwardBarracksClearanceResult blocked = ScoreForwardBarracksClearance(220.0f, 240.0f, 100.0f);
+		const ForwardBarracksClearanceResult openMid = ScoreForwardBarracksClearance(460.0f, 460.0f, 300.0f);
+		const ForwardBarracksClearanceResult tuckedEdge = ScoreForwardBarracksClearance(120.0f, 480.0f, 350.0f);
+		Require(blocked.blocksCorridor, "TODO41-1 <380 on both sides blocks vehicle corridor");
+		Require(!openMid.blocksCorridor && !tuckedEdge.blocksCorridor, "TODO41-2 >=380 bypass passes");
+		Require(openMid.score > blocked.score + 1000.0f, "TODO41-3 passable spot beats chokepoint blocker");
+		Require(tuckedEdge.score > openMid.score, "TODO41-4 edge-tucked spot with >=420 bypass beats mid-road spot");
+	}
+	// Palmbay CV cliff protection: site-drive goal rejects cliff lips, steep ground, water, and narrow areas.
+	{
+		SiteDriveGoalCandidate flatPlateau;
+		flatPlateau.onMesh = true;
+		flatPlateau.reachable = true;
+		flatPlateau.z = -2050.0f;
+		flatPlateau.siteZ = -2063.0f;
+		flatPlateau.groundNormalZ = 0.99f;
+		flatPlateau.maxRingDrop = 20.0f;
+		flatPlateau.minRingNormalZ = 0.96f;
+		flatPlateau.standoffDist = 1200.0f;
+		flatPlateau.dotTowardCv = 0.7f;
+		Require(IsSiteDriveGoalSafe(flatPlateau) && ScoreSiteDriveGoalCandidate(flatPlateau) > 0.0f,
+			"SITEDRIVE-1 flat plateau spot accepted");
+
+		SiteDriveGoalCandidate cliffLip = flatPlateau;
+		cliffLip.z = -2221.0f; // Palmbay NF CV (10686, 5633, -2221): 158 HU below siteZ
+		Require(!IsSiteDriveGoalSafe(cliffLip), "SITEDRIVE-2 >120 HU drop below siteZ rejected");
+
+		SiteDriveGoalCandidate ringDrop = flatPlateau;
+		ringDrop.maxRingDrop = 140.0f;
+		Require(!IsSiteDriveGoalSafe(ringDrop), "SITEDRIVE-3 cliff drop inside 320-HU ring rejected");
+
+		SiteDriveGoalCandidate ringWater = flatPlateau;
+		ringWater.ringHasWater = true;
+		Require(!IsSiteDriveGoalSafe(ringWater), "SITEDRIVE-4 water inside 320-HU ring rejected");
+
+		SiteDriveGoalCandidate steepSlope = flatPlateau;
+		steepSlope.groundNormalZ = 0.82f;
+		Require(!IsSiteDriveGoalSafe(steepSlope), "SITEDRIVE-5 steep ground rejected");
+
+		SiteDriveGoalCandidate narrowCv = flatPlateau;
+		narrowCv.areaNarrowForCv = true;
+		Require(!IsSiteDriveGoalSafe(narrowCv), "SITEDRIVE-6 CV-narrow area rejected");
+
+		SiteDriveGoalCandidate awaySpot = flatPlateau;
+		awaySpot.dotTowardCv = -0.7f;
+		Require(ScoreSiteDriveGoalCandidate(flatPlateau) > ScoreSiteDriveGoalCandidate(awaySpot),
+			"SITEDRIVE-7 safe spot aligned toward CV beats opposite-side spot");
+	}
 
 	std::cout << "PASS commander economy policy\n";
 	return 0;

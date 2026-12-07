@@ -224,7 +224,7 @@ void TestTwoStageBrakingAndHeadingCap()
 		Expect(!w.update(false, -175.0f, 30.0f) && !w.update(true, -175.0f, 31.0f), "pivot end resets");
 		BackTurnWatch b;
 		b.start(0, 0, 10); b.start(20, 0, 13);
-		Expect(b.alignedDegrees() == 60.0f && !b.stalled(), "two back-turns: normal");
+		Expect(b.alignedDegrees() == 45.0f && !b.stalled(), "two back-turns: normal (45 deg)");
 		b.start(0, 10, 16);
 		Expect(b.alignedDegrees() == 25.0f && !b.stalled(), "third back-turn: turn further");
 		b.start(0, 0, 19); b.start(0, 0, 22);
@@ -252,10 +252,29 @@ void TestRepairPadApproachAndRampClimb()
 		"aligned approach within 110 HU lateral enters pad cleanly");
 	Expect(PadEntryAligned(550.0f, 50.0f, 0.0f, 0.0f, 500.0f, 0.0f),
 		"close entry point (< 130 HU) enters pad");
+	Expect(!PadEntryAligned(500.0f, 110.0f, 0.0f, 0.0f, 500.0f, 0.0f),
+		"110 HU lateral within 130 HU of entry stays unaligned");
+	Expect(!PadEntryAligned(500.0f, 60.0f, 0.0f, 0.0f, 500.0f, 0.0f, 90.0f, 500.0f, true),
+		"high-speed perpendicular pass across entry does not flip padInside early");
+	Expect(PadEntryAligned(500.0f, 60.0f, 0.0f, 0.0f, 500.0f, 0.0f, 170.0f, 400.0f, true),
+		"high-speed aligned approach toward pad flips padInside");
+	Expect(PadEntryAligned(500.0f, 60.0f, 0.0f, 0.0f, 500.0f, 0.0f, 90.0f, 40.0f, true),
+		"slow/stopped vehicle at entry may flip padInside and pivot on open ground");
+	Expect(!PadInsideStillAligned(600.0f, 180.0f),
+		"overshoot > 150 HU lateral before ramp resets padInside");
+	Expect(PadInsideStillAligned(300.0f, 180.0f),
+		"inside ramp range does not reset padInside");
+	Expect(PadCenterlineLookahead(5.0f) == 260.0f,
+		"centered vehicle uses smooth 260 HU centerline lookahead");
+	Expect(PadCenterlineLookahead(60.0f) < 180.0f && PadCenterlineLookahead(95.0f) == 120.0f,
+		"off-axis vehicle tightens centerline lookahead to merge before ramp");
 
 	// Ramp climb throttle: Medium/Heavy tank slow on ramp gets >= 0.85 climbing torque (never stalls at 0.3).
 	const float rampClimb = PadClimbThrottle(240.0f, 25.0f, 0.5f);
 	Expect(rampClimb >= 0.84f, "slow Medium Tank on pad ramp gets strong climbing throttle");
+	// Too fast while still off-axis before ramp slows down to center cleanly.
+	Expect(PadClimbThrottle(550.0f, 160.0f, 0.8f, 65.0f) < 0.0f,
+		"off-axis tank approaching ramp above 145 u/s brakes to straighten out");
 	// Too fast near platform brakes gently.
 	const float rampOverspeed = PadClimbThrottle(170.0f, 220.0f, 0.8f);
 	Expect(rampOverspeed < 0.0f, "overspeed near pad platform brakes");
@@ -308,6 +327,95 @@ void TestTightPassageFilterAndCruiseBoost()
 	b.absHeadingErrDeg = 18.0f;
 	Expect(!ShouldCruiseBoost(b), "misaligned heading disables boost");
 }
+
+void TestStrictVehicleNarrowRampBlocking()
+{
+	VehicleNavStepCheck step;
+	// Mid-route narrow ramp area is hard-blocked on Pass 1.
+	step.areaNarrow = true;
+	step.fromAreaNarrow = false;
+	step.distToStart2D = 2000.0f;
+	step.distToGoal2D = 2000.0f;
+	step.climbInclineTan = 0.15f;
+	Expect(ShouldHardBlockVehicleStep(step), "TODO45-1 mid-route narrow ramp area is hard-blocked");
+
+	// Wide open road / vehicle gate passes cleanly.
+	step.areaNarrow = false;
+	Expect(!ShouldHardBlockVehicleStep(step), "TODO45-2 wide road / gate area passes");
+
+	// Steep wall climb (> 33 deg) is hard-blocked even on a wide area.
+	step.climbInclineTan = 0.72f;
+	Expect(ShouldHardBlockVehicleStep(step), "TODO45-3 steep >33 deg climb is hard-blocked");
+
+	// Near start or goal keeps tight factory/pad exits passable.
+	step.areaNarrow = true;
+	step.climbInclineTan = 0.10f;
+	step.distToStart2D = 250.0f;
+	Expect(!ShouldHardBlockVehicleStep(step), "TODO45-4 narrow area near start stays passable");
+	step.distToStart2D = 2000.0f;
+	step.distToGoal2D = 250.0f;
+	Expect(!ShouldHardBlockVehicleStep(step), "TODO45-5 narrow area near goal stays passable");
+
+	// Exiting a narrow area back onto wide ground is always permitted.
+	step.distToGoal2D = 2000.0f;
+	step.fromAreaNarrow = true;
+	step.areaNarrow = false;
+	Expect(!ShouldHardBlockVehicleStep(step), "TODO45-6 exiting narrow area to wide ground passes");
+}
+
+void TestSmoothSteeringPushFreeAndBackTurnHysteresis()
+{
+	// TODO 44: pushUseful blocked on vertical walls (normal_z < 0.5) and solid buildings/physboxes.
+	Expect(!IsPushFreeUseful(true, false, false, true, 0.05f, false, false),
+		"TODO44-1 vertical world/prop wall blocks push-free");
+	Expect(!IsPushFreeUseful(true, false, false, true, 0.90f, false, true),
+		"TODO44-2 solid building/physbox blocks push-free");
+	Expect(!IsPushFreeUseful(true, false, false, false, 1.0f, true, false),
+		"TODO44-3 vehicle ahead blocks push-free");
+	Expect(IsPushFreeUseful(true, false, false, true, 0.80f, false, false),
+		"TODO44-4 gentle slope allows push-free");
+	Expect(IsPushFreeUseful(true, false, false, false, 1.0f, false, false),
+		"TODO44-5 open ahead allows push-free");
+
+	// TODO 44: back-turn exit hysteresis rejects 1-tick sawing flickers while respecting rear safety.
+	bool aligned = false;
+	Expect(!BackTurnShouldFinish(0.05f, 4.0f, 22.0f, 45.0f, true, true, 3.0f, &aligned) && !aligned,
+		"TODO44-6 1-tick edge flicker does not terminate back-turn immediately");
+	Expect(BackTurnShouldFinish(0.60f, 60.0f, 35.0f, 45.0f, true, true, 3.0f, &aligned) && aligned,
+		"TODO44-7 committed back-turn finishes cleanly once aligned (<45 deg)");
+	Expect(BackTurnShouldFinish(0.05f, 0.0f, 90.0f, 45.0f, false, false, 3.0f, &aligned) && !aligned,
+		"TODO44-8 unsafe rear always aborts back-turn immediately");
+
+	// TODO 44: speed-adaptive smooth steering curve.
+	Expect(SmoothSteerInput(1.5f, 400.0f, false) == 0.0f, "TODO44-9 small heading error inside deadband yields 0");
+	const float slowSteer = std::fabs(SmoothSteerInput(15.0f, 150.0f, false));
+	const float fastSteer = std::fabs(SmoothSteerInput(15.0f, 600.0f, false));
+	Expect(fastSteer > 0.0f && fastSteer < slowSteer, "TODO44-10 high speed softens small steering corrections");
+	Expect(SmoothSteerInput(60.0f, 400.0f, false) == -1.0f && SmoothSteerInput(-60.0f, 400.0f, false) == 1.0f,
+		"TODO44-11 large error reaches full lock");
+
+	// TODO 44: continuous sub-slot interpolation shifts smoothly between safe adjacent slots.
+	float d[kSlots];
+	Fill(d, 0.0f);
+	d[0] = 0.50f; // mild danger straight ahead (< 0.65, so both neighbors of slot 1 are safe)
+	d[15] = 0.55f;
+	const Result interp = Choose(0.0f, 10.0f, d, 0.50f, false, 0.0f);
+	Expect(interp.slot == 1 && !Near(interp.yaw, SlotYaw(0.0f, 1), 0.1f),
+		"TODO44-12 Choose interpolates continuously off exact 22.5-deg slot center when neighbors are safe");
+
+	// Edge handbrake holds CV/vehicle on cliff slope when !headingSafe even if rearSafe is true
+	// (e.g. during cvBackNext cooldown on Palmbay), and releases during active reverse back-turn.
+	Expect(ShouldHoldEdgeHandbrake(true, false, true, true, false, false, 0.0f, 25.0f),
+		"EDGE-1 holds handbrake when creeping downhill toward cliff during cooldown");
+	Expect(ShouldHoldEdgeHandbrake(true, false, true, true, false, false, -200.0f, 10.0f),
+		"EDGE-2 holds handbrake when braking at cliff edge");
+	Expect(!ShouldHoldEdgeHandbrake(true, false, true, true, false, true, -368.0f, -20.0f),
+		"EDGE-3 releases handbrake during active back-turn reverse");
+	Expect(!ShouldHoldEdgeHandbrake(true, true, true, true, false, false, 0.0f, 25.0f),
+		"EDGE-4 does not hold handbrake when heading is safe");
+	Expect(ShouldHoldEdgeHandbrake(false, false, false, false, false, false, 0.0f, 10.0f),
+		"EDGE-5 keeps legacy no-rearSafe hold even when edgeHandbrake cvar is off");
+}
 } // namespace
 
 int main()
@@ -325,6 +433,8 @@ int main()
 	TestTwoStageBrakingAndHeadingCap();
 	TestRepairPadApproachAndRampClimb();
 	TestTightPassageFilterAndCruiseBoost();
+	TestStrictVehicleNarrowRampBlocking();
+	TestSmoothSteeringPushFreeAndBackTurnHysteresis();
 	if (g_failures != 0)
 		return 1;
 	std::printf("context steer tests passed\n");

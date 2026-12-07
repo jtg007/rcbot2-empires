@@ -140,3 +140,14 @@ Static analysis plus runtime trace (runs `20261126-1323*`, `-132502`), same bina
   All fake clients have the ID `BOT`, so each new bot inherited the previous bot's team: the log
   shows `Team -> Unassigned -> Team` on join. The plugin renames stored `BOT` records before
   creating a bot. This alone did not change the ticket count.
+
+## Zero-ticket game-end check and Revive (2026-12-06)
+
+- `CEmpParams::CheckForGameEndConditions()` (`0x6450e0`, `server_srv.so`): iterates each team's
+  players (`CBasePlayer::IsDead` `0x7d9e90`) and checks `int(CEmpTeam::tickets_balance)` (`+0x3cc`).
+  A team loses on tickets only when `tickets < 0` or (`tickets == 0` AND no player on the team is
+  alive). Therefore a free-ticket EngiBot (`tickets_balance += 1.0f` on respawn) must still stay
+  dead once a team reaches `0` tickets, otherwise it would prevent a 0-ticket round from ending.
+- `CEmpPlayer::Revive(Vector const&)` (`0x65aa50`): does not call `FPlayerCanRespawn` or deduct a
+  ticket, and does not fire `player_spawn`.
+

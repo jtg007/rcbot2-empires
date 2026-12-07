@@ -190,6 +190,7 @@ bool CBotEmpires::handleEmpiresHeal()
 		m_iReviveTarget != 0 ? "revive" :
 		m_iAmmoCrateStage != 0 ? "ammo-crate" :
 		m_iBuildAssignStage > 0 ? "build-assign" :
+		m_deploy.stage >= 2 ? "deploy" :
 		m_bTurretBuildArmed || m_iTurretBuilding > 0 ? "turret" :
 		isEmpiresEngineerRepairActionActive() || isEmpiresEngineerBuildActionActive() ||
 			isEmpiresEngineerBuildSelectionActive() || isEmpiresEngineerResupplyActionActive() ? "kit-action" :
@@ -285,6 +286,7 @@ bool CBotEmpires::handleEmpiresHeal()
 		if (target == nullptr)
 			return false;
 		IPlayerInfo* info = playerinfomanager->GetPlayerInfo(target);
+		releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::HEAL_REVIVE, "heal");
 		m_iHealTarget = engine->IndexOfEdict(target);
 		m_iHealTargetUserId = engine->GetPlayerUserId(target);
 		m_iHealStartHealth = m_iHealLastHealth = info->GetHealth();

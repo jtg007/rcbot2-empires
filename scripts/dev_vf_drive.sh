@@ -19,9 +19,9 @@ if [[ -n "$approach" && ( -z "$position" || ! "$approach" =~ $coordinates ) ]]; 
   exit 2
 fi
 case "$mode:$team" in
-  0:nf|1:nf|place:nf) side=2; crew="2:3 2:3"; chassis=2; driver="4" ;;
+  0:nf|1:nf|place:nf) side=2; crew="2:3 2:3"; chassis='(1|2|3|5)'; driver="4" ;;
   # Give the Engineer the first chance at the CV and the Rifleman time to leave the barracks.
-  0:be|1:be|place:be) side=3; crew="3:3 3:1"; chassis=10; driver="[34]" ;;
+  0:be|1:be|place:be) side=3; crew="3:3 3:1"; chassis='(9|10|11|13)'; driver="[34]" ;;
   *) echo "Usage: $0 [0|1|place] [map] [nf|be] [\"x y z\"]" >&2; exit 2 ;;
 esac
 

@@ -162,6 +162,69 @@ bool SpotInPadOrFactoryLane(const Vector& p)
 }
 } // namespace
 
+void CBotEmpires::abortEmpiresRefineryTurret(const char* reason)
+{
+	const char* why = (reason != nullptr && reason[0] != '\0') ? reason : "preempted";
+	const int userId = (engine != nullptr && m_pEdict != nullptr && !m_pEdict->IsFree())
+		? engine->GetPlayerUserId(m_pEdict) : -1;
+	const float now = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
+	if (m_bTurretBuildArmed && isEmpiresEngineerBuildActionActive())
+		failEmpiresEngineerBuildAction(why);
+	if (m_iTurretRefinery != 0 || m_iTurretBuilding != 0 || m_bTurretBuildArmed)
+	{
+		RCBOT_DIAG("[RCBOT2] refinery-turret end userid=%d refinery=%d turret=%d reason=preempted-%s\n",
+			userId, m_iTurretRefinery, m_iTurretBuilding, why);
+		if (m_iTurretRefinery > 0 && m_iTurretRefinery < MAX_EDICTS &&
+			s_claim[m_iTurretRefinery].engineerUserId == userId)
+		{
+			s_claim[m_iTurretRefinery].until = now + 1.0f;
+		}
+	}
+	if (m_iTurretUpgrade != 0)
+	{
+		RCBOT_DIAG("[RCBOT2] turret-upgrade end userid=%d turret=%d level=%d reason=preempted-%s\n",
+			userId, m_iTurretUpgrade, m_iTurretUpgradeLevel, why);
+		m_iTurretUpgrade = 0;
+		setLookAtTask(LOOK_NONE);
+	}
+	m_iTurretRefinery = 0;
+	m_iTurretBuilding = 0;
+	m_bTurretBuildArmed = false;
+	m_iTurretBuildItem = EmpiresTurretPlan::kItemMGTurret;
+	m_bAvTurret = false;
+}
+
+void CBotEmpires::completeEmpiresRefineryTurretHandoff(edict_t* building, const bool complete,
+	const int health, const int maxHealth)
+{
+	if (m_turretHandoff.turretIndex <= 0)
+		return;
+	const int entIdx = (building != nullptr && !building->IsFree() && engine != nullptr)
+		? engine->IndexOfEdict(building) : 0;
+	if (entIdx != 0 && entIdx != m_turretHandoff.turretIndex)
+		return;
+	const int userId = (engine != nullptr && m_pEdict != nullptr && !m_pEdict->IsFree())
+		? engine->GetPlayerUserId(m_pEdict) : -1;
+	const float now = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
+	int restrict = -1;
+	const bool alive = building != nullptr && !building->IsFree() && maxHealth > 0;
+	if (complete && alive && m_turretHandoff.turretIndex < MAX_EDICTS &&
+		Dist2D(getOrigin(), CBotGlobals::entityOrigin(building)) < 200.0f &&
+		(restrict = PlayerTurretRestrict(m_pEdict)) >= 0)
+	{
+		s_upgradeCap[m_turretHandoff.turretIndex] = {TurretSerial(building), 3 - restrict};
+	}
+	RCBOT_DIAG("[RCBOT2] refinery-turret %s userid=%d type=%s refinery=%d turret=%d health=%d/%d yaw=%.0f restrict=%d\n",
+		complete ? "complete" : (alive ? "unfinished reason=build-ended" : "failed reason=turret-gone"),
+		userId, EmpiresTurretPlan::TurretLabelForItem(m_turretHandoff.buildItem),
+		m_turretHandoff.refineryIndex, m_turretHandoff.turretIndex,
+		health, maxHealth, m_turretHandoff.yaw, restrict);
+	if (m_turretHandoff.refineryIndex > 0 && m_turretHandoff.refineryIndex < MAX_EDICTS)
+		s_claim[m_turretHandoff.refineryIndex] = {userId, now + 5.0f};
+	m_turretHandoff = EmpiresTurretBuildHandoff();
+	m_flTurretNextSearch = now + 3.0f;
+}
+
 bool CBotEmpires::handleEmpiresRefineryTurret()
 {
 	const bool commanderTurret = m_iCommanderBuildStage == 5 && m_bCommanderBuildTurret && m_iCommanderEntryStage == 0;
@@ -169,9 +232,8 @@ bool CBotEmpires::handleEmpiresRefineryTurret()
 		!isEmpiresEngineerClass() || (!m_bEmpiresRepairRole && !m_bAvTurret) || m_iReviveTarget != 0 ||
 		(m_iTurretRefinery == 0 && m_iTurretBuilding == 0 && !commanderTurret && commanderDutyBlocksSideTasks()))
 	{
-		m_iTurretRefinery = 0;
-		m_iTurretBuilding = 0;
-		m_bTurretBuildArmed = false;
+		if (m_iTurretRefinery != 0 || m_iTurretBuilding != 0 || m_bTurretBuildArmed || m_iTurretUpgrade != 0)
+			abortEmpiresRefineryTurret(m_iReviveTarget != 0 ? "revive" : "ineligible");
 		return false;
 	}
 	// Commander turret trip does one attempt and then hands control back to tickCommanderEconomy()
@@ -182,14 +244,20 @@ bool CBotEmpires::handleEmpiresRefineryTurret()
 	const int team = getTeam();
 	const int userId = engine->GetPlayerUserId(m_pEdict);
 
-	// Commander-assigned building work, refinery escort move orders and human commander orders come first; the turret waits.
-	if (m_iBuildAssignStage > 0 ||
+	// Commander-assigned building work, active deployable placement (stage >= 2), refinery escort
+	// move orders and human commander orders come first; never hold stale turret state alongside them.
+	if (m_iBuildAssignStage > 0 || m_deploy.stage >= 2 ||
 		(!commanderTurret && hasActiveHumanCommanderOrder()) ||
 		(!commanderTurret && rcbot_empires_commander_refinery_wait_engineer.GetBool() && m_bEmpiresCommanderMoveTestActive))
+	{
+		if (m_iTurretRefinery != 0 || m_iTurretBuilding != 0 || m_bTurretBuildArmed || m_iTurretUpgrade != 0)
+			abortEmpiresRefineryTurret(m_iBuildAssignStage > 0 ? "build-assign" :
+				(m_deploy.stage >= 2 ? "deploy" : "order"));
 		return false;
+	}
 
-	// Finishing: the placed turret is remembered until it is full (or gone);
-	// build-assign walks to it and builds while health rises.
+	// Finishing: hand the placed/upgraded turret cleanly to build-assign as sole owner and immediately
+	// release turret_refinery's own fields so build_assignment + turret_refinery never overlap.
 	if (m_iTurretBuilding > 0)
 	{
 		edict_t* turret = engine->PEntityOfEntIndex(m_iTurretBuilding);
@@ -205,6 +273,19 @@ bool CBotEmpires::handleEmpiresRefineryTurret()
 			{
 				RCBOT_DIAG("[RCBOT2] refinery-turret finish userid=%d turret=%d health=%d/%d\n", userId,
 					m_iTurretBuilding, health, maxHealth);
+				// Transfer completion metadata to build-assignment and release turret_refinery ownership now.
+				m_turretHandoff.turretIndex = m_iTurretBuilding;
+				m_turretHandoff.refineryIndex = m_iTurretRefinery;
+				m_turretHandoff.buildItem = m_iTurretBuildItem;
+				m_turretHandoff.yaw = m_flTurretYaw;
+				if (m_iTurretRefinery > 0 && m_iTurretRefinery < MAX_EDICTS)
+					s_claim[m_iTurretRefinery] = {userId, now + 5.0f};
+				m_iTurretBuilding = 0;
+				m_iTurretRefinery = 0;
+				m_bTurretBuildArmed = false;
+				m_iTurretBuildItem = EmpiresTurretPlan::kItemMGTurret;
+				m_bAvTurret = false;
+				m_flTurretNextSearch = now + 3.0f;
 				return true;
 			}
 			if (++m_iTurretAssignRejects < 5)
@@ -220,10 +301,12 @@ bool CBotEmpires::handleEmpiresRefineryTurret()
 			full ? "complete" : (alive ? "unfinished reason=assign-rejected" : "failed reason=turret-gone"),
 			userId, EmpiresTurretPlan::TurretLabelForItem(m_iTurretBuildItem), m_iTurretRefinery, m_iTurretBuilding,
 			health, maxHealth, m_flTurretYaw, restrict);
-		s_claim[m_iTurretRefinery] = {userId, now + 5.0f};
+		if (m_iTurretRefinery > 0 && m_iTurretRefinery < MAX_EDICTS)
+			s_claim[m_iTurretRefinery] = {userId, now + 5.0f};
 		m_iTurretBuilding = 0;
 		m_iTurretRefinery = 0;
 		m_iTurretBuildItem = EmpiresTurretPlan::kItemMGTurret;
+		m_bAvTurret = false;
 		m_flTurretNextSearch = now + 3.0f;
 		return false;
 	}
@@ -477,6 +560,7 @@ bool CBotEmpires::handleEmpiresRefineryTurret()
 			}
 			return false;
 		}
+		releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::TURRET_REFINERY, "turret");
 		if (commanderTurret)
 			m_bCommanderTurretStarted = true;
 		m_flTurretUntil = now + 60.0f;
@@ -624,6 +708,7 @@ bool CBotEmpires::handleEmpiresTurretUpgrade()
 			}
 			return false;
 		}
+		releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::TURRET_REFINERY, "turret-upgrade");
 		m_flTurretUpgradeUntil = now + 45.0f;
 		m_flTurretUpgradeAimSince = 0.0f;
 		m_flTurretUpgradeNextSend = 0.0f;

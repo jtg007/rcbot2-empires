@@ -60,11 +60,15 @@ Numbers like `3.25` are stable item IDs used in commits, logs and [docs/OPEN_WOR
 ### EngiBots
 
 `/buildengibot` or `!buildengibot` in chat (or console `buildengibot`). Cost `rcbot_empires_engibot_cost` (100), limit
-`rcbot_empires_engibot_limit` (2 per team). They build/repair unfinished or damaged buildings and friendly vehicles within
+`rcbot_empires_engibot_limit` (2 per team). By default (`rcbot_empires_engibot_free_tickets 1`), EngiBots consume 0 net
+team tickets (refunding `+1` ticket immediately on finite-ticket respawns, while staying dead at `0` tickets so a lost
+round still ends). Server owners can also set `rcbot_empires_engibot_start_count` (`0..limit`, default `0`) to spawn free
+EngiBots once per round/map per team with a non-EngiBot player (or immediately for both teams when
+`rcbot_wait_for_human_team 0`). They build/repair unfinished or damaged buildings and friendly vehicles within
 `rcbot_empires_engibot_leash` (2500 HU) of the CV, idle about 900 HU from the CV, build an MG turret on an *attack location*
 order, build/repair a guarded building, and never capture, roam, drive, command or chase. They are ignored by bot quota and
 `min_bots`/`max_bots`. Chat is intercepted in `Hook_ClientCommand` before SourceMod chat triggers; HintText/SayText formats match
-`server_srv.so`. See `bot_empires_engibot.cpp`, `reverse-engineering/notes/plugin-callbacks.md`.
+`server_srv.so`. See `bot_empires_engibot.h`, `bot_empires_engibot.cpp`, `reverse-engineering/notes/plugin-callbacks.md`.
 
 ## Infantry (Scout, Rifleman, Grenadier, Engineer)
 

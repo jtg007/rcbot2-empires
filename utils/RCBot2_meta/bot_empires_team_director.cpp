@@ -1629,6 +1629,9 @@ void CBotEmpires::tickTeamDirector()
 	}
 	int distinctBotSquads = 0;
 	bool seenBotSquad[kMaxClients] = {};
+	int botSquadRank[kMaxClients];
+	for (int s = 0; s < kMaxClients; ++s)
+		botSquadRank[s] = -1;
 	for (int k = 0; k < count; ++k)
 	{
 		const int sq = squads[k];
@@ -1637,6 +1640,12 @@ void CBotEmpires::tickTeamDirector()
 			seenBotSquad[sq] = true;
 			++distinctBotSquads;
 		}
+	}
+	{
+		int nextRank = 0;
+		for (int sq = 1; sq < kMaxClients; ++sq)
+			if (seenBotSquad[sq])
+				botSquadRank[sq] = nextRank++;
 	}
 	auto flankOf = [&](const Vector& spot)
 	{
@@ -1750,14 +1759,15 @@ void CBotEmpires::tickTeamDirector()
 			continue;
 		push.push_back({ point.entityIndex, spot, "flag", homeKnown ? Dist2D(spot, home) : 0.0f });
 	}
-	bool pushHasA = false, pushHasB = false;
+	bool pushHasA = false, pushHasB = false, pushHasC = false;
 	for (const Candidate& c : push)
 	{
 		const int s = flankOf(c.spot);
 		pushHasA = pushHasA || s == FLANK_A;
 		pushHasB = pushHasB || s == FLANK_B;
+		pushHasC = pushHasC || s == FLANK_C;
 	}
-	if (push.empty() || (board.flanks && (!pushHasA || !pushHasB)))
+	if (push.empty() || (board.flanks && (!pushHasA || !pushHasB || (threeLanes && !pushHasC))))
 	{
 		// Without flags (or when flags only sit in the center, e.g. emp_coast's single center bunker):
 		// add the nearest enemy refinery / forward barracks and free mid-map resource points after
@@ -1895,6 +1905,21 @@ void CBotEmpires::tickTeamDirector()
 	}
 	int roles[kMaxClients];
 	AssignRoles(prev, locked, count, board.split, roles);
+	// TODO 39: Precompute each bot's lane via dense bot-squad rank so human-led Alpha or sparse
+	// squad IDs distribute evenly across all active lanes, and keep ROLE_HOLD on lanes that actually
+	// have a hold objective instead of pulling another lane's squad across the map.
+	int botFlanks[kMaxClients] = {};
+	for (int k = 0; k < count; ++k)
+	{
+		const int squad = squads[k];
+		const bool squadHumanLed = squad > 0 && squad < kMaxClients && humanLed[squad];
+		const int rank = (squad > 0 && squad < kMaxClients) ? botSquadRank[squad] : -1;
+		botFlanks[k] = !board.flanks ? FLANK_NONE :
+			(mapLanes ? SquadMapLaneByRank(rank, squadHumanLed, board.lanes, board.laneCount) :
+			 (rank >= 0 ? SquadFlank(rank + 1, squadHumanLed, threeLanes) : FLANK_NONE));
+		roles[k] = ResolveLaneHoldRole(roles[k], botFlanks[k],
+			board.holdSide, board.holdCount, board.pushSide, board.pushCount, alertHold);
+	}
 	// Wave 9: Keep pure-bot squads unified on one role (PUSH or HOLD) and one objective.
 	int squadUnifiedRole[kMaxClients] = {};
 	int squadPushGoal[kMaxClients];
@@ -1919,10 +1944,12 @@ void CBotEmpires::tickTeamDirector()
 		{
 			const int sq = squads[k];
 			if (sq > 0 && sq < kMaxClients && !humanLed[sq] && roles[k] != ROLE_DEFENSE && squadUnifiedRole[sq] != 0)
-				roles[k] = squadUnifiedRole[sq];
+				roles[k] = ResolveLaneHoldRole(squadUnifiedRole[sq], botFlanks[k],
+					board.holdSide, board.holdCount, board.pushSide, board.pushCount, alertHold);
 		}
 	}
-	int pushIndex = 0, holdIndex = 0;
+	int pushGoalCounts[kMaxGoals] = {};
+	int holdGoalCounts[kMaxGoals] = {};
 	for (int k = 0; k < count; ++k)
 	{
 		const int i = clients[k];
@@ -1930,8 +1957,7 @@ void CBotEmpires::tickTeamDirector()
 		const int squad = squads[k];
 		const bool squadHumanLed = squad > 0 && squad < kMaxClients && humanLed[squad];
 		const bool pureBotSquad = rcbot_empires_bot_squad_cohesion.GetBool() && squad > 0 && squad < kMaxClients && !squadHumanLed;
-		board.flank[i] = !board.flanks ? FLANK_NONE : (mapLanes ? SquadMapLane(squad, squadHumanLed, board.lanes, board.laneCount) :
-			SquadFlank(squad, squadHumanLed, threeLanes));
+		board.flank[i] = botFlanks[k];
 		if (roles[k] == ROLE_PUSH)
 		{
 			if (pureBotSquad && squadPushGoal[squad] != -2)
@@ -1941,10 +1967,12 @@ void CBotEmpires::tickTeamDirector()
 			else
 			{
 				const int side = FlankGoal(board.pushSide, board.pushCount, board.flank[i]);
-				board.goal[i] = side >= 0 ? side : (board.pushCount > 0 ? pushIndex++ % board.pushCount : -1);
+				board.goal[i] = side >= 0 ? side : PickLeastPopulatedGoal(pushGoalCounts, board.pushCount);
 				if (pureBotSquad)
 					squadPushGoal[squad] = board.goal[i];
 			}
+			if (board.goal[i] >= 0 && board.goal[i] < board.pushCount)
+				++pushGoalCounts[board.goal[i]];
 		}
 		else if (roles[k] == ROLE_HOLD)
 		{
@@ -1956,10 +1984,12 @@ void CBotEmpires::tickTeamDirector()
 			{
 				const int side = FlankGoal(board.holdSide, board.holdCount, board.flank[i]);
 				board.goal[i] = alertHold >= 0 ? alertHold :
-					(side >= 0 ? side : (board.holdCount > 0 ? holdIndex++ % board.holdCount : -1));
+					(side >= 0 ? side : PickLeastPopulatedGoal(holdGoalCounts, board.holdCount));
 				if (pureBotSquad)
 					squadHoldGoal[squad] = board.goal[i];
 			}
+			if (board.goal[i] >= 0 && board.goal[i] < board.holdCount)
+				++holdGoalCounts[board.goal[i]];
 		}
 		if (roles[k] != state.lastRole[i])
 		{

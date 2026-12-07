@@ -184,7 +184,7 @@ bool CBotEmpires::handleEmpiresBarracksRepair()
 		m_flEmpiresBarracksScanAt = now + 0.35f;
 		const bool ownOrder = EmpiresCommanderOrderIsOurs(getTeam(), engine->IndexOfEdict(m_pEdict));
 		if ((isEmpiresCommanderMoveActive() && !ownOrder) || hasActiveHumanCommanderOrder() || m_bBootstrapOnly ||
-			m_iReviveTarget != 0 || m_iAmmoCrateStage != 0 || m_deploy.stage >= 2)
+			m_iBuildAssignStage > 0 || m_iReviveTarget != 0 || m_iAmmoCrateStage != 0 || m_deploy.stage >= 2)
 			return false;
 		if (rcbot_empires_world_snapshot_cache.GetBool())
 		{
@@ -215,6 +215,7 @@ bool CBotEmpires::handleEmpiresBarracksRepair()
 		if (barracks == nullptr)
 			return false;
 
+		releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::BARRACKS_REPAIR, "barracks-repair");
 		m_hEmpiresBarracksRepair = barracks;
 		m_flEmpiresBarracksHoldUntil = 0.0f;
 		endEmpiresSkirmish("barracks-repair");
@@ -407,6 +408,7 @@ bool CBotEmpires::handleEmpiresWallDeconstruct()
 				userId, engine->IndexOfEdict(target), defendAbort, enemiesNearTarget);
 			return false;
 		}
+		releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::WRECK_DECONSTRUCT, "wall-deconstruct");
 		m_hEmpiresDeconstructTarget = target;
 		m_flEmpiresDeconstructStart = now;
 		m_flEmpiresDeconstructProgressAt = now;
@@ -474,6 +476,7 @@ bool CBotEmpires::handleEmpiresWallDeconstruct()
 		return true;
 	}
 
+	releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::WRECK_DECONSTRUCT, "wall-deconstruct");
 	stopMoving();
 	setLookVector(aimCenter);
 	setLookAtTask(LOOK_VECTOR, 0.3f);

@@ -145,6 +145,9 @@ inline Result Choose(float heading, float desiredYaw, const float (&danger)[kSlo
 	if (desiredDanger < kDesiredSafe && std::fabs(desiredOffset) <= kForwardLimit)
 		return r;
 	float best = -1.0e9f;
+	float scores[kSlots];
+	for (int i = 0; i < kSlots; ++i)
+		scores[i] = -1.0f;
 	for (int i = 0; i < kSlots; ++i)
 	{
 		const float offset = SlotOffset(i);
@@ -156,6 +159,7 @@ inline Result Choose(float heading, float desiredYaw, const float (&danger)[kSlo
 		float score = interest * free * free;
 		if (hasPrev)
 			score += kSmoothWeight * (0.5f + 0.5f * Cos(yaw - prevYaw));
+		scores[i] = score;
 		if (score > best)
 		{
 			best = score;
@@ -168,6 +172,21 @@ inline Result Choose(float heading, float desiredYaw, const float (&danger)[kSlo
 		r.blocked = true;
 		r.yaw = desiredYaw;
 		return r;
+	}
+	// TODO 44: Continuous sub-slot parabolic interpolation between safe adjacent slots so the
+	// 16-slot steering smoothly tracks curves/gates instead of jumping in discrete 22.5 deg steps.
+	const int leftIdx = (r.slot + 1) & (kSlots - 1);
+	const int rightIdx = (r.slot + kSlots - 1) & (kSlots - 1);
+	if (scores[leftIdx] > 0.0f && scores[rightIdx] > 0.0f &&
+		danger[leftIdx] < 0.65f && danger[rightIdx] < 0.65f)
+	{
+		const float denom = 2.0f * best - scores[leftIdx] - scores[rightIdx];
+		if (denom > 0.01f)
+		{
+			float deltaSlot = 0.5f * (scores[leftIdx] - scores[rightIdx]) / denom;
+			deltaSlot = (std::max)(-0.45f, (std::min)(0.45f, deltaSlot));
+			r.yaw = Normalize(r.yaw + deltaSlot * kSlotWidth);
+		}
 	}
 	r.score = best;
 	return r;
@@ -490,17 +509,15 @@ inline float RegulateCurveThrottle(float desiredThrottle, float forwardSpeed, fl
 	return (std::min)(desiredThrottle, (std::min)(1.0f, ramp));
 }
 
-// Wave 3 (Task 3): Repair-pad approach alignment check for Medium/Heavy tanks.
-// Prevents flipping padInside=true while still far off the ramp centerline (driving diagonally into
-// side walls/crane). Returns true when within 130 HU of the entry point OR within 220 HU with
-// lateral offset <= 110 HU from the pad axis.
-inline bool PadEntryAligned(float x, float y, float padX, float padY, float entryX, float entryY)
+// Wave 3 (Task 3) + Etappe 4: Repair-pad approach alignment check for Medium/Heavy tanks.
+// Prevents flipping padInside=true while still off the ramp centerline or flying perpendicular
+// across the entry point at high speed (driving diagonally into side walls/crane).
+inline bool PadEntryAligned(float x, float y, float padX, float padY, float entryX, float entryY,
+	float headingDeg = 0.0f, float speed = 0.0f, bool checkHeading = false)
 {
 	const float dEntry = std::hypot(x - entryX, y - entryY);
 	if (dEntry >= 220.0f)
 		return false;
-	if (dEntry < 130.0f)
-		return true;
 	const float ax = entryX - padX;
 	const float ay = entryY - padY;
 	const float len = std::hypot(ax, ay);
@@ -509,13 +526,37 @@ inline bool PadEntryAligned(float x, float y, float padX, float padY, float entr
 	const float ux = ax / len;
 	const float uy = ay / len;
 	const float lateral = std::fabs(-(x - padX) * uy + (y - padY) * ux);
-	return lateral <= 110.0f;
+	if (lateral > (dEntry < 130.0f ? 95.0f : 110.0f))
+		return false;
+	if (checkHeading && speed > 100.0f)
+	{
+		const float inwardYaw = std::atan2(-ay, -ax) * 180.0f / 3.14159265f;
+		if (std::fabs(Normalize(headingDeg - inwardYaw)) > 45.0f)
+			return false;
+	}
+	return true;
 }
 
-// Wave 3 (Task 3): Ramp-climb & platform-stop longitudinal throttle for repair pads ([-1, 1]).
+// True while a vehicle already in padInside remains within the entry corridor before the ramp lip.
+// If it overshoots far sideways before reaching the ramp (along > 450), drop back to padEntry.
+inline bool PadInsideStillAligned(float along, float absLateral)
+{
+	return !(along > 450.0f && absLateral > 150.0f);
+}
+
+// Pure-pursuit lookahead along the repair pad centerline: shrinks when laterally off-axis so
+// wide Medium/Heavy tanks pull squarely onto the centerline before touching the ramp lip.
+inline float PadCenterlineLookahead(float absLateral)
+{
+	const float over = (std::max)(0.0f, absLateral - 15.0f);
+	return (std::max)(120.0f, (std::min)(260.0f, 260.0f - over * 2.0f));
+}
+
+// Wave 3 (Task 3) + Etappe 4: Ramp-climb & platform-stop longitudinal throttle for repair pads ([-1, 1]).
 // Medium/Heavy tanks stalled on the inclined pad ramp at the old 0.3 throttle cap; keep full
 // climbing torque while slow on the ramp (padDist >= 145) and brake cleanly on the platform.
-inline float PadClimbThrottle(float padDist, float forwardSpeed, float currentThrottle)
+// When still noticeably off-axis before the ramp lip, keep approach speed moderate to center cleanly.
+inline float PadClimbThrottle(float padDist, float forwardSpeed, float currentThrottle, float absLateral = 0.0f)
 {
 	if (padDist < 135.0f)
 	{
@@ -525,7 +566,9 @@ inline float PadClimbThrottle(float padDist, float forwardSpeed, float currentTh
 			return 0.6f;
 		return 0.0f;
 	}
-	const float targetSpeed = padDist < 190.0f ? 115.0f : 185.0f;
+	float targetSpeed = padDist < 190.0f ? 115.0f : 185.0f;
+	if (absLateral > 40.0f && padDist > 300.0f)
+		targetSpeed = (std::min)(targetSpeed, 120.0f);
 	if (forwardSpeed > targetSpeed + 25.0f)
 		return -0.5f;
 	if (forwardSpeed > targetSpeed)
@@ -582,10 +625,50 @@ struct BackTurnWatch
 		last = now;
 		++count;
 	}
-	float alignedDegrees() const { return count >= 3 ? 25.0f : 60.0f; }
+	float alignedDegrees() const { return count >= 3 ? 25.0f : 45.0f; }
 	bool stalled() const { return count >= 5; }
 	void reset() { count = 0; }
 };
+
+// TODO 44: Anti-sawing back-turn exit hysteresis. Always stops immediately if rear becomes unsafe
+// or maxDuration expires, but requires a brief reverse commitment (>= 0.45 s and >= 45 HU moved
+// or < 20 deg error) before `aligned` ends the turn so 1-tick edge flickers stop sawing in place.
+inline bool BackTurnShouldFinish(float elapsedSec, float distMoved, float absErrDeg, float alignedDeg,
+	bool headingSafe, bool rearSafe, float maxDurationSec = 3.0f, bool* outAligned = nullptr)
+{
+	const bool committed = elapsedSec >= 0.45f && (distMoved >= 45.0f || absErrDeg < 20.0f);
+	const bool aligned = headingSafe && absErrDeg < alignedDeg && committed;
+	if (outAligned != nullptr)
+		*outAligned = aligned;
+	return aligned || !rearSafe || elapsedSec >= maxDurationSec;
+}
+
+// TODO 44: Block push-free forward grinding against vertical walls (normal_z < 0.5), solid
+// buildings (incl. vehicle physboxes), and other vehicles so stuck tanks reverse immediately.
+inline bool IsPushFreeUseful(bool pushFreeEnabled, bool padStalled, bool padInside,
+	bool aheadHit, float aheadNormalZ, bool aheadIsVehicle, bool aheadIsSolidBuilding)
+{
+	if (!pushFreeEnabled || padStalled || padInside || aheadIsVehicle || aheadIsSolidBuilding)
+		return false;
+	if (aheadHit && aheadNormalZ < 0.5f)
+		return false;
+	return true;
+}
+
+// TODO 44: Speed-adaptive smooth steering curve with a 2 deg deadband to eliminate straight-line
+// micro-twitching and high-speed fishtailing while keeping tight-passage steering crisp.
+inline float SmoothSteerInput(float errDeg, float speed, bool tightPassage)
+{
+	const float absErr = std::fabs(errDeg);
+	constexpr float kDeadband = 2.0f;
+	if (absErr <= kDeadband)
+		return 0.0f;
+	const float speedBlend = (std::max)(0.0f, (std::min)(1.0f, (speed - 200.0f) / 400.0f));
+	const float fullLockDeg = tightPassage ? 28.0f : (32.0f + speedBlend * 18.0f);
+	const float t = (std::min)(1.0f, (absErr - kDeadband) / (std::max)(1.0f, fullLockDeg - kDeadband));
+	const float mag = std::pow(t, 1.25f);
+	return errDeg > 0.0f ? -mag : mag;
+}
 
 // How to get free on the n-th stuck (1, 2, ...) at one place. A player first keeps the throttle down, then backs
 // up far enough to take another line; before, every stuck was 1.5 s of reverse (122 of 273 ended < 60 HU away).
@@ -599,5 +682,51 @@ inline FreeMove ChooseFreeMove(int n, bool pushUseful, bool frontSafe, bool rear
 	if (push && (n % 2 == 1 || !rearSafe))
 		return FreeMove::PUSH;
 	return rearSafe ? FreeMove::REVERSE : FreeMove::NONE;
+}
+
+// TODO 45: Strict A* pass predicate for BuildVehiclePath(). Hard-blocks narrow infantry cliff
+// ramps / prop-choked gaps and > 33 deg uphill walls on Pass 1 so vehicles take real wide gates
+// even when the gate detour is several thousand HU longer; BuildVehiclePath() falls back to
+// soft costs ONLY if no wide path exists anywhere on the map.
+struct VehicleNavStepCheck
+{
+	bool areaNarrow = false;        // AreaVehicleNarrow(area, width) (incl. static prop choking)
+	bool fromAreaNarrow = false;    // already inside a narrow area (allow exiting)
+	float distToStart2D = 1000.0f;  // distance from start to candidate area center
+	float distToGoal2D = 1000.0f;   // distance from goal to candidate area center
+	float climbInclineTan = 0.0f;   // > 0 when climbing (area.z > fromArea.z + 4)
+};
+
+inline bool ShouldHardBlockVehicleStep(const VehicleNavStepCheck& in)
+{
+	// Keep start/goal pockets passable so vehicles can leave a tight factory/pad or reach a goal.
+	const bool nearStartOrGoal = in.distToStart2D <= 350.0f || in.distToGoal2D <= 350.0f;
+	if (nearStartOrGoal)
+		return false;
+	// Steep wall climb (> 33 deg) is never drivable on the primary wide pass.
+	if (in.climbInclineTan > 0.65f)
+		return true;
+	// Always allow exiting a narrow area back onto wide open ground.
+	if (in.fromAreaNarrow && !in.areaNarrow)
+		return false;
+	// Allow a short narrow-pocket escape immediately around the start (up to 450 HU).
+	if (in.fromAreaNarrow && in.areaNarrow && in.distToStart2D <= 450.0f)
+		return false;
+	return in.areaNarrow;
+}
+
+// Hold handbrake when a vehicle stops or creeps forward downhill toward an unsafe edge/cliff
+// (!headingSafe) while not actively reversing in a back-turn, even if rearSafe is true
+// (e.g. during cvBackNext cooldown on a Palmbay cliff slope).
+inline bool ShouldHoldEdgeHandbrake(bool edgeHandbrakeEnabled, bool headingSafe, bool rearSafe,
+	bool found, bool billNye, bool reversingBackTurn, float forwardCmd, float forwardSpeed)
+{
+	if (forwardCmd == 0.0f && std::fabs(forwardSpeed) < 80.0f && !rearSafe && (!found || !headingSafe))
+		return true;
+	if (!edgeHandbrakeEnabled || billNye || reversingBackTurn)
+		return false;
+	if (!headingSafe && forwardCmd <= 0.0f && forwardSpeed > -10.0f)
+		return true;
+	return false;
 }
 } // namespace EmpiresContextSteer

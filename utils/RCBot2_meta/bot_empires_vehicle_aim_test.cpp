@@ -323,6 +323,57 @@ int main()
 		Expect(chosenRail.flightTime < chosenStd.flightTime && chosenRail.gravityDropZ < chosenStd.gravityDropZ,
 			"ChooseBallistics uses cannonWeaponId for faster flatter railgun arc");
 	}
+	{
+		// TODO 43: Anti-infantry MG classification, cannon fallback when tank only has AP MG,
+		// and infantry target-finish hysteresis.
+		Expect(IsAntiInfantryMgId(0) && IsAntiInfantryMgId(2) && IsAntiInfantryMgId(6) && IsAntiInfantryMgId(7),
+			"Std MG / .50 Cal / Chain Gun / Med Chain Gun are anti-infantry MGs");
+		Expect(!IsAntiInfantryMgId(9) && !IsAntiInfantryMgId(4) && !IsAntiInfantryMgId(1) && !IsAntiInfantryMgId(10),
+			"Plasma HMG / DU MG / Bio MG / HE MG are NOT anti-infantry MGs");
+
+		std::int32_t wPlasma[8] = { 18, 9, -1, -1, -1, -1, -1, -1 }; // Plasma Cannon + Plasma HMG
+		std::int32_t aPlasma[8] = { 1, 100, 0, 0, 0, 0, 0, 0 };
+		std::int32_t cPlasma[8] = { 30, 500, 0, 0, 0, 0, 0, 0 };
+		std::uint8_t mPlasma[8] = { 0, 1, 0, 0, 0, 0, 0, 0 }; // cannon=ATTACK2, mg=ATTACK
+		std::uint8_t gPlasma[48] = {};
+		gPlasma[0 * 6 + 0] = 1;
+		gPlasma[1 * 6 + 0] = 1;
+		const TurretWeaponSummary sp = SummarizeTurretWeapons(wPlasma, aPlasma, cPlasma, mPlasma, gPlasma, 0, 1, 2);
+		Expect(sp.valid && sp.mgPure == 1 && sp.antiInfMgPure == 0 && !sp.anyAntiInfMgLeft && sp.heavyInf == 2,
+			"Plasma HMG tank reports antiInfMgPure=0 and heavyInf=ATTACK2");
+		const char* why = nullptr;
+		const int btnFar = SelectInfantryWeaponButton(true, sp.antiInfMgPure, sp.mgPure, sp.mgMixed,
+			sp.activeMgLeft, sp.anyAntiInfMgLeft, sp.heavyInf, 700.0f, 1200.0f, 1, why);
+		Expect(btnFar == 2 && std::strcmp(why, "cannon-inf") == 0,
+			"Plasma-HMG-only tank uses cannon splash against infantry at 700 HU");
+		const int btnClose = SelectInfantryWeaponButton(true, sp.antiInfMgPure, sp.mgPure, sp.mgMixed,
+			sp.activeMgLeft, sp.anyAntiInfMgLeft, sp.heavyInf, 150.0f, 1200.0f, 1, why);
+		Expect(btnClose == 1 && std::strcmp(why, "mg-ap-fallback") == 0,
+			"Plasma-HMG-only tank avoids self-splash cannon < 220 HU and falls back to MG");
+
+		// Target-finish hysteresis: wounded current target beats a slightly closer fresh target.
+		const float curWounded = ScoreInfantryTargetForVehicle(650.0f, true, 5, 100);
+		const float otherFresh = ScoreInfantryTargetForVehicle(420.0f, false, 100, 100);
+		Expect(curWounded < otherFresh,
+			"wounded current infantry target (5 HP at 650 HU) beats fresh soldier at 420 HU");
+
+		// Playtest 06.12. (162152): APC enemy-base clamp prevents staging inside enemy main base.
+		float cx = 0.0f, cy = 0.0f;
+		const bool clampedMain = ClampApcEnemyAnchor2D(0.0f, -12000.0f, 0.0f, 12000.0f,
+			832.0f, 13024.0f, false, cx, cy);
+		Expect(clampedMain && cy <= 500.0f && cy >= -500.0f,
+			"Crossroads BE main-base barracks anchor clamps back to midfield");
+		const bool clampedMid = ClampApcEnemyAnchor2D(0.0f, -12000.0f, 0.0f, 12000.0f,
+			2306.0f, 2388.0f, false, cx, cy);
+		Expect(!clampedMid, "midfield enemy building anchor is kept untouched");
+		const bool clampedSiege = ClampApcEnemyAnchor2D(0.0f, -12000.0f, 0.0f, 12000.0f,
+			832.0f, 13024.0f, true, cx, cy);
+		Expect(!clampedSiege, "friendly siege near enemy CV allows close APC anchor");
+		Expect(ApcSpotTooCloseToEnemyBase2D(0.0f, -12000.0f, 0.0f, 12000.0f, 694.0f, 10528.0f, false),
+			"spot inside BE main base (694, 10528) is rejected without siege");
+		Expect(!ApcSpotTooCloseToEnemyBase2D(0.0f, -12000.0f, 0.0f, 12000.0f, 1746.0f, -49.0f, false),
+			"midfield spot (1746, -49) is allowed");
+	}
 
 	if (g_failures != 0)
 	{

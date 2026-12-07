@@ -1036,6 +1036,97 @@ float BuildingGapMargin(int type, int team, const Vector& spot, float yaw, const
 	return margin;
 }
 
+// TODO 41: Measure perpendicular vehicle bypass width (left and right of the building footprint
+// along the corridor axis) so forward barracks avoid plugging narrow vehicle corridors/bridges.
+static void MeasureCorridorBypassClearance(const Vector& spot, float yaw, const Vector& boxMins, const Vector& boxMaxs,
+	const Vector& corridorDir, float& clearLeft, float& clearRight)
+{
+	clearLeft = 520.0f;
+	clearRight = 520.0f;
+	if (enginetrace == nullptr)
+		return;
+	Vector fwd = corridorDir;
+	fwd.z = 0.0f;
+	if (fwd.Length2D() < 1.0e-3f)
+		fwd = Vector(1.0f, 0.0f, 0.0f);
+	else
+		fwd.NormalizeInPlace();
+	const Vector perp(-fwd.y, fwd.x, 0.0f);
+
+	// Project rotated building box half-extent onto perp.
+	const float rad = yaw * 0.017453293f;
+	const float cs = std::cos(rad), sn = std::sin(rad);
+	const Vector boxX(cs, sn, 0.0f);
+	const Vector boxY(-sn, cs, 0.0f);
+	const float hx = 0.5f * (boxMaxs.x - boxMins.x);
+	const float hy = 0.5f * (boxMaxs.y - boxMins.y);
+	const float halfPerp = std::fabs(boxX.Dot(perp)) * hx + std::fabs(boxY.Dot(perp)) * hy;
+
+	class CCorridorWallFilter : public CTraceFilter
+	{
+	public:
+		bool ShouldHitEntity(IHandleEntity* entity, int) override
+		{
+			if (entity == nullptr)
+				return true;
+			IServerUnknown* unknown = static_cast<IServerUnknown*>(entity);
+			IServerNetworkable* net = unknown != nullptr ? unknown->GetNetworkable() : nullptr;
+			edict_t* e = net != nullptr ? net->GetEdict() : nullptr;
+			if (e == nullptr || e->IsFree())
+				return false;
+			const int idx = engine != nullptr ? engine->IndexOfEdict(e) : 0;
+			if (idx > 0 && idx <= gpGlobals->maxClients)
+				return false;
+			const char* cls = e->GetClassName();
+			if (cls != nullptr &&
+				(std::strcmp(cls, "emp_vehicle") == 0 ||
+				 std::strcmp(cls, "emp_nf_commander") == 0 ||
+				 std::strcmp(cls, "emp_imp_commander") == 0 ||
+				 std::strcmp(cls, "emp_resource_point") == 0))
+				return false;
+			return true;
+		}
+	} filter;
+
+	auto measureSide = [&](const Vector& sideDir) -> float
+	{
+		constexpr float kProbeMax = 520.0f;
+		const Vector start(spot.x + sideDir.x * (halfPerp + 36.0f), spot.y + sideDir.y * (halfPerp + 36.0f), spot.z + 32.0f);
+		const Vector end = start + sideDir * kProbeMax;
+		Ray_t sweep;
+		sweep.Init(start, end, Vector(-18.0f, -18.0f, 0.0f), Vector(18.0f, 18.0f, 64.0f));
+		trace_t hit;
+		enginetrace->TraceRay(sweep, MASK_PLAYERSOLID, &filter, &hit);
+		float clear = hit.startsolid ? 0.0f : hit.fraction * kProbeMax;
+
+		// Check ground drop-off / cliff along the putative vehicle bypass lane.
+		if (clear >= 200.0f)
+		{
+			const float checkDist = halfPerp + 36.0f + (std::min)(clear * 0.5f, 220.0f);
+			const Vector lanePt(spot.x + sideDir.x * checkDist, spot.y + sideDir.y * checkDist, spot.z + 96.0f);
+			Ray_t down;
+			down.Init(lanePt, lanePt - Vector(0.0f, 0.0f, 320.0f));
+			trace_t gnd;
+			enginetrace->TraceRay(down, MASK_PLAYERSOLID_BRUSHONLY, &filter, &gnd);
+			if (gnd.startsolid || gnd.fraction >= 1.0f || std::fabs(gnd.endpos.z - spot.z) > 96.0f)
+			{
+				clear = (std::min)(clear, 160.0f);
+			}
+			else if (RCBotNavMesh::IsLoaded())
+			{
+				Vector meshPt;
+				if (!RCBotNavMesh::ClosestPointOnMesh(gnd.endpos, 140.0f, meshPt) ||
+					std::fabs(meshPt.z - gnd.endpos.z) > 72.0f)
+					clear = (std::min)(clear, 180.0f);
+			}
+		}
+		return clear;
+	};
+
+	clearLeft = measureSide(-perp);
+	clearRight = measureSide(perp);
+}
+
 // True if a lane runs through the building box (rotated by yaw, grown by the lane's half width).
 bool BlocksLane(const Vector& at, float yaw, const Vector& mins, const Vector& maxs, const std::vector<Lane>& lanes)
 {
@@ -1504,15 +1595,10 @@ void CBotEmpires::tickCommanderEconomy()
 			if (!EmpiresBuildRequests(team).HasBuilding())
 				return;
 			// A player waits for a building: back into the seat first (a factory took him over 130 s, 20261204-190342).
-			RCBOT_DIAG("[RCBOT2] build-assign result=PREEMPTED userid=%d building=%d reason=build-request\n",
-				engine->GetPlayerUserId(m_pEdict), m_hBuildAssignBuilding.get() != nullptr ?
-				engine->IndexOfEdict(m_hBuildAssignBuilding.get()) : -1);
-			if (isEmpiresEngineerRepairActionActive())
-				failEmpiresEngineerRepairAction("build-request");
+			abortEmpiresBuildAssignment("build-request");
 			cancelNavigationAttempt("build-request");
 			if (m_pSchedules != nullptr)
 				m_pSchedules->freeMemory();
-			m_iBuildAssignStage = 0;
 			state.nextEntryTry = 0.0f;
 			state.entryAttempts = 0;
 		}
@@ -2371,29 +2457,30 @@ void CBotEmpires::tickCommanderEconomy()
 		});
 		CBotEmpires* const chosen = candidates.front();
 		// Someone already builds it on site: a walk longer than the remaining build time adds nothing
-		// (Canyon 210205: barracks #434 sent engineers 16544 / 21018 / 3722 HU away at 50, 230, 233 of 250 HP,
-		// all three orders ended without a hit).
+		// (Canyon 210205: barracks #434 sent engineers 16544 / 21018 / 3722 HU away at 50, 230, 233 of 250 HP).
+		// TODO 40 (playtest 142912): count only +use helpers actually in reach and making recent HP progress,
+		// use conservative rate, and always dispatch at least one real Engineer for Barracks / VF under 80 % HP.
 		if (rcbot_empires_build_assign_eta.GetBool())
 		{
-			int onSite = 0;
+			const float gameNow = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
+			int activeOnSite = 0;
 			for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
 			{
 				CBot* bot = CBots::getBot(slot);
 				if (bot != nullptr && bot->inUse() && bot->isAlive() && bot->getEdict() != nullptr &&
-					static_cast<CBotEmpires*>(bot)->m_iUseBuildTarget == info.entity)
-					++onSite;
+					static_cast<CBotEmpires*>(bot)->isEmpiresUseBuildingActive(info.entity, gameNow))
+					++activeOnSite;
 			}
-			if (onSite > 0)
+			const bool isCoreSpawnOrVf = (info.type == Barracks || info.type == VehicleFactory);
+			const float walk = chosen->distanceFrom(building) * 1.3f / 200.0f;
+			float remaining = 0.0f;
+			if (ShouldDeferBuildForUseHelpers(isCoreSpawnOrVf, builders, info.health, info.maxHealth,
+				activeOnSite, walk, &remaining))
 			{
-				const float remaining = static_cast<float>((std::max)(0, info.maxHealth - info.health)) / (2.0f * onSite);
-				const float walk = chosen->distanceFrom(building) * 1.3f / 200.0f;
-				if (walk > remaining)
-				{
-					tries->next = now + 10.0f;
-					RCBOT_DIAG("[RCBOT2] commander-econ defer building=%d class=%s reason=on-site-faster helpers=%d remaining_s=%.0f walk_s=%.0f engineer_userid=%d\n",
-						info.entity, building->GetClassName(), onSite, remaining, walk, engine->GetPlayerUserId(chosen->getEdict()));
-					continue;
-				}
+				tries->next = now + 10.0f;
+				RCBOT_DIAG("[RCBOT2] commander-econ defer building=%d class=%s reason=on-site-faster helpers=%d remaining_s=%.0f walk_s=%.0f engineer_userid=%d\n",
+					info.entity, building->GetClassName(), activeOnSite, remaining, walk, engine->GetPlayerUserId(chosen->getEdict()));
+				continue;
 			}
 		}
 		++tries->tries;
@@ -3546,7 +3633,15 @@ void CBotEmpires::tickCommanderEconomy()
 			// within 30 deg of the front and is clear at both ends (run 124526:
 			// the first free spot only allowed a 60 deg turn). Else the first
 			// lane-free spot as before.
+			// TODO 41: Forward barracks check perpendicular vehicle bypass width so
+			// they tuck to the corridor edge instead of plugging narrow vehicle lanes.
 			size_t padChecked = 0;
+			size_t fwdRaxChecked = 0;
+			bool haveFwdRaxBest = false;
+			EmpiresSpatial::Point fwdRaxBest{};
+			float fwdRaxBestScore = -1.0e9f;
+			float fwdRaxBestClearL = 0.0f, fwdRaxBestClearR = 0.0f;
+			const Vector fwdCorridorDir = enemyCv - home;
 			for (const auto& candidate : search.accepted)
 			{
 				++checked;
@@ -3596,6 +3691,36 @@ void CBotEmpires::tickCommanderEconomy()
 					}
 					continue;
 				}
+				if (forwardBarracks && type == Barracks)
+				{
+					float clearL = 0.0f, clearR = 0.0f;
+					MeasureCorridorBypassClearance(spot, yaw, boxMins, boxMaxs, fwdCorridorDir, clearL, clearR);
+					const float anchorDist = (spot - forwardCenter).Length2D();
+					const ForwardBarracksClearanceResult clr = ScoreForwardBarracksClearance(clearL, clearR, anchorDist);
+					if (!clr.blocksCorridor)
+					{
+						if (!haveFwdRaxBest || clr.score > fwdRaxBestScore)
+						{
+							fwdRaxBest = candidate.origin;
+							fwdRaxBestScore = clr.score;
+							fwdRaxBestClearL = clearL;
+							fwdRaxBestClearR = clearR;
+							haveFwdRaxBest = true;
+						}
+						if (clr.bestSide >= kForwardBarracksIdealBypass && clr.minSide <= 220.0f && anchorDist <= 700.0f)
+							break;
+					}
+					else if (!haveFallback || clr.score > fallbackScore)
+					{
+						fallback = candidate.origin;
+						fallbackScore = clr.score;
+						fallbackRing = ring;
+						haveFallback = true;
+					}
+					if (++fwdRaxChecked >= 24)
+						break;
+					continue;
+				}
 				const bool behind = type == Repair && (enemyCv - spot).Length2D() > cvToEnemy + 300.0f;
 				if (type != Repair || (std::fabs(turn) <= 30.0f && free >= 1150.0f && !behind))
 				{
@@ -3613,6 +3738,13 @@ void CBotEmpires::tickCommanderEconomy()
 				}
 				if (++padChecked >= 40) // traces: 4 per turn, up to 6 turns
 					break;
+			}
+			if (!laneFree && haveFwdRaxBest)
+			{
+				at = fwdRaxBest;
+				laneFree = true;
+				RCBOT_DIAG("[RCBOT2] commander-econ forward-barracks-clearance team=%d ring=%d checked=%zu clear_l=%.0f clear_r=%.0f score=%.0f at=(%.0f %.0f %.0f)\n",
+					team, ring, fwdRaxChecked, fwdRaxBestClearL, fwdRaxBestClearR, fwdRaxBestScore, at.x, at.y, at.z);
 			}
 			if (laneFree)
 				usedRing = ring;
@@ -3695,26 +3827,92 @@ void CBotEmpires::tickCommanderEconomy()
 			{
 				Vector toCv = vehicleOrigin - state.site;
 				toCv.z = 0.0f;
-				toCv = toCv.Length() > 1.0f ? toCv / toCv.Length() : Vector(1, 0, 0);
-				Vector goal = state.site + toCv * 1800.0f;
-				if (enginetrace != nullptr)
+				const float toCvLen = toCv.Length();
+				toCv = toCvLen > 1.0f ? toCv / toCvLen : Vector(1.0f, 0.0f, 0.0f);
+				const Vector perp(-toCv.y, toCv.x, 0.0f);
+				// Evaluate flat, cliff-free plateau standoff candidates around state.site instead of
+				// blindly projecting 1800 HU toward the CV (Palmbay NF CV drove to (10686 5633 -2221)
+				// right on the >45 deg ocean cliff lip and drowned at t=408). Fall back to state.site
+				// itself (already verified flat by native placement) if no standoff spot is cliff-free.
+				Vector goal = state.site;
+				float bestScore = -1.0e8f;
+				static const float kStandoffDists[] = { 1600.0f, 1200.0f, 800.0f };
+				static const float kAngleCos[] = { 1.0f, 0.7071f, 0.7071f, 0.0f, 0.0f, -0.7071f, -0.7071f, -1.0f };
+				static const float kAngleSin[] = { 0.0f, 0.7071f, -0.7071f, 1.0f, -1.0f, 0.7071f, -0.7071f, 0.0f };
+				static const float kRingDx[] = { 1.0f, -1.0f, 0.0f, 0.0f, 0.7071f, 0.7071f, -0.7071f, -0.7071f };
+				static const float kRingDy[] = { 0.0f, 0.0f, 1.0f, -1.0f, 0.7071f, -0.7071f, 0.7071f, -0.7071f };
+				for (float standoff : kStandoffDists)
 				{
-					CTraceFilterWorldOnly groundFilter;
-					Ray_t groundRay;
-					trace_t groundHit;
-					groundRay.Init(goal + Vector(0, 0, 800.0f), goal - Vector(0, 0, 2400.0f));
-					enginetrace->TraceRay(groundRay, MASK_PLAYERSOLID_BRUSHONLY, &groundFilter, &groundHit);
-					if (!groundHit.startsolid && groundHit.fraction < 1.0f)
-						goal = groundHit.endpos + Vector(0, 0, 8.0f);
-				}
-				if (RCBotNavMesh::IsLoaded())
-				{
-					Vector goalMesh;
-					if (RCBotNavMesh::ClosestPointOnMesh(goal, 400.0f, goalMesh) &&
-						RCBotNavMesh::CanReachComponent(vehicleOrigin, goalMesh))
-						goal = goalMesh;
-					else
-						goal = state.site;
+					for (int ai = 0; ai < 8; ++ai)
+					{
+						const Vector dir = toCv * kAngleCos[ai] + perp * kAngleSin[ai];
+						Vector cand = state.site + dir * standoff;
+						EmpiresCommanderEconomy::SiteDriveGoalCandidate info;
+						info.siteZ = state.site.z;
+						info.standoffDist = standoff;
+						info.dotTowardCv = kAngleCos[ai];
+						if (enginetrace != nullptr)
+						{
+							CTraceFilterWorldOnly groundFilter;
+							Ray_t groundRay;
+							trace_t groundHit;
+							groundRay.Init(cand + Vector(0.0f, 0.0f, 600.0f), cand - Vector(0.0f, 0.0f, 1200.0f));
+							enginetrace->TraceRay(groundRay, MASK_PLAYERSOLID_BRUSHONLY, &groundFilter, &groundHit);
+							if (groundHit.startsolid || groundHit.fraction >= 1.0f)
+								continue;
+							cand = groundHit.endpos + Vector(0.0f, 0.0f, 8.0f);
+							info.groundNormalZ = groundHit.plane.normal.z;
+							info.inWater = (enginetrace->GetPointContents(cand + Vector(0.0f, 0.0f, 16.0f)) & MASK_WATER) != 0;
+						}
+						if (RCBotNavMesh::IsLoaded())
+						{
+							Vector goalMesh;
+							if (!RCBotNavMesh::ClosestPointOnMesh(cand, 350.0f, goalMesh) ||
+								!RCBotNavMesh::CanReachComponent(vehicleOrigin, goalMesh))
+								continue;
+							cand = goalMesh;
+							info.onMesh = true;
+							info.reachable = true;
+							info.areaNarrowForCv = RCBotNavMesh::IsVehicleAreaNarrowAt(cand, 284.0f);
+						}
+						else
+						{
+							info.onMesh = true;
+							info.reachable = true;
+						}
+						info.z = cand.z;
+						if (enginetrace != nullptr)
+						{
+							CTraceFilterWorldOnly ringFilter;
+							for (int ri = 0; ri < 8; ++ri)
+							{
+								const Vector rp(cand.x + kRingDx[ri] * 320.0f, cand.y + kRingDy[ri] * 320.0f, cand.z);
+								Ray_t ringRay;
+								trace_t ringHit;
+								ringRay.Init(rp + Vector(0.0f, 0.0f, 200.0f), rp - Vector(0.0f, 0.0f, 400.0f));
+								enginetrace->TraceRay(ringRay, MASK_PLAYERSOLID_BRUSHONLY, &ringFilter, &ringHit);
+								if (ringHit.startsolid || ringHit.fraction >= 1.0f)
+								{
+									info.maxRingDrop = 400.0f;
+									info.minRingNormalZ = 0.0f;
+									break;
+								}
+								const float drop = cand.z - ringHit.endpos.z;
+								if (drop > info.maxRingDrop)
+									info.maxRingDrop = drop;
+								if (ringHit.plane.normal.z < info.minRingNormalZ)
+									info.minRingNormalZ = ringHit.plane.normal.z;
+								if ((enginetrace->GetPointContents(ringHit.endpos + Vector(0.0f, 0.0f, 16.0f)) & MASK_WATER) != 0)
+									info.ringHasWater = true;
+							}
+						}
+						const float score = EmpiresCommanderEconomy::ScoreSiteDriveGoalCandidate(info);
+						if (score > bestScore)
+						{
+							bestScore = score;
+							goal = cand;
+						}
+					}
 				}
 				m_bCommanderSiteDrive = true;
 				m_bCommanderHunt = false;

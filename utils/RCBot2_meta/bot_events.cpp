@@ -242,9 +242,12 @@ private:
 ////////////////////////////////////////////////
 
 
+void EmpiresEngibotRoundReset(); // bot_empires_engibot.cpp
+
 void CRoundStartEvent :: execute ( IBotEventInterface *pEvent )
 {
 	CBots::roundStart();
+	EmpiresEngibotRoundReset();
 	#if SOURCE_ENGINE == SE_CSS
 	CCounterStrikeSourceMod::onRoundStart();
 	#endif
@@ -505,6 +508,7 @@ void CWeaponFireEvent :: execute ( IBotEventInterface *pEvent )
 
 void EmpiresHandleWagesChatEvent(edict_t* speaker, const char* text); // bot_empires_vehicle.cpp
 void EmpiresHandleEngibotChat(edict_t* speaker, const char* text); // bot_empires_engibot.cpp
+void EmpiresOnEngibotSpawnEvent(edict_t* player); // bot_empires_engibot.cpp
 
 void CPlayerSayEvent :: execute ( IBotEventInterface *pEvent )
 {
@@ -517,6 +521,8 @@ void CPlayerSayEvent :: execute ( IBotEventInterface *pEvent )
 
 void CPlayerSpawnEvent :: execute ( IBotEventInterface *pEvent )
 {
+	if (m_pActivator != nullptr)
+		EmpiresOnEngibotSpawnEvent(m_pActivator);
 	if ( CBot *pBot = CBots::getBotPointer(m_pActivator); pBot != nullptr && !pBot->isControlledTestOnly() )
 		pBot->spawnInit();
 

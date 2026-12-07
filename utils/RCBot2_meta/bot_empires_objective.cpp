@@ -1186,15 +1186,17 @@ bool CBotEmpires::handleEmpiresTurretRocketFallback(edict_t* turret, const float
 	if (distance >= range + 5.0f && distance <= range + kRocketMargin &&
 		empiresTurretRocketAim(getEyePosition(), m_pEdict, turret, m_qEmpiresTurretRocketAim))
 	{
-		cancelNavigationAttempt("turret-rpg");
-		m_pSchedules->freeMemory();
+		releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::MORTAR_OR_GUIDED_RPG, "turret-rpg");
+		if (isEmpiresCommanderMoveActive() && engine != nullptr)
+		{
+			m_bEmpiresCommanderMoveFailed = true;
+			m_bEmpiresCommanderMoveStuck = true;
+			m_fEmpiresCommanderMoveRetryAt = engine->Time() + 8.0f;
+			m_fEmpiresCommanderOrderRearmAt = engine->Time() + 8.0f;
+		}
 		if (m_bEmpiresNavGoalActive)
 			endEmpiresNavmeshGoal("drop", "turret-rpg", 0.0f);
-		stopMoving();
-		m_pButtons->letGo(IN_ATTACK);
-		m_pButtons->letGo(IN_ATTACK2);
-		m_pButtons->letGo(IN_RELOAD);
-		m_iButtons = 0;
+		haltEmpiresFootLocomotion("turret-rpg");
 		m_hEmpiresTurretRocketTarget = turret;
 		m_hEmpiresTurretRocketWeapon = launcher;
 		m_iEmpiresTurretRocketAmmoType = ammoType;
@@ -1834,15 +1836,17 @@ void CBotEmpires::abortEmpiresBuildingAction(const char* reason)
 void CBotEmpires::armEmpiresRocket(edict_t* target, edict_t* launcher, int ammoType, const QAngle& aim, int health,
 	const char* rpgName)
 {
-	cancelNavigationAttempt("building-rpg");
-	m_pSchedules->freeMemory();
+	releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::MORTAR_OR_GUIDED_RPG, "building-rpg");
+	if (isEmpiresCommanderMoveActive() && engine != nullptr)
+	{
+		m_bEmpiresCommanderMoveFailed = true;
+		m_bEmpiresCommanderMoveStuck = true;
+		m_fEmpiresCommanderMoveRetryAt = engine->Time() + 8.0f;
+		m_fEmpiresCommanderOrderRearmAt = engine->Time() + 8.0f;
+	}
 	if (m_bEmpiresNavGoalActive)
 		endEmpiresNavmeshGoal("drop", "building-rpg", 0.0f);
-	stopMoving();
-	m_pButtons->letGo(IN_ATTACK);
-	m_pButtons->letGo(IN_ATTACK2);
-	m_pButtons->letGo(IN_RELOAD);
-	m_iButtons = 0;
+	haltEmpiresFootLocomotion("building-rpg");
 	m_hEmpiresTurretRocketTarget = target;
 	m_hEmpiresTurretRocketWeapon = launcher;
 	m_qEmpiresTurretRocketAim = aim;
@@ -1887,6 +1891,13 @@ bool CBotEmpires::handleEmpiresRocketVehicle()
 	const float now = gpGlobals->curtime;
 	if (now < m_flEmpiresRocketVehicleNext || now < m_flEmpiresBuildingAttackNext ||
 		m_flEmpiresTurretRocketUntil > 0.0f || isEmpiresMortarActionActive() || m_iEmpiresBuildingActionMode != 0)
+		return false;
+	// Central ownership gate: higher-priority modes (CV entry, vehicle, Lawliet, barracks repair)
+	// must never be interrupted by vehicle-RPG arming (28-bot audit 144503: 137 cv_entry+rpg conflicts).
+	const EmpiresActionArbitration::EvaluationResult curEval = evaluateEmpiresActionOwner();
+	if (curEval.owner != EmpiresActionOwner::NONE &&
+		curEval.capabilities.priorityRank <
+			EmpiresActionArbitration::CapabilitiesFor(EmpiresActionOwner::MORTAR_OR_GUIDED_RPG).priorityRank)
 		return false;
 	m_flEmpiresRocketVehicleNext = now + 0.5f;
 	if (EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0)
@@ -1949,7 +1960,8 @@ bool CBotEmpires::handleEmpiresRocketVehicle()
 		cancelNavigationAttempt("rocket-vehicle");
 		m_bEmpiresCommanderMoveFailed = true;
 		m_bEmpiresCommanderMoveStuck = true;
-		m_fEmpiresCommanderMoveRetryAt = engine->Time() + 3.0f;
+		m_fEmpiresCommanderMoveRetryAt = engine->Time() + 8.0f;
+		m_fEmpiresCommanderOrderRearmAt = engine->Time() + 8.0f;
 	}
 	armEmpiresRocket(best, launcher, ammoType, bestAim, 0, rpgName);
 	m_bEmpiresRocketVehicleActive = true;
@@ -2022,6 +2034,11 @@ bool CBotEmpires::handleEmpiresGrenadeVehicle()
 		empiresVehicleOwnsBot() || isEmpiresVehicleActionActive() || lawlietBlocksWeapons() ||
 		empiresHealPatientWaiting() || empiresSeekMedicActive() || now < m_flMeshCoverUntil ||
 		EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0)
+		return false;
+	const EmpiresActionArbitration::EvaluationResult curEval = evaluateEmpiresActionOwner();
+	if (curEval.owner != EmpiresActionOwner::NONE &&
+		curEval.capabilities.priorityRank <
+			EmpiresActionArbitration::CapabilitiesFor(EmpiresActionOwner::OBJECTIVE_ATTACK).priorityRank)
 		return false;
 	int humanOrderType = 0;
 	int humanOrderTargetEnt = 0;
@@ -2164,16 +2181,16 @@ bool CBotEmpires::handleEmpiresGrenadeVehicle()
 		return false;
 	}
 
+	releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::OBJECTIVE_ATTACK, "vehicle-grenade");
 	if (m_bEmpiresCommanderMoveRouteIssued && !m_bEmpiresCommanderMoveFinished && !m_bEmpiresCommanderMoveFailed)
 	{
 		// Keep the order: marked stuck, the existing retry plans it again from here after the throw.
 		cancelNavigationAttempt("vehicle-grenade");
 		m_bEmpiresCommanderMoveFailed = true;
 		m_bEmpiresCommanderMoveStuck = true;
-		m_fEmpiresCommanderMoveRetryAt = engine->Time() + 3.0f;
+		m_fEmpiresCommanderMoveRetryAt = engine->Time() + 8.0f;
+		m_fEmpiresCommanderOrderRearmAt = engine->Time() + 8.0f;
 	}
-	if (m_bSkirmishActive)
-		endEmpiresSkirmish("vehicle-grenade");
 	takeEmpiresMovement("vehicle-grenade");
 	if (m_bEmpiresNavGoalActive)
 		endEmpiresNavmeshGoal("drop", "vehicle-grenade", 0.0f);
@@ -2667,6 +2684,7 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 		}
 		if (best != nullptr)
 		{
+			releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::OBJECTIVE_ATTACK, "building-sticky");
 			cancelNavigationAttempt("building-sticky");
 			m_pSchedules->freeMemory();
 			if (m_bEmpiresNavGoalActive)
@@ -2761,6 +2779,7 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 			}
 			if (bestVehicle != nullptr && stunReady)
 			{
+				releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::OBJECTIVE_ATTACK, "scout-stun");
 				cancelNavigationAttempt("scout-stun");
 				m_pSchedules->freeMemory();
 				if (m_bEmpiresNavGoalActive)
@@ -2835,6 +2854,7 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 		}
 		if (best != nullptr)
 		{
+			releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::OBJECTIVE_ATTACK, "building-sabotage");
 			cancelNavigationAttempt("building-sabotage");
 			m_pSchedules->freeMemory();
 			if (m_bEmpiresNavGoalActive)
@@ -3416,6 +3436,8 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 				EmpiresVehiclePlayerVehicle(this, m_pEdict) < 0)
 			{
 				handleEmpiresRoadMines(now);
+				if (isEmpiresMineActionActive())
+					return false;
 				// INFANTRY_PLAN step 1: leading push bot pauses briefly for a trailing push buddy on the same goal.
 				const int selfClient = engine->IndexOfEdict(m_pEdict);
 				const EmpiresTeamDirector::Board* board = EmpiresTeamDirectorBoard(team);
@@ -3427,6 +3449,7 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 				gin.enabled = rcbot_empires_group_push.GetBool();
 				gin.cohesion = rcbot_empires_squad_cohesion.GetBool();
 				gin.valid = myGoal != nullptr && myGoal->entity > 0 && !isEmpiresEngineerClass() &&
+					!isEmpiresMineActionActive() &&
 					!commanderDutyBlocksSideTasks() && !EmpiresLawlietBlocksSideTasks(team, selfClient) &&
 					m_iEmpiresNavGoalType != NAVGOAL_REPAIR && m_iEmpiresNavGoalType != NAVGOAL_DEFEND;
 				gin.goalDist = dist;
@@ -3508,7 +3531,8 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 			EmpiresHumanFeel::GroupPushInput gin;
 			gin.enabled = rcbot_empires_group_push.GetBool();
 			gin.cohesion = rcbot_empires_squad_cohesion.GetBool();
-			gin.valid = myGoal != nullptr && !hasSomeConditions(CONDITION_SEE_CUR_ENEMY) && m_pEnemy.get() == nullptr &&
+			gin.valid = myGoal != nullptr && !isEmpiresMineActionActive() &&
+				!hasSomeConditions(CONDITION_SEE_CUR_ENEMY) && m_pEnemy.get() == nullptr &&
 				EmpiresVehiclePlayerVehicle(this, m_pEdict) < 0;
 			gin.goalDist = dist;
 			if (gin.valid && m_groupPushWait.buddyUserId > 0)

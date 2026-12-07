@@ -33,3 +33,6 @@ scripts/dev.local
 # Vorarbeit kleiner Modelle (vorbereiter-Agent)
 prep/
 __pycache__/
+
+# Graphify code-graph output
+graphify-out/

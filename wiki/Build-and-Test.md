@@ -78,7 +78,7 @@ Each takes `[map] [timescale]` unless noted and ends at the observable result. P
 | `dev_pad.sh`, `dev_mixed.sh` | Damaged tank to repair pad and refit (`PAD_MEDIUM=1` Medium Tank, `PAD_TEAM=be`); mixed loadout refit | 40-60 s |
 | `dev_ammo.sh`, `dev_crate.sh`, `dev_ammocall.sh` | Empty cannon to pad refit; to nearer ammo crate; ammo call and engineer crate (`DEV_AMMO_TANKS=2`) | 1-3 min |
 | `dev_orders.sh`, `dev_cmdorders.sh` | Commander orders like the game UI (move, attack target, guard); bot commander's own orders (`DEV_CMDORDERS_OFF=1` compares) | 3-4 min |
-| `dev_engibot.sh` | `/buildengibot` purchase/limit/money; `DEV_ENGIBOT_MODE=build\|level` | 1-1.5 min |
+| `dev_engibot.sh` | `/buildengibot` purchase/limit/money; `DEV_ENGIBOT_MODE=build\|level\|tickets\|start` | 1-1.5 min |
 | `dev_turret.sh` | Refinery MG turret; `DEV_TURRET_UPGRADE=1` upgrade 1 to 3 | - |
 | `dev_deploy.sh` | Three-part refinery wall, then a camera behind it; `DEPLOY_MODE=1/2` only one part; `DEPLOY_RANK=1` two turrets, camera and radar; runs without the auto commander, `DEPLOY_PRE`/`DEPLOY_CMDS` add cvars/commands | - |
 | `dev_revive.sh`, `dev_heal.sh`, `dev_seismic.sh` | Revive, heal teammate, seismic throws at a barracks (`DEV_SEISMIC_POS`) | 1 min each |
@@ -87,7 +87,7 @@ Each takes `[map] [timescale]` unless noted and ends at the observable result. P
 | `dev_navgen.sh <map>` | Generate a navmesh on the test server (`DEV_NAVGEN_PRE`) | up to minutes (20 min timeout hit on `emp_mvalley`) |
 | `dev_maps.sh [out] ["map:min:ts ..."]` | Map sweep, 10 bots per map one after another | - |
 | `manual_match.sh [map] [bots]` | Watch match with a person (production economy + `sv_cheats 0` by default, start resources as set by the map; `MANUAL_FAST_ECON=1` for fast test economy); records server.log, recorder and a SourceTV demo, writes `fehler.txt` error counts | - |
-| `run_unit_tests.sh` | All offline unit tests in parallel (needs only a C++17 compiler and python3); 51 tests in `dev_check` | about 5 s |
+| `run_unit_tests.sh` | All offline unit tests in parallel (needs only a C++17 compiler and python3); 57 tests in `dev_check` | about 5 s |
 | `run_*_tests.sh` | One header's unit tests (ai_decision, capture_retry, combat_relevance, lawliet, squad_*, team_director, vehicle_loadout ...) | - |
 | `publish_tree.sh ["subject"] ["extra"]` | Builds the public branch commit (internal notes excluded); pushing is a separate manual step | - |
 
