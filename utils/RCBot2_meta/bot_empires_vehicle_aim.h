@@ -679,6 +679,20 @@ inline bool ApcSpotTooCloseToEnemyBase2D(float ownCvX, float ownCvY, float enemy
 	const float minDist = (std::min)(4500.0f, span * 0.28f);
 	return toEnemyCv < minDist;
 }
+
+// TODO 8.4 (AP 5): Spawn APC cover-park clearance and sightline constants.
+// Replaces the 440x440x320 debug-drop skybox (VehicleSpotFree) which rejected 20/21 valid
+// cover spots behind buildings/walls/ridges on emp_crossroads under fair_intel 1.
+constexpr float kApcParkClearanceHeight = 110.0f;
+constexpr float kApcParkTraceLift = 28.0f;
+constexpr float kApcCoverLowSightZ = 64.0f;
+constexpr float kApcCoverHighSightZ = 96.0f;
+constexpr float kApcCoverHullTopZ = 72.0f;
+
+inline float ApcParkClearanceHalf(float vehicleWidth)
+{
+	return (std::max)(80.0f, (std::min)(140.0f, vehicleWidth * 0.5f + 12.0f));
+}
 } // namespace EmpiresVehicleAim
 
 #endif

@@ -26,7 +26,7 @@ Synergy, FF ... files that Empires does not use). `scripts/` and `tools/` are co
 
 | File | Responsibility |
 |---|---|
-| `bot_empires.cpp` / `.h` | Bot class `CBotEmpires`, mod class `CEmpiresMod`, task selection, weapons, spawn/class selection, bootstrap development client (`empires_bootstrap_*`), squads, fixtures; 16 000+ lines (split only when touching, item 6.3). |
+| `bot_empires.cpp` / `.h` | Bot class `CBotEmpires` (state grouped into domain sub-structs: combat/look/weapons `m_skirmish`, `m_look`, `m_footCombat`, `m_hurtCover`, `m_sniper`, `m_rpg`, `m_mortar`, `m_mine`, `m_scoutBino`, `m_antiVehicle`; medic/engineer `m_heal`, `m_seekMedic`, `m_revive`, `m_useBuild`, `m_buildAssign`, `m_turretBuild`, `m_deploy`, `m_ammoCrate`, `m_wreckClear`, `m_wallDeconstruct`, `m_engSupport`, `m_engRepairAction`, `m_engBuildAction`, `m_engResupplyAction`; objectives/movement `m_navGoal`, `m_capture`, `m_recovery`, `m_turretThreat`, `m_turretAttack`, `m_buildingAttack`, `m_seismic`, `m_doorButton`, `m_sprint`; commander/squad/lifecycle `m_commanderEconomy`, `m_commanderEntry`, `m_commanderCam`, `m_commanderBuild`, `m_commanderMove`, `m_moveAnchor`, `m_guardOrder`, `m_squad`, `m_squadSpatial`, `m_normalStart`, `m_classSwitch`, `m_killSpawn`, `m_voidWatch`, `m_skills`, `m_tankEscort`, `m_playerObs`; vehicle `m_vehicle`), mod class `CEmpiresMod`, task selection, weapons, spawn/class selection, squads. |
 | `bot_empires_internal.h` | Shared constants and stateless helpers (each translation unit gets its own copy). |
 | `bot_empires_objective.cpp` | Capture approach and retries, start-anchor recovery, navmesh goals, turret rocket fallback and enemy-turret threat circles. |
 | `bot_empires_commander_economy.cpp` / `.h` | Automatic commander: seat entry, `emp_build` placement, build order, research, engineer assignment, CV drive/survival. Policy header is engine-free and unit tested. |
@@ -53,7 +53,7 @@ Synergy, FF ... files that Empires does not use). `scripts/` and `tools/` are co
 | `bot_empires_skirmish.cpp` / `bot_empires_skirmish_logic.h` | Infantry fight movement: side steps, fight odds, cover, join fight, callouts, class combat roles (`handleEmpiresSkirmish`, `handleEmpiresJoinFight`, `calloutEmpiresEnemy`). |
 | `bot_empires_look.cpp` / `bot_empires_look_logic.h` | Decoupled infantry pitch/yaw look spring, navmesh lookahead, anti-wall idle scan, tactical reload, and fire alignment (`scripts/run_look_logic_tests.sh`). |
 | `bot_empires_squad_runtime.*`, `bot_empires_squad_join.h`, `bot_empires_squad_observation.h`, `bot_empires_leader_actuation.h` | Squad observation/shadow runtime, join policy, native leader change (`emp_make_lead`). |
-| `bot_empires_spatial.*`, `bot_empires_native_placement.*`, `bot_empires_barracks_execution.*` | Building placement: spatial checks, calls of the game's own placement functions by address (Linux only), dispatcher for `emp_build`. |
+| `bot_empires_spatial.*`, `bot_empires_native_placement.*`, `bot_empires_placement_fallback.*`, `bot_empires_barracks_execution.*` | Building placement: spatial candidate search, native Linux placement hooks (`CanPlaceNative()`), additive geometric placement fallback + per-spot rejection backoff when `Unavailable` (Windows / patched Linux), and `emp_build` dispatcher. |
 | `bot_empires_binary.*` | Game-binary size/CRC check (`kKnownBinaries`); gates all fixed-offset reads (`rcbot_empires_force_offsets`). |
 | `bot_empires_telemetry.*`, `bot_empires_combat_telemetry.h` | Analysis recorder (events, snapshots, summary). Passive. |
 | `bot_empires_capture_retry.h`, `_capture_route_terminal.h`, `_start_anchor_recovery.h`, `_combat_relevance.h` | Engine-free policies for capture retries, route terminal causes, start-anchor recovery and combat-vs-objective relevance (unit tested). |
@@ -65,11 +65,10 @@ Synergy, FF ... files that Empires does not use). `scripts/` and `tools/` are co
 |---|---|
 | `bot_navmesh_api.*` | Production API: path construction on the Source nav mesh, climb/drop limits (40/200), building detours (`ApplyBuildingDetours`, `PlanDetour`), static prop detours, `DebugNavScan`. |
 | `bot_navmesh_provider.*` | Provider that writes through the shared navigation ownership seam; `Frame()` follows routes each server frame; infantry-only blocked edges, door blocks. |
-| `bot_navmesh_follower.*` | Valve-style path follower; local avoidance (`Avoid`) exists but is disabled at the call site (item 6.10). |
-| `bot_navmesh_poc.cpp` (5900+ lines), `bot_navmesh_poc_bot.cpp` | Old spike and test-only probes (`rcbot_navmesh_*` commands); candidates for cleanup (item 6.8). |
+| `bot_navmesh_follower.*` | Valve-style path follower; local avoidance (`Avoid`) is active by default (`rcbot_empires_nav_prop_avoid 1`). |
 | `navmesh/nav_mesh/*`, `navmesh/util/*` | Imported nav mesh library; `nav_generate.cpp` is the generator with Empires changes (seeds above cap points, water ladders, gates). |
 | `bot_navigation_attempt.*`, `bot_navigation_arbitration.*`, `bot_local_explorer.*`, `bot_local_yielding.*`, `bot_local_conflict_observation.*`, `bot_recovery_episode.h`, `bot_navigation_experience.h` | Provider-neutral navigation intent/attempt model, provider arbitration, bounded local explorer, ally yielding, recovery telemetry. Experimental ones behind `eta_*` cvars. |
-| `bot_order_protocol.*`, `bot_squad_*`, `bot_decision_core.*` | Order protocol, squad decision/claims/spatial movement, neutral decision value objects. |
+| `bot_order_protocol.*`, `bot_squad_*` | Order protocol, squad decision/claims/spatial movement. |
 
 Other relevant framework files: `bot_commands.cpp` (all `rcbotd` commands), `bot_cvars.cpp`, `bot_plugin_meta.cpp` (plugin hooks, chat
 interception, config queue), `bot_mods.cpp` (mod registration, quota), `bot_weapons.cpp` (weapon ranges), `bot_configfile.*`,

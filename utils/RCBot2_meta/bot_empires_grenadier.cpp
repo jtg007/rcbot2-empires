@@ -154,9 +154,9 @@ namespace
 
 bool CBotEmpires::isEmpiresMortarActionActive() const
 {
-	return m_eEmpiresMortarActionState != EmpiresMortarActionState::IDLE &&
-		m_eEmpiresMortarActionState != EmpiresMortarActionState::COMPLETE &&
-		m_eEmpiresMortarActionState != EmpiresMortarActionState::FAILED;
+	return m_mortar.state != EmpiresMortarActionState::IDLE &&
+		m_mortar.state != EmpiresMortarActionState::COMPLETE &&
+		m_mortar.state != EmpiresMortarActionState::FAILED;
 }
 
 
@@ -167,9 +167,9 @@ bool CBotEmpires::isEmpiresMortarActionActive() const
 
 bool CBotEmpires::isEmpiresMineActionActive() const
 {
-	return m_eEmpiresMineActionState != EmpiresMineActionState::IDLE &&
-		m_eEmpiresMineActionState != EmpiresMineActionState::COMPLETE &&
-		m_eEmpiresMineActionState != EmpiresMineActionState::FAILED;
+	return m_mine.state != EmpiresMineActionState::IDLE &&
+		m_mine.state != EmpiresMineActionState::COMPLETE &&
+		m_mine.state != EmpiresMineActionState::FAILED;
 }
 
 void CBotEmpires::failEmpiresMineAction(const char* reason)
@@ -200,12 +200,12 @@ void CBotEmpires::failEmpiresMineAction(const char* reason)
 			"Empires mine action=result=FAIL index=%d userid=%d team=%d projectile_baseline=%d projectile_index=%d ammo_before=%d ammo_after=%d frames=%d reason=%s",
 			engine != nullptr && m_pEdict != nullptr ? engine->IndexOfEdict(m_pEdict) : -1,
 			engine != nullptr && m_pEdict != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
-			m_iEmpiresMineActionTeam, m_iEmpiresMineActionProjectileBaseline,
-			m_iEmpiresMineActionProjectileIndex, m_iEmpiresMineActionAmmoBefore,
-			m_iEmpiresMineActionAmmoAfter, m_iEmpiresMineActionFrames,
+			m_mine.team, m_mine.projectileBaseline,
+			m_mine.projectileIndex, m_mine.ammoBefore,
+			m_mine.ammoAfter, m_mine.frames,
 			reason != nullptr ? reason : "unspecified");
 	}
-	m_eEmpiresMineActionState = EmpiresMineActionState::FAILED;
+	m_mine.state = EmpiresMineActionState::FAILED;
 }
 
 void CBotEmpires::handleEmpiresMineAction()
@@ -221,32 +221,32 @@ void CBotEmpires::handleEmpiresMineAction()
 		return;
 	}
 
-	++m_iEmpiresMineActionFrames;
+	++m_mine.frames;
 	const float now = gpGlobals->curtime;
 	const int index = engine->IndexOfEdict(m_pEdict);
 	const int userId = engine->GetPlayerUserId(m_pEdict);
-	if (index != m_iEmpiresMineActionExpectedIndex ||
-		userId != m_iEmpiresMineActionExpectedUserId ||
-		m_pEdict != m_pEmpiresMineActionExpectedEdict)
+	if (index != m_mine.expectedIndex ||
+		userId != m_mine.expectedUserId ||
+		m_pEdict != m_mine.expectedEdict)
 	{
 		failEmpiresMineAction("client-identity-changed");
 		return;
 	}
 
 	const bool triggerDeathObservation =
-		m_eEmpiresMineActionState == EmpiresMineActionState::OBSERVING_TRIGGER &&
-		m_bEmpiresMineActionTriggerMode &&
-		m_bEmpiresMineActionTriggerNaturalDeathLogged;
+		m_mine.state == EmpiresMineActionState::OBSERVING_TRIGGER &&
+		m_mine.triggerMode &&
+		m_mine.triggerNaturalDeathLogged;
 	if ((!triggerDeathObservation &&
 			(m_pPlayerInfo->IsDead() || m_pPlayerInfo->GetHealth() <= 0)) ||
-		m_pPlayerInfo->GetTeamIndex() != m_iEmpiresMineActionTeam)
+		m_pPlayerInfo->GetTeamIndex() != m_mine.team)
 	{
 		failEmpiresMineAction("bot-no-longer-alive-or-team-changed");
 		return;
 	}
 
 	const char* expectedClassName =
-		empiresMineClassName(m_iEmpiresMineActionTeam);
+		empiresMineClassName(m_mine.team);
 	const edict_t* pCurrentWeapon = CClassInterface::getCurrentWeapon(m_pEdict);
 	const bool mineActive = pCurrentWeapon != nullptr &&
 		!pCurrentWeapon->IsFree() && pCurrentWeapon->GetClassName() != nullptr &&
@@ -261,18 +261,18 @@ void CBotEmpires::handleEmpiresMineAction()
 	m_iButtons &= ~(IN_ATTACK | IN_ATTACK2 | IN_RELOAD | IN_FORWARD | IN_BACK |
 		IN_MOVELEFT | IN_MOVERIGHT | IN_JUMP | IN_USE | IN_SPEED | IN_WALK | IN_DUCK);
 
-	if (m_eEmpiresMineActionState == EmpiresMineActionState::WAITING_FOR_ACTIVE)
+	if (m_mine.state == EmpiresMineActionState::WAITING_FOR_ACTIVE)
 	{
 		if (!mineActive)
 		{
 			selectWeaponName(expectedClassName);
-			if (now >= m_flEmpiresMineActionDeadline)
+			if (now >= m_mine.deadline)
 				failEmpiresMineAction("mine-selection-timeout");
 			return;
 		}
 
-		m_pEmpiresMineActionWeapon = pCurrentWeapon;
-		m_eEmpiresMineActionState = EmpiresMineActionState::WAITING_FOR_READY;
+		m_mine.weapon = pCurrentWeapon;
+		m_mine.state = EmpiresMineActionState::WAITING_FOR_READY;
 		if (logger != nullptr)
 			logger->Log(LogLevel::INFO,
 				"Empires mine action=selected index=%d userid=%d active_weapon=%s weapon_index=%d",
@@ -287,9 +287,9 @@ void CBotEmpires::handleEmpiresMineAction()
 		return;
 	}
 
-	m_pEmpiresMineActionWeapon = pCurrentWeapon;
+	m_mine.weapon = pCurrentWeapon;
 	edict_t* pWeapon = const_cast<edict_t*>(pCurrentWeapon);
-	if (m_eEmpiresMineActionState == EmpiresMineActionState::WAITING_FOR_READY)
+	if (m_mine.state == EmpiresMineActionState::WAITING_FOR_READY)
 	{
 		float playerNextAttack = 0.0f;
 		const bool playerNextKnown = readEmpiresDebugFloatProperty(m_pEdict,
@@ -312,21 +312,21 @@ void CBotEmpires::handleEmpiresMineAction()
 					primaryNextKnown ? 1 : 0, nextPrimaryAttack);
 			m_pButtons->letGo(IN_ATTACK);
 			m_pButtons->tap(IN_ATTACK);
-			m_eEmpiresMineActionState = EmpiresMineActionState::ATTACK_SUBMITTED;
-			m_flEmpiresMineActionProjectileDeadline = now + 4.0f;
+			m_mine.state = EmpiresMineActionState::ATTACK_SUBMITTED;
+			m_mine.projectileDeadline = now + 4.0f;
 			return;
 		}
 
-		if (now >= m_flEmpiresMineActionDeadline)
+		if (now >= m_mine.deadline)
 			failEmpiresMineAction("mine-readiness-timeout");
 		return;
 	}
 
-	if (m_eEmpiresMineActionState == EmpiresMineActionState::ATTACK_SUBMITTED)
+	if (m_mine.state == EmpiresMineActionState::ATTACK_SUBMITTED)
 	{
 		m_iButtons &= ~IN_ATTACK;
 		m_pButtons->letGo(IN_ATTACK);
-		m_eEmpiresMineActionState = EmpiresMineActionState::OBSERVING_RESULT;
+		m_mine.state = EmpiresMineActionState::OBSERVING_RESULT;
 		if (logger != nullptr)
 			logger->Log(LogLevel::INFO,
 				"Empires mine action=attack-release-armed index=%d userid=%d curtime=%.3f",
@@ -334,32 +334,32 @@ void CBotEmpires::handleEmpiresMineAction()
 		return;
 	}
 
-	if (m_eEmpiresMineActionState == EmpiresMineActionState::OBSERVING_RESULT)
+	if (m_mine.state == EmpiresMineActionState::OBSERVING_RESULT)
 	{
 		m_iButtons &= ~IN_ATTACK;
 		m_pButtons->letGo(IN_ATTACK);
 		int ammoType1 = -1;
 		int ammoType2 = -1;
 		CClassInterface::getAmmoTypes(pWeapon, &ammoType1, &ammoType2);
-		m_iEmpiresMineActionAmmoAfter = ammoType1 >= 0 ?
+		m_mine.ammoAfter = ammoType1 >= 0 ?
 			getAmmo(static_cast<std::size_t>(ammoType1)) : -1;
 
 		int projectileIndex = -1;
 		const char* projectileClassName = nullptr;
 		const int projectileCount = countEmpiresMineProjectiles(
-			m_iEmpiresMineActionTeam, &projectileIndex, &projectileClassName);
-		if (projectileCount > m_iEmpiresMineActionProjectileBaseline)
+			m_mine.team, &projectileIndex, &projectileClassName);
+		if (projectileCount > m_mine.projectileBaseline)
 		{
-			m_iEmpiresMineActionProjectileIndex = projectileIndex;
+			m_mine.projectileIndex = projectileIndex;
 			if (logger != nullptr)
 				logger->Log(LogLevel::INFO,
 					"Empires mine action=result=PASS index=%d userid=%d team=%d projectile_created=1 projectile_class=%s projectile_index=%d projectile_count=%d baseline=%d ammo_before=%d ammo_after=%d",
-					index, userId, m_iEmpiresMineActionTeam,
+					index, userId, m_mine.team,
 					projectileClassName != nullptr ? projectileClassName : "<none>",
 					projectileIndex, projectileCount,
-					m_iEmpiresMineActionProjectileBaseline,
-					m_iEmpiresMineActionAmmoBefore,
-					m_iEmpiresMineActionAmmoAfter);
+					m_mine.projectileBaseline,
+					m_mine.ammoBefore,
+					m_mine.ammoAfter);
 			m_pButtons->letGo(IN_ATTACK);
 			m_pButtons->letGo(IN_ATTACK2);
 			m_pButtons->letGo(IN_RELOAD);
@@ -368,32 +368,32 @@ void CBotEmpires::handleEmpiresMineAction()
 			m_fSideSpeed = 0.0f;
 			m_fUpSpeed = 0.0f;
 			wantToShoot(false);
-			m_eEmpiresMineActionState = EmpiresMineActionState::OBSERVING_DEPLOY;
-			m_flEmpiresMineActionProjectileDeadline = now + 4.0f;
+			m_mine.state = EmpiresMineActionState::OBSERVING_DEPLOY;
+			m_mine.projectileDeadline = now + 4.0f;
 			return;
 		}
 
-		if (now >= m_flEmpiresMineActionProjectileDeadline)
+		if (now >= m_mine.projectileDeadline)
 			failEmpiresMineAction("no-mine-projectile-created");
 		return;
 	}
 
-	if (m_eEmpiresMineActionState == EmpiresMineActionState::OBSERVING_DEPLOY)
+	if (m_mine.state == EmpiresMineActionState::OBSERVING_DEPLOY)
 	{
 		m_iButtons &= ~IN_ATTACK;
 		m_pButtons->letGo(IN_ATTACK);
 
-		edict_t* pProjectile = m_iEmpiresMineActionProjectileIndex >= 0 ?
-			engine->PEntityOfEntIndex(m_iEmpiresMineActionProjectileIndex) : nullptr;
+		edict_t* pProjectile = m_mine.projectileIndex >= 0 ?
+			engine->PEntityOfEntIndex(m_mine.projectileIndex) : nullptr;
 		const char* expectedProjectile =
-			empiresMineProjectileClassName(m_iEmpiresMineActionTeam);
+			empiresMineProjectileClassName(m_mine.team);
 		const bool projectileValid = pProjectile != nullptr &&
 			!pProjectile->IsFree() && pProjectile->GetClassName() != nullptr &&
 			expectedProjectile != nullptr &&
 			std::strcmp(pProjectile->GetClassName(), expectedProjectile) == 0;
 		if (!projectileValid)
 		{
-			if (now >= m_flEmpiresMineActionProjectileDeadline)
+			if (now >= m_mine.projectileDeadline)
 				failEmpiresMineAction("mine-projectile-removed-before-deploy-observation");
 			return;
 		}
@@ -433,105 +433,105 @@ void CBotEmpires::handleEmpiresMineAction()
 			solidFlagsKnown && (solidFlags & FSOLID_TRIGGER) != 0 &&
 			(solidFlags & FSOLID_NOT_SOLID) != 0;
 		if (plantedSignature)
-			++m_iEmpiresMineActionSettledFrames;
+			++m_mine.settledFrames;
 		else
-			m_iEmpiresMineActionSettledFrames = 0;
+			m_mine.settledFrames = 0;
 		const bool settled = plantedSignature &&
-			m_iEmpiresMineActionSettledFrames >= 2;
-		++m_iEmpiresMineActionDeployObservations;
+			m_mine.settledFrames >= 2;
+		++m_mine.deployObservations;
 		if (logger != nullptr &&
-			(m_iEmpiresMineActionDeployObservations == 1 ||
-				m_iEmpiresMineActionDeployObservations % 30 == 0))
+			(m_mine.deployObservations == 1 ||
+				m_mine.deployObservations % 30 == 0))
 		{
 			logger->Log(LogLevel::INFO,
 				"Empires mine action=deploy-observe index=%d userid=%d team=%d projectile_index=%d observation=%d move_type=%d move_type_known=%d ground=%d ground_known=%d solid_flags=%d solid_flags_known=%d velocity_known=%d velocity=(%.1f %.1f %.1f) origin_known=%d origin=(%.1f %.1f %.1f) planted_signature=%d settled_frames=%d settled=%d",
-				index, userId, m_iEmpiresMineActionTeam,
-				m_iEmpiresMineActionProjectileIndex,
-				m_iEmpiresMineActionDeployObservations, moveType,
+				index, userId, m_mine.team,
+				m_mine.projectileIndex,
+				m_mine.deployObservations, moveType,
 				moveTypeKnown ? 1 : 0, grounded ? 1 : 0,
 				groundKnown ? 1 : 0, solidFlags, solidFlagsKnown ? 1 : 0,
 				velocityKnown ? 1 : 0, velocity.x, velocity.y, velocity.z,
 				originKnown ? 1 : 0, origin.x, origin.y, origin.z,
 				plantedSignature ? 1 : 0,
-				m_iEmpiresMineActionSettledFrames, settled ? 1 : 0);
+				m_mine.settledFrames, settled ? 1 : 0);
 		}
 		if (settled)
 		{
 			bool activated = false;
 			const bool activationKnown = readEmpiresEntityBoolProperty(
 				pProjectile, "m_bActivated", activated);
-			m_iEmpiresMineActionActivationLast = activationKnown ?
+			m_mine.activationLast = activationKnown ?
 				(activated ? 1 : 0) : -1;
-			m_bEmpiresMineActionActivationUnavailableLogged = false;
-			m_bEmpiresMineActionActivationLogged = false;
-			m_flEmpiresMineActionDeployedTime = now;
+			m_mine.activationUnavailableLogged = false;
+			m_mine.activationLogged = false;
+			m_mine.deployedTime = now;
 			EmpiresAnalysis::RecordBotEvent(this, "GRENADIER_MINE_PLACED",
 				pProjectile, "deployed-state-observed");
 			if (logger != nullptr)
 			{
 				logger->Log(LogLevel::INFO,
 					"Empires mine action=deployed result=PASS index=%d userid=%d team=%d projectile_index=%d move_type=%d move_type_known=%d ground=%d ground_known=%d solid_flags=%d solid_flags_known=%d velocity_known=%d velocity=(%.1f %.1f %.1f) origin_known=%d origin=(%.1f %.1f %.1f) activation_known=%d activated=%d property=m_bActivated",
-					index, userId, m_iEmpiresMineActionTeam,
-					m_iEmpiresMineActionProjectileIndex, moveType,
+					index, userId, m_mine.team,
+					m_mine.projectileIndex, moveType,
 					moveTypeKnown ? 1 : 0, grounded ? 1 : 0,
 					groundKnown ? 1 : 0, solidFlags, solidFlagsKnown ? 1 : 0,
 					velocityKnown ? 1 : 0, velocity.x, velocity.y, velocity.z,
 					originKnown ? 1 : 0, origin.x, origin.y, origin.z,
 					activationKnown ? 1 : 0, activationKnown && activated ? 1 : 0);
 			}
-			m_bEmpiresMineActionDeployLogged = true;
-			if (m_bEmpiresMineActionTriggerMode)
+			m_mine.deployLogged = true;
+			if (m_mine.triggerMode)
 			{
 				edict_t* pTargetEdict = CBotGlobals::playerByUserId(
-					m_iEmpiresMineActionTriggerTargetUserId);
+					m_mine.triggerTargetUserId);
 				CBot* pTargetBase = pTargetEdict != nullptr ?
 					CBots::getBotPointer(pTargetEdict) : nullptr;
 				CBotEmpires* pTargetBot = pTargetBase != nullptr ?
 					static_cast<CBotEmpires*>(pTargetBase) : nullptr;
 				const bool targetIdentityValid = pTargetBot != nullptr &&
-					pTargetEdict == m_pEmpiresMineActionTriggerTargetEdict &&
+					pTargetEdict == m_mine.triggerTargetEdict &&
 					!pTargetEdict->IsFree() &&
 					engine->IndexOfEdict(pTargetEdict) ==
-					m_iEmpiresMineActionTriggerTargetIndex &&
+					m_mine.triggerTargetIndex &&
 					engine->GetPlayerUserId(pTargetEdict) ==
-					m_iEmpiresMineActionTriggerTargetUserId &&
+					m_mine.triggerTargetUserId &&
 					pTargetBot->getController() != nullptr;
 				if (!targetIdentityValid || !collisionOriginKnown)
 				{
-					if (now >= m_flEmpiresMineActionProjectileDeadline)
+					if (now >= m_mine.projectileDeadline)
 						failEmpiresMineAction(!targetIdentityValid ?
 							"mine-trigger-target-invalid" :
 							"mine-trigger-collision-origin-unavailable");
 					return;
 				}
 
-				m_eEmpiresMineActionState =
+				m_mine.state =
 					EmpiresMineActionState::OBSERVING_TRIGGER;
-				m_flEmpiresMineActionProjectileDeadline = now +
-					m_flEmpiresMineActionTriggerDelaySeconds + 6.0f;
-				if (m_flEmpiresMineActionTriggerDelaySeconds > 0.0f)
+				m_mine.projectileDeadline = now +
+					m_mine.triggerDelaySeconds + 6.0f;
+				if (m_mine.triggerDelaySeconds > 0.0f)
 				{
 					if (logger != nullptr)
 						logger->Log(LogLevel::INFO,
 							"Empires mine trigger=target-hold-start index=%d userid=%d team=%d projectile_index=%d target_userid=%d hold_seconds=%.3f reason=activation-delay-observation",
-							index, userId, m_iEmpiresMineActionTeam,
-							m_iEmpiresMineActionProjectileIndex,
-							m_iEmpiresMineActionTriggerTargetUserId,
-							m_flEmpiresMineActionTriggerDelaySeconds);
+							index, userId, m_mine.team,
+							m_mine.projectileIndex,
+							m_mine.triggerTargetUserId,
+							m_mine.triggerDelaySeconds);
 					return;
 				}
 
 				Vector targetOrigin = collisionOrigin;
 				pTargetBot->getController()->SetAbsOrigin(targetOrigin);
-				m_bEmpiresMineActionTriggerPositionLogged = true;
+				m_mine.triggerPositionLogged = true;
 				if (logger != nullptr)
 				{
 					logger->Log(LogLevel::INFO,
 						"Empires mine trigger=target-positioned index=%d userid=%d team=%d projectile_index=%d target_index=%d target_userid=%d mine_origin=(%.1f %.1f %.1f) target_origin=(%.1f %.1f %.1f) separation=%.1f method=ICollideable::GetCollisionOrigin",
-						index, userId, m_iEmpiresMineActionTeam,
-						m_iEmpiresMineActionProjectileIndex,
-						m_iEmpiresMineActionTriggerTargetIndex,
-						m_iEmpiresMineActionTriggerTargetUserId,
+						index, userId, m_mine.team,
+						m_mine.projectileIndex,
+						m_mine.triggerTargetIndex,
+						m_mine.triggerTargetUserId,
 						collisionOrigin.x, collisionOrigin.y, collisionOrigin.z,
 						targetOrigin.x, targetOrigin.y, targetOrigin.z,
 						(collisionOrigin - targetOrigin).Length());
@@ -546,24 +546,24 @@ void CBotEmpires::handleEmpiresMineAction()
 			m_fSideSpeed = 0.0f;
 			m_fUpSpeed = 0.0f;
 			wantToShoot(false);
-			m_eEmpiresMineActionState = EmpiresMineActionState::COMPLETE;
+			m_mine.state = EmpiresMineActionState::COMPLETE;
 			return;
 		}
 
-		if (now >= m_flEmpiresMineActionProjectileDeadline)
+		if (now >= m_mine.projectileDeadline)
 			failEmpiresMineAction("mine-projectile-did-not-reach-deployed-state");
 		return;
 	}
 
-	if (m_eEmpiresMineActionState == EmpiresMineActionState::OBSERVING_TRIGGER)
+	if (m_mine.state == EmpiresMineActionState::OBSERVING_TRIGGER)
 	{
 		m_iButtons &= ~IN_ATTACK;
 		m_pButtons->letGo(IN_ATTACK);
 
-		edict_t* pMineProjectile = m_iEmpiresMineActionProjectileIndex >= 0 ?
-			engine->PEntityOfEntIndex(m_iEmpiresMineActionProjectileIndex) : nullptr;
+		edict_t* pMineProjectile = m_mine.projectileIndex >= 0 ?
+			engine->PEntityOfEntIndex(m_mine.projectileIndex) : nullptr;
 		const char* expectedMineProjectile =
-			empiresMineProjectileClassName(m_iEmpiresMineActionTeam);
+			empiresMineProjectileClassName(m_mine.team);
 		const bool mineProjectileValid = pMineProjectile != nullptr &&
 			!pMineProjectile->IsFree() && pMineProjectile->GetClassName() != nullptr &&
 			expectedMineProjectile != nullptr &&
@@ -576,63 +576,63 @@ void CBotEmpires::handleEmpiresMineAction()
 			if (activationKnown)
 			{
 				const int activationState = activated ? 1 : 0;
-				if (m_iEmpiresMineActionActivationLast != activationState)
+				if (m_mine.activationLast != activationState)
 				{
 					if (logger != nullptr)
 						logger->Log(LogLevel::INFO,
 							"Empires mine activation=transition index=%d userid=%d team=%d projectile_index=%d activated=%d elapsed_since_deploy=%.3f property=m_bActivated",
 							engine->IndexOfEdict(m_pEdict),
 							engine->GetPlayerUserId(m_pEdict),
-							m_iEmpiresMineActionTeam,
-							m_iEmpiresMineActionProjectileIndex,
+							m_mine.team,
+							m_mine.projectileIndex,
 							activationState,
-							now - m_flEmpiresMineActionDeployedTime);
-					m_iEmpiresMineActionActivationLast = activationState;
+							now - m_mine.deployedTime);
+					m_mine.activationLast = activationState;
 				}
 				if (activationState == 1 &&
-					!m_bEmpiresMineActionActivationLogged)
+					!m_mine.activationLogged)
 				{
-					m_bEmpiresMineActionActivationLogged = true;
+					m_mine.activationLogged = true;
 					if (logger != nullptr)
 						logger->Log(LogLevel::INFO,
 							"Empires mine activation=result=ARMED index=%d userid=%d team=%d projectile_index=%d elapsed_since_deploy=%.3f property=m_bActivated",
 							engine->IndexOfEdict(m_pEdict),
 							engine->GetPlayerUserId(m_pEdict),
-							m_iEmpiresMineActionTeam,
-							m_iEmpiresMineActionProjectileIndex,
-							now - m_flEmpiresMineActionDeployedTime);
+							m_mine.team,
+							m_mine.projectileIndex,
+							now - m_mine.deployedTime);
 				}
 			}
-			else if (!m_bEmpiresMineActionActivationUnavailableLogged)
+			else if (!m_mine.activationUnavailableLogged)
 			{
-				m_bEmpiresMineActionActivationUnavailableLogged = true;
+				m_mine.activationUnavailableLogged = true;
 				if (logger != nullptr)
 					logger->Log(LogLevel::WARN,
 						"Empires mine activation=UNKNOWN index=%d userid=%d team=%d projectile_index=%d property=m_bActivated unavailable=1",
 						engine->IndexOfEdict(m_pEdict),
 						engine->GetPlayerUserId(m_pEdict),
-						m_iEmpiresMineActionTeam,
-						m_iEmpiresMineActionProjectileIndex);
+						m_mine.team,
+						m_mine.projectileIndex);
 			}
 		}
 
 		edict_t* pTargetEdict = CBotGlobals::playerByUserId(
-			m_iEmpiresMineActionTriggerTargetUserId);
+			m_mine.triggerTargetUserId);
 		CBot* pTargetBase = pTargetEdict != nullptr ?
 			CBots::getBotPointer(pTargetEdict) : nullptr;
 		CBotEmpires* pTargetBot = pTargetBase != nullptr ?
 			static_cast<CBotEmpires*>(pTargetBase) : nullptr;
 		const bool targetIdentityValid = pTargetBot != nullptr &&
-			pTargetEdict == m_pEmpiresMineActionTriggerTargetEdict &&
+			pTargetEdict == m_mine.triggerTargetEdict &&
 			!pTargetEdict->IsFree() &&
 			engine->IndexOfEdict(pTargetEdict) ==
-			m_iEmpiresMineActionTriggerTargetIndex &&
+			m_mine.triggerTargetIndex &&
 			engine->GetPlayerUserId(pTargetEdict) ==
-			m_iEmpiresMineActionTriggerTargetUserId &&
+			m_mine.triggerTargetUserId &&
 			pTargetBot->getController() != nullptr;
 		if (!targetIdentityValid)
 		{
-			if (now >= m_flEmpiresMineActionProjectileDeadline)
+			if (now >= m_mine.projectileDeadline)
 				failEmpiresMineAction("mine-trigger-target-invalid");
 			return;
 		}
@@ -641,29 +641,29 @@ void CBotEmpires::handleEmpiresMineAction()
 		const int targetHealth = pTargetInfo != nullptr ?
 			pTargetInfo->GetHealth() : -1;
 		const bool targetDamaged = targetHealth >= 0 &&
-			m_iEmpiresMineActionTriggerTargetHealthBefore >= 0 &&
-			targetHealth < m_iEmpiresMineActionTriggerTargetHealthBefore;
+			m_mine.triggerTargetHealthBefore >= 0 &&
+			targetHealth < m_mine.triggerTargetHealthBefore;
 		const bool targetDead = pTargetInfo != nullptr &&
 			(pTargetInfo->IsDead() || targetHealth <= 0);
 		if ((targetDamaged || targetDead) &&
-			!m_bEmpiresMineActionTriggerImpactLogged)
+			!m_mine.triggerImpactLogged)
 		{
-			m_bEmpiresMineActionTriggerImpactLogged = true;
+			m_mine.triggerImpactLogged = true;
 			if (logger != nullptr)
 				logger->Log(LogLevel::INFO,
 					"Empires mine trigger=target-affected index=%d userid=%d target_index=%d target_userid=%d health_before=%d health_after=%d target_dead=%d",
 					engine->IndexOfEdict(m_pEdict),
 					engine->GetPlayerUserId(m_pEdict),
-					m_iEmpiresMineActionTriggerTargetIndex,
-					m_iEmpiresMineActionTriggerTargetUserId,
-					m_iEmpiresMineActionTriggerTargetHealthBefore,
+					m_mine.triggerTargetIndex,
+					m_mine.triggerTargetUserId,
+					m_mine.triggerTargetHealthBefore,
 					targetHealth, targetDead ? 1 : 0);
 		}
 
-		edict_t* pProjectile = m_iEmpiresMineActionProjectileIndex >= 0 ?
-			engine->PEntityOfEntIndex(m_iEmpiresMineActionProjectileIndex) : nullptr;
+		edict_t* pProjectile = m_mine.projectileIndex >= 0 ?
+			engine->PEntityOfEntIndex(m_mine.projectileIndex) : nullptr;
 		const char* expectedProjectile =
-			empiresMineProjectileClassName(m_iEmpiresMineActionTeam);
+			empiresMineProjectileClassName(m_mine.team);
 		const bool projectileValid = pProjectile != nullptr &&
 			!pProjectile->IsFree() && pProjectile->GetClassName() != nullptr &&
 			expectedProjectile != nullptr &&
@@ -671,13 +671,13 @@ void CBotEmpires::handleEmpiresMineAction()
 		if (!projectileValid)
 		{
 			const bool targetAffected = targetDamaged || targetDead ||
-				m_bEmpiresMineActionTriggerImpactLogged;
+				m_mine.triggerImpactLogged;
 			const bool targetWasDead = targetDead ||
-				m_bEmpiresMineActionTriggerNaturalDeathLogged;
+				m_mine.triggerNaturalDeathLogged;
 			const int reportedTargetHealth =
-				m_bEmpiresMineActionTriggerNaturalDeathLogged &&
-				m_iEmpiresMineActionTriggerTargetHealthAfter != -1 ?
-				m_iEmpiresMineActionTriggerTargetHealthAfter : targetHealth;
+				m_mine.triggerNaturalDeathLogged &&
+				m_mine.triggerTargetHealthAfter != -1 ?
+				m_mine.triggerTargetHealthAfter : targetHealth;
 			if (targetAffected)
 			{
 				EmpiresAnalysis::RecordBotEvent(this,
@@ -688,11 +688,11 @@ void CBotEmpires::handleEmpiresMineAction()
 						"Empires mine trigger=result=PASS index=%d userid=%d team=%d projectile_index=%d projectile_removed=1 target_index=%d target_userid=%d health_before=%d health_after=%d target_dead=%d reason=engine-detonation-observed",
 						engine->IndexOfEdict(m_pEdict),
 						engine->GetPlayerUserId(m_pEdict),
-						m_iEmpiresMineActionTeam,
-						m_iEmpiresMineActionProjectileIndex,
-						m_iEmpiresMineActionTriggerTargetIndex,
-						m_iEmpiresMineActionTriggerTargetUserId,
-						m_iEmpiresMineActionTriggerTargetHealthBefore,
+						m_mine.team,
+						m_mine.projectileIndex,
+						m_mine.triggerTargetIndex,
+						m_mine.triggerTargetUserId,
+						m_mine.triggerTargetHealthBefore,
 						reportedTargetHealth, targetWasDead ? 1 : 0);
 				m_iButtons = 0;
 				m_fForwardSpeed = 0.0f;
@@ -703,10 +703,10 @@ void CBotEmpires::handleEmpiresMineAction()
 				m_pButtons->letGo(IN_RELOAD);
 				m_pButtons->letGo(IN_DUCK);
 				wantToShoot(false);
-				m_bEmpiresMineActionTriggerMode = false;
-				m_eEmpiresMineActionState = EmpiresMineActionState::COMPLETE;
+				m_mine.triggerMode = false;
+				m_mine.state = EmpiresMineActionState::COMPLETE;
 			}
-			else if (now >= m_flEmpiresMineActionProjectileDeadline)
+			else if (now >= m_mine.projectileDeadline)
 				failEmpiresMineAction("mine-projectile-removed-without-target-damage");
 			return;
 		}
@@ -715,28 +715,28 @@ void CBotEmpires::handleEmpiresMineAction()
 		// at the real collision origin makes the normal Empires mine think path
 		// responsible for the trigger; no damage or projectile state is injected.
 		const bool triggerDelayElapsed = now >=
-			m_flEmpiresMineActionDeployedTime +
-			m_flEmpiresMineActionTriggerDelaySeconds;
-		if (!m_bEmpiresMineActionTriggerPositionLogged &&
+			m_mine.deployedTime +
+			m_mine.triggerDelaySeconds;
+		if (!m_mine.triggerPositionLogged &&
 			!triggerDelayElapsed)
 		{
-			if (!m_bEmpiresMineActionTriggerHoldLogged)
+			if (!m_mine.triggerHoldLogged)
 			{
-				m_bEmpiresMineActionTriggerHoldLogged = true;
+				m_mine.triggerHoldLogged = true;
 				if (logger != nullptr)
 					logger->Log(LogLevel::INFO,
 						"Empires mine trigger=target-hold-observe index=%d userid=%d team=%d projectile_index=%d elapsed_since_deploy=%.3f remaining=%.3f projectile_alive=1",
 						engine->IndexOfEdict(m_pEdict),
 						engine->GetPlayerUserId(m_pEdict),
-						m_iEmpiresMineActionTeam,
-						m_iEmpiresMineActionProjectileIndex,
-						now - m_flEmpiresMineActionDeployedTime,
-						m_flEmpiresMineActionDeployedTime +
-						m_flEmpiresMineActionTriggerDelaySeconds - now);
+						m_mine.team,
+						m_mine.projectileIndex,
+						now - m_mine.deployedTime,
+						m_mine.deployedTime +
+						m_mine.triggerDelaySeconds - now);
 			}
 			return;
 		}
-		if (!m_bEmpiresMineActionTriggerPositionLogged &&
+		if (!m_mine.triggerPositionLogged &&
 			pTargetInfo != nullptr && !pTargetInfo->IsDead() &&
 			targetHealth > 0)
 		{
@@ -748,26 +748,26 @@ void CBotEmpires::handleEmpiresMineAction()
 				{
 					Vector targetOrigin = mineOrigin;
 					pTargetBot->getController()->SetAbsOrigin(targetOrigin);
-					m_bEmpiresMineActionTriggerPositionLogged = true;
+					m_mine.triggerPositionLogged = true;
 					if (logger != nullptr)
 						logger->Log(LogLevel::INFO,
 							"Empires mine trigger=target-positioned index=%d userid=%d team=%d projectile_index=%d target_index=%d target_userid=%d mine_origin=(%.1f %.1f %.1f) target_origin=(%.1f %.1f %.1f) separation=%.1f method=ICollideable::GetCollisionOrigin delayed_hold_seconds=%.3f elapsed_since_deploy=%.3f",
 							engine->IndexOfEdict(m_pEdict),
 							engine->GetPlayerUserId(m_pEdict),
-							m_iEmpiresMineActionTeam,
-							m_iEmpiresMineActionProjectileIndex,
-							m_iEmpiresMineActionTriggerTargetIndex,
-							m_iEmpiresMineActionTriggerTargetUserId,
+							m_mine.team,
+							m_mine.projectileIndex,
+							m_mine.triggerTargetIndex,
+							m_mine.triggerTargetUserId,
 							mineOrigin.x, mineOrigin.y, mineOrigin.z,
 							targetOrigin.x, targetOrigin.y, targetOrigin.z,
 							(mineOrigin - targetOrigin).Length(),
-							m_flEmpiresMineActionTriggerDelaySeconds,
-							now - m_flEmpiresMineActionDeployedTime);
+							m_mine.triggerDelaySeconds,
+							now - m_mine.deployedTime);
 				}
 			}
 		}
 
-		if (now >= m_flEmpiresMineActionProjectileDeadline)
+		if (now >= m_mine.projectileDeadline)
 			failEmpiresMineAction("mine-trigger-timeout");
 	}
 }
@@ -804,16 +804,16 @@ void CBotEmpires::failEmpiresMortarAction(const char* reason)
 		const bool loadedKnown = m_pEdict != nullptr && readEmpiresBoolProperty(m_pEdict, "m_bMortarLoaded", loaded);
 		logger->Log(LogLevel::WARN,
 			"Empires mortar action=result=FAIL team=%d index=%d userid=%d state=%d reason=%s frames=%d shell_baseline=%d ammo_before=%d ammo_now=%d loaded=%d health=%d",
-			m_iEmpiresMortarActionTeam,
+			m_mortar.team,
 			engine != nullptr && m_pEdict != nullptr ? engine->IndexOfEdict(m_pEdict) : -1,
 			engine != nullptr && m_pEdict != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
-			static_cast<int>(m_eEmpiresMortarActionState),
+			static_cast<int>(m_mortar.state),
 			reason != nullptr ? reason : "unspecified",
-			m_iEmpiresMortarActionFrames, m_iEmpiresMortarActionShellBaseline,
-			m_iEmpiresMortarActionAmmoBefore, ammoAfter, loadedKnown ? (loaded ? 1 : 0) : -1,
+			m_mortar.frames, m_mortar.shellBaseline,
+			m_mortar.ammoBefore, ammoAfter, loadedKnown ? (loaded ? 1 : 0) : -1,
 			m_pPlayerInfo != nullptr ? m_pPlayerInfo->GetHealth() : -1);
 	}
-	m_eEmpiresMortarActionState = EmpiresMortarActionState::FAILED;
+	m_mortar.state = EmpiresMortarActionState::FAILED;
 }
 
 namespace
@@ -927,27 +927,27 @@ void CBotEmpires::handleEmpiresMortarAction()
 		return;
 	}
 
-	++m_iEmpiresMortarActionFrames;
+	++m_mortar.frames;
 	const float now = gpGlobals->curtime;
 	const int index = engine->IndexOfEdict(m_pEdict);
 	const int userId = engine->GetPlayerUserId(m_pEdict);
-	if (index != m_iEmpiresMortarActionExpectedIndex ||
-		userId != m_iEmpiresMortarActionExpectedUserId ||
-		m_pEdict != m_pEmpiresMortarActionExpectedEdict)
+	if (index != m_mortar.expectedIndex ||
+		userId != m_mortar.expectedUserId ||
+		m_pEdict != m_mortar.expectedEdict)
 	{
 		failEmpiresMortarAction("client-identity-changed");
 		return;
 	}
 
 	if (m_pPlayerInfo->IsDead() || m_pPlayerInfo->GetHealth() <= 0 ||
-		m_pPlayerInfo->GetTeamIndex() != m_iEmpiresMortarActionTeam)
+		m_pPlayerInfo->GetTeamIndex() != m_mortar.team)
 	{
 		failEmpiresMortarAction("bot-no-longer-alive-or-team-changed");
 		return;
 	}
 
 	const char* expectedClassName =
-		empiresMortarClassName(m_iEmpiresMortarActionTeam);
+		empiresMortarClassName(m_mortar.team);
 	const edict_t* pCurrentWeapon = CClassInterface::getCurrentWeapon(m_pEdict);
 	const bool mortarActive = pCurrentWeapon != nullptr &&
 		!pCurrentWeapon->IsFree() && pCurrentWeapon->GetClassName() != nullptr &&
@@ -963,18 +963,18 @@ void CBotEmpires::handleEmpiresMortarAction()
 		IN_MOVELEFT | IN_MOVERIGHT | IN_JUMP | IN_USE | IN_SPEED | IN_WALK);
 	m_pButtons->duck(true);
 
-	if (m_eEmpiresMortarActionState == EmpiresMortarActionState::WAITING_FOR_ACTIVE)
+	if (m_mortar.state == EmpiresMortarActionState::WAITING_FOR_ACTIVE)
 	{
 		if (!mortarActive)
 		{
 			selectWeaponName(expectedClassName);
-			if (now >= m_flEmpiresMortarActionDeadline)
+			if (now >= m_mortar.deadline)
 				failEmpiresMortarAction("mortar-selection-timeout");
 			return;
 		}
 
-		m_pEmpiresMortarActionWeapon = pCurrentWeapon;
-		m_eEmpiresMortarActionState = EmpiresMortarActionState::WAITING_FOR_READY;
+		m_mortar.weapon = pCurrentWeapon;
+		m_mortar.state = EmpiresMortarActionState::WAITING_FOR_READY;
 		if (logger != nullptr)
 			logger->Log(LogLevel::INFO,
 				"Empires mortar action=selected index=%d userid=%d active_weapon=%s weapon_index=%d",
@@ -989,21 +989,21 @@ void CBotEmpires::handleEmpiresMortarAction()
 		return;
 	}
 
-	m_pEmpiresMortarActionWeapon = pCurrentWeapon;
+	m_mortar.weapon = pCurrentWeapon;
 	edict_t* pWeapon = const_cast<edict_t*>(pCurrentWeapon);
 	const int flags = CClassInterface::getPlayerFlags(m_pEdict);
 	const bool onGround = (flags & FL_ONGROUND) != 0;
 	const bool ducking = (flags & FL_DUCKING) != 0;
-	if (onGround && ducking && !m_bEmpiresMortarActionPostureLogged)
+	if (onGround && ducking && !m_mortar.postureLogged)
 	{
 		if (logger != nullptr)
 			logger->Log(LogLevel::INFO,
 				"Empires mortar action=posture-ready index=%d userid=%d flags=0x%x fl_onground=1 fl_ducking=1 fl_fakeclient=%d",
 				index, userId, flags, m_pPlayerInfo->IsFakeClient() ? 1 : 0);
-		m_bEmpiresMortarActionPostureLogged = true;
+		m_mortar.postureLogged = true;
 	}
 
-	if (m_eEmpiresMortarActionState == EmpiresMortarActionState::WAITING_FOR_READY)
+	if (m_mortar.state == EmpiresMortarActionState::WAITING_FOR_READY)
 	{
 		bool loaded = false;
 	const bool loadedKnown = readEmpiresBoolProperty(m_pEdict,
@@ -1026,40 +1026,40 @@ void CBotEmpires::handleEmpiresMortarAction()
 			// a few frames even while the posture flags are already set.  Compute
 			// immediately before the actual attack, after the runtime origin has
 			// settled, so the solution matches PrimaryAttack's launch position.
-			if (m_bEmpiresMortarAimRequested && !m_bEmpiresMortarAimComputed)
+			if (m_mortar.aimRequested && !m_mortar.aimComputed)
 			{
 				Vector hitPoint;
 				// A soldier walked on while the mortar came up: lead him again.
-				edict_t* soldier = m_hMortarSoldier.get();
+				edict_t* soldier = m_mortar.soldier.get();
 				Vector lead;
-				if (soldier != nullptr && m_flMortarSoldierCheck > 0.0f && empiresMortarSoldierPoint(soldier, lead))
-					m_vEmpiresMortarAimTarget = lead;
-				if (!findEmpiresMortarAim(getEyePosition(), m_vEmpiresMortarAimTarget,
-					m_bEmpiresMortarAimCheckArc, m_qEmpiresMortarAimAngles,
-					m_vEmpiresMortarAimLaunchOrigin, hitPoint))
+				if (soldier != nullptr && m_mortar.soldierCheck > 0.0f && empiresMortarSoldierPoint(soldier, lead))
+					m_mortar.aimTarget = lead;
+				if (!findEmpiresMortarAim(getEyePosition(), m_mortar.aimTarget,
+					m_mortar.aimCheckArc, m_mortar.aimAngles,
+					m_mortar.aimLaunchOrigin, hitPoint))
 				{
-					failEmpiresMortarAction(m_bEmpiresMortarAimCheckArc ?
+					failEmpiresMortarAction(m_mortar.aimCheckArc ?
 						"mortar-arc-blocked" : "mortar-aim-calculation-failed");
 					return;
 				}
 
-				m_bEmpiresMortarAimComputed = true;
-				m_vViewAngles = m_qEmpiresMortarAimAngles;
+				m_mortar.aimComputed = true;
+				m_vViewAngles = m_mortar.aimAngles;
 				if (logger != nullptr)
 					logger->Log(LogLevel::INFO,
 						"Empires mortar aim=calculated index=%d userid=%d target_waypoint=%d target=(%.1f %.1f %.1f) launch=(%.1f %.1f %.1f) angles=(%.2f %.2f %.2f) launch_pitch=%.2f projectile_speed=%.1f",
-						index, userId, m_iEmpiresMortarAimTargetWaypoint,
-						m_vEmpiresMortarAimTarget.x, m_vEmpiresMortarAimTarget.y,
-						m_vEmpiresMortarAimTarget.z, m_vEmpiresMortarAimLaunchOrigin.x,
-						m_vEmpiresMortarAimLaunchOrigin.y,
-						m_vEmpiresMortarAimLaunchOrigin.z,
-						m_qEmpiresMortarAimAngles.x, m_qEmpiresMortarAimAngles.y,
-						m_qEmpiresMortarAimAngles.z,
-						m_qEmpiresMortarAimAngles.x - mortarPitchOffset(m_qEmpiresMortarAimAngles.x),
+						index, userId, m_mortar.aimTargetWaypoint,
+						m_mortar.aimTarget.x, m_mortar.aimTarget.y,
+						m_mortar.aimTarget.z, m_mortar.aimLaunchOrigin.x,
+						m_mortar.aimLaunchOrigin.y,
+						m_mortar.aimLaunchOrigin.z,
+						m_mortar.aimAngles.x, m_mortar.aimAngles.y,
+						m_mortar.aimAngles.z,
+						m_mortar.aimAngles.x - mortarPitchOffset(m_mortar.aimAngles.x),
 						kEmpiresMortarAimProjectileSpeed);
 			}
 
-			if (logger != nullptr && m_bEmpiresMortarAimRequested)
+			if (logger != nullptr && m_mortar.aimRequested)
 			{
 				const CBotCmd lastCommand = m_pPlayerInfo->GetLastUserCommand();
 				const QAngle serverEyeAngles = CBotGlobals::playerAngles(m_pEdict);
@@ -1082,14 +1082,14 @@ void CBotEmpires::handleEmpiresMortarAction()
 			m_pButtons->letGo(IN_ATTACK);
 			m_pButtons->tap(IN_ATTACK);
 			m_pButtons->duck(true);
-			m_eEmpiresMortarActionState = EmpiresMortarActionState::ATTACK_SUBMITTED;
+			m_mortar.state = EmpiresMortarActionState::ATTACK_SUBMITTED;
 			EmpiresAnalysis::RecordBotEvent(this, "GRENADIER_MORTAR",
 				m_pEnemy.get(), "normal-mortar-attack-submitted");
-			m_flEmpiresMortarActionShellDeadline = now + 4.0f;
+			m_mortar.shellDeadline = now + 4.0f;
 			return;
 		}
 
-		if (now >= m_flEmpiresMortarActionDeadline)
+		if (now >= m_mortar.deadline)
 		{
 			failEmpiresMortarAction(loadedKnown ?
 				"mortar-readiness-timeout" : "mortar-property-unavailable");
@@ -1097,7 +1097,7 @@ void CBotEmpires::handleEmpiresMortarAction()
 		return;
 	}
 
-	if (m_eEmpiresMortarActionState == EmpiresMortarActionState::ATTACK_SUBMITTED)
+	if (m_mortar.state == EmpiresMortarActionState::ATTACK_SUBMITTED)
 	{
 		// The preceding tick submitted the one attack pulse.  Clearing only the
 		// attack button here produces the required release command while duck is
@@ -1105,7 +1105,7 @@ void CBotEmpires::handleEmpiresMortarAction()
 		m_iButtons &= ~IN_ATTACK;
 		m_pButtons->letGo(IN_ATTACK);
 		m_pButtons->duck(true);
-		m_eEmpiresMortarActionState = EmpiresMortarActionState::OBSERVING_RESULT;
+		m_mortar.state = EmpiresMortarActionState::OBSERVING_RESULT;
 		if (logger != nullptr)
 			logger->Log(LogLevel::INFO,
 				"Empires mortar action=attack-release-armed index=%d userid=%d curtime=%.3f",
@@ -1113,66 +1113,66 @@ void CBotEmpires::handleEmpiresMortarAction()
 		return;
 	}
 
-	if (m_eEmpiresMortarActionState == EmpiresMortarActionState::OBSERVING_TRAJECTORY)
+	if (m_mortar.state == EmpiresMortarActionState::OBSERVING_TRAJECTORY)
 	{
 		m_iButtons &= ~IN_ATTACK;
 		m_pButtons->letGo(IN_ATTACK);
 		m_pButtons->duck(true);
 
 		// Against a soldier there is no time to watch the shell land.
-		if (m_flMortarSoldierCheck > 0.0f)
-			m_flEmpiresMortarActionShellDeadline = now;
-		edict_t* pShell = m_iEmpiresMortarActionShellIndex > 0
-			? engine->PEntityOfEntIndex(m_iEmpiresMortarActionShellIndex) : nullptr;
+		if (m_mortar.soldierCheck > 0.0f)
+			m_mortar.shellDeadline = now;
+		edict_t* pShell = m_mortar.shellIndex > 0
+			? engine->PEntityOfEntIndex(m_mortar.shellIndex) : nullptr;
 		if (pShell != nullptr && !pShell->IsFree() &&
 			pShell->GetClassName() != nullptr &&
 			std::strcmp(pShell->GetClassName(), "emp_shell") == 0)
 		{
 			const Vector shellOrigin = CBotGlobals::entityOrigin(pShell);
-			const float sampleDelta = now - m_flEmpiresMortarAimLastSampleTime;
-			if (sampleDelta >= 0.05f && m_iEmpiresMortarAimTrajectorySamples < 8)
+			const float sampleDelta = now - m_mortar.aimLastSampleTime;
+			if (sampleDelta >= 0.05f && m_mortar.aimTrajectorySamples < 8)
 			{
 				const Vector displacement = shellOrigin -
-					m_vEmpiresMortarAimLastShellOrigin;
-				++m_iEmpiresMortarAimTrajectorySamples;
+					m_mortar.aimLastShellOrigin;
+				++m_mortar.aimTrajectorySamples;
 				if (logger != nullptr)
 					logger->Log(LogLevel::INFO,
 						"Empires mortar aim=trajectory-sample index=%d userid=%d sample=%d curtime=%.3f shell_origin=(%.1f %.1f %.1f) delta=%.3f estimated_speed=%.1f target_error=%.1f",
-						index, userId, m_iEmpiresMortarAimTrajectorySamples, now,
+						index, userId, m_mortar.aimTrajectorySamples, now,
 						shellOrigin.x, shellOrigin.y, shellOrigin.z, sampleDelta,
 						displacement.Length() / sampleDelta,
-						(shellOrigin - m_vEmpiresMortarAimTarget).Length());
-				m_vEmpiresMortarAimLastShellOrigin = shellOrigin;
-				m_flEmpiresMortarAimLastSampleTime = now;
+						(shellOrigin - m_mortar.aimTarget).Length());
+				m_mortar.aimLastShellOrigin = shellOrigin;
+				m_mortar.aimLastSampleTime = now;
 			}
 
-			if (now < m_flEmpiresMortarActionShellDeadline)
+			if (now < m_mortar.shellDeadline)
 				return;
 
 			if (logger != nullptr)
 				logger->Log(LogLevel::INFO,
 					"Empires mortar aim=result=NO_IMPACT_OBSERVED index=%d userid=%d samples=%d last_origin=(%.1f %.1f %.1f) target=(%.1f %.1f %.1f) last_error=%.1f",
-					index, userId, m_iEmpiresMortarAimTrajectorySamples,
-					m_vEmpiresMortarAimLastShellOrigin.x,
-					m_vEmpiresMortarAimLastShellOrigin.y,
-					m_vEmpiresMortarAimLastShellOrigin.z,
-					m_vEmpiresMortarAimTarget.x, m_vEmpiresMortarAimTarget.y,
-					m_vEmpiresMortarAimTarget.z,
-					(m_vEmpiresMortarAimLastShellOrigin -
-						m_vEmpiresMortarAimTarget).Length());
+					index, userId, m_mortar.aimTrajectorySamples,
+					m_mortar.aimLastShellOrigin.x,
+					m_mortar.aimLastShellOrigin.y,
+					m_mortar.aimLastShellOrigin.z,
+					m_mortar.aimTarget.x, m_mortar.aimTarget.y,
+					m_mortar.aimTarget.z,
+					(m_mortar.aimLastShellOrigin -
+						m_mortar.aimTarget).Length());
 		}
 		else if (logger != nullptr)
 		{
 			logger->Log(LogLevel::INFO,
 				"Empires mortar aim=result=IMPACT_OR_SHELL_REMOVED index=%d userid=%d samples=%d last_origin=(%.1f %.1f %.1f) target=(%.1f %.1f %.1f) last_error=%.1f",
-				index, userId, m_iEmpiresMortarAimTrajectorySamples,
-				m_vEmpiresMortarAimLastShellOrigin.x,
-				m_vEmpiresMortarAimLastShellOrigin.y,
-				m_vEmpiresMortarAimLastShellOrigin.z,
-				m_vEmpiresMortarAimTarget.x, m_vEmpiresMortarAimTarget.y,
-				m_vEmpiresMortarAimTarget.z,
-				(m_vEmpiresMortarAimLastShellOrigin -
-					m_vEmpiresMortarAimTarget).Length());
+				index, userId, m_mortar.aimTrajectorySamples,
+				m_mortar.aimLastShellOrigin.x,
+				m_mortar.aimLastShellOrigin.y,
+				m_mortar.aimLastShellOrigin.z,
+				m_mortar.aimTarget.x, m_mortar.aimTarget.y,
+				m_mortar.aimTarget.z,
+				(m_mortar.aimLastShellOrigin -
+					m_mortar.aimTarget).Length());
 		}
 
 		m_pButtons->letGo(IN_ATTACK2);
@@ -1183,11 +1183,11 @@ void CBotEmpires::handleEmpiresMortarAction()
 		m_fSideSpeed = 0.0f;
 		m_fUpSpeed = 0.0f;
 		wantToShoot(false);
-		m_eEmpiresMortarActionState = EmpiresMortarActionState::COMPLETE;
+		m_mortar.state = EmpiresMortarActionState::COMPLETE;
 		return;
 	}
 
-	if (m_eEmpiresMortarActionState == EmpiresMortarActionState::OBSERVING_RESULT)
+	if (m_mortar.state == EmpiresMortarActionState::OBSERVING_RESULT)
 	{
 		m_iButtons &= ~IN_ATTACK;
 		m_pButtons->letGo(IN_ATTACK);
@@ -1204,9 +1204,9 @@ void CBotEmpires::handleEmpiresMortarAction()
 		CClassInterface::getAmmoTypes(pWeapon, &ammoType1, &ammoType2);
 		const int ammoAfter = ammoType1 >= 0 ?
 			getAmmo(static_cast<std::size_t>(ammoType1)) : -1;
-		m_iEmpiresMortarActionAmmoAfter = ammoAfter;
+		m_mortar.ammoAfter = ammoAfter;
 
-		if (shellCount > m_iEmpiresMortarActionShellBaseline)
+		if (shellCount > m_mortar.shellBaseline)
 		{
 			bool loaded = false;
 			const bool loadedKnown = readEmpiresBoolProperty(m_pEdict,
@@ -1217,7 +1217,7 @@ void CBotEmpires::handleEmpiresMortarAction()
 			int shellHandleIndex = -1;
 			const bool shellHandleKnown = readEmpiresWeaponHandleProperty(pWeapon,
 				"m_hShell", shellHandleIndex);
-			m_iEmpiresMortarActionShellIndex = shellIndex;
+			m_mortar.shellIndex = shellIndex;
 			Vector shellVelocity(0.0f, 0.0f, 0.0f);
 			const bool shellVelocityKnown = shellIndex > 0 &&
 				readEmpiresEntityVectorProperty(
@@ -1227,13 +1227,13 @@ void CBotEmpires::handleEmpiresMortarAction()
 				logger->Log(LogLevel::INFO,
 					"Empires mortar action=result=PASS index=%d userid=%d shell_created=1 shell_class=%s shell_index=%d shell_count=%d baseline=%d ammo_before=%d ammo_after=%d loaded_known=%d loaded=%d primary_known=%d next_primary=%.3f shell_handle_known=%d shell_handle_index=%d shell_velocity_known=%d shell_velocity=(%.1f %.1f %.1f) shell_speed=%.1f",
 					index, userId, shellClassName != nullptr ? shellClassName : "<none>",
-					shellIndex, shellCount, m_iEmpiresMortarActionShellBaseline,
-					m_iEmpiresMortarActionAmmoBefore, ammoAfter, loadedKnown ? 1 : 0,
+					shellIndex, shellCount, m_mortar.shellBaseline,
+					m_mortar.ammoBefore, ammoAfter, loadedKnown ? 1 : 0,
 					loaded ? 1 : 0, primaryNextKnown ? 1 : 0, nextPrimaryAttack,
 					shellHandleKnown ? 1 : 0, shellHandleIndex,
 					shellVelocityKnown ? 1 : 0, shellVelocity.x, shellVelocity.y,
 					shellVelocity.z, shellVelocity.Length());
-			if (m_bEmpiresMortarAimRequested)
+			if (m_mortar.aimRequested)
 			{
 				edict_t* pShell = engine->PEntityOfEntIndex(shellIndex);
 				if (pShell == nullptr || pShell->IsFree())
@@ -1242,25 +1242,25 @@ void CBotEmpires::handleEmpiresMortarAction()
 					return;
 				}
 
-				m_vEmpiresMortarAimFirstShellOrigin =
+				m_mortar.aimFirstShellOrigin =
 					CBotGlobals::entityOrigin(pShell);
-				m_vEmpiresMortarAimLastShellOrigin =
-					m_vEmpiresMortarAimFirstShellOrigin;
-				m_iEmpiresMortarAimTrajectorySamples = 0;
-				m_flEmpiresMortarAimLastSampleTime = now;
-				m_flEmpiresMortarActionShellDeadline = now + 4.0f;
-				m_eEmpiresMortarActionState =
+				m_mortar.aimLastShellOrigin =
+					m_mortar.aimFirstShellOrigin;
+				m_mortar.aimTrajectorySamples = 0;
+				m_mortar.aimLastSampleTime = now;
+				m_mortar.shellDeadline = now + 4.0f;
+				m_mortar.state =
 					EmpiresMortarActionState::OBSERVING_TRAJECTORY;
 				if (logger != nullptr)
 					logger->Log(LogLevel::INFO,
 						"Empires mortar aim=shell-created index=%d userid=%d shell_index=%d shell_origin=(%.1f %.1f %.1f) target=(%.1f %.1f %.1f)",
 						index, userId, shellIndex,
-						m_vEmpiresMortarAimFirstShellOrigin.x,
-						m_vEmpiresMortarAimFirstShellOrigin.y,
-						m_vEmpiresMortarAimFirstShellOrigin.z,
-						m_vEmpiresMortarAimTarget.x,
-						m_vEmpiresMortarAimTarget.y,
-						m_vEmpiresMortarAimTarget.z);
+						m_mortar.aimFirstShellOrigin.x,
+						m_mortar.aimFirstShellOrigin.y,
+						m_mortar.aimFirstShellOrigin.z,
+						m_mortar.aimTarget.x,
+						m_mortar.aimTarget.y,
+						m_mortar.aimTarget.z);
 				return;
 			}
 			m_pButtons->letGo(IN_ATTACK);
@@ -1272,11 +1272,11 @@ void CBotEmpires::handleEmpiresMortarAction()
 			m_fSideSpeed = 0.0f;
 			m_fUpSpeed = 0.0f;
 			wantToShoot(false);
-			m_eEmpiresMortarActionState = EmpiresMortarActionState::COMPLETE;
+			m_mortar.state = EmpiresMortarActionState::COMPLETE;
 			return;
 		}
 
-		if (now >= m_flEmpiresMortarActionShellDeadline)
+		if (now >= m_mortar.shellDeadline)
 			failEmpiresMortarAction("no-shell-created");
 	}
 }

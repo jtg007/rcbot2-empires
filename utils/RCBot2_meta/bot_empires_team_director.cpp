@@ -7,9 +7,11 @@
 
 int EmpiresVehicleArmorSide(const edict_t* e, int side); // bot_empires_vehicle.cpp
 #include "bot_empires.h"
+#include "bot_empires_internal.h"
 #include "bot_empires_binary.h"
 #include "bot_empires_lawliet.h"
 #include "bot_empires_team_director.h"
+#include "bot_empires_goal_roam.h"
 #include "bot_empires_telemetry.h"
 #include "bot_empires_world_snapshot.h"
 #include "bot_empires_threat_map.h"
@@ -100,6 +102,8 @@ struct TeamState
 	double threatUsMax = 0.0;
 	int threatUpdates = 0;
 	float nextThreatLog = 0.0f;
+	EmpiresThreatMap::VehicleDangerMemory vehicleDanger;
+	EmpiresGoalRoam::TeamGatedFlagMemory gatedFlags;
 };
 TeamState s_team[4];
 
@@ -131,11 +135,6 @@ EmpiresTeamIntel::ContactKind IntelKindOf(const CBotEmpires* reader, edict_t* e)
 	if (std::strncmp(cls, "emp_building_", 13) == 0 || std::strncmp(cls, "emp_eng_", 8) == 0)
 		return EmpiresTeamIntel::CONTACT_BUILDING;
 	return EmpiresTeamIntel::CONTACT_NONE;
-}
-
-float Dist2D(const Vector& a, const Vector& b)
-{
-	return (a - b).Length2D();
 }
 
 void SetGoal(Goal& goal, int entity, const Vector& at, const char* kind)
@@ -176,16 +175,6 @@ int CoreSlot(const char* kind)
 	if (std::strcmp(kind, "refinery") == 0) return 2;
 	if (std::strcmp(kind, "radar") == 0) return 3;
 	return -1;
-}
-
-bool BuildingTeam(const CBotEmpires* reader, edict_t* e, const char* cls, int& team)
-{
-	team = EmpiresVehicleReadInt(reader, e, "m_iTeamNum", -1);
-	if (team == EMP_TEAM_NF || team == EMP_TEAM_BE)
-		return true;
-	team = std::strncmp(cls, "emp_building_nf_", 16) == 0 ? EMP_TEAM_NF :
-		(std::strncmp(cls, "emp_building_imp_", 17) == 0 ? EMP_TEAM_BE : -1);
-	return team > 0;
 }
 
 // Team tickets: CEmpTeam "tickets_balance" (NetworkVar at +0x3cc, the value
@@ -537,6 +526,36 @@ void EmpiresTeamDirectorRecordDeath(int team, float x, float y, float z, int use
 	PushHotZones(team, memory, now);
 }
 
+void EmpiresTeamDirectorRecordVehicleLoss(int team, float x, float y, float z, int vehicleIndex, const char* how)
+{
+	if (gpGlobals == nullptr || (team != EMP_TEAM_NF && team != EMP_TEAM_BE) ||
+		rcbot_empires_vehicle_danger_cost.GetFloat() <= 0.0f)
+		return;
+	const float now = gpGlobals->curtime;
+	if (!EmpiresThreatMap::RecordVehicleLoss(s_team[team].vehicleDanger, x, y, z, vehicleIndex, now))
+		return;
+	RCBOT_DIAG("[RCBOT2] vehicle-danger loss team=%d veh=%d how=%s pos=(%.0f %.0f %.0f)\n",
+		team, vehicleIndex, how != nullptr ? how : "?", x, y, z);
+}
+
+void EmpiresTeamDirectorMarkFlagNoPath(int team, int entity, unsigned blockGen)
+{
+	if (gpGlobals == nullptr || (team != EMP_TEAM_NF && team != EMP_TEAM_BE) || entity <= 0)
+		return;
+	if (s_team[team].gatedFlags.RecordNoPath(entity, blockGen, gpGlobals->curtime))
+	{
+		RCBOT_DIAG("[RCBOT2] team-director gated-flag-suppress team=%d entity=%d block_gen=%u secs=%.0f\n",
+			team, entity, blockGen, EmpiresGoalRoam::kTeamGatedFlagSeconds);
+	}
+}
+
+bool EmpiresTeamDirectorIsFlagNoPath(int team, int entity, unsigned blockGen)
+{
+	if (gpGlobals == nullptr || (team != EMP_TEAM_NF && team != EMP_TEAM_BE) || entity <= 0)
+		return false;
+	return s_team[team].gatedFlags.IsBlocked(entity, blockGen, gpGlobals->curtime);
+}
+
 namespace
 {
 // MG turret reach by upgrade level (same model test as empiresMgTurretRange, bot_empires_objective.cpp).
@@ -623,6 +642,55 @@ void UpdateThreatMap(int team, TeamState& state, float now, BuiltFn isBuilt)
 		state.threatUpdates = 0;
 	}
 }
+
+// TODO 28c: Push active destroyed-vehicle circles + fair-intel built enemy ML/MG turrets
+// into RCBotNavMesh::SetTeamVehicleDangerZones as soft vehicle route cost (never blocking).
+template <typename BuiltFn>
+void PushVehicleDangerZones(int team, const TeamState& state, float now, BuiltFn isBuilt)
+{
+	if (rcbot_empires_vehicle_danger_cost.GetFloat() <= 0.0f)
+	{
+		RCBotNavMesh::SetTeamVehicleDangerZones(team, nullptr, nullptr, nullptr, 0);
+		return;
+	}
+	Vector centers[RCBotNavMesh::kMaxTeamVehicleDangerZones];
+	float radii[RCBotNavMesh::kMaxTeamVehicleDangerZones];
+	float weights[RCBotNavMesh::kMaxTeamVehicleDangerZones];
+	int count = 0;
+	for (const EmpiresThreatMap::VehicleDangerSlot& s : state.vehicleDanger.slots)
+	{
+		const float w = EmpiresThreatMap::VehicleDangerDecayWeight(s, now);
+		if (w <= 0.05f || count >= RCBotNavMesh::kMaxTeamVehicleDangerZones)
+			continue;
+		centers[count] = Vector(s.pos[0], s.pos[1], s.pos[2]);
+		radii[count] = s.radius;
+		weights[count] = w;
+		++count;
+	}
+	if (EmpiresFairIntelEnabled(team))
+	{
+		for (const EmpiresTeamIntel::Contact& c : state.intel.contacts)
+		{
+			if (!c.active(now) || c.kind != EmpiresTeamIntel::CONTACT_BUILDING ||
+				count >= RCBotNavMesh::kMaxTeamVehicleDangerZones)
+				continue;
+			edict_t* e = engine->PEntityOfEntIndex(c.entity);
+			const char* cls = e != nullptr && !e->IsFree() ? e->GetClassName() : nullptr;
+			if (cls == nullptr || e->m_NetworkSerialNumber != c.serial || !isBuilt(e))
+				continue;
+			const bool isMl = std::strcmp(cls, "emp_building_mlturret") == 0;
+			const bool isMg = !isMl && std::strcmp(cls, "emp_building_mgturret") == 0;
+			if (!isMl && !isMg)
+				continue;
+			centers[count] = Vector(c.pos[0], c.pos[1], c.pos[2]);
+			radii[count] = isMl ? (std::min)(1400.0f, ThreatTurretRange(e) * 0.55f) : 750.0f;
+			weights[count] = isMl ? EmpiresThreatMap::kEnemyMlTurretDangerWeight
+				: EmpiresThreatMap::kEnemyMgTurretDangerWeight;
+			++count;
+		}
+	}
+	RCBotNavMesh::SetTeamVehicleDangerZones(team, centers, radii, weights, count);
+}
 } // namespace
 
 float EmpiresThreatAt(int team, const Vector& at, bool vehicleOnly)
@@ -703,7 +771,7 @@ bool CBotEmpires::tickEmpiresEngineerQuota(int team, float now)
 		if (classId == EMP_CLASS_ENGINEER)
 		{
 			// The engineer on his way into the CV is the commander-to-be.
-			if (emp != nullptr && emp->m_iCommanderEntryStage != 0)
+			if (emp != nullptr && emp->m_commanderEntry.stage != 0)
 				continue;
 			++field;
 			if (squad > 0)
@@ -718,8 +786,8 @@ bool CBotEmpires::tickEmpiresEngineerQuota(int team, float now)
 			++squadMembers[squad];
 		if (classId == EMP_CLASS_GRENADIER)
 			++grenadiers;
-		if (emp == nullptr || emp->m_bEmpiresClassSwitchPending || emp->m_iCommanderEntryStage != 0 ||
-			emp->m_iCommanderBuildStage != 0 || emp->m_vehicle.stage != EmpiresVehicleStage::NONE ||
+		if (emp == nullptr || emp->m_classSwitch.pending || emp->m_commanderEntry.stage != 0 ||
+			emp->m_commanderBuild.stage != 0 || emp->m_vehicle.stage != EmpiresVehicleStage::NONE ||
 			EmpiresLawlietIsCrew(team, i))
 			continue;
 		candidates.push_back({ emp, classId, info->IsDead() || info->GetHealth() <= 0, squad });
@@ -780,7 +848,7 @@ bool CBotEmpires::tickEmpiresEngineerQuota(int team, float now)
 		(bot->m_fLastHurtTime > 0.0f && engine->Time() - bot->m_fLastHurtTime < kKillSpawnNoCombat);
 	if (!best->dead && needNow &&
 		AllowClassSwitchSuicide(rcbot_empires_class_switch_kill_spawn_only.GetBool(), sinceSpawn, spawnDist) &&
-		!inEnemySight && bot->m_iUseBuildTarget == 0 && helpers != nullptr)
+		!inEnemySight && bot->m_useBuild.target == 0 && helpers != nullptr)
 	{
 		RCBOT_DIAG("[RCBOT2] class-switch kill userid=%d team=%d squad=%d squad_engineers=%d field=%d quota=%d since_spawn=%.1f spawn_dist=%.0f\n",
 			engine->GetPlayerUserId(bot->getEdict()), team, best->squad, squadEngineers[best->squad], field, quota, sinceSpawn, spawnDist);
@@ -843,7 +911,7 @@ void CBotEmpires::tickEmpiresDynamicClasses(int team, float now, int enemyVehicl
 			classId = emp->empiresPlannedClass();
 		if (classId < EMP_CLASS_SCOUT || classId > EMP_CLASS_ENGINEER)
 			continue;
-		if (classId == EMP_CLASS_ENGINEER && emp != nullptr && emp->m_iCommanderEntryStage != 0)
+		if (classId == EMP_CLASS_ENGINEER && emp != nullptr && emp->m_commanderEntry.stage != 0)
 			continue;
 		++input.counts[classId];
 		int squad = 0;
@@ -856,11 +924,11 @@ void CBotEmpires::tickEmpiresDynamicClasses(int team, float now, int enemyVehicl
 			if (classId == EMP_CLASS_ENGINEER)
 				++squadEngineers[squad];
 		}
-		if (emp == nullptr || emp->isControlledTestOnly() || emp->m_bEmpiresClassSwitchPending ||
-			emp->m_iCommanderEntryStage != 0 || emp->m_iCommanderBuildStage != 0 ||
+		if (emp == nullptr || emp->m_classSwitch.pending ||
+			emp->m_commanderEntry.stage != 0 || emp->m_commanderBuild.stage != 0 ||
 			emp->m_vehicle.stage != EmpiresVehicleStage::NONE || EmpiresLawlietIsCrew(team, i))
 			continue;
-		if (classId == EMP_CLASS_ENGINEER && emp->m_iBuildAssignStage != 0)
+		if (classId == EMP_CLASS_ENGINEER && emp->m_buildAssign.stage != 0)
 			continue;
 		candidates.push_back({ emp, classId, info->IsDead() || info->GetHealth() <= 0, squad });
 	}
@@ -1586,7 +1654,7 @@ void CBotEmpires::tickTeamDirector()
 		if (bot == nullptr)
 			continue;
 		const CBotEmpires* emp = static_cast<const CBotEmpires*>(bot);
-		if (emp->m_iCommanderEntryStage != 0 || emp->m_iCommanderBuildStage != 0 ||
+		if (emp->m_commanderEntry.stage != 0 || emp->m_commanderBuild.stage != 0 ||
 			emp->m_vehicle.stage != EmpiresVehicleStage::NONE ||
 			EmpiresLawlietIsCrew(team, i))
 			continue;
@@ -1754,6 +1822,8 @@ void CBotEmpires::tickTeamDirector()
 			continue;
 		auto avoid = state.pushAvoid.find(point.entityIndex);
 		if (avoid != state.pushAvoid.end() && now < avoid->second)
+			continue;
+		if (state.gatedFlags.IsBlocked(point.entityIndex, RCBotNavMesh::BlockGeneration(), now))
 			continue;
 		if (!reachable(spot))
 			continue;
@@ -2174,14 +2244,16 @@ void CBotEmpires::tickTeamDirector()
 			state.intelHidden = 0;
 		}
 	}
-	UpdateThreatMap(team, state, now, [this](edict_t* e)
+	auto isBuiltFn = [this](edict_t* e)
 	{
 		bool built = false;
 		return !readEmpiresEntityBoolProperty(e, "m_bFullyBuilt", built) || built;
-	});
+	};
+	UpdateThreatMap(team, state, now, isBuiltFn);
+	PushVehicleDangerZones(team, state, now, isBuiltFn);
 }
 
-// Nearest enabled own spawn point to `to` (same entities and enabled flag as resolveBootstrapSpawnId).
+// Nearest enabled own spawn point to `to` (same entities and enabled flag as resolveEmpiresLiveSpawnId).
 bool CBotEmpires::findNearestEmpiresSpawn(int team, const Vector& to, int& spawnId, Vector& at) const
 {
 	spawnId = -1;
@@ -2215,8 +2287,8 @@ bool CBotEmpires::findNearestEmpiresSpawn(int team, const Vector& to, int& spawn
 		char raw[32] = {};
 		if (!servertools->GetKeyValue(entity, "pointNumber", raw, sizeof(raw)) || raw[0] < '0' || raw[0] > '9')
 			continue;
-		if (EmpiresBinaryOffsetsTrusted() && *(reinterpret_cast<const unsigned char*>(entity) + 0x354) == 0)
-			continue; // CEmpSpawn::SetEnabled 0x67fd70
+		if (!EmpiresIsSpawnPointEnabled(entity))
+			continue; // CEmpSpawn::m_bEnabled ("spawnEnabled" DataMap / +0x354 fallback)
 		const Vector pos = CBotGlobals::entityOrigin(e);
 		bool apcSpawn = false;
 		for (const Vector& apc : apcs)
@@ -2240,7 +2312,7 @@ bool CBotEmpires::findNearestEmpiresSpawn(int team, const Vector& to, int& spawn
 // spawns at the threatened base or VF.
 void CBotEmpires::tickEmpiresKillSpawn()
 {
-	m_bKillSpawnMissed = false;
-	m_iKillSpawnId = -1;
-	m_flKillSpawnIdUntil = 0.0f;
+	m_killSpawn.missed = false;
+	m_killSpawn.id = -1;
+	m_killSpawn.idUntil = 0.0f;
 }

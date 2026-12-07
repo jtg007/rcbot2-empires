@@ -20,8 +20,6 @@ ARTIFACT_DIR="${EMPIRES_BUILD_ARTIFACT_DIR:-/tmp/rcbot2-build-output-v2}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 LOG_FILE="$LOG_DIR/build-$STAMP.log"
 ARTIFACT="$ARTIFACT_DIR/rcbot.2.sdk2013.so"
-PROVENANCE_FILE="$ARTIFACT_DIR/rcbot.2.sdk2013.build.json"
-BUILD_STARTED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 PYTHON_OVERRIDE_SET=0
 AMBUILD_OVERRIDE_SET=0
@@ -48,14 +46,9 @@ mkdir -p "$LOG_DIR" "$ARTIFACT_DIR"
 exec > >(tee -a "$LOG_FILE") 2>&1
 
 TEMP_SRC=""
-SOURCE_IDENTITY_FILE=""
 cleanup() {
-
   if [[ -n "$TEMP_SRC" && -d "$TEMP_SRC" ]]; then
     rm -rf "$TEMP_SRC"
-  fi
-  if [[ -n "$SOURCE_IDENTITY_FILE" && -f "$SOURCE_IDENTITY_FILE" ]]; then
-    rm -f "$SOURCE_IDENTITY_FILE"
   fi
 }
 trap cleanup EXIT
@@ -351,10 +344,6 @@ build() {
     cp -a -- "$ROOT_DIR/$path" "$TEMP_SRC/$path" || return $?
   done
 
-  SOURCE_IDENTITY_FILE="$(mktemp /tmp/rcbot2-build-source-identity.XXXXXX)" || return $?
-  "$AMBUILD_PYTHON" "$TEMP_SRC/scripts/build_provenance.py" source-identity \
-    --repo "$TEMP_SRC" > "$SOURCE_IDENTITY_FILE" || return $?
-
   # The local clone has empty submodule directories.  Link only the already
   # provisioned dependencies; do not initialize or fetch submodules.
   rm -rf \
@@ -400,26 +389,9 @@ BUILD_STATUS=$?
 set -e
 
 if [[ "$BUILD_STATUS" -eq 0 ]]; then
-  if ! "$AMBUILD_PYTHON" "$TEMP_SRC/scripts/build_provenance.py" write-manifest \
-      --source-root "$TEMP_SRC" \
-      --source-identity-file "$SOURCE_IDENTITY_FILE" \
-      --repository-path "$ROOT_DIR" \
-      --artifact "$ARTIFACT" \
-      --log-path "$LOG_FILE" \
-      --result PASS \
-      --build-started-utc "$BUILD_STARTED_UTC" \
-      --python-path "$AMBUILD_PYTHON" \
-      --ambuild-path "$AMBUILD_BIN"; then
-    printf 'BUILD FAIL: could not write build provenance manifest: %s\n' "$PROVENANCE_FILE"
-    BUILD_STATUS=1
-  fi
-fi
-
-if [[ "$BUILD_STATUS" -eq 0 ]]; then
   printf 'BUILD PASS\n'
   printf 'BUILD LOG: %s\n' "$LOG_FILE"
   printf 'BINARY: %s\n' "$ARTIFACT"
-  printf 'PROVENANCE: %s\n' "$PROVENANCE_FILE"
 else
   printf 'BUILD FAIL (exit %s)\n' "$BUILD_STATUS"
   printf 'BUILD LOG: %s\n' "$LOG_FILE"

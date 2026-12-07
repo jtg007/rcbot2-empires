@@ -292,6 +292,115 @@ inline bool RetreatWorthIt(float threatHere, float threatSpot)
 {
 	return threatHere - threatSpot >= kRetreatMinGain;
 }
+
+// --- TODO 28c: Vehicle danger zones (destroyed friendly vehicles + known enemy turrets) ---
+// Soft cost for BuildVehiclePath() (never blocks, so the only route stays passable).
+
+constexpr int kMaxVehicleDangerSlots = 12;
+constexpr float kVehicleLossDangerSeconds = 180.0f;
+constexpr float kVehicleLossDangerRadius = 650.0f;
+constexpr float kVehicleLossMergeRadius = 450.0f;
+constexpr float kVehicleLossDangerWeight = 1.5f;
+constexpr float kVehicleLossMaxWeight = 3.0f;
+constexpr float kEnemyMlTurretDangerWeight = 1.2f;
+constexpr float kEnemyMgTurretDangerWeight = 0.6f;
+
+struct VehicleDangerSlot
+{
+	float pos[3] = { 0.0f, 0.0f, 0.0f };
+	float radius = kVehicleLossDangerRadius;
+	float weight = 0.0f;
+	float createdAt = -1.0e9f;
+	float expiresAt = -1.0e9f;
+	int lastVehicleIndex = -1;
+
+	bool active(float now) const { return weight > 0.0f && now >= createdAt && now < expiresAt; }
+};
+
+struct VehicleDangerMemory
+{
+	VehicleDangerSlot slots[kMaxVehicleDangerSlots];
+
+	void Reset()
+	{
+		for (VehicleDangerSlot& s : slots)
+			s = VehicleDangerSlot();
+	}
+};
+
+// Decays a vehicle-loss slot smoothly from full weight at creation down to 25% near expiry.
+inline float VehicleDangerDecayWeight(const VehicleDangerSlot& s, float now)
+{
+	if (!s.active(now))
+		return 0.0f;
+	const float dur = (std::max)(1.0f, s.expiresAt - s.createdAt);
+	const float rem = (std::max)(0.0f, (std::min)(1.0f, (s.expiresAt - now) / dur));
+	return s.weight * (0.25f + 0.75f * rem);
+}
+
+// Records a destroyed friendly combat vehicle at (x, y, z). Deduplicates repeated reports for
+// the same vehicleIndex within 10 s, merges nearby losses within kVehicleLossMergeRadius, and
+// stacks weight up to kVehicleLossMaxWeight. Returns true when memory changed.
+inline bool RecordVehicleLoss(VehicleDangerMemory& mem, float x, float y, float z,
+	int vehicleIndex, float now)
+{
+	for (VehicleDangerSlot& s : mem.slots)
+	{
+		if (!s.active(now))
+			continue;
+		if (vehicleIndex > 0 && s.lastVehicleIndex == vehicleIndex && now - s.createdAt < 10.0f)
+			return false;
+	}
+	VehicleDangerSlot* merge = nullptr;
+	float bestMergeDist = kVehicleLossMergeRadius;
+	for (VehicleDangerSlot& s : mem.slots)
+	{
+		if (!s.active(now))
+			continue;
+		const float dx = s.pos[0] - x, dy = s.pos[1] - y;
+		const float d = std::sqrt(dx * dx + dy * dy);
+		if (d <= bestMergeDist)
+		{
+			bestMergeDist = d;
+			merge = &s;
+		}
+	}
+	if (merge != nullptr)
+	{
+		merge->pos[0] = 0.5f * (merge->pos[0] + x);
+		merge->pos[1] = 0.5f * (merge->pos[1] + y);
+		merge->pos[2] = 0.5f * (merge->pos[2] + z);
+		merge->weight = (std::min)(kVehicleLossMaxWeight,
+			VehicleDangerDecayWeight(*merge, now) + kVehicleLossDangerWeight);
+		merge->createdAt = now;
+		merge->expiresAt = now + kVehicleLossDangerSeconds;
+		merge->lastVehicleIndex = vehicleIndex;
+		return true;
+	}
+	VehicleDangerSlot* target = nullptr;
+	for (VehicleDangerSlot& s : mem.slots)
+		if (!s.active(now))
+		{
+			target = &s;
+			break;
+		}
+	if (target == nullptr)
+	{
+		target = &mem.slots[0];
+		for (VehicleDangerSlot& s : mem.slots)
+			if (s.expiresAt < target->expiresAt)
+				target = &s;
+	}
+	target->pos[0] = x;
+	target->pos[1] = y;
+	target->pos[2] = z;
+	target->radius = kVehicleLossDangerRadius;
+	target->weight = kVehicleLossDangerWeight;
+	target->createdAt = now;
+	target->expiresAt = now + kVehicleLossDangerSeconds;
+	target->lastVehicleIndex = vehicleIndex;
+	return true;
+}
 } // namespace EmpiresThreatMap
 
 #endif

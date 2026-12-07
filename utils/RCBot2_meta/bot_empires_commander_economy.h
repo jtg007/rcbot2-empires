@@ -638,17 +638,31 @@ constexpr float kRefineryEngineerReadyDist = 1800.0f;
 inline RefinerySiteStatus ClassifyRefinerySite(bool waitEngineer, float cvDistance,
 	float nearestFriendDist, float nearestEngineerDist, int livingEngineers,
 	float nearRange = kNearVehicleRange, float hullClearance = 250.0f,
-	float engineerReadyDist = kRefineryEngineerReadyDist)
+	float engineerReadyDist = kRefineryEngineerReadyDist,
+	bool expectFieldEngineers = false)
 {
 	const bool inReach = cvDistance < nearRange || nearestFriendDist < nearRange;
 	if (!inReach)
 		return RefinerySiteStatus::OutOfReach;
 	if (nearestFriendDist < hullClearance)
 		return RefinerySiteStatus::BlockedByHull;
-	if (waitEngineer && cvDistance >= nearRange && livingEngineers > 0 &&
+	if (waitEngineer && cvDistance >= nearRange && (livingEngineers > 0 || expectFieldEngineers) &&
 		nearestEngineerDist > engineerReadyDist)
 		return RefinerySiteStatus::NeedsEngineer;
 	return RefinerySiteStatus::Ready;
+}
+
+// AP 4: Minimum gap between own CV hull and newly placed base structures/turrets so the
+// commander never boxes its own CV in (Palmbay BE 20261207-125129: ML turret placed 256 HU
+// directly ahead of CV nose + armory across the south exit -> 3x cv-drive no-path).
+constexpr float kCvTurretGapMin = 280.0f;
+constexpr float kCvBuildingGapMin = 320.0f;
+constexpr float kCvExitLaneHalfLength = 650.0f;
+constexpr float kCvExitLaneHalfWidth = 170.0f;
+
+inline float RequiredCvBoxGap(const bool isTurret)
+{
+	return isTurret ? kCvTurretGapMin : kCvBuildingGapMin;
 }
 
 // TODO 22: Keep CV survival retreats local instead of sending the CV 14,000 HU to a forward

@@ -373,6 +373,14 @@ int main()
 			"spot inside BE main base (694, 10528) is rejected without siege");
 		Expect(!ApcSpotTooCloseToEnemyBase2D(0.0f, -12000.0f, 0.0f, 12000.0f, 1746.0f, -49.0f, false),
 			"midfield spot (1746, -49) is allowed");
+
+		// AP 5 (TODO 8.4): APC cover-park footprint clearance scales to APC size (not 440x440 debug box).
+		Expect(Near(ApcParkClearanceHalf(172.0f), 98.0f, 0.5f),
+			"AP5-1 APC width 172 -> half clearance 98 HU");
+		Expect(Near(ApcParkClearanceHalf(100.0f), 80.0f, 0.5f),
+			"AP5-2 minimum APC clearance half clamps to 80 HU");
+		Expect(Near(ApcParkClearanceHalf(320.0f), 140.0f, 0.5f),
+			"AP5-3 maximum APC clearance half clamps to 140 HU");
 	}
 
 	if (g_failures != 0)

@@ -415,6 +415,20 @@ void TestSmoothSteeringPushFreeAndBackTurnHysteresis()
 		"EDGE-4 does not hold handbrake when heading is safe");
 	Expect(ShouldHoldEdgeHandbrake(false, false, false, false, false, false, 0.0f, 10.0f),
 		"EDGE-5 keeps legacy no-rearSafe hold even when edgeHandbrake cvar is off");
+	Expect(!ShouldHoldEdgeHandbrake(true, false, true, true, false, true, -368.0f, 0.0f),
+		"EDGE-6 releases handbrake during stuck-reverse from standstill at a wall when rear is safe");
+	Expect(ShouldHoldEdgeHandbrake(true, false, false, true, false, true, -368.0f, 0.0f),
+		"EDGE-7 keeps handbrake when activeReverse has unsafe rear");
+
+	// AP 5 (3.16b): Unidirectional moving-leader gate queue yield.
+	Expect(ShouldYieldAtGateQueue(true, 320.0f, 0.94f, 0.85f, 120.0f, 1.0f),
+		"GATE-4 yields behind moving same-direction leader in tight passage");
+	Expect(!ShouldYieldAtGateQueue(true, 320.0f, 0.94f, -0.80f, 120.0f, 1.0f),
+		"GATE-5 never yields mutually to head-on opposing vehicle");
+	Expect(!ShouldYieldAtGateQueue(true, 320.0f, 0.94f, 0.85f, 10.0f, 1.0f),
+		"GATE-6 never waits behind stationary/empty vehicle");
+	Expect(!ShouldYieldAtGateQueue(true, 320.0f, 0.94f, 0.85f, 120.0f, 6.5f),
+		"GATE-7 hard 6 s yield cap prevents deadlock");
 }
 } // namespace
 

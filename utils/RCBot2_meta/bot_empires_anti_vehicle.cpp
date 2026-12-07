@@ -4,6 +4,7 @@
 // through the refinery-turret job with the enemy vehicle as its key. Rockets and sticky grenades have their own
 // handlers (bot_empires_objective.cpp) that run before this one.
 #include "bot_empires.h"
+#include "bot_empires_internal.h"
 #include "bot_empires_anti_vehicle.h"
 #include "bot_empires_binary.h"
 #include "bot_empires_skirmish_logic.h"
@@ -46,11 +47,6 @@ constexpr float kRecycleReach = 105.0f;    // Command_emp_eng_recycle traces 115
 constexpr float kRecycleWalk = 700.0f;
 constexpr int kTurretListOffset = 0x1234;  // CEmpPlayer: own turrets, CUtlVector<EHANDLE> (RecycleTurret 0x6594a0)
 constexpr int kTurretCountOffset = 0x1240;
-
-int Serial(const edict_t* e)
-{
-	return static_cast<int>(e->m_NetworkSerialNumber);
-}
 
 // World, buildings and walls stop the gun; players and vehicles do not count.
 bool GunLine(const Vector& from, const Vector& to)
@@ -115,7 +111,7 @@ bool CBotEmpires::startEmpiresAvTurret(edict_t* vehicle, const Vector& at, const
 		return false;
 	if (built >= allotted)
 	{
-		if (now < m_flAvRecycleNext || helpers == nullptr)
+		if (now < m_antiVehicle.recycleNext || helpers == nullptr)
 			return false;
 		int slot = 0, index = 0;
 		float farthest = 1500.0f; // one that covers this place stays
@@ -136,7 +132,7 @@ bool CBotEmpires::startEmpiresAvTurret(edict_t* vehicle, const Vector& at, const
 				index = b.entIndex;
 			}
 		}
-		m_flAvRecycleNext = now + kRecyclePause;
+		m_antiVehicle.recycleNext = now + kRecyclePause;
 		if (slot == 0)
 			return false;
 		char command[32];
@@ -148,25 +144,25 @@ bool CBotEmpires::startEmpiresAvTurret(edict_t* vehicle, const Vector& at, const
 			slot, farthest, built, after, allotted);
 		if (after >= allotted)
 		{
-			m_flAvTurretNext = now + 1.0f; // the slot is free a moment later
+			m_antiVehicle.turretNext = now + 1.0f; // the slot is free a moment later
 			return false;
 		}
 	}
 	releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::TURRET_REFINERY, "av-turret");
 	takeEmpiresMovement("av-turret");
-	if (m_bEmpiresNavGoalActive)
+	if (m_navGoal.active)
 		endEmpiresNavmeshGoal("drop", "av-turret", 0.0f);
 	const Vector origin = getOrigin();
-	m_bAvTurret = true;
-	m_iTurretRefinery = engine->IndexOfEdict(vehicle);
-	m_iTurretBuildItem = EmpiresTurretPlan::kItemMLTurret;
-	m_vTurretSpot = origin;
-	m_flTurretYaw = RAD2DEG(std::atan2(at.y - origin.y, at.x - origin.x));
-	m_flTurretUntil = now + 12.0f;
-	m_flTurretNextNav = 0.0f;
-	m_flAvTurretNext = now + kTurretPause;
+	m_antiVehicle.turret = true;
+	m_turretBuild.refinery = engine->IndexOfEdict(vehicle);
+	m_turretBuild.buildItem = EmpiresTurretPlan::kItemMLTurret;
+	m_turretBuild.spot = origin;
+	m_turretBuild.yaw = RAD2DEG(std::atan2(at.y - origin.y, at.x - origin.x));
+	m_turretBuild.until = now + 12.0f;
+	m_turretBuild.nextNav = 0.0f;
+	m_antiVehicle.turretNext = now + kTurretPause;
 	RCBOT_DIAG("[RCBOT2] anti-vehicle turret userid=%d vehicle=%d dist=%.0f spot=(%.0f %.0f %.0f) built=%d/%d\n", userId,
-		m_iTurretRefinery, dist, origin.x, origin.y, origin.z, built, allotted);
+		m_turretBuild.refinery, dist, origin.x, origin.y, origin.z, built, allotted);
 	return handleEmpiresRefineryTurret();
 }
 
@@ -182,7 +178,7 @@ bool CBotEmpires::startEmpiresAvWall(edict_t* vehicle, const Vector& at, const f
 	dir = dir.Normalized();
 	releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::DEPLOYABLE_PLACE, "av-wall");
 	takeEmpiresMovement("av-wall");
-	if (m_bEmpiresNavGoalActive)
+	if (m_navGoal.active)
 		endEmpiresNavmeshGoal("drop", "av-wall", 0.0f);
 	EmpiresDeployJob& job = m_deploy;
 	job.item = 6;
@@ -206,8 +202,8 @@ bool CBotEmpires::startEmpiresAvWall(edict_t* vehicle, const Vector& at, const f
 	job.bestDist = 1.0e9f;
 	job.nextNav = 0.0f;
 	job.until = now + 75.0f;
-	m_bAvWall = true;
-	m_flAvWallNext = now + kWallPause;
+	m_antiVehicle.wall = true;
+	m_antiVehicle.wallNext = now + kWallPause;
 	RCBOT_DIAG("[RCBOT2] anti-vehicle wall userid=%d vehicle=%d dist=%.0f at=(%.0f %.0f %.0f)\n",
 		engine->GetPlayerUserId(m_pEdict), job.refinery, dist, origin.x, origin.y, origin.z);
 	return handleEmpiresEngineerDeployables();
@@ -218,33 +214,33 @@ bool CBotEmpires::startEmpiresAvWall(edict_t* vehicle, const Vector& at, const f
 bool CBotEmpires::tickEmpiresAvWalls(const float now)
 {
 	const auto& walls = GetEmpiresWorldSnapshot().walls;
-	m_avWalls.erase(std::remove_if(m_avWalls.begin(), m_avWalls.end(), [&](const std::pair<int, int>& piece)
+	m_antiVehicle.walls.erase(std::remove_if(m_antiVehicle.walls.begin(), m_antiVehicle.walls.end(), [&](const std::pair<int, int>& piece)
 	{
 		edict_t* e = engine->PEntityOfEntIndex(piece.first);
 		return e == nullptr || e->IsFree() || Serial(e) != piece.second;
-	}), m_avWalls.end());
+	}), m_antiVehicle.walls.end());
 	const int userId = engine->GetPlayerUserId(m_pEdict);
-	if (m_avWalls.empty())
+	if (m_antiVehicle.walls.empty())
 	{
-		if (m_bAvWallsLeft)
+		if (m_antiVehicle.wallsLeft)
 			RCBOT_DIAG("[RCBOT2] anti-vehicle wall-gone userid=%d\n", userId);
-		m_bAvWallsLeft = false;
+		m_antiVehicle.wallsLeft = false;
 		return false;
 	}
-	m_bAvWallsLeft = true;
-	const Vector wallAt = CBotGlobals::entityOrigin(engine->PEntityOfEntIndex(m_avWalls.front().first));
+	m_antiVehicle.wallsLeft = true;
+	const Vector wallAt = CBotGlobals::entityOrigin(engine->PEntityOfEntIndex(m_antiVehicle.walls.front().first));
 	for (const EmpiresSnapshotVehicle& v : GetEmpiresWorldSnapshot().vehicles)
 	{
 		Vector at;
 		if (v.team == getTeam() || !v.alive || v.isWreck || v.edict == nullptr || v.edict->IsFree() ||
 			!EmpiresTeamIntelKnownPos(getTeam(), v.edict, at) || (at - wallAt).Length2D() > kSafeRange)
 			continue;
-		m_flAvSafeSince = now;
+		m_antiVehicle.safeSince = now;
 		return false;
 	}
-	if (now < m_flAvSafeSince)
-		m_flAvSafeSince = now; // new map
-	if (now - m_flAvSafeSince < kSafeSeconds || helpers == nullptr)
+	if (now < m_antiVehicle.safeSince)
+		m_antiVehicle.safeSince = now; // new map
+	if (now - m_antiVehicle.safeSince < kSafeSeconds || helpers == nullptr)
 		return false;
 	const int self = engine->IndexOfEdict(m_pEdict);
 	int others = 0;
@@ -255,39 +251,39 @@ bool CBotEmpires::tickEmpiresAvWalls(const float now)
 			!readEmpiresEntityIntProperty(w.edict, "m_iOwner", owner) || owner != self)
 			continue;
 		bool mine = false;
-		for (const auto& piece : m_avWalls)
+		for (const auto& piece : m_antiVehicle.walls)
 			mine = mine || piece.first == w.entIndex;
 		if (!mine)
 			++others;
 	}
 	if (others == 0)
 	{
-		if (now >= m_flAvWallCommandNext)
+		if (now >= m_antiVehicle.wallCommandNext)
 		{
-			m_flAvWallCommandNext = now + 5.0f;
+			m_antiVehicle.wallCommandNext = now + 5.0f;
 			helpers->ClientCommand(m_pEdict, "emp_eng_recycle_walls\n");
-			RCBOT_DIAG("[RCBOT2] anti-vehicle recycle-walls userid=%d pieces=%zu\n", userId, m_avWalls.size());
+			RCBOT_DIAG("[RCBOT2] anti-vehicle recycle-walls userid=%d pieces=%zu\n", userId, m_antiVehicle.walls.size());
 		}
 		return false;
 	}
 	// Other walls (refinery) must stay: only piece by piece, and only when he is near and has nothing else to do.
 	const float dist = (wallAt - getOrigin()).Length2D();
-	const bool free = m_iBuildAssignStage == 0 && m_deploy.stage == 0 && m_iTurretRefinery == 0 && m_iReviveTarget == 0 &&
-		m_iHealTarget == 0 && !hasActiveHumanCommanderOrder() && !hasSomeConditions(CONDITION_SEE_CUR_ENEMY);
-	if (now - m_flAvSafeSince > 90.0f)
+	const bool free = m_buildAssign.stage == 0 && m_deploy.stage == 0 && m_turretBuild.refinery == 0 && m_revive.target == 0 &&
+		m_heal.target == 0 && !hasActiveHumanCommanderOrder() && !hasSomeConditions(CONDITION_SEE_CUR_ENEMY);
+	if (now - m_antiVehicle.safeSince > 90.0f)
 	{
-		RCBOT_DIAG("[RCBOT2] anti-vehicle wall-kept userid=%d pieces=%zu other_walls=%d dist=%.0f\n", userId, m_avWalls.size(),
+		RCBOT_DIAG("[RCBOT2] anti-vehicle wall-kept userid=%d pieces=%zu other_walls=%d dist=%.0f\n", userId, m_antiVehicle.walls.size(),
 			others, dist);
-		m_avWalls.clear();
-		m_bAvWallsLeft = false;
+		m_antiVehicle.walls.clear();
+		m_antiVehicle.wallsLeft = false;
 		return false;
 	}
 	if (!free || dist > kRecycleWalk)
 		return false;
 	takeEmpiresMovement("av-recycle");
-	if (m_bEmpiresNavGoalActive)
+	if (m_navGoal.active)
 		endEmpiresNavmeshGoal("drop", "av-recycle", 0.0f);
-	edict_t* piece = engine->PEntityOfEntIndex(m_avWalls.front().first);
+	edict_t* piece = engine->PEntityOfEntIndex(m_antiVehicle.walls.front().first);
 	const Vector target = CBotGlobals::worldCenter(piece);
 	if ((target - getEyePosition()).Length() > kRecycleReach)
 		setMoveTo(target);
@@ -295,11 +291,11 @@ bool CBotEmpires::tickEmpiresAvWalls(const float now)
 		stopMoving();
 	setLookVector(target);
 	setLookAtTask(LOOK_VECTOR, 0.5f);
-	if ((target - getEyePosition()).Length() < kRecycleReach + 20.0f && isFacing(target) && now >= m_flAvWallCommandNext)
+	if ((target - getEyePosition()).Length() < kRecycleReach + 20.0f && isFacing(target) && now >= m_antiVehicle.wallCommandNext)
 	{
-		m_flAvWallCommandNext = now + 0.7f;
+		m_antiVehicle.wallCommandNext = now + 0.7f;
 		helpers->ClientCommand(m_pEdict, "emp_eng_recycle\n");
-		RCBOT_DIAG("[RCBOT2] anti-vehicle recycle-wall userid=%d piece=%d\n", userId, m_avWalls.front().first);
+		RCBOT_DIAG("[RCBOT2] anti-vehicle recycle-wall userid=%d piece=%d\n", userId, m_antiVehicle.walls.front().first);
 	}
 	return true;
 }
@@ -307,7 +303,7 @@ bool CBotEmpires::tickEmpiresAvWalls(const float now)
 bool CBotEmpires::handleEmpiresAntiVehicle()
 {
 	if (gpGlobals == nullptr || engine == nullptr || m_pSchedules == nullptr || m_pEdict == nullptr || m_pEdict->IsFree() ||
-		!isAlive() || EmpiresIsEngibot(m_pEdict) || isControlledTestOnly())
+		!isAlive() || EmpiresIsEngibot(m_pEdict))
 		return false;
 	const float now = gpGlobals->curtime;
 	const int team = getTeam();
@@ -316,57 +312,57 @@ bool CBotEmpires::handleEmpiresAntiVehicle()
 	const bool engineer = isEmpiresEngineerClass();
 
 	// Running jobs first.
-	if (m_bAvWall)
+	if (m_antiVehicle.wall)
 	{
 		if (m_deploy.av && m_deploy.stage != 0 && handleEmpiresEngineerDeployables())
 			return true;
 		for (const auto& piece : m_deploy.pieceSeg)
-			m_avWalls.emplace_back(piece.first % 4096, piece.first / 4096);
+			m_antiVehicle.walls.emplace_back(piece.first % 4096, piece.first / 4096);
 		RCBOT_DIAG("[RCBOT2] anti-vehicle wall-done userid=%d pieces=%zu\n", engine->GetPlayerUserId(m_pEdict),
 			m_deploy.pieceSeg.size());
 		if (m_pButtons != nullptr)
 			m_pButtons->letGo(IN_DUCK);
 		m_deploy.pieceSeg.clear();
 		m_deploy.av = false;
-		m_bAvWall = false;
-		m_flAvSafeSince = now;
+		m_antiVehicle.wall = false;
+		m_antiVehicle.safeSince = now;
 	}
-	if (m_bAvTurret)
+	if (m_antiVehicle.turret)
 	{
-		if (m_iBuildAssignStage > 0)
+		if (m_buildAssign.stage > 0)
 			return false; // finishing it
-		if ((m_iTurretRefinery != 0 || m_iTurretBuilding != 0 || m_bTurretBuildArmed) && handleEmpiresRefineryTurret())
+		if ((m_turretBuild.refinery != 0 || m_turretBuild.building != 0 || m_turretBuild.armed) && handleEmpiresRefineryTurret())
 			return true;
-		if (m_iTurretRefinery == 0 && m_iTurretBuilding == 0 && !m_bTurretBuildArmed)
-			m_bAvTurret = false;
+		if (m_turretBuild.refinery == 0 && m_turretBuild.building == 0 && !m_turretBuild.armed)
+			m_antiVehicle.turret = false;
 	}
-	if (engineer && m_bAvWallsLeft && tickEmpiresAvWalls(now))
+	if (engineer && m_antiVehicle.wallsLeft && tickEmpiresAvWalls(now))
 		return true;
 
-	if (now < m_flAvNext && m_flAvNext - now <= kCheckSeconds * 2.0f)
+	if (now < m_antiVehicle.next && m_antiVehicle.next - now <= kCheckSeconds * 2.0f)
 		return false;
-	m_flAvNext = now + kCheckSeconds;
-	if (engineer && !m_avWalls.empty())
-		m_bAvWallsLeft = true;
+	m_antiVehicle.next = now + kCheckSeconds;
+	if (engineer && !m_antiVehicle.walls.empty())
+		m_antiVehicle.wallsLeft = true;
 	// SpikeOP 04.12.: allow engineers on a long open build walk (stage == 1, > 450 HU from site)
 	// to take cover from enemy vehicles instead of walking straight into cannon fire; only active
 	// on-site building blocks anti-vehicle cover (same rule as BuildAssignBlocksHurtCover).
 	const bool buildBlocksAv = EmpiresSkirmishLogic::BuildAssignBlocksHurtCover(
-		m_iBuildAssignStage, isEmpiresEngineerRepairActionActive(),
-		(m_vBuildAssignSpot - getOrigin()).Length2D());
-	const bool buildWalkOnly = (m_iBuildAssignStage == 1 && !buildBlocksAv);
+		m_buildAssign.stage, isEmpiresEngineerRepairActionActive(),
+		(m_buildAssign.spot - getOrigin()).Length2D());
+	const bool buildWalkOnly = (m_buildAssign.stage == 1 && !buildBlocksAv);
 	const bool cover = rcbot_empires_infantry_avoid_vehicles.GetBool();
 	const bool wall = !buildWalkOnly && engineer && rcbot_empires_engineer_vehicle_walls.GetBool();
 	const bool turret = !buildWalkOnly && engineer && rcbot_empires_engineer_vehicle_turrets.GetBool() && rcbot_empires_engineer_turrets.GetBool();
 	if (!cover && !wall && !turret)
 		return false;
 	// A human's order goes on; vehicles, the commander and jobs at a body or crate too.
-	if (hasActiveHumanCommanderOrder() || buildBlocksAv || m_iReviveTarget != 0 || m_iHealTarget != 0 ||
-		m_iAmmoCrateStage != 0 || m_iEmpiresBuildingActionMode != 0 || m_flEmpiresTurretRocketUntil > 0.0f ||
+	if (hasActiveHumanCommanderOrder() || buildBlocksAv || m_revive.target != 0 || m_heal.target != 0 ||
+		m_ammoCrate.stage != 0 || m_buildingAttack.mode != 0 || m_turretAttack.rocketUntil > 0.0f ||
 		isEmpiresMortarActionActive() || isEmpiresMineActionActive() || commanderVehicleEntryActive() ||
-		commanderDutyBlocksSideTasks() || empiresVehicleOwnsBot() || isEmpiresVehicleActionActive() || m_iCommanderEntryStage != 0 ||
-		m_iCommanderBuildStage != 0 || lawlietBlocksWeapons() || EmpiresLawlietIsCrew(team, engine->IndexOfEdict(m_pEdict)) ||
-		now < m_flMeshCoverUntil || m_bShakenActive || EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0)
+		commanderDutyBlocksSideTasks() || empiresVehicleOwnsBot() || m_commanderEntry.stage != 0 ||
+		m_commanderBuild.stage != 0 || lawlietBlocksWeapons() || EmpiresLawlietIsCrew(team, engine->IndexOfEdict(m_pEdict)) ||
+		now < m_hurtCover.meshCoverUntil || m_shaken.active || EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0)
 		return false;
 
 	const Vector origin = getOrigin();
@@ -403,9 +399,9 @@ bool CBotEmpires::handleEmpiresAntiVehicle()
 	}
 	if (vehicle == nullptr)
 	{
-		if (nearVehicles > 0 && (now >= m_flAvLogNext || now < m_flAvLogNext - 10.0f))
+		if (nearVehicles > 0 && (now >= m_antiVehicle.logNext || now < m_antiVehicle.logNext - 10.0f))
 		{
-			m_flAvLogNext = now + 5.0f;
+			m_antiVehicle.logNext = now + 5.0f;
 			RCBOT_DIAG("[RCBOT2] anti-vehicle none userid=%d near=%d unmanned=%d\n", engine->GetPlayerUserId(m_pEdict),
 				nearVehicles, unmanned);
 		}
@@ -420,21 +416,21 @@ bool CBotEmpires::handleEmpiresAntiVehicle()
 	if (box != nullptr)
 		in.gunOnBot = std::fabs(AngleNormalize(box->GetCollisionAngles().y -
 			RAD2DEG(std::atan2(origin.y - at.y, origin.x - at.x)))) < 40.0f;
-	if (m_iAvVehicle == engine->IndexOfEdict(vehicle) && now - m_flAvDistAt > 0.1f && now - m_flAvDistAt < 2.0f)
-		in.closing = (m_flAvDist - in.dist) / (now - m_flAvDistAt);
-	m_iAvVehicle = engine->IndexOfEdict(vehicle);
-	m_flAvDist = in.dist;
-	m_flAvDistAt = now;
+	if (m_antiVehicle.vehicle == engine->IndexOfEdict(vehicle) && now - m_antiVehicle.distAt > 0.1f && now - m_antiVehicle.distAt < 2.0f)
+		in.closing = (m_antiVehicle.dist - in.dist) / (now - m_antiVehicle.distAt);
+	m_antiVehicle.vehicle = engine->IndexOfEdict(vehicle);
+	m_antiVehicle.dist = in.dist;
+	m_antiVehicle.distAt = now;
 
 	int classId = -1;
 	bool desired = false, desiredKnown = false;
 	const char* prop = nullptr;
 	readEmpiresClass(m_pEdict, classId, desired, desiredKnown, prop);
-	in.canFight = (classId == EMP_CLASS_GRENADIER && empiresHasRocket()) || m_bGrenadeVehicleActive;
+	in.canFight = (classId == EMP_CLASS_GRENADIER && empiresHasRocket()) || m_grenadeVehicle.active;
 
 	// A hit engineer does not live through the 4 s of clicking (same match: 5 of 8 walls broken off).
-	const bool fit = m_pPlayerInfo != nullptr && m_pPlayerInfo->GetHealth() >= 70 && now - m_flLastPolledHurtAt > 3.0f;
-	if (wall && fit && now >= m_flAvWallNext && !m_bAvTurret && m_deploy.stage == 0 && m_iTurretRefinery == 0)
+	const bool fit = m_pPlayerInfo != nullptr && m_pPlayerInfo->GetHealth() >= 70 && now - m_skirmish.lastPolledHurtAt > 3.0f;
+	if (wall && fit && now >= m_antiVehicle.wallNext && !m_antiVehicle.turret && m_deploy.stage == 0 && m_turretBuild.refinery == 0)
 	{
 		int built = 0, allotted = 0;
 		readEmpiresDebugIntProperty(m_pEdict, "m_iEngineerWallsBuilt", built);
@@ -445,7 +441,7 @@ bool CBotEmpires::handleEmpiresAntiVehicle()
 		for (const EmpiresSnapshotBuilding& b : snap.buildings)
 			in.wallAllowed = in.wallAllowed && (b.origin - origin).Length2D() > 250.0f; // no room, and a building covers
 	}
-	if (turret && now >= m_flAvTurretNext && !m_bAvWall && m_iTurretRefinery == 0 && m_iTurretBuilding == 0 && m_deploy.stage == 0)
+	if (turret && now >= m_antiVehicle.turretNext && !m_antiVehicle.wall && m_turretBuild.refinery == 0 && m_turretBuild.building == 0 && m_deploy.stage == 0)
 	{
 		float resources = 0.0f;
 		bool ownNear = false, mlNear = false, crowded = false;
@@ -462,7 +458,7 @@ bool CBotEmpires::handleEmpiresAntiVehicle()
 		{
 			CBot* bot = CBots::getBot(slot);
 			if (bot != nullptr && bot != this && bot->inUse() && bot->getEdict() != nullptr &&
-				CClassInterface::getTeam(bot->getEdict()) == team && static_cast<CBotEmpires*>(bot)->m_bAvTurret &&
+				CClassInterface::getTeam(bot->getEdict()) == team && static_cast<CBotEmpires*>(bot)->m_antiVehicle.turret &&
 				bot->distanceFrom(origin) < 1500.0f)
 				mlNear = true; // a teammate is at it
 		}
@@ -471,11 +467,11 @@ bool CBotEmpires::handleEmpiresAntiVehicle()
 
 	const Action action = Decide(in);
 	const int userId = engine->GetPlayerUserId(m_pEdict);
-	if (now >= m_flAvLogNext || now < m_flAvLogNext - 10.0f)
+	if (now >= m_antiVehicle.logNext || now < m_antiVehicle.logNext - 10.0f)
 	{
-		m_flAvLogNext = now + 5.0f;
+		m_antiVehicle.logNext = now + 5.0f;
 		RCBOT_DIAG("[RCBOT2] anti-vehicle state userid=%d vehicle=%d dist=%.0f sees=%d gun=%d closing=%.0f fight=%d engineer=%d wall=%d turret=%d action=%d\n",
-			userId, m_iAvVehicle, in.dist, in.seesBot ? 1 : 0, in.gunOnBot ? 1 : 0, in.closing, in.canFight ? 1 : 0,
+			userId, m_antiVehicle.vehicle, in.dist, in.seesBot ? 1 : 0, in.gunOnBot ? 1 : 0, in.closing, in.canFight ? 1 : 0,
 			engineer ? 1 : 0, in.wallAllowed ? 1 : 0, in.turretAllowed ? 1 : 0, int(action));
 	}
 	if (action == Action::Turret && startEmpiresAvTurret(vehicle, at, in.dist))
@@ -484,12 +480,12 @@ bool CBotEmpires::handleEmpiresAntiVehicle()
 		return true;
 	if (action != Action::Cover || !cover)
 		return false;
-	const float pausedBefore = m_avCover.pausedUntil;
-	if (!m_avCover.Take(now))
+	const float pausedBefore = m_antiVehicle.cover.pausedUntil;
+	if (!m_antiVehicle.cover.Take(now))
 	{
-		if (m_avCover.pausedUntil != pausedBefore)
+		if (m_antiVehicle.cover.pausedUntil != pausedBefore)
 			RCBOT_DIAG("[RCBOT2] stall-escalate who=avoid-vehicle stage=1 reason=covers-used userid=%d vehicle=%d dist=%.0f\n",
-				userId, m_iAvVehicle, in.dist);
+				userId, m_antiVehicle.vehicle, in.dist);
 		return false;
 	}
 	// The hurt cover without a hit: same search, pause of our own commander's order and end of the cover. The line of
@@ -497,21 +493,21 @@ bool CBotEmpires::handleEmpiresAntiVehicle()
 	Vector toBot = origin - at;
 	toBot.z = 0.0f;
 	toBot = toBot.Length() > 1.0f ? toBot.Normalized() : Vector(1, 0, 0);
-	m_bAvoidVehicleCover = true;
-	m_bPolledHurt = true;
-	m_bPolledHurtInterruptEngineer = true;
-	m_iPolledHurtDamage = 0;
-	m_bPolledHurtOriginValid = true;
-	m_vPolledHurtOrigin = at + toBot * (std::min)(190.0f, in.dist * 0.5f) + Vector(0, 0, 50);
+	m_antiVehicle.avoidCover = true;
+	m_hurtCover.polledHurt = true;
+	m_hurtCover.polledHurtInterruptEngineer = true;
+	m_hurtCover.polledHurtDamage = 0;
+	m_hurtCover.polledHurtOriginValid = true;
+	m_hurtCover.polledHurtOrigin = at + toBot * (std::min)(190.0f, in.dist * 0.5f) + Vector(0, 0, 50);
 	const bool hidden = hurt(nullptr, m_pPlayerInfo != nullptr ? m_pPlayerInfo->GetHealth() : 100, false);
-	m_bPolledHurt = false;
-	m_bPolledHurtInterruptEngineer = false;
-	m_bPolledHurtOriginValid = false;
-	m_bAvoidVehicleCover = false;
+	m_hurtCover.polledHurt = false;
+	m_hurtCover.polledHurtInterruptEngineer = false;
+	m_hurtCover.polledHurtOriginValid = false;
+	m_antiVehicle.avoidCover = false;
 	RCBOT_DIAG("[RCBOT2] anti-vehicle cover userid=%d vehicle=%d dist=%.0f gun_on_bot=%d class=%d found=%d nr=%d\n", userId,
-		m_iAvVehicle, in.dist, in.gunOnBot ? 1 : 0, classId, m_flMeshCoverUntil > now ? 1 : 0, m_avCover.count);
+		m_antiVehicle.vehicle, in.dist, in.gunOnBot ? 1 : 0, classId, m_hurtCover.meshCoverUntil > now ? 1 : 0, m_antiVehicle.cover.count);
 	(void)hidden;
-	return m_flMeshCoverUntil > now;
+	return m_hurtCover.meshCoverUntil > now;
 }
 
 // --- Grenadier: rocket for vehicles, mortar for soldiers. ---
@@ -541,7 +537,7 @@ CBotWeapon* CBotEmpires::getBestWeapon(edict_t* pEnemy, const bool bAllowMelee, 
 // Time acceleration bursts every shell at the muzzle (AGENTS.md); after two blocked arcs the rocket is better.
 bool CBotEmpires::empiresMortarUnusable() const
 {
-	return gpGlobals == nullptr || gpGlobals->curtime - gpGlobals->realtime > 25.0f || gpGlobals->curtime < m_flMortarBlockedUntil;
+	return gpGlobals == nullptr || gpGlobals->curtime - gpGlobals->realtime > 25.0f || gpGlobals->curtime < m_mortar.blockedUntil;
 }
 
 // Lead for a walking soldier; refreshed until the shot (handleEmpiresMortarAction).
@@ -563,20 +559,20 @@ bool CBotEmpires::handleEmpiresMortarSoldier()
 		return false;
 	const float now = gpGlobals->curtime;
 	// Result of the last shot.
-	if (m_flMortarSoldierCheck > 0.0f && now >= m_flMortarSoldierCheck && !isEmpiresMortarActionActive())
+	if (m_mortar.soldierCheck > 0.0f && now >= m_mortar.soldierCheck && !isEmpiresMortarActionActive())
 	{
-		m_flMortarSoldierCheck = 0.0f;
-		edict_t* hit = m_hMortarSoldier.get();
+		m_mortar.soldierCheck = 0.0f;
+		edict_t* hit = m_mortar.soldier.get();
 		IPlayerInfo* info = hit != nullptr && !hit->IsFree() && playerinfomanager != nullptr ?
 			playerinfomanager->GetPlayerInfo(hit) : nullptr;
 		RCBOT_DIAG("[RCBOT2] mortar-soldier result userid=%d target=%d hp=%d->%d\n", engine->GetPlayerUserId(m_pEdict),
-			hit != nullptr && !hit->IsFree() ? engine->IndexOfEdict(hit) : -1, m_iMortarSoldierHp,
+			hit != nullptr && !hit->IsFree() ? engine->IndexOfEdict(hit) : -1, m_mortar.soldierHp,
 			info == nullptr || info->IsDead() ? 0 : info->GetHealth());
-		m_hMortarSoldier = nullptr;
+		m_mortar.soldier = nullptr;
 	}
-	if (!rcbot_empires_grenadier_mortar.GetBool() || now < m_flMortarSoldierNext)
+	if (!rcbot_empires_grenadier_mortar.GetBool() || now < m_mortar.soldierNext)
 		return false;
-	m_flMortarSoldierNext = now + 0.4f;
+	m_mortar.soldierNext = now + 0.4f;
 	edict_t* enemy = m_pEnemy.get();
 	if (enemy == nullptr || !hasSomeConditions(CONDITION_SEE_CUR_ENEMY) || !CBotGlobals::entityIsValid(enemy) ||
 		!CBotGlobals::entityIsAlive(enemy) || !isEnemy(enemy, false) || !isVisible(enemy) || empiresMortarUnusable())
@@ -587,9 +583,9 @@ bool CBotEmpires::handleEmpiresMortarSoldier()
 	const char* prop = nullptr;
 	if (index <= 0 || index > gpGlobals->maxClients || EmpiresVehiclePlayerVehicle(this, enemy) >= 0 ||
 		!readEmpiresClass(m_pEdict, classId, desired, desiredKnown, prop) || classId != EMP_CLASS_GRENADIER ||
-		hasActiveHumanCommanderOrder() || m_iEmpiresBuildingActionMode != 0 || m_flEmpiresTurretRocketUntil > 0.0f ||
-		isEmpiresMortarActionActive() || isEmpiresMineActionActive() || m_iAmmoCrateStage != 0 || lawlietBlocksWeapons() ||
-		empiresVehicleOwnsBot() || EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0 || now < m_flMeshCoverUntil || m_bShakenActive)
+		hasActiveHumanCommanderOrder() || m_buildingAttack.mode != 0 || m_turretAttack.rocketUntil > 0.0f ||
+		isEmpiresMortarActionActive() || isEmpiresMineActionActive() || m_ammoCrate.stage != 0 || lawlietBlocksWeapons() ||
+		empiresVehicleOwnsBot() || EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0 || now < m_hurtCover.meshCoverUntil || m_shaken.active)
 		return false;
 	const EmpiresActionArbitration::EvaluationResult curEval = evaluateEmpiresActionOwner();
 	if (curEval.owner != EmpiresActionOwner::NONE &&
@@ -618,38 +614,38 @@ bool CBotEmpires::handleEmpiresMortarSoldier()
 	Vector launch, hit;
 	if (!findEmpiresMortarAim(getOrigin() + Vector(0, 0, 44), point, true, angles, launch, hit))
 	{
-		if (++m_iMortarBlocked >= 3)
+		if (++m_mortar.blocked >= 3)
 		{
-			m_iMortarBlocked = 0;
-			m_flMortarBlockedUntil = now + 8.0f;
+			m_mortar.blocked = 0;
+			m_mortar.blockedUntil = now + 8.0f;
 		}
-		m_flMortarSoldierNext = now + 1.0f;
+		m_mortar.soldierNext = now + 1.0f;
 		return false;
 	}
-	m_iMortarBlocked = 0;
-	if (m_bSkirmishActive)
+	m_mortar.blocked = 0;
+	if (m_skirmish.active)
 		endEmpiresSkirmish("mortar-soldier");
-	if (m_bEmpiresCommanderMoveRouteIssued && !m_bEmpiresCommanderMoveFinished && !m_bEmpiresCommanderMoveFailed)
+	if (m_commanderMove.routeIssued && !m_commanderMove.finished && !m_commanderMove.failed)
 	{
 		// Keep our own commander's order: marked stuck, the existing retry plans it again after the shot.
 		cancelNavigationAttempt("mortar-soldier");
-		m_bEmpiresCommanderMoveFailed = true;
-		m_bEmpiresCommanderMoveStuck = true;
-		m_fEmpiresCommanderMoveRetryAt = engine->Time() + 8.0f;
-		m_fEmpiresCommanderOrderRearmAt = engine->Time() + 8.0f;
+		m_commanderMove.failed = true;
+		m_commanderMove.stuck = true;
+		m_commanderMove.retryAt = engine->Time() + 8.0f;
+		m_commanderMove.orderRearmAt = engine->Time() + 8.0f;
 	}
 	takeEmpiresMovement("mortar-soldier");
 	stopMoving();
 	if (!requestEmpiresMortarAtPointOnce(point, true))
 	{
-		m_flMortarSoldierNext = now + 5.0f;
+		m_mortar.soldierNext = now + 5.0f;
 		return false;
 	}
 	IPlayerInfo* info = playerinfomanager != nullptr ? playerinfomanager->GetPlayerInfo(enemy) : nullptr;
-	m_hMortarSoldier = enemy;
-	m_iMortarSoldierHp = info != nullptr ? info->GetHealth() : -1;
-	m_flMortarSoldierCheck = now + 5.0f;
-	m_flMortarSoldierNext = now + 6.0f;
+	m_mortar.soldier = enemy;
+	m_mortar.soldierHp = info != nullptr ? info->GetHealth() : -1;
+	m_mortar.soldierCheck = now + 5.0f;
+	m_mortar.soldierNext = now + 6.0f;
 	RCBOT_DIAG("[RCBOT2] mortar-soldier fire userid=%d target=%d dist=%.0f rockets=%d friend_dist=%.0f\n",
 		engine->GetPlayerUserId(m_pEdict), index, dist, rockets, friendDist < 1.0e8f ? friendDist : -1.0f);
 	return true;

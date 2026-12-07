@@ -47,26 +47,6 @@ struct TeamOrders
 };
 TeamOrders s_orders[4];
 
-// Send prop of the player's server class (m_iCommandType / m_vCommandLocation of CEmpPlayer). The
-// offset is looked up once per name and class (called every frame from the vehicle gate).
-const char* PlayerProp(edict_t* e, const char* name, const ServerClass*& cachedClass, unsigned& cachedOffset)
-{
-	if (e == nullptr || e->IsFree() || e->GetUnknown() == nullptr || e->GetNetworkable() == nullptr)
-		return nullptr;
-	CBaseEntity* base = e->GetUnknown()->GetBaseEntity();
-	ServerClass* serverClass = e->GetNetworkable()->GetServerClass();
-	if (base == nullptr || serverClass == nullptr)
-		return nullptr;
-	if (serverClass != cachedClass)
-	{
-		cachedOffset = 0;
-		if (!UTIL_FindSendPropInfo(serverClass, name, &cachedOffset))
-			cachedOffset = 0;
-		cachedClass = serverClass;
-	}
-	return cachedOffset != 0 ? reinterpret_cast<const char*>(base) + cachedOffset : nullptr;
-}
-
 // CEmpPlayer+0x152d (0xd5 bytes past m_iCommandType at +0x1458) is set to 1 by
 // CEmpPlayer::GiveSquadOrder (0x65bac0, F-menu squad orders) and cleared to 0 by
 // Command_emp_unit_order (0x64ed56, Commander RTS orders). Verified against
@@ -75,12 +55,9 @@ bool ReadOrderFromSquadLeaderFlag(edict_t* e)
 {
 	if (e == nullptr || e->IsFree() || !EmpiresBinaryOffsetsTrusted())
 		return false;
-	static const ServerClass* typeClass = nullptr;
-	static const ServerClass* locationClass = nullptr;
-	static unsigned typeOffset = 0, locationOffset = 0;
-	const char* type = PlayerProp(e, "m_iCommandType", typeClass, typeOffset);
-	const char* location = PlayerProp(e, "m_vCommandLocation", locationClass, locationOffset);
-	if (type == nullptr || location == nullptr || locationOffset != typeOffset + 4)
+	const char* type = static_cast<const char*>(EmpiresFindEntityPropPtr(e, "m_iCommandType"));
+	const char* location = static_cast<const char*>(EmpiresFindEntityPropPtr(e, "m_vCommandLocation"));
+	if (type == nullptr || location == nullptr || location != type + 4)
 		return false;
 	return type[0xd5] != 0;
 }
@@ -96,11 +73,8 @@ bool StillOurs(const TeamOrders& orders, int client)
 	edict_t* e = engine->PEntityOfEntIndex(client);
 	if (ReadOrderFromSquadLeaderFlag(e))
 		return false;
-	static const ServerClass* typeClass = nullptr;
-	static const ServerClass* locationClass = nullptr;
-	static unsigned typeOffset = 0, locationOffset = 0;
-	const char* type = PlayerProp(e, "m_iCommandType", typeClass, typeOffset);
-	const char* location = PlayerProp(e, "m_vCommandLocation", locationClass, locationOffset);
+	const char* type = static_cast<const char*>(EmpiresFindEntityPropPtr(e, "m_iCommandType"));
+	const char* location = static_cast<const char*>(EmpiresFindEntityPropPtr(e, "m_vCommandLocation"));
 	if (type == nullptr || location == nullptr || *reinterpret_cast<const int*>(type) != kAttackLocation)
 		return false;
 	const float* xyz = reinterpret_cast<const float*>(location);
@@ -165,7 +139,7 @@ void CBotEmpires::tickCommanderOrders(int team, float now, const Vector& home)
 {
 	(void)home;
 	if (!rcbot_empires_commander_orders.GetBool() || team < 2 || team > 3 || helpers == nullptr ||
-		playerinfomanager == nullptr || m_iCommanderEntryStage != 4)
+		playerinfomanager == nullptr || m_commanderEntry.stage != 4)
 		return;
 	TeamOrders& orders = s_orders[team];
 	if (now < orders.nextCheck)

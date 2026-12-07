@@ -28,6 +28,12 @@ bool CBotEmpires::tickEmpiresVehicleDrivingInit(EmpiresVehicleTickContext& ctx)
 		return false;
 	if (vehicle == nullptr || vehicle->IsFree() || inVehicle != v.vehicleIndex)
 	{
+		if (!v.commanderCV && v.vehicleIndex > 0 && vehicle != nullptr && !vehicle->IsFree() &&
+			!EmpiresVehicleAlive(this, vehicle))
+		{
+			const Vector lossAt = v.lastSampleTime > 0.0f ? v.lastVehicleOrigin : CBotGlobals::entityOrigin(vehicle);
+			EmpiresTeamDirectorRecordVehicleLoss(team, lossAt.x, lossAt.y, lossAt.z, v.vehicleIndex, "destroyed");
+		}
 		resetEmpiresVehicle(inVehicle < 0 ? "left-vehicle" : "vehicle-changed", 5.0f);
 		return false;
 	}
@@ -56,7 +62,7 @@ bool CBotEmpires::tickEmpiresVehicleDrivingInit(EmpiresVehicleTickContext& ctx)
 	if (!v.commanderCV && m_pSchedules != nullptr && !m_pSchedules->isEmpty())
 	{
 		RCBOT_DIAG("[RCBOT2] vehicle drop-foot-schedule userid=%d veh=%d\n", userId, v.vehicleIndex);
-		if (m_bEmpiresNavGoalActive)
+		if (m_navGoal.active)
 			endEmpiresNavmeshGoal("drop", "vehicle-driving", 0.0f);
 		cancelNavigationAttempt("vehicle-driving");
 		m_pSchedules->freeMemory();
@@ -1659,15 +1665,18 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 		else if (forwardSpeed > 260.0f)
 			forward = 0.0f;
 	}
-	// TODO 21: Column spacing: when rolling close behind an own vehicle directly ahead, ease off
-	// throttle / brake gently instead of ramming its rear and triggering mutual stuck-reverses.
-	// Only while rolling (> 60 u/s) so stopped tanks can still steer around or reverse normally.
+	// TODO 21 / 3.16b: Column spacing & unidirectional moving-leader gate queue yield.
+	// On open road ease off/brake when rolling behind a friendly vehicle; at a tight passage
+	// yield up to 6 s behind a same-direction moving leader so trailing tanks do not ram and
+	// trigger mutual stuck-reverses (never yields to stationary/empty or opposing vehicles).
 	friendlyAheadClose = false;
+	ctx.gateQueueYielding = false;
 	if (rcbot_empires_vehicle_spread_push.GetBool() && !v.commanderCV && !v.billNye && !v.retreating &&
-		!lawlietHold && !holdBrake && !facing && v.exitUntil <= 0.0f && forward > 0.0f && forwardSpeed > 60.0f)
+		!lawlietHold && !holdBrake && !facing && v.exitUntil <= 0.0f && forward > 0.0f)
 	{
 		const Vector fwdDir = YawDir(heading);
 		float nearestAhead = 1.0e9f;
+		bool movingLeaderAtGate = false;
 		for (int oi = gpGlobals->maxClients + 1; oi < gpGlobals->maxEntities; ++oi)
 		{
 			if (oi == v.vehicleIndex)
@@ -1685,13 +1694,51 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 			const float fwdDot = (rel.x * fwdDir.x + rel.y * fwdDir.y) / d;
 			if (fwdDot > 0.85f && d < nearestAhead)
 				nearestAhead = d;
+			if (atPassageNow && !movingLeaderAtGate && now >= v.gateQueueYieldCooldownUntil && d < 440.0f && fwdDot > 0.85f)
+			{
+				Vector oVel(0, 0, 0);
+				CClassInterface::getVelocity(oe, &oVel);
+				const float oSpeed = oVel.Length2D();
+				float alignDot = 0.0f;
+				if (oSpeed > 35.0f)
+				{
+					alignDot = (oVel.x * fwdDir.x + oVel.y * fwdDir.y) / oSpeed;
+				}
+				const float yieldedFor = v.gateQueueYieldSince > 0.0f ? (now - v.gateQueueYieldSince) : 0.0f;
+				if (EmpiresContextSteer::ShouldYieldAtGateQueue(atPassageNow, d, fwdDot, alignDot, oSpeed, yieldedFor))
+					movingLeaderAtGate = true;
+			}
 		}
-		if (nearestAhead < 500.0f)
+		if (movingLeaderAtGate)
+		{
+			if (v.gateQueueYieldSince <= 0.0f)
+				v.gateQueueYieldSince = now;
+			ctx.gateQueueYielding = true;
 			friendlyAheadClose = true;
-		if (nearestAhead < 260.0f)
-			forward = -kMaxMove * 0.45f;
-		else if (nearestAhead < 380.0f && forwardSpeed > 180.0f)
-			forward = 0.0f;
+			forward = forwardSpeed > 40.0f ? -kMaxMove * 0.45f : 0.0f;
+		}
+		else
+		{
+			if (v.gateQueueYieldSince > 0.0f)
+			{
+				if (now - v.gateQueueYieldSince >= EmpiresContextSteer::kGateQueueYieldMaxSeconds)
+					v.gateQueueYieldCooldownUntil = now + EmpiresContextSteer::kGateQueueYieldCooldown;
+				v.gateQueueYieldSince = 0.0f;
+			}
+			if (forwardSpeed > 60.0f)
+			{
+				if (nearestAhead < 500.0f)
+					friendlyAheadClose = true;
+				if (nearestAhead < 260.0f)
+					forward = -kMaxMove * 0.45f;
+				else if (nearestAhead < 380.0f && forwardSpeed > 180.0f)
+					forward = 0.0f;
+			}
+		}
+	}
+	else
+	{
+		v.gateQueueYieldSince = 0.0f;
 	}
 
 	if (facing)
@@ -1800,8 +1847,9 @@ void CBotEmpires::tickEmpiresVehicleControls(EmpiresVehicleTickContext& ctx)
 	}
 	if (applyManeuver && v.maneuverSpeed == 0.0f && speed < 30.0f)
 		buttons |= 0x08000000;
+	const bool activeReverse = (v.cvBackUntil > 0.0f) || (now < v.reverseUntil) || ctx.retreatReversing;
 	if (EmpiresContextSteer::ShouldHoldEdgeHandbrake(rcbot_empires_vehicle_edge_handbrake.GetBool(),
-		headingSafe, rearSafe, found, v.billNye, v.cvBackUntil > 0.0f, forward, forwardSpeed))
+		headingSafe, rearSafe, found, v.billNye, activeReverse, forward, forwardSpeed))
 	{
 		buttons |= 0x08000000; // handbrake: hold still at the edge instead of coasting downhill
 		if (!headingSafe && forwardSpeed > -10.0f)

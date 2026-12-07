@@ -46,10 +46,10 @@ void CBotEmpires::beginEmpiresCaptureRouteAttempt()
 	// Diagnostic-only identity: route issuance already exists at every call
 	// site below; this makes each issuance correlatable without changing the
 	// schedule, retry budget, or objective ownership.
-	++m_iEmpiresCaptureRouteAttemptGeneration;
-	if (m_iEmpiresCaptureRouteAttemptGeneration == 0)
-		++m_iEmpiresCaptureRouteAttemptGeneration;
-	m_flEmpiresCaptureRouteIssuedTime = engine != nullptr ?
+	++m_capture.routeAttemptGeneration;
+	if (m_capture.routeAttemptGeneration == 0)
+		++m_capture.routeAttemptGeneration;
+	m_capture.routeIssuedTime = engine != nullptr ?
 		engine->Time() : -1.0f;
 }
 
@@ -64,51 +64,51 @@ bool CBotEmpires::requestEmpiresCaptureApproach()
 	if (pCurrentMod == nullptr || pCurrentMod->getBotType() != BOTTYPE_EMPIRES)
 		return false;
 
-	if (m_bEmpiresCaptureApproachIssued)
+	if (m_capture.approachIssued)
 	{
 		const Vector currentOrigin = getOrigin();
-		const float remainingDistance = distanceFrom(m_vEmpiresCaptureApproachOrigin);
+		const float remainingDistance = distanceFrom(m_capture.approachOrigin);
 		if (remainingDistance <= 160.0f)
 		{
 			const float now = engine->Time();
-			if (!m_bEmpiresCaptureHoldIssued)
+			if (!m_capture.holdIssued)
 			{
-				m_bEmpiresCaptureHoldIssued = true;
-				m_flEmpiresCaptureHoldDeadline = now + 60.0f;
+				m_capture.holdIssued = true;
+				m_capture.holdDeadline = now + 60.0f;
 				// Arrival moots any past combat interruption.
-				m_captureInterruptionLatch.reset();
+				m_capture.interruptionLatch.reset();
 				// Arrival also moots an active recovery leg: reaching the
 				// capture area proves the bot re-entered navigable space.
-				if (m_empiresStartAnchorRecovery.active)
+				if (m_capture.startAnchorRecovery.active)
 				{
 					recordEmpiresStartAnchorRecoveryEvent(
 						"START_ANCHOR_RECOVERY_SUCCEEDED", "arrival",
-						m_vEmpiresStartAnchorRecoveryStartOrigin,
-						m_flEmpiresStartAnchorRecoveryStartTime,
-						m_iEmpiresStartAnchorRecoveryWaypoint);
-					m_empiresStartAnchorRecovery.finish();
+						m_capture.startAnchorRecoveryStartOrigin,
+						m_capture.startAnchorRecoveryStartTime,
+						m_capture.startAnchorRecoveryWaypoint);
+					m_capture.startAnchorRecovery.finish();
 				}
 				observeEmpiresRecoveryProgress("capture-hold-participation");
 			}
 
-			if (now < m_flEmpiresCaptureHoldDeadline)
+			if (now < m_capture.holdDeadline)
 			{
 				reuseEmpiresRecoveryEpisode("capture-hold-schedule");
 				CBotSchedule* pCaptureHoldSchedule = new CBotSchedule();
 				pCaptureHoldSchedule->addTask(new CBotWaitTask(
-					m_flEmpiresCaptureHoldDeadline - now));
+					m_capture.holdDeadline - now));
 				m_pSchedules->add(pCaptureHoldSchedule);
 				logger->Log(LogLevel::INFO,
 					"Empires gameplay objective=CAPTURE_HOLD started point=%d owner_userid=%d team=%d capture_generation=%llu capture_attempt=%llu curtime=%.3f remaining_distance=%.1f hold_seconds=%.1f reason=wait-for-natural-ownership",
-					m_iEmpiresCaptureApproachPoint,
+					m_capture.approachPoint,
 					engine->GetPlayerUserId(m_pEdict), getTeam(),
-					static_cast<unsigned long long>(m_iEmpiresCaptureObjectiveGeneration),
-					static_cast<unsigned long long>(m_iEmpiresCaptureRouteAttemptGeneration),
+					static_cast<unsigned long long>(m_capture.objectiveGeneration),
+					static_cast<unsigned long long>(m_capture.routeAttemptGeneration),
 					gpGlobals != nullptr ? gpGlobals->curtime : 0.0f,
 					remainingDistance,
-					m_flEmpiresCaptureHoldDeadline - now);
+					m_capture.holdDeadline - now);
 				const std::string telemetryDetail =
-					"point=" + std::to_string(m_iEmpiresCaptureApproachPoint) +
+					"point=" + std::to_string(m_capture.approachPoint) +
 					";" + getEmpiresCombatCorrelation();
 				EmpiresAnalysis::RecordBotEvent(this, "CAPTURE_HOLD", nullptr,
 					telemetryDetail.c_str());
@@ -120,16 +120,16 @@ bool CBotEmpires::requestEmpiresCaptureApproach()
 		// the value with the recovery, retry, and reject paths below so a
 		// combat interruption is attributed exactly once.
 		const bool combatLatchBefore =
-			m_captureInterruptionLatch.interruptedByCombat;
-		const int retryBefore = m_iEmpiresCaptureApproachRetries;
+			m_capture.interruptionLatch.interruptedByCombat;
+		const int retryBefore = m_capture.approachRetries;
 		const bool objectiveValidBefore =
 			isEmpiresCaptureApproachPointStillValid();
 		const bool captureDrainCombatResume =
-			m_captureInterruptionLatch.takeCombatInterruption();
+			m_capture.interruptionLatch.takeCombatInterruption();
 		// A drained start-anchor recovery leg either restored anchoring
 		// (normal route re-issued inside) or failed (existing accounting
 		// below takes over with the shared latch value).
-		if (remainingDistance > 160.0f && m_empiresStartAnchorRecovery.active &&
+		if (remainingDistance > 160.0f && m_capture.startAnchorRecovery.active &&
 			tryFinishEmpiresStartAnchorRecovery(captureDrainCombatResume))
 		{
 			return true;
@@ -141,8 +141,8 @@ bool CBotEmpires::requestEmpiresCaptureApproach()
 		// immediately selecting the same distant point in a tight loop without
 		// adding a second planner or writing objective state.
 		if (remainingDistance > 160.0f &&
-			m_iEmpiresCaptureRouteWaypoint >= 0 &&
-			m_iEmpiresCaptureApproachRetries <
+			m_capture.routeWaypoint >= 0 &&
+			m_capture.approachRetries <
 				RCBotEmpiresCaptureRetry::kMaxCaptureRouteRetries)
 		{
 		// A combat interruption is not a route failure: resume the still
@@ -165,30 +165,30 @@ bool CBotEmpires::requestEmpiresCaptureApproach()
 						true);
 			if (consumeRetry)
 			{
-				++m_iEmpiresCaptureApproachRetries;
+				++m_capture.approachRetries;
 			}
 		reuseEmpiresRecoveryEpisode("capture-alternate-approach");
 		CBotSchedule* pRetrySchedule = new CBotSchedule();
 		pRetrySchedule->addTask(new CFindPathTask(
-			m_iEmpiresCaptureRouteWaypoint, LOOK_WAYPOINT));
+			m_capture.routeWaypoint, LOOK_WAYPOINT));
 		pRetrySchedule->addTask(new CMoveToTask(
-			m_vEmpiresCaptureApproachOrigin));
+			m_capture.approachOrigin));
 		m_pSchedules->add(pRetrySchedule);
-			m_flEmpiresNextCaptureApproachProgressLogTime =
+			m_capture.nextApproachProgressLogTime =
 				gpGlobals->curtime + 3.0f;
 			if (consumeRetry)
 			{
 				logger->Log(LogLevel::INFO,
 					"Empires gameplay objective=CAPTURE_APPROACH retry point=%d owner_userid=%d retry=%d max_retries=2 remaining_distance=%.1f route_waypoint=%d reason=schedule-complete-before-arrival",
-					m_iEmpiresCaptureApproachPoint,
+					m_capture.approachPoint,
 					engine->GetPlayerUserId(m_pEdict),
-					m_iEmpiresCaptureApproachRetries,
-					remainingDistance, m_iEmpiresCaptureRouteWaypoint);
+					m_capture.approachRetries,
+					remainingDistance, m_capture.routeWaypoint);
 				const std::string telemetryDetail =
 					"objective=capture;point=" +
-					std::to_string(m_iEmpiresCaptureApproachPoint) +
+					std::to_string(m_capture.approachPoint) +
 					";route_waypoint=" +
-					std::to_string(m_iEmpiresCaptureRouteWaypoint);
+					std::to_string(m_capture.routeWaypoint);
 				EmpiresAnalysis::RecordBotEvent(this, "RETRY", nullptr,
 					telemetryDetail.c_str());
 		}
@@ -199,10 +199,10 @@ bool CBotEmpires::requestEmpiresCaptureApproach()
 		emitEmpiresCaptureRouteTerminal(combatResume, consumeRetry,
 			consumeRetry ? "retry-consume" : "retry-resume",
 			combatLatchBefore, objectiveValidBefore, retryBefore,
-			m_iEmpiresCaptureRouteAttemptGeneration + 1);
+			m_capture.routeAttemptGeneration + 1);
 		// Diagnostic-only route-attempt timestamp for terminal attribution.
 		const std::uint64_t previousAttemptGeneration =
-			m_iEmpiresCaptureRouteAttemptGeneration;
+			m_capture.routeAttemptGeneration;
 		beginEmpiresCaptureRouteAttempt();
 		const char* reissueDecision = consumeRetry ? "RETRY" : "RESUME";
 		const std::string reissueTelemetryDetail =
@@ -216,17 +216,17 @@ bool CBotEmpires::requestEmpiresCaptureApproach()
 		logger->Log(LogLevel::INFO,
 			"Empires gameplay objective=CAPTURE_APPROACH %s point=%d owner_userid=%d team=%d capture_generation=%llu capture_attempt=%llu previous_attempt_generation=%llu curtime=%.3f same_objective=1 combat_resume=%d consume_retry=%d reason=schedule-complete-before-arrival",
 			consumeRetry ? "reissued" : "resumed",
-			m_iEmpiresCaptureApproachPoint,
+			m_capture.approachPoint,
 			engine->GetPlayerUserId(m_pEdict), getTeam(),
-			static_cast<unsigned long long>(m_iEmpiresCaptureObjectiveGeneration),
-			static_cast<unsigned long long>(m_iEmpiresCaptureRouteAttemptGeneration),
+			static_cast<unsigned long long>(m_capture.objectiveGeneration),
+			static_cast<unsigned long long>(m_capture.routeAttemptGeneration),
 			static_cast<unsigned long long>(previousAttemptGeneration),
 			gpGlobals != nullptr ? gpGlobals->curtime : 0.0f,
 			combatResume ? 1 : 0, consumeRetry ? 1 : 0);
 		return true;
 	}
 
-		if (remainingDistance > 160.0f && m_iEmpiresCaptureApproachPoint >= 0)
+		if (remainingDistance > 160.0f && m_capture.approachPoint >= 0)
 		{
 			// Diagnostic-only: the route drained before arrival and the retry
 			// budget is exhausted (or the point is gone). Read-only event.
@@ -234,17 +234,17 @@ bool CBotEmpires::requestEmpiresCaptureApproach()
 			emitEmpiresCaptureRouteTerminal(captureDrainCombatResume, true,
 				"reject", combatLatchBefore, objectiveValidBefore,
 				retryBefore, 0);
-			m_iEmpiresCaptureRejectedPoint = m_iEmpiresCaptureApproachPoint;
-			m_flEmpiresCaptureRejectedUntil = engine->Time() +
+			m_capture.rejectedPoint = m_capture.approachPoint;
+			m_capture.rejectedUntil = engine->Time() +
 				kEmpiresCaptureRejectedCooldown;
 			logger->Log(LogLevel::INFO,
 				"Empires gameplay objective=CAPTURE_APPROACH route-rejected point=%d owner_userid=%d remaining_distance=%.1f cooldown=%.1f reason=bounded-route-exhausted",
-				m_iEmpiresCaptureRejectedPoint,
+				m_capture.rejectedPoint,
 				engine->GetPlayerUserId(m_pEdict), remainingDistance,
 				kEmpiresCaptureRejectedCooldown);
 			const std::string telemetryDetail =
 				"capture-route-rejected;point=" +
-				std::to_string(m_iEmpiresCaptureRejectedPoint);
+				std::to_string(m_capture.rejectedPoint);
 			EmpiresAnalysis::RecordBotEvent(this, "OBJECTIVE_FAILED", nullptr,
 				telemetryDetail.c_str());
 			EmpiresAnalysis::CorrelateNavigationSignal(this,
@@ -255,23 +255,23 @@ bool CBotEmpires::requestEmpiresCaptureApproach()
 
 		logger->Log(LogLevel::INFO,
 			"Empires gameplay objective=CAPTURE_APPROACH ended point=%d owner_userid=%d reason=schedule-complete current_origin=(%.1f %.1f %.1f) remaining_distance=%.1f",
-			m_iEmpiresCaptureApproachPoint,
+			m_capture.approachPoint,
 			engine->GetPlayerUserId(m_pEdict), currentOrigin.x, currentOrigin.y,
 			currentOrigin.z, remainingDistance);
-		m_bEmpiresCaptureApproachIssued = false;
-		m_bEmpiresCaptureHoldIssued = false;
-		m_iEmpiresCaptureApproachPoint = -1;
-		m_iEmpiresCaptureRouteWaypoint = -1;
-		m_iEmpiresCaptureApproachRetries = 0;
-		m_captureInterruptionLatch.reset();
+		m_capture.approachIssued = false;
+		m_capture.holdIssued = false;
+		m_capture.approachPoint = -1;
+		m_capture.routeWaypoint = -1;
+		m_capture.approachRetries = 0;
+		m_capture.interruptionLatch.reset();
 		clearEmpiresStartAnchorRecovery();
-	m_flEmpiresCaptureRouteIssuedTime = -1.0f;
-		m_vEmpiresCaptureApproachStartOrigin = vec3_origin;
-		m_flEmpiresNextCaptureApproachProgressLogTime = 0.0f;
-		m_flEmpiresCaptureHoldDeadline = 0.0f;
+	m_capture.routeIssuedTime = -1.0f;
+		m_capture.approachStartOrigin = vec3_origin;
+		m_capture.nextApproachProgressLogTime = 0.0f;
+		m_capture.holdDeadline = 0.0f;
 	}
 
-	if (engine->Time() < m_flEmpiresNextCaptureApproachTime)
+	if (engine->Time() < m_capture.nextApproachTime)
 		return false;
 
 	const int team = getTeam();
@@ -302,13 +302,13 @@ bool CBotEmpires::requestEmpiresCaptureApproach()
 			continue;
 		if (isEmpiresCaptureCandidateSuppressed(point.pointIndex))
 			continue;
-		if (point.pointIndex == m_iEmpiresCaptureRejectedPoint &&
-			engine->Time() < m_flEmpiresCaptureRejectedUntil)
+		if (point.pointIndex == m_capture.rejectedPoint &&
+			engine->Time() < m_capture.rejectedUntil)
 		{
 			logger->Log(LogLevel::INFO,
 				"Empires gameplay objective=CAPTURE_APPROACH route-skipped point=%d owner_userid=%d cooldown_remaining=%.1f reason=route-failure-cooldown",
 				point.pointIndex, engine->GetPlayerUserId(m_pEdict),
-				m_flEmpiresCaptureRejectedUntil - engine->Time());
+				m_capture.rejectedUntil - engine->Time());
 			continue;
 		}
 
@@ -405,12 +405,12 @@ bool CBotEmpires::requestEmpiresCaptureApproach()
 		currentEpisode.subjectId == captureSubject;
 	if (!sameCaptureObjective)
 	{
-		++m_iEmpiresCaptureObjectiveGeneration;
-		if (m_iEmpiresCaptureObjectiveGeneration == 0)
-			++m_iEmpiresCaptureObjectiveGeneration;
+		++m_capture.objectiveGeneration;
+		if (m_capture.objectiveGeneration == 0)
+			++m_capture.objectiveGeneration;
 	}
 	const std::uint64_t captureGeneration = sameCaptureObjective ?
-		currentEpisode.domainGeneration : m_iEmpiresCaptureObjectiveGeneration;
+		currentEpisode.domainGeneration : m_capture.objectiveGeneration;
 	ensureEmpiresRecoveryEpisode(RCBotRecovery::Domain::CAPTURE,
 		captureSubject.c_str(), captureGeneration, "capture-objective-selected");
 
@@ -432,20 +432,20 @@ bool CBotEmpires::requestEmpiresCaptureApproach()
 	}
 	pCaptureSchedule->addTask(pCaptureApproach);
 	m_pSchedules->add(pCaptureSchedule);
-	m_bEmpiresCaptureApproachIssued = true;
-	m_bEmpiresCaptureHoldIssued = false;
-	m_iEmpiresCaptureApproachPoint = pBest->pointIndex;
-	m_iEmpiresRecoveryCapturePoint = pBest->pointIndex;
-	m_iEmpiresCaptureRouteWaypoint = bestRouteWaypoint;
-	m_iEmpiresCaptureApproachRetries = 0;
-	m_captureInterruptionLatch.reset();
+	m_capture.approachIssued = true;
+	m_capture.holdIssued = false;
+	m_capture.approachPoint = pBest->pointIndex;
+	m_recovery.capturePoint = pBest->pointIndex;
+	m_capture.routeWaypoint = bestRouteWaypoint;
+	m_capture.approachRetries = 0;
+	m_capture.interruptionLatch.reset();
 	clearEmpiresStartAnchorRecovery();
 	beginEmpiresCaptureRouteAttempt();
-	m_vEmpiresCaptureApproachOrigin = bestFinalOrigin;
-	m_vEmpiresCaptureApproachStartOrigin = getOrigin();
-	m_flEmpiresNextCaptureApproachTime = engine->Time() + 15.0f;
-	m_flEmpiresNextCaptureApproachProgressLogTime = gpGlobals->curtime + 3.0f;
-	m_flEmpiresCaptureHoldDeadline = 0.0f;
+	m_capture.approachOrigin = bestFinalOrigin;
+	m_capture.approachStartOrigin = getOrigin();
+	m_capture.nextApproachTime = engine->Time() + 15.0f;
+	m_capture.nextApproachProgressLogTime = gpGlobals->curtime + 3.0f;
+	m_capture.holdDeadline = 0.0f;
 	const std::string telemetryDetail =
 		"capture-point=" + std::to_string(pBest->pointIndex) +
 		";route_waypoint=" + std::to_string(bestRouteWaypoint) +
@@ -457,8 +457,8 @@ bool CBotEmpires::requestEmpiresCaptureApproach()
 	logger->Log(LogLevel::INFO,
 		"Empires gameplay objective=CAPTURE_APPROACH started owner_userid=%d team=%d point=%d capture_generation=%llu capture_attempt=%llu curtime=%.3f own_status=%d team_owner=%d team_owner_known=%d team_cappable=%d team_cappable_known=%d capture_waypoint=%d capture_waypoint_origin=(%.1f %.1f %.1f) distance=%.1f route=CBot2_CFindPathTask(capture-waypoint)+CBot2_CMoveToTask(capture-waypoint-origin) action=physical-capture-deferred route_mode=%s selection_mode=%s target_origin=(%.1f %.1f %.1f)",
 		engine->GetPlayerUserId(m_pEdict), team, pBest->pointIndex,
-		static_cast<unsigned long long>(m_iEmpiresCaptureObjectiveGeneration),
-		static_cast<unsigned long long>(m_iEmpiresCaptureRouteAttemptGeneration),
+		static_cast<unsigned long long>(m_capture.objectiveGeneration),
+		static_cast<unsigned long long>(m_capture.routeAttemptGeneration),
 		gpGlobals->curtime,
 		team == EMP_TEAM_NF ? pBest->nfStatus : pBest->beStatus,
 		pBest->teamOwner, pBest->teamOwnerKnown ? 1 : 0,
@@ -485,9 +485,9 @@ void CBotEmpires::emitEmpiresCaptureRouteTerminal(const bool combatResume,
 	// Diagnostic-only read of already-recorded state. Must not change retry,
 	// latch, navigation, movement, stuck, recovery, or cooldown state.
 	const Vector currentOrigin = getOrigin();
-	const float remainingDistance = distanceFrom(m_vEmpiresCaptureApproachOrigin);
+	const float remainingDistance = distanceFrom(m_capture.approachOrigin);
 	const float displacementSinceIssue =
-		(currentOrigin - m_vEmpiresCaptureApproachStartOrigin).Length();
+		(currentOrigin - m_capture.approachStartOrigin).Length();
 
 	// Attribute the per-bot task terminal only when it was recorded since
 	// the current route attempt was issued. Older terminals (including any
@@ -496,8 +496,8 @@ void CBotEmpires::emitEmpiresCaptureRouteTerminal(const bool combatResume,
 	// latch (combatResume), which takes precedence over the slot.
 	const TaskTerminalNote terminalNote = lastTaskTerminal();
 	const bool terminalFresh =
-		m_flEmpiresCaptureRouteIssuedTime >= 0.0f &&
-		terminalNote.time >= m_flEmpiresCaptureRouteIssuedTime;
+		m_capture.routeIssuedTime >= 0.0f &&
+		terminalNote.time >= m_capture.routeIssuedTime;
 	const TaskTerminalCause rawCause = terminalFresh ?
 		terminalNote.cause : TaskTerminalCause::UNKNOWN;
 	const int terminalTaskWaypoint = terminalFresh ? terminalNote.waypoint : -1;
@@ -541,23 +541,23 @@ void CBotEmpires::emitEmpiresCaptureRouteTerminal(const bool combatResume,
 		getRecoveryEpisodeIdentity();
 	const bool recoveryActive = recoveryIdentity.IsActive();
 	const int retryBeforeValue = retryBefore >= 0 ? retryBefore :
-		m_iEmpiresCaptureApproachRetries;
+		m_capture.approachRetries;
 
 	logger->Log(LogLevel::INFO,
 		"Empires gameplay objective=CAPTURE_ROUTE_TERMINAL point=%d owner_userid=%d owner_team=%d capture_generation=%llu capture_attempt=%llu curtime=%.3f retry=%d retry_before=%d retry_after=%d decision=%s combat_latch_before=%d capture_valid_before=%d combat_resume=%d consume_retry=%d next_attempt_generation=%llu remaining_distance=%.1f displacement_since_issue=%.1f route_waypoint=%d terminal_task_waypoint=%d task_cause=%s route_terminal=%s suggested=%s provider=%s stuck_latched=%d stuck_deadline_in=%.1f recovery_active=%d recovery_domain=%s",
-		m_iEmpiresCaptureApproachPoint,
+		m_capture.approachPoint,
 		engine->GetPlayerUserId(m_pEdict),
 		getTeam(),
-		static_cast<unsigned long long>(m_iEmpiresCaptureObjectiveGeneration),
-		static_cast<unsigned long long>(m_iEmpiresCaptureRouteAttemptGeneration),
+		static_cast<unsigned long long>(m_capture.objectiveGeneration),
+		static_cast<unsigned long long>(m_capture.routeAttemptGeneration),
 		gpGlobals != nullptr ? gpGlobals->curtime : 0.0f,
-		m_iEmpiresCaptureApproachRetries, retryBeforeValue,
-		m_iEmpiresCaptureApproachRetries, decision,
+		m_capture.approachRetries, retryBeforeValue,
+		m_capture.approachRetries, decision,
 		combatLatchBefore ? 1 : 0, objectiveValidBefore ? 1 : 0,
 		combatResume ? 1 : 0, consumeRetry ? 1 : 0,
 		static_cast<unsigned long long>(nextAttemptGeneration),
 		remainingDistance, displacementSinceIssue,
-		m_iEmpiresCaptureRouteWaypoint, terminalTaskWaypoint,
+		m_capture.routeWaypoint, terminalTaskWaypoint,
 		TaskTerminalCauseName(rawCause),
 		CaptureTerminal::RouteTerminalName(routeTerminal),
 		CaptureTerminal::ZeroProgressCauseName(suggestedCause),
@@ -566,14 +566,14 @@ void CBotEmpires::emitEmpiresCaptureRouteTerminal(const bool combatResume,
 		RCBotRecovery::DomainName(recoveryIdentity.domain));
 	const std::string detail =
 		"capture-route-terminal;point=" +
-		std::to_string(m_iEmpiresCaptureApproachPoint) +
-		";retry=" + std::to_string(m_iEmpiresCaptureApproachRetries) +
+		std::to_string(m_capture.approachPoint) +
+		";retry=" + std::to_string(m_capture.approachRetries) +
 		";decision=" + (decision != nullptr ? decision : "unknown") +
 		";combat_resume=" + std::to_string(combatResume ? 1 : 0) +
 		";consume_retry=" + std::to_string(consumeRetry ? 1 : 0) +
 		";remaining=" + std::to_string(remainingDistance) +
 		";displacement=" + std::to_string(displacementSinceIssue) +
-		";route_waypoint=" + std::to_string(m_iEmpiresCaptureRouteWaypoint) +
+		";route_waypoint=" + std::to_string(m_capture.routeWaypoint) +
 		";task_waypoint=" + std::to_string(terminalTaskWaypoint) +
 		";task_cause=" + TaskTerminalCauseName(rawCause) +
 		";route_terminal=" + CaptureTerminal::RouteTerminalName(routeTerminal) +
@@ -583,9 +583,9 @@ void CBotEmpires::emitEmpiresCaptureRouteTerminal(const bool combatResume,
 		";recovery=" + std::to_string(recoveryActive ? 1 : 0) + ";" +
 		RCBotEmpiresCombatTelemetry::FormatRetryAccounting(
 			combatLatchBefore, objectiveValidBefore, retryBeforeValue,
-			m_iEmpiresCaptureApproachRetries, combatResume, consumeRetry) +
+			m_capture.approachRetries, combatResume, consumeRetry) +
 		";attempt_generation=" +
-		std::to_string(m_iEmpiresCaptureRouteAttemptGeneration) +
+		std::to_string(m_capture.routeAttemptGeneration) +
 		";next_attempt_generation=" +
 		std::to_string(nextAttemptGeneration) + ";" +
 		getEmpiresCombatCorrelation();
@@ -595,10 +595,10 @@ void CBotEmpires::emitEmpiresCaptureRouteTerminal(const bool combatResume,
 
 RouteAnchorStatus CBotEmpires::probeEmpiresCaptureRouteAnchors()
 {
-	if (m_pNavigator == nullptr || m_iEmpiresCaptureRouteWaypoint < 0)
+	if (m_pNavigator == nullptr || m_capture.routeWaypoint < 0)
 		return RouteAnchorStatus::READY;
 	return m_pNavigator->prepareRouteAnchors(getOrigin(),
-		m_vEmpiresCaptureApproachOrigin, m_iEmpiresCaptureRouteWaypoint);
+		m_capture.approachOrigin, m_capture.routeWaypoint);
 }
 
 void CBotEmpires::recordEmpiresStartAnchorRecoveryEvent(const char* eventName,
@@ -613,10 +613,10 @@ void CBotEmpires::recordEmpiresStartAnchorRecoveryEvent(const char* eventName,
 	const RouteAnchorStatus anchorStatus = probeEmpiresCaptureRouteAnchors();
 	logger->Log(LogLevel::INFO,
 		"Empires gameplay %s point=%d owner_userid=%d attempt=%d reason=%s start=(%.1f %.1f %.1f) end=(%.1f %.1f %.1f) displacement=%.1f duration=%.1f reentry_waypoint=%d anchor=%s",
-		eventName, m_iEmpiresCaptureApproachPoint,
+		eventName, m_capture.approachPoint,
 		engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
-		m_empiresStartAnchorRecovery.attemptsUsedFor(
-			m_iEmpiresCaptureApproachPoint),
+		m_capture.startAnchorRecovery.attemptsUsedFor(
+			m_capture.approachPoint),
 		reason != nullptr ? reason : "unspecified",
 		startOrigin.x, startOrigin.y, startOrigin.z,
 		endOrigin.x, endOrigin.y, endOrigin.z,
@@ -625,10 +625,10 @@ void CBotEmpires::recordEmpiresStartAnchorRecoveryEvent(const char* eventName,
 	char detail[512];
 	snprintf(detail, sizeof(detail),
 		"start-anchor-recovery;event=%s;point=%d;userid=%d;attempt=%d;reason=%s;start=(%.1f %.1f %.1f);end=(%.1f %.1f %.1f);displacement=%.1f;duration=%.1f;reentry_waypoint=%d;anchor=%s",
-		eventName, m_iEmpiresCaptureApproachPoint,
+		eventName, m_capture.approachPoint,
 		engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
-		m_empiresStartAnchorRecovery.attemptsUsedFor(
-			m_iEmpiresCaptureApproachPoint),
+		m_capture.startAnchorRecovery.attemptsUsedFor(
+			m_capture.approachPoint),
 		reason != nullptr ? reason : "unspecified",
 		startOrigin.x, startOrigin.y, startOrigin.z,
 		endOrigin.x, endOrigin.y, endOrigin.z,
@@ -640,8 +640,8 @@ void CBotEmpires::recordEmpiresStartAnchorRecoveryEvent(const char* eventName,
 bool CBotEmpires::tryStartEmpiresStartAnchorRecovery(const bool combatResume)
 {
 	namespace StartRecovery = RCBotEmpiresStartAnchorRecovery;
-	if (combatResume || m_iEmpiresCaptureApproachPoint < 0 ||
-		m_iEmpiresCaptureRouteWaypoint < 0 || m_pNavigator == nullptr ||
+	if (combatResume || m_capture.approachPoint < 0 ||
+		m_capture.routeWaypoint < 0 || m_pNavigator == nullptr ||
 		engine == nullptr)
 	{
 		return false;
@@ -650,8 +650,8 @@ bool CBotEmpires::tryStartEmpiresStartAnchorRecovery(const bool combatResume)
 	// only a terminal recorded since the current route attempt was issued
 	// may gate this decision.
 	const TaskTerminalNote terminalNote = lastTaskTerminal();
-	const bool anchorNotReady = m_flEmpiresCaptureRouteIssuedTime >= 0.0f &&
-		terminalNote.time >= m_flEmpiresCaptureRouteIssuedTime &&
+	const bool anchorNotReady = m_capture.routeIssuedTime >= 0.0f &&
+		terminalNote.time >= m_capture.routeIssuedTime &&
 		terminalNote.cause == TaskTerminalCause::FIND_PATH_ANCHOR_NOT_READY;
 	if (!anchorNotReady)
 		return false;
@@ -667,11 +667,11 @@ bool CBotEmpires::tryStartEmpiresStartAnchorRecovery(const bool combatResume)
 		return false;
 	const Vector currentOrigin = getOrigin();
 	const float displacementSinceIssue =
-		(currentOrigin - m_vEmpiresCaptureApproachStartOrigin).Length();
+		(currentOrigin - m_capture.approachStartOrigin).Length();
 	if (StartRecovery::DecideCaptureDrainAction(false, true, true, true,
 		displacementSinceIssue,
-		m_empiresStartAnchorRecovery.attemptsUsedFor(
-			m_iEmpiresCaptureApproachPoint)) !=
+		m_capture.startAnchorRecovery.attemptsUsedFor(
+			m_capture.approachPoint)) !=
 		StartRecovery::DrainAction::START_RECOVERY)
 	{
 		return false;
@@ -687,13 +687,13 @@ bool CBotEmpires::tryStartEmpiresStartAnchorRecovery(const bool combatResume)
 		CWaypoints::getWaypoint(reentryWaypoint) : nullptr;
 	if (pReentryWaypoint == nullptr)
 		return false;
-	m_empiresStartAnchorRecovery.begin(m_iEmpiresCaptureApproachPoint);
-	m_iEmpiresStartAnchorRecoveryWaypoint = reentryWaypoint;
-	m_vEmpiresStartAnchorRecoveryStartOrigin = currentOrigin;
-	m_flEmpiresStartAnchorRecoveryStartTime = engine->Time();
+	m_capture.startAnchorRecovery.begin(m_capture.approachPoint);
+	m_capture.startAnchorRecoveryWaypoint = reentryWaypoint;
+	m_capture.startAnchorRecoveryStartOrigin = currentOrigin;
+	m_capture.startAnchorRecoveryStartTime = engine->Time();
 	recordEmpiresStartAnchorRecoveryEvent("START_ANCHOR_RECOVERY_STARTED",
 		"no-start-anchor", currentOrigin,
-		m_flEmpiresStartAnchorRecoveryStartTime, reentryWaypoint);
+		m_capture.startAnchorRecoveryStartTime, reentryWaypoint);
 	// Reuse the existing dormant direct-fallback pairing: the armed
 	// CFindPathTask completes via FIND_PATH_DIRECT_FALLBACK when its
 	// preflight still finds no start anchor, leaving the trailing
@@ -721,25 +721,25 @@ bool CBotEmpires::tryStartEmpiresStartAnchorRecovery(const bool combatResume)
 	emitEmpiresCaptureRouteTerminal(combatResume, false,
 		"start-anchor-recovery");
 	beginEmpiresCaptureRouteAttempt();
-	m_flEmpiresNextCaptureApproachProgressLogTime = gpGlobals->curtime + 3.0f;
+	m_capture.nextApproachProgressLogTime = gpGlobals->curtime + 3.0f;
 	return true;
 }
 
 bool CBotEmpires::tryFinishEmpiresStartAnchorRecovery(const bool combatResume)
 {
 	namespace StartRecovery = RCBotEmpiresStartAnchorRecovery;
-	const int point = m_iEmpiresCaptureApproachPoint;
+	const int point = m_capture.approachPoint;
 	const bool pointValid = isEmpiresCaptureApproachPointStillValid();
 	const RouteAnchorStatus anchorStatus = probeEmpiresCaptureRouteAnchors();
 	if (StartRecovery::ShouldReissueNormalRouteAfterRecovery(combatResume,
 		pointValid, anchorStatus == RouteAnchorStatus::READY))
 	{
-		m_empiresStartAnchorRecovery.finish();
+		m_capture.startAnchorRecovery.finish();
 		recordEmpiresStartAnchorRecoveryEvent(
 			"START_ANCHOR_RECOVERY_SUCCEEDED", "anchor-ready",
-			m_vEmpiresStartAnchorRecoveryStartOrigin,
-			m_flEmpiresStartAnchorRecoveryStartTime,
-			m_iEmpiresStartAnchorRecoveryWaypoint);
+			m_capture.startAnchorRecoveryStartOrigin,
+			m_capture.startAnchorRecoveryStartTime,
+			m_capture.startAnchorRecoveryWaypoint);
 		// Anchors resolve again: re-issue the normal capture route. This is
 		// the first genuine route attempt for this approach (the failed
 		// preflight never built one), so it consumes no retry budget.
@@ -748,49 +748,49 @@ bool CBotEmpires::tryFinishEmpiresStartAnchorRecovery(const bool combatResume)
 			"capture-approach-after-start-anchor-recovery");
 		CBotSchedule* pCaptureSchedule = new CBotSchedule();
 		pCaptureSchedule->addTask(new CFindPathTask(
-			m_iEmpiresCaptureRouteWaypoint, LOOK_WAYPOINT));
+			m_capture.routeWaypoint, LOOK_WAYPOINT));
 		pCaptureSchedule->addTask(new CMoveToTask(
-			m_vEmpiresCaptureApproachOrigin));
+			m_capture.approachOrigin));
 		m_pSchedules->add(pCaptureSchedule);
 		emitEmpiresCaptureRouteTerminal(combatResume, false,
 			"recovery-reissue");
 		beginEmpiresCaptureRouteAttempt();
-		m_flEmpiresNextCaptureApproachProgressLogTime =
+		m_capture.nextApproachProgressLogTime =
 			gpGlobals->curtime + 3.0f;
 		logger->Log(LogLevel::INFO,
 			"Empires gameplay objective=CAPTURE_APPROACH recovery-reissue point=%d owner_userid=%d route_waypoint=%d reason=start-anchor-recovered",
 			point, engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
-			m_iEmpiresCaptureRouteWaypoint);
+			m_capture.routeWaypoint);
 		return true;
 	}
 	const char* reason = combatResume ? "combat-interrupted" :
 		(!pointValid ? "objective-invalid" :
 		routeAnchorStatusName(anchorStatus));
 	recordEmpiresStartAnchorRecoveryEvent("START_ANCHOR_RECOVERY_FAILED",
-		reason, m_vEmpiresStartAnchorRecoveryStartOrigin,
-		m_flEmpiresStartAnchorRecoveryStartTime,
-		m_iEmpiresStartAnchorRecoveryWaypoint);
+		reason, m_capture.startAnchorRecoveryStartOrigin,
+		m_capture.startAnchorRecoveryStartTime,
+		m_capture.startAnchorRecoveryWaypoint);
 	// Attempts stay consumed for this point: the next drain falls through
 	// to existing bounded retry/reject accounting and can never re-enter
 	// recovery for the same capture context.
-	m_empiresStartAnchorRecovery.finish();
+	m_capture.startAnchorRecovery.finish();
 	return false;
 }
 
 bool CBotEmpires::isEmpiresCaptureApproachPointStillValid()
 {
-	if (m_iEmpiresCaptureApproachPoint < 0)
+	if (m_capture.approachPoint < 0)
 		return false;
 
 	const int team = getTeam();
 	if (team != EMP_TEAM_NF && team != EMP_TEAM_BE)
 		return false;
 
-	if (isEmpiresCaptureCandidateSuppressed(m_iEmpiresCaptureApproachPoint))
+	if (isEmpiresCaptureCandidateSuppressed(m_capture.approachPoint))
 		return false;
 
-	if (m_iEmpiresCaptureApproachPoint == m_iEmpiresCaptureRejectedPoint &&
-		engine != nullptr && engine->Time() < m_flEmpiresCaptureRejectedUntil)
+	if (m_capture.approachPoint == m_capture.rejectedPoint &&
+		engine != nullptr && engine->Time() < m_capture.rejectedUntil)
 		return false;
 
 	// Mirror the selection skip predicates: a held point that this team could
@@ -806,7 +806,7 @@ bool CBotEmpires::isEmpiresCaptureApproachPointStillValid()
 		pEmpiresMod->getCapturePoints())
 	{
 		if (!point.pointIndexKnown ||
-			point.pointIndex != m_iEmpiresCaptureApproachPoint)
+			point.pointIndex != m_capture.approachPoint)
 			continue;
 		if (team == EMP_TEAM_NF)
 		{
@@ -969,32 +969,57 @@ void CBotEmpires::endEmpiresNavmeshGoal(const char* event, const char* reason,
 	const float avoidSeconds)
 {
 	const float now = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
+	const float elapsed = now - m_navGoal.start;
+	const bool instantNoPath = reason != nullptr && std::strcmp(reason, "no-path") == 0 && elapsed < 1.0f;
+	const unsigned curBlockGen = RCBotNavMesh::BlockGeneration();
+	float effectiveAvoid = avoidSeconds;
+	if (avoidSeconds > 0.0f && m_navGoal.entity > 0)
+	{
+		auto slot = std::find_if(m_navGoal.avoid.begin(), m_navGoal.avoid.end(),
+			[&](const EmpiresNavGoalAvoid& entry) { return entry.entity == m_navGoal.entity; });
+		if (slot == m_navGoal.avoid.end())
+			slot = std::find_if(m_navGoal.avoid.begin(), m_navGoal.avoid.end(),
+				[&](const EmpiresNavGoalAvoid& entry)
+				{
+					return !EmpiresGoalRoam::NoPathAvoidStillActive(now, entry.until,
+						entry.resetOnBlockGen, entry.blockGen, curBlockGen);
+				});
+		if (slot == m_navGoal.avoid.end())
+		{
+			m_navGoal.avoid.push_back(EmpiresNavGoalAvoid{});
+			slot = m_navGoal.avoid.end() - 1;
+		}
+		const bool sameEntitySameGen = slot->entity == m_navGoal.entity &&
+			slot->resetOnBlockGen && slot->blockGen == curBlockGen;
+		slot->entity = m_navGoal.entity;
+		if (instantNoPath)
+		{
+			slot->noPathStreak = sameEntitySameGen ? (slot->noPathStreak + 1) : 1;
+			slot->blockGen = curBlockGen;
+			slot->resetOnBlockGen = true;
+			effectiveAvoid = (std::max)(avoidSeconds, EmpiresGoalRoam::NoPathBackoffSeconds(slot->noPathStreak));
+			if (m_navGoal.type == NAVGOAL_CAPTURE)
+				EmpiresTeamDirectorMarkFlagNoPath(getTeam(), m_navGoal.entity, curBlockGen);
+		}
+		else
+		{
+			slot->noPathStreak = 0;
+			slot->blockGen = curBlockGen;
+			slot->resetOnBlockGen = false;
+		}
+		slot->until = now + effectiveAvoid;
+	}
 	RCBOT_DIAG("[RCBOT2] goal-roam %s userid=%d type=%s entity=%d class=%s reason=%s dist=%.0f elapsed=%.1f avoid=%.0f bot=(%.0f %.0f %.0f)\n",
 		event, engine != nullptr && m_pEdict != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
-		empiresNavGoalTypeName(m_iEmpiresNavGoalType), m_iEmpiresNavGoalEntity,
-		m_szEmpiresNavGoalClass, reason,
-		m_pEdict != nullptr ? empiresNavGoalDistance2D(getOrigin(), m_vEmpiresNavGoalOrigin) : -1.0f,
-		now - m_flEmpiresNavGoalStart, avoidSeconds,
+		empiresNavGoalTypeName(m_navGoal.type), m_navGoal.entity,
+		m_navGoal.cls, reason,
+		m_pEdict != nullptr ? empiresNavGoalDistance2D(getOrigin(), m_navGoal.origin) : -1.0f,
+		elapsed, effectiveAvoid,
 		m_pEdict != nullptr ? getOrigin().x : 0.0f, m_pEdict != nullptr ? getOrigin().y : 0.0f,
 		m_pEdict != nullptr ? getOrigin().z : 0.0f);
-	if (avoidSeconds > 0.0f && m_iEmpiresNavGoalEntity > 0)
-	{
-		auto slot = std::find_if(m_EmpiresNavGoalAvoid.begin(), m_EmpiresNavGoalAvoid.end(),
-			[&](const EmpiresNavGoalAvoid& entry) { return entry.entity == m_iEmpiresNavGoalEntity; });
-		if (slot == m_EmpiresNavGoalAvoid.end())
-			slot = std::find_if(m_EmpiresNavGoalAvoid.begin(), m_EmpiresNavGoalAvoid.end(),
-				[&](const EmpiresNavGoalAvoid& entry) { return entry.until <= now; });
-		if (slot == m_EmpiresNavGoalAvoid.end())
-		{
-			m_EmpiresNavGoalAvoid.push_back(EmpiresNavGoalAvoid{});
-			slot = m_EmpiresNavGoalAvoid.end() - 1;
-		}
-		slot->entity = m_iEmpiresNavGoalEntity;
-		slot->until = now + avoidSeconds;
-	}
-	m_bEmpiresNavGoalActive = false;
-	m_iEmpiresNavGoalRetries = 0;
-	m_iEmpiresNavGoalAttempts = 0;
+	m_navGoal.active = false;
+	m_navGoal.retries = 0;
+	m_navGoal.attempts = 0;
 }
 
 
@@ -1184,28 +1209,28 @@ bool CBotEmpires::handleEmpiresTurretRocketFallback(edict_t* turret, const float
 	const int turretIndex = engine->IndexOfEdict(turret);
 	constexpr float kRocketMargin = 1200.0f;
 	if (distance >= range + 5.0f && distance <= range + kRocketMargin &&
-		empiresTurretRocketAim(getEyePosition(), m_pEdict, turret, m_qEmpiresTurretRocketAim))
+		empiresTurretRocketAim(getEyePosition(), m_pEdict, turret, m_turretAttack.rocketAim))
 	{
 		releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::MORTAR_OR_GUIDED_RPG, "turret-rpg");
 		if (isEmpiresCommanderMoveActive() && engine != nullptr)
 		{
-			m_bEmpiresCommanderMoveFailed = true;
-			m_bEmpiresCommanderMoveStuck = true;
-			m_fEmpiresCommanderMoveRetryAt = engine->Time() + 8.0f;
-			m_fEmpiresCommanderOrderRearmAt = engine->Time() + 8.0f;
+			m_commanderMove.failed = true;
+			m_commanderMove.stuck = true;
+			m_commanderMove.retryAt = engine->Time() + 8.0f;
+			m_commanderMove.orderRearmAt = engine->Time() + 8.0f;
 		}
-		if (m_bEmpiresNavGoalActive)
+		if (m_navGoal.active)
 			endEmpiresNavmeshGoal("drop", "turret-rpg", 0.0f);
 		haltEmpiresFootLocomotion("turret-rpg");
-		m_hEmpiresTurretRocketTarget = turret;
-		m_hEmpiresTurretRocketWeapon = launcher;
-		m_iEmpiresTurretRocketAmmoType = ammoType;
-		m_iEmpiresTurretRocketAmmo = getAmmo(ammoType);
-		m_iEmpiresTurretRocketHealth = health;
-		m_bEmpiresTurretRocketFired = false;
-		m_bEmpiresTurretRocketApproach = false;
-		m_bEmpiresTurretRocketIsThreat = true;
-		m_flEmpiresTurretRocketUntil = gpGlobals->curtime + 12.0f;
+		m_turretAttack.rocketTarget = turret;
+		m_turretAttack.rocketWeapon = launcher;
+		m_turretAttack.rocketAmmoType = ammoType;
+		m_turretAttack.rocketAmmo = getAmmo(ammoType);
+		m_turretAttack.rocketHealth = health;
+		m_turretAttack.rocketFired = false;
+		m_turretAttack.rocketApproach = false;
+		m_turretAttack.rocketIsThreat = true;
+		m_turretAttack.rocketUntil = gpGlobals->curtime + 12.0f;
 		selectWeaponName(weaponName);
 		RCBOT_DIAG("[RCBOT2] turret-rpg armed userid=%d turret=%d dist=%.0f health=%d\n",
 			userId, turretIndex, distance, health);
@@ -1221,7 +1246,7 @@ bool CBotEmpires::handleEmpiresTurretRocketFallback(edict_t* turret, const float
 		QAngle aim;
 		if (distance >= range + 40.0f && distance <= range + kRocketMargin &&
 			spot.DistToSqr(origin) > 64.0f * 64.0f &&
-			spot.DistToSqr(m_vEmpiresTurretLastFireSpot) > 64.0f * 64.0f &&
+			spot.DistToSqr(m_turretAttack.lastFireSpot) > 64.0f * 64.0f &&
 			empiresTurretRocketAim(spot + Vector(0, 0, 64), m_pEdict, turret, aim))
 			visibleSpots.push_back(spot);
 	}
@@ -1233,13 +1258,13 @@ bool CBotEmpires::handleEmpiresTurretRocketFallback(edict_t* turret, const float
 		RCBotNavMesh::Path path;
 		if (RCBotNavMesh::BuildPath(origin, spot, path, this) != RCBotNavMesh::PathResult::SUCCESS)
 			continue;
-		if (m_bEmpiresNavGoalActive)
+		if (m_navGoal.active)
 			endEmpiresNavmeshGoal("drop", "turret-rpg", 0.0f);
 		if (!requestNavigation(spot, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
 			break;
-		m_vEmpiresTurretLastFireSpot = spot;
-		m_bEmpiresTurretRocketApproach = true;
-		m_flEmpiresTurretFireMoveUntil = gpGlobals->curtime + 30.0f;
+		m_turretAttack.lastFireSpot = spot;
+		m_turretAttack.rocketApproach = true;
+		m_turretAttack.fireMoveUntil = gpGlobals->curtime + 30.0f;
 		RCBOT_DIAG("[RCBOT2] turret-rpg move userid=%d turret=%d to=(%.0f %.0f %.0f) dist=%.0f\n",
 			userId, turretIndex, spot.x, spot.y, spot.z, empiresNavGoalDistance2D(spot, target));
 		return true;
@@ -1252,10 +1277,10 @@ bool CBotEmpires::handleEmpiresTurretRocketFallback(edict_t* turret, const float
 
 void CBotEmpires::tickEmpiresTurretRocket()
 {
-	edict_t* target = m_hEmpiresTurretRocketTarget.get();
-	edict_t* weapon = m_hEmpiresTurretRocketWeapon.get();
+	edict_t* target = m_turretAttack.rocketTarget.get();
+	edict_t* weapon = m_turretAttack.rocketWeapon.get();
 	const float now = gpGlobals->curtime;
-	const bool threatMode = m_bEmpiresTurretRocketIsThreat;
+	const bool threatMode = m_turretAttack.rocketIsThreat;
 	const char* targetClass = target != nullptr && !target->IsFree() && target->GetClassName() != nullptr ?
 		target->GetClassName() : "";
 	const bool isVehicle = std::strcmp(targetClass, "emp_vehicle") == 0 ||
@@ -1269,8 +1294,8 @@ void CBotEmpires::tickEmpiresTurretRocket()
 	if (isVehicle)
 		health = static_cast<int>(vehicleTotal);
 	const bool targetAlive = isVehicle ? EmpiresVehicleAlive(this, target) : (hasHealth && health > 0);
-	const bool hit = m_bEmpiresTurretRocketFired && hasHealth && m_iEmpiresTurretRocketHealth > 0 &&
-		health < m_iEmpiresTurretRocketHealth;
+	const bool hit = m_turretAttack.rocketFired && hasHealth && m_turretAttack.rocketHealth > 0 &&
+		health < m_turretAttack.rocketHealth;
 	// Against a vehicle only an enemy close by breaks the shot off: the crew next to an APC kept
 	// interrupting it (crossroads 185827: 3 of 5 armed shots ended with enemy-interrupt).
 	const bool vehicleFocus = isVehicle && rcbot_empires_grenadier_rpg_vehicle_priority.GetBool();
@@ -1278,19 +1303,19 @@ void CBotEmpires::tickEmpiresTurretRocket()
 		m_pEnemy.get() != nullptr &&
 		(!vehicleFocus || (CBotGlobals::entityOrigin(m_pEnemy.get()) - getOrigin()).Length2D() < 500.0f);
 	if (hit || !targetAlive || weapon == nullptr || enemyInterrupt ||
-		(threatMode && m_hEmpiresTurretHitBy.get() != target) ||
-		now >= m_flEmpiresTurretRocketUntil)
+		(threatMode && m_turretThreat.hitBy.get() != target) ||
+		now >= m_turretAttack.rocketUntil)
 	{
 		RCBOT_DIAG("[RCBOT2] %s result=%s userid=%d target=%d class=%s health_before=%d health=%d fired=%d\n",
 			threatMode ? "turret-rpg" : "building-rpg",
-			hit ? "hit" : (enemyInterrupt ? "enemy-interrupt" : (m_bEmpiresTurretRocketFired ? "fired-done" : "fail")),
+			hit ? "hit" : (enemyInterrupt ? "enemy-interrupt" : (m_turretAttack.rocketFired ? "fired-done" : "fail")),
 			engine->GetPlayerUserId(m_pEdict), target != nullptr ? engine->IndexOfEdict(target) : -1,
-			targetClass, m_iEmpiresTurretRocketHealth, health, m_bEmpiresTurretRocketFired);
-		m_flEmpiresTurretRocketUntil = 0.0f;
+			targetClass, m_turretAttack.rocketHealth, health, m_turretAttack.rocketFired);
+		m_turretAttack.rocketUntil = 0.0f;
 		if (threatMode)
-			m_flEmpiresTurretMortarNext = now + (hit ? 0.5f : 10.0f);
+			m_turretAttack.mortarNext = now + (hit ? 0.5f : 10.0f);
 		else
-			m_flEmpiresBuildingAttackNext = now + (hit || m_bEmpiresTurretRocketFired ? 0.5f : 4.0f);
+			m_buildingAttack.next = now + (hit || m_turretAttack.rocketFired ? 0.5f : 4.0f);
 		m_pButtons->letGo(IN_ATTACK);
 		m_pButtons->letGo(IN_RELOAD);
 		m_iButtons &= ~(IN_ATTACK | IN_RELOAD);
@@ -1305,21 +1330,21 @@ void CBotEmpires::tickEmpiresTurretRocket()
 		return;
 	}
 	weapon = active;
-	m_hEmpiresTurretRocketWeapon = weapon;
+	m_turretAttack.rocketWeapon = weapon;
 
-	if (!m_bEmpiresTurretRocketFired &&
-		getAmmo(m_iEmpiresTurretRocketAmmoType) < m_iEmpiresTurretRocketAmmo)
+	if (!m_turretAttack.rocketFired &&
+		getAmmo(m_turretAttack.rocketAmmoType) < m_turretAttack.rocketAmmo)
 	{
-		m_bEmpiresTurretRocketFired = true;
+		m_turretAttack.rocketFired = true;
 		m_pButtons->letGo(IN_ATTACK);
 		if (!threatMode)
-			m_flEmpiresTurretRocketUntil = (std::min)(m_flEmpiresTurretRocketUntil, now + 2.5f);
+			m_turretAttack.rocketUntil = (std::min)(m_turretAttack.rocketUntil, now + 2.5f);
 		RCBOT_DIAG("[RCBOT2] %s fired userid=%d target=%d class=%s ammo=%d\n",
 			threatMode ? "turret-rpg" : "building-rpg",
 			engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(target), targetClass,
-			getAmmo(m_iEmpiresTurretRocketAmmoType));
+			getAmmo(m_turretAttack.rocketAmmoType));
 	}
-	if (m_bEmpiresTurretRocketFired)
+	if (m_turretAttack.rocketFired)
 		return;
 
 	bool loaded = false;
@@ -1338,7 +1363,7 @@ void CBotEmpires::tickEmpiresTurretRocket()
 	if (readEmpiresWeaponFloatProperty(weapon, "m_flNextPrimaryAttack", nextPrimary) &&
 		readEmpiresDebugFloatProperty(m_pEdict, "m_flNextAttack", nextAttack) &&
 		now >= nextPrimary && now >= nextAttack && rangeOk &&
-		empiresTurretRocketAim(getEyePosition(), m_pEdict, target, m_qEmpiresTurretRocketAim, !threatMode))
+		empiresTurretRocketAim(getEyePosition(), m_pEdict, target, m_turretAttack.rocketAim, !threatMode))
 	{
 		m_pButtons->letGo(IN_RELOAD);
 		m_pButtons->tap(IN_ATTACK);
@@ -1381,11 +1406,11 @@ void CBotEmpires::noteEmpiresTurretThreat(edict_t* pAttacker, const Vector* dama
 		if (pEdict == pAttacker ||
 			(damageOrigin != nullptr && damageOrigin->DistToSqr(origin) < 1.0f))
 		{
-			if (m_hEmpiresTurretHitBy.get() != pEdict)
+			if (m_turretThreat.hitBy.get() != pEdict)
 			{
 				RCBOT_DIAG("[RCBOT2] turret-hit confirmed userid=%d turret=%d\n",
 					engine->GetPlayerUserId(m_pEdict), index);
-				m_hEmpiresTurretHitBy = pEdict;
+				m_turretThreat.hitBy = pEdict;
 			}
 			turret = pEdict;
 			best = (origin - eye).Length();
@@ -1419,25 +1444,25 @@ void CBotEmpires::noteEmpiresTurretThreat(edict_t* pAttacker, const Vector* dama
 	}
 	const float now = gpGlobals->curtime;
 	const int index = engine->IndexOfEdict(turret);
-	const bool known = index == m_iEmpiresTurretThreat && m_flEmpiresTurretThreatUntil > now;
-	m_iEmpiresTurretThreat = index;
-	m_vEmpiresTurretThreatOrigin = CBotGlobals::entityOrigin(turret);
-	m_flEmpiresTurretThreatRange = empiresMgTurretRange(turret);
-	m_flEmpiresTurretThreatUntil = now + kTurretThreatSeconds;
+	const bool known = index == m_turretThreat.entity && m_turretThreat.until > now;
+	m_turretThreat.entity = index;
+	m_turretThreat.origin = CBotGlobals::entityOrigin(turret);
+	m_turretThreat.range = empiresMgTurretRange(turret);
+	m_turretThreat.until = now + kTurretThreatSeconds;
 	const int myTeam = getTeam();
 	if (myTeam >= 0 && myTeam < 4)
 	{
-		s_teamTurretThreat[myTeam] = { index, m_vEmpiresTurretThreatOrigin, m_flEmpiresTurretThreatRange,
-			m_flEmpiresTurretThreatUntil };
-		RCBotNavMesh::SetTeamDangerCircle(myTeam, m_vEmpiresTurretThreatOrigin, m_flEmpiresTurretThreatRange);
+		s_teamTurretThreat[myTeam] = { index, m_turretThreat.origin, m_turretThreat.range,
+			m_turretThreat.until };
+		RCBotNavMesh::SetTeamDangerCircle(myTeam, m_turretThreat.origin, m_turretThreat.range);
 	}
-	if (!m_bEmpiresTurretRetreating)
-		m_bEmpiresTurretRetreatPending = true;
+	if (!m_turretThreat.retreating)
+		m_turretThreat.retreatPending = true;
 	if (!known)
 		RCBOT_DIAG("[RCBOT2] turret-threat userid=%d turret=%d class=%s pos=(%.0f %.0f %.0f) range=%.0f dist=%.0f bot=(%.0f %.0f %.0f)\n",
 			engine->GetPlayerUserId(m_pEdict), index, turret->GetClassName(),
-			m_vEmpiresTurretThreatOrigin.x, m_vEmpiresTurretThreatOrigin.y, m_vEmpiresTurretThreatOrigin.z,
-			m_flEmpiresTurretThreatRange, best, getOrigin().x, getOrigin().y, getOrigin().z);
+			m_turretThreat.origin.x, m_turretThreat.origin.y, m_turretThreat.origin.z,
+			m_turretThreat.range, best, getOrigin().x, getOrigin().y, getOrigin().z);
 }
 
 bool CBotEmpires::isInsideEmpiresTurretThreat(const Vector& point)
@@ -1476,49 +1501,49 @@ bool CBotEmpires::handleEmpiresTurretThreat()
 		return false;
 	const float now = gpGlobals->curtime;
 	const int userId = engine->GetPlayerUserId(m_pEdict);
-	if (m_bEmpiresTurretRetreating)
+	if (m_turretThreat.retreating)
 	{
-		const float dist = empiresNavGoalDistance2D(getOrigin(), m_vEmpiresTurretRetreatPoint);
+		const float dist = empiresNavGoalDistance2D(getOrigin(), m_turretThreat.retreatPoint);
 		const bool outside = !isInsideEmpiresTurretThreat(getOrigin());
-		if (dist < 120.0f || (outside && m_pSchedules->isEmpty()) || now > m_flEmpiresTurretRetreatDeadline)
+		if (dist < 120.0f || (outside && m_pSchedules->isEmpty()) || now > m_turretThreat.retreatDeadline)
 		{
-			m_bEmpiresTurretRetreating = false;
+			m_turretThreat.retreating = false;
 			RCBOT_DIAG("[RCBOT2] turret-retreat end userid=%d reason=%s dist=%.0f turret_dist=%.0f\n", userId,
-				dist < 120.0f ? "arrived" : (now > m_flEmpiresTurretRetreatDeadline ? "timeout" : "outside"),
-				dist, empiresNavGoalDistance2D(getOrigin(), m_vEmpiresTurretThreatOrigin));
+				dist < 120.0f ? "arrived" : (now > m_turretThreat.retreatDeadline ? "timeout" : "outside"),
+				dist, empiresNavGoalDistance2D(getOrigin(), m_turretThreat.origin));
 			return false;
 		}
 		// The route drained early: ask again, at most once a second; after three drained routes the point has
 		// no path: skip it for 30 s and pick another one (stall-escalate).
-		if (m_pSchedules->isEmpty() && now >= m_flEmpiresTurretRetreatNextAsk)
+		if (m_pSchedules->isEmpty() && now >= m_turretThreat.retreatNextAsk)
 		{
-			m_flEmpiresTurretRetreatNextAsk = now + 1.0f;
-			if (++m_iEmpiresTurretRetreatReasks > 3)
+			m_turretThreat.retreatNextAsk = now + 1.0f;
+			if (++m_turretThreat.retreatReasks > 3)
 			{
 				// Stage 1: another point next frame; stage 2 (a second dead point within 30 s): fight on.
-				const bool again = now >= m_flEmpiresTurretRetreatFailedUntil;
+				const bool again = now >= m_turretThreat.retreatFailedUntil;
 				RCBOT_DIAG("[RCBOT2] stall-escalate who=turret-retreat stage=%d reason=no-path userid=%d to=(%.0f %.0f %.0f)\n",
-					again ? 1 : 2, userId, m_vEmpiresTurretRetreatPoint.x, m_vEmpiresTurretRetreatPoint.y,
-					m_vEmpiresTurretRetreatPoint.z);
-				m_vEmpiresTurretRetreatFailed = m_vEmpiresTurretRetreatPoint;
-				m_flEmpiresTurretRetreatFailedUntil = now + 30.0f;
-				m_bEmpiresTurretRetreating = false;
-				m_bEmpiresTurretRetreatPending = again;
+					again ? 1 : 2, userId, m_turretThreat.retreatPoint.x, m_turretThreat.retreatPoint.y,
+					m_turretThreat.retreatPoint.z);
+				m_turretThreat.retreatFailed = m_turretThreat.retreatPoint;
+				m_turretThreat.retreatFailedUntil = now + 30.0f;
+				m_turretThreat.retreating = false;
+				m_turretThreat.retreatPending = again;
 				return false;
 			}
-			requestNavigation(m_vEmpiresTurretRetreatPoint, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0);
+			requestNavigation(m_turretThreat.retreatPoint, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0);
 		}
 		return true;
 	}
-	if (!m_bEmpiresTurretRetreatPending)
+	if (!m_turretThreat.retreatPending)
 		return false;
-	m_bEmpiresTurretRetreatPending = false;
+	m_turretThreat.retreatPending = false;
 	if (!isInsideEmpiresTurretThreat(getOrigin()))
 		return false;
 
 	// Straight away from the turret, or up to 60 degrees off it; nearest mesh point
 	// that lies outside the range, closest to the bot.
-	Vector away = getOrigin() - m_vEmpiresTurretThreatOrigin;
+	Vector away = getOrigin() - m_turretThreat.origin;
 	away.z = 0.0f;
 	if (away.Length2D() < 1.0f)
 		away = Vector(1, 0, 0);
@@ -1530,13 +1555,13 @@ bool CBotEmpires::handleEmpiresTurretThreat()
 	for (const float offset : { 0.0f, 30.0f, -30.0f, 60.0f, -60.0f })
 	{
 		const float yaw = baseYaw + offset * static_cast<float>(M_PI) / 180.0f;
-		const Vector wanted = m_vEmpiresTurretThreatOrigin +
-			Vector(std::cos(yaw), std::sin(yaw), 0.0f) * (m_flEmpiresTurretThreatRange + kTurretRetreatMargin);
+		const Vector wanted = m_turretThreat.origin +
+			Vector(std::cos(yaw), std::sin(yaw), 0.0f) * (m_turretThreat.range + kTurretRetreatMargin);
 		Vector onMesh;
 		if (!RCBotNavMesh::ClosestPointOnMesh(Vector(wanted.x, wanted.y, getOrigin().z), 600.0f, onMesh) ||
-			empiresNavGoalDistance2D(onMesh, m_vEmpiresTurretThreatOrigin) < m_flEmpiresTurretThreatRange + 50.0f ||
+			empiresNavGoalDistance2D(onMesh, m_turretThreat.origin) < m_turretThreat.range + 50.0f ||
 			std::fabs(onMesh.z - getOrigin().z) > 400.0f ||
-			(now < m_flEmpiresTurretRetreatFailedUntil && empiresNavGoalDistance2D(onMesh, m_vEmpiresTurretRetreatFailed) < 400.0f))
+			(now < m_turretThreat.retreatFailedUntil && empiresNavGoalDistance2D(onMesh, m_turretThreat.retreatFailed) < 400.0f))
 			continue;
 		const float distance = (onMesh - getOrigin()).Length();
 		if (!found || distance < bestDistance)
@@ -1548,10 +1573,10 @@ bool CBotEmpires::handleEmpiresTurretThreat()
 	}
 	if (!found)
 	{
-		RCBOT_DIAG("[RCBOT2] turret-retreat none userid=%d turret=%d\n", userId, m_iEmpiresTurretThreat);
+		RCBOT_DIAG("[RCBOT2] turret-retreat none userid=%d turret=%d\n", userId, m_turretThreat.entity);
 		return false;
 	}
-	if (m_bEmpiresNavGoalActive)
+	if (m_navGoal.active)
 		endEmpiresNavmeshGoal("drop", "turret-threat", 0.0f);
 	cancelNavigationAttempt("turret-retreat");
 	m_pSchedules->freeMemory();
@@ -1560,13 +1585,13 @@ bool CBotEmpires::handleEmpiresTurretThreat()
 		RCBOT_DIAG("[RCBOT2] turret-retreat rejected userid=%d\n", userId);
 		return false;
 	}
-	m_bEmpiresTurretRetreating = true;
-	m_vEmpiresTurretRetreatPoint = best;
-	m_flEmpiresTurretRetreatDeadline = now + kTurretRetreatTimeout;
-	m_iEmpiresTurretRetreatReasks = 0;
-	m_flEmpiresTurretRetreatNextAsk = now + 1.0f;
+	m_turretThreat.retreating = true;
+	m_turretThreat.retreatPoint = best;
+	m_turretThreat.retreatDeadline = now + kTurretRetreatTimeout;
+	m_turretThreat.retreatReasks = 0;
+	m_turretThreat.retreatNextAsk = now + 1.0f;
 	RCBOT_DIAG("[RCBOT2] turret-retreat start userid=%d turret=%d to=(%.0f %.0f %.0f) dist=%.0f\n",
-		userId, m_iEmpiresTurretThreat, best.x, best.y, best.z, bestDistance);
+		userId, m_turretThreat.entity, best.x, best.y, best.z, bestDistance);
 	return true;
 }
 
@@ -1593,21 +1618,21 @@ bool CBotEmpires::handleEmpiresGrenadierTurretAttack()
 
 	const TeamTurretThreat& threat = s_teamTurretThreat[team];
 	edict_t* turret = INDEXENT(threat.entity);
-	if (m_hEmpiresTurretFireTarget.get() != turret)
+	if (m_turretThreat.fireTarget.get() != turret)
 	{
-		m_hEmpiresTurretFireTarget = turret;
-		m_iEmpiresTurretMortarFails = 0;
-		m_iEmpiresTurretMortarShots = 0;
-		m_bEmpiresTurretMortarWasActive = false;
-		m_bEmpiresTurretOutOfReachLogged = false;
-		m_bEmpiresTurretRocketApproach = false;
-		m_vEmpiresTurretLastFireSpot = vec3_origin;
-		m_vEmpiresTurretFailedMortarSpot = vec3_origin;
-		m_flEmpiresTurretMortarNext = 0.0f;
-		m_flEmpiresTurretFireMoveNext = 0.0f;
-		m_flEmpiresTurretFireMoveUntil = 0.0f;
+		m_turretThreat.fireTarget = turret;
+		m_turretAttack.mortarFails = 0;
+		m_turretAttack.mortarShots = 0;
+		m_turretAttack.mortarWasActive = false;
+		m_turretAttack.outOfReachLogged = false;
+		m_turretAttack.rocketApproach = false;
+		m_turretAttack.lastFireSpot = vec3_origin;
+		m_turretAttack.failedMortarSpot = vec3_origin;
+		m_turretAttack.mortarNext = 0.0f;
+		m_turretAttack.fireMoveNext = 0.0f;
+		m_turretAttack.fireMoveUntil = 0.0f;
 	}
-	const bool canUseRocket = threat.range == 4000.0f && m_hEmpiresTurretHitBy.get() == turret;
+	const bool canUseRocket = threat.range == 4000.0f && m_turretThreat.hitBy.get() == turret;
 	const float now = gpGlobals->curtime;
 	const int userId = engine->GetPlayerUserId(m_pEdict);
 	int health = 0;
@@ -1616,40 +1641,40 @@ bool CBotEmpires::handleEmpiresGrenadierTurretAttack()
 	// A shot is under way: let the mortar action finish.
 	if (isEmpiresMortarActionActive())
 	{
-		m_bEmpiresTurretMortarWasActive = true;
+		m_turretAttack.mortarWasActive = true;
 		return true;
 	}
-	if (m_bEmpiresTurretMortarWasActive)
+	if (m_turretAttack.mortarWasActive)
 	{
-		m_bEmpiresTurretMortarWasActive = false;
-		const bool ok = m_eEmpiresMortarActionState == EmpiresMortarActionState::COMPLETE;
-		m_iEmpiresTurretMortarFails = ok ? 0 : m_iEmpiresTurretMortarFails + 1;
+		m_turretAttack.mortarWasActive = false;
+		const bool ok = m_mortar.state == EmpiresMortarActionState::COMPLETE;
+		m_turretAttack.mortarFails = ok ? 0 : m_turretAttack.mortarFails + 1;
 		if (ok)
-			++m_iEmpiresTurretMortarShots;
+			++m_turretAttack.mortarShots;
 		else
-			m_vEmpiresTurretFailedMortarSpot = m_vEmpiresTurretSettleOrigin;
-		m_flEmpiresTurretMortarNext = now + (ok ? 0.5f : 0.0f);
-		m_flEmpiresTurretFireMoveUntil = 0.0f;
+			m_turretAttack.failedMortarSpot = m_turretAttack.settleOrigin;
+		m_turretAttack.mortarNext = now + (ok ? 0.5f : 0.0f);
+		m_turretAttack.fireMoveUntil = 0.0f;
 		RCBOT_DIAG("[RCBOT2] turret-mortar shot userid=%d turret=%d result=%s health=%d fails=%d shots=%d\n",
-			userId, threat.entity, ok ? "fired" : "fail", health, m_iEmpiresTurretMortarFails,
-			m_iEmpiresTurretMortarShots);
-		if (canUseRocket && m_iEmpiresTurretMortarFails >= 2 &&
+			userId, threat.entity, ok ? "fired" : "fail", health, m_turretAttack.mortarFails,
+			m_turretAttack.mortarShots);
+		if (canUseRocket && m_turretAttack.mortarFails >= 2 &&
 			handleEmpiresTurretRocketFallback(turret, threat.range, health, false))
 			return true;
-		if (m_iEmpiresTurretMortarFails >= 3)
+		if (m_turretAttack.mortarFails >= 3)
 		{
-			m_iEmpiresTurretMortarFails = 0;
-			m_flEmpiresTurretMortarNext = now + 30.0f;
+			m_turretAttack.mortarFails = 0;
+			m_turretAttack.mortarNext = now + 30.0f;
 			return false;
 		}
 	}
-	if (now < m_flEmpiresTurretMortarNext && m_flEmpiresTurretMortarNext - now > 1.0f)
+	if (now < m_turretAttack.mortarNext && m_turretAttack.mortarNext - now > 1.0f)
 		return false;
-	if (m_bEmpiresTurretRocketApproach)
+	if (m_turretAttack.rocketApproach)
 	{
-		if (canUseRocket && !m_pSchedules->isEmpty() && now < m_flEmpiresTurretFireMoveUntil)
+		if (canUseRocket && !m_pSchedules->isEmpty() && now < m_turretAttack.fireMoveUntil)
 			return true;
-		m_bEmpiresTurretRocketApproach = false;
+		m_turretAttack.rocketApproach = false;
 		if (canUseRocket && handleEmpiresTurretRocketFallback(turret, threat.range, health, false))
 			return true;
 	}
@@ -1677,31 +1702,31 @@ bool CBotEmpires::handleEmpiresGrenadierTurretAttack()
 	const float inner = threat.range + 30.0f;
 	const float outer = (std::min)(threat.range + 450.0f, maxReach(origin.z) - 20.0f);
 	if (distance >= threat.range + 5.0f && distance <= outer &&
-		(m_iEmpiresTurretMortarFails == 0 ||
-		 origin.DistToSqr(m_vEmpiresTurretFailedMortarSpot) > 64.0f * 64.0f))
+		(m_turretAttack.mortarFails == 0 ||
+		 origin.DistToSqr(m_turretAttack.failedMortarSpot) > 64.0f * 64.0f))
 	{
-		if (now < m_flEmpiresTurretMortarNext)
+		if (now < m_turretAttack.mortarNext)
 			return true;
 		Vector hitPoint;
 		if (clearArc(origin + Vector(0, 0, 44), hitPoint))
 		{
 			// Let the grenadier stop before the action calculates its launch point.
-			if (m_vEmpiresTurretSettleOrigin.DistTo(origin) > 4.0f)
+			if (m_turretAttack.settleOrigin.DistTo(origin) > 4.0f)
 			{
-				m_vEmpiresTurretSettleOrigin = origin;
-				m_flEmpiresTurretSettledSince = now;
+				m_turretAttack.settleOrigin = origin;
+				m_turretAttack.settledSince = now;
 				cancelNavigationAttempt("turret-mortar-settle");
 				m_pSchedules->freeMemory();
-				if (m_bEmpiresNavGoalActive)
+				if (m_navGoal.active)
 					endEmpiresNavmeshGoal("drop", "turret-mortar", 0.0f);
 			}
-			if (now - m_flEmpiresTurretSettledSince < 1.0f)
+			if (now - m_turretAttack.settledSince < 1.0f)
 			{
 				stopMoving();
 				return true;
 			}
 			m_pSchedules->freeMemory();
-			if (m_bEmpiresNavGoalActive)
+			if (m_navGoal.active)
 				endEmpiresNavmeshGoal("drop", "turret-mortar", 0.0f);
 			// CEmpShell stamps m_flSpawn with realtime but fuses on curtime - m_flSpawn > 30.
 			// Under host_timescale curtime outruns realtime and every shell bursts at the muzzle.
@@ -1709,16 +1734,16 @@ bool CBotEmpires::handleEmpiresGrenadierTurretAttack()
 			{
 				RCBOT_DIAG("[RCBOT2] turret-mortar unavailable userid=%d reason=timescale-shell-fuse cur-real=%.1f\n",
 					userId, gpGlobals->curtime - gpGlobals->realtime);
-				m_flEmpiresTurretMortarNext = now + 30.0f;
+				m_turretAttack.mortarNext = now + 30.0f;
 				return false;
 			}
 			if (!requestEmpiresMortarAtPointOnce(target, true))
 			{
 				RCBOT_DIAG("[RCBOT2] turret-mortar unavailable userid=%d\n", userId);
-				m_flEmpiresTurretMortarNext = now + 30.0f;
+				m_turretAttack.mortarNext = now + 30.0f;
 				return false;
 			}
-			m_bEmpiresTurretMortarWasActive = true;
+			m_turretAttack.mortarWasActive = true;
 			RCBOT_DIAG("[RCBOT2] turret-mortar fire userid=%d turret=%d dist=%.0f range=%.0f health=%d bot=(%.0f %.0f %.0f)\n",
 				userId, threat.entity, distance, threat.range, health, origin.x, origin.y, origin.z);
 			return true;
@@ -1726,11 +1751,11 @@ bool CBotEmpires::handleEmpiresGrenadierTurretAttack()
 	}
 
 	// Search the ring just outside range, starting from the bot's side.
-	if (!m_pSchedules->isEmpty() && now < m_flEmpiresTurretFireMoveUntil)
+	if (!m_pSchedules->isEmpty() && now < m_turretAttack.fireMoveUntil)
 		return true;
-	if (now < m_flEmpiresTurretFireMoveNext)
+	if (now < m_turretAttack.fireMoveNext)
 		return true;
-	m_flEmpiresTurretFireMoveNext = now + 3.0f;
+	m_turretAttack.fireMoveNext = now + 3.0f;
 	const auto ground = RCBotNavMesh::CollectLocalGroundSamples(threat.origin,
 		threat.range + 650.0f, 0, 0, 100000);
 	std::vector<Vector> candidates;
@@ -1741,9 +1766,9 @@ bool CBotEmpires::handleEmpiresGrenadierTurretAttack()
 		if (distance >= inner &&
 			distance <= (std::min)(threat.range + 450.0f, maxReach(spot.z) - 20.0f) &&
 			spot.DistToSqr(origin) > 64.0f * 64.0f &&
-			spot.DistToSqr(m_vEmpiresTurretLastFireSpot) > 64.0f * 64.0f &&
-			(m_iEmpiresTurretMortarFails == 0 ||
-			 spot.DistToSqr(m_vEmpiresTurretFailedMortarSpot) > 64.0f * 64.0f))
+			spot.DistToSqr(m_turretAttack.lastFireSpot) > 64.0f * 64.0f &&
+			(m_turretAttack.mortarFails == 0 ||
+			 spot.DistToSqr(m_turretAttack.failedMortarSpot) > 64.0f * 64.0f))
 			candidates.push_back(spot);
 	}
 	std::sort(candidates.begin(), candidates.end(), [&](const Vector& a, const Vector& b) {
@@ -1766,29 +1791,29 @@ bool CBotEmpires::handleEmpiresGrenadierTurretAttack()
 			++routeFails;
 			continue;
 		}
-		if (m_bEmpiresNavGoalActive)
+		if (m_navGoal.active)
 			endEmpiresNavmeshGoal("drop", "turret-mortar", 0.0f);
 		if (!requestNavigation(spot, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
 			break;
-		m_vEmpiresTurretLastFireSpot = spot;
-		m_flEmpiresTurretFireMoveUntil = now + 30.0f;
-		m_bEmpiresTurretOutOfReachLogged = false;
+		m_turretAttack.lastFireSpot = spot;
+		m_turretAttack.fireMoveUntil = now + 30.0f;
+		m_turretAttack.outOfReachLogged = false;
 		RCBOT_DIAG("[RCBOT2] turret-mortar move userid=%d turret=%d to=(%.0f %.0f %.0f) spot_dist=%.0f\n",
 			userId, threat.entity, spot.x, spot.y, spot.z, empiresNavGoalDistance2D(spot, threat.origin));
 		return true;
 	}
-	const bool firstNoSpot = !m_bEmpiresTurretOutOfReachLogged;
+	const bool firstNoSpot = !m_turretAttack.outOfReachLogged;
 	if (firstNoSpot)
 		RCBOT_DIAG("[RCBOT2] turret-mortar no-spot userid=%d turret=%d range=%.0f reach=%.0f dist=%.0f bot=(%.0f %.0f %.0f) candidates=%zu arc_fail=%d route_fail=%d first_hit=(%.0f %.0f %.0f)\n",
 			userId, threat.entity, threat.range, maxReach(origin.z), distance, origin.x, origin.y, origin.z,
 			candidates.size(), arcFails, routeFails, firstHit.x, firstHit.y, firstHit.z);
-	m_bEmpiresTurretOutOfReachLogged = true;
+	m_turretAttack.outOfReachLogged = true;
 	if (canUseRocket)
 	{
 		if (handleEmpiresTurretRocketFallback(turret, threat.range, health, firstNoSpot))
 			return true;
 	}
-	m_flEmpiresTurretMortarNext = now + 10.0f;
+	m_turretAttack.mortarNext = now + 10.0f;
 	return false;
 }
 
@@ -1813,24 +1838,24 @@ void CBotEmpires::abortEmpiresBuildingAction(const char* reason)
 {
 	const float now = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
 	const int userId = engine != nullptr && m_pEdict != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1;
-	if (m_iEmpiresBuildingActionMode != 0)
+	if (m_buildingAttack.mode != 0)
 		RCBOT_DIAG("[RCBOT2] building-action abort userid=%d mode=%d reason=%s\n",
-			userId, m_iEmpiresBuildingActionMode, reason != nullptr ? reason : "unknown");
+			userId, m_buildingAttack.mode, reason != nullptr ? reason : "unknown");
 	if (m_pButtons != nullptr)
 	{
 		m_pButtons->letGo(IN_ATTACK);
 		m_pButtons->letGo(IN_USE);
 	}
 	m_iButtons &= ~(IN_ATTACK | IN_USE);
-	m_hEmpiresBuildingActionTarget = nullptr;
-	m_iEmpiresBuildingActionMode = 0;
-	m_bEmpiresBuildingActionSeismic = false;
-	m_bEmpiresBuildingActionSeismicRunning = false;
-	m_flEmpiresBuildingActionUntil = 0.0f;
-	m_flEmpiresBuildingActionPressUntil = 0.0f;
-	m_flEmpiresSeismicHoldUntil = 0.0f;
-	m_bEmpiresBuildingActionThrown = false;
-	m_flEmpiresBuildingAttackNext = now + 1.5f;
+	m_buildingAttack.target = nullptr;
+	m_buildingAttack.mode = 0;
+	m_seismic.active = false;
+	m_seismic.running = false;
+	m_buildingAttack.until = 0.0f;
+	m_buildingAttack.pressUntil = 0.0f;
+	m_seismic.holdUntil = 0.0f;
+	m_buildingAttack.thrown = false;
+	m_buildingAttack.next = now + 1.5f;
 }
 
 void CBotEmpires::armEmpiresRocket(edict_t* target, edict_t* launcher, int ammoType, const QAngle& aim, int health,
@@ -1839,32 +1864,32 @@ void CBotEmpires::armEmpiresRocket(edict_t* target, edict_t* launcher, int ammoT
 	releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::MORTAR_OR_GUIDED_RPG, "building-rpg");
 	if (isEmpiresCommanderMoveActive() && engine != nullptr)
 	{
-		m_bEmpiresCommanderMoveFailed = true;
-		m_bEmpiresCommanderMoveStuck = true;
-		m_fEmpiresCommanderMoveRetryAt = engine->Time() + 8.0f;
-		m_fEmpiresCommanderOrderRearmAt = engine->Time() + 8.0f;
+		m_commanderMove.failed = true;
+		m_commanderMove.stuck = true;
+		m_commanderMove.retryAt = engine->Time() + 8.0f;
+		m_commanderMove.orderRearmAt = engine->Time() + 8.0f;
 	}
-	if (m_bEmpiresNavGoalActive)
+	if (m_navGoal.active)
 		endEmpiresNavmeshGoal("drop", "building-rpg", 0.0f);
 	haltEmpiresFootLocomotion("building-rpg");
-	m_hEmpiresTurretRocketTarget = target;
-	m_hEmpiresTurretRocketWeapon = launcher;
-	m_qEmpiresTurretRocketAim = aim;
-	m_iEmpiresTurretRocketAmmoType = ammoType;
-	m_iEmpiresTurretRocketAmmo = getAmmo(ammoType);
-	m_iEmpiresTurretRocketHealth = health;
+	m_turretAttack.rocketTarget = target;
+	m_turretAttack.rocketWeapon = launcher;
+	m_turretAttack.rocketAim = aim;
+	m_turretAttack.rocketAmmoType = ammoType;
+	m_turretAttack.rocketAmmo = getAmmo(ammoType);
+	m_turretAttack.rocketHealth = health;
 	{
 		float total = 0.0f;
 		const char* cls = target != nullptr ? target->GetClassName() : nullptr;
 		if (cls != nullptr && (std::strcmp(cls, "emp_vehicle") == 0 ||
 			std::strcmp(cls, "emp_nf_commander") == 0 || std::strcmp(cls, "emp_imp_commander") == 0) &&
 			EmpiresVehicleDamageTotal(target, total))
-			m_iEmpiresTurretRocketHealth = static_cast<int>(total);
+			m_turretAttack.rocketHealth = static_cast<int>(total);
 	}
-	m_bEmpiresTurretRocketFired = false;
-	m_bEmpiresTurretRocketApproach = false;
-	m_bEmpiresTurretRocketIsThreat = false;
-	m_flEmpiresTurretRocketUntil = gpGlobals->curtime + 10.0f;
+	m_turretAttack.rocketFired = false;
+	m_turretAttack.rocketApproach = false;
+	m_turretAttack.rocketIsThreat = false;
+	m_turretAttack.rocketUntil = gpGlobals->curtime + 10.0f;
 	selectWeaponName(rpgName);
 }
 
@@ -1872,11 +1897,11 @@ void CBotEmpires::armEmpiresRocket(edict_t* target, edict_t* launcher, int ammoT
 // to it and died to its gun without a shot (crossroads 194708, 5v5 APC rush). Scan twice a second.
 bool CBotEmpires::handleEmpiresRocketVehicle()
 {
-	if (m_bEmpiresRocketVehicleActive)
+	if (m_rpg.vehicleActive)
 	{
-		if (m_flEmpiresTurretRocketUntil > 0.0f)
+		if (m_turretAttack.rocketUntil > 0.0f)
 			return true;
-		m_bEmpiresRocketVehicleActive = false;
+		m_rpg.vehicleActive = false;
 	}
 	if (!rcbot_empires_grenadier_rpg_vehicle_priority.GetBool() || gpGlobals == nullptr || engine == nullptr ||
 		m_pSchedules == nullptr || m_pEdict == nullptr || m_pEdict->IsFree() || !isAlive())
@@ -1889,8 +1914,8 @@ bool CBotEmpires::handleEmpiresRocketVehicle()
 	if (strictHumanOrder && humanOrderType != EmpiresPriority::kOrderAttackTarget)
 		return false;
 	const float now = gpGlobals->curtime;
-	if (now < m_flEmpiresRocketVehicleNext || now < m_flEmpiresBuildingAttackNext ||
-		m_flEmpiresTurretRocketUntil > 0.0f || isEmpiresMortarActionActive() || m_iEmpiresBuildingActionMode != 0)
+	if (now < m_rpg.vehicleNext || now < m_buildingAttack.next ||
+		m_turretAttack.rocketUntil > 0.0f || isEmpiresMortarActionActive() || m_buildingAttack.mode != 0)
 		return false;
 	// Central ownership gate: higher-priority modes (CV entry, vehicle, Lawliet, barracks repair)
 	// must never be interrupted by vehicle-RPG arming (28-bot audit 144503: 137 cv_entry+rpg conflicts).
@@ -1899,7 +1924,7 @@ bool CBotEmpires::handleEmpiresRocketVehicle()
 		curEval.capabilities.priorityRank <
 			EmpiresActionArbitration::CapabilitiesFor(EmpiresActionOwner::MORTAR_OR_GUIDED_RPG).priorityRank)
 		return false;
-	m_flEmpiresRocketVehicleNext = now + 0.5f;
+	m_rpg.vehicleNext = now + 0.5f;
 	if (EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0)
 		return false;
 	int classId = -1;
@@ -1954,20 +1979,20 @@ bool CBotEmpires::handleEmpiresRocketVehicle()
 	}
 	if (best == nullptr)
 		return false;
-	if (m_bEmpiresCommanderMoveRouteIssued && !m_bEmpiresCommanderMoveFinished && !m_bEmpiresCommanderMoveFailed)
+	if (m_commanderMove.routeIssued && !m_commanderMove.finished && !m_commanderMove.failed)
 	{
 		// Keep the order: marked stuck, the existing retry plans it again from here after the shot.
 		cancelNavigationAttempt("rocket-vehicle");
-		m_bEmpiresCommanderMoveFailed = true;
-		m_bEmpiresCommanderMoveStuck = true;
-		m_fEmpiresCommanderMoveRetryAt = engine->Time() + 8.0f;
-		m_fEmpiresCommanderOrderRearmAt = engine->Time() + 8.0f;
+		m_commanderMove.failed = true;
+		m_commanderMove.stuck = true;
+		m_commanderMove.retryAt = engine->Time() + 8.0f;
+		m_commanderMove.orderRearmAt = engine->Time() + 8.0f;
 	}
 	armEmpiresRocket(best, launcher, ammoType, bestAim, 0, rpgName);
-	m_bEmpiresRocketVehicleActive = true;
+	m_rpg.vehicleActive = true;
 	RCBOT_DIAG("[RCBOT2] rocket-vehicle armed userid=%d target=%d dist=%.0f health=%d ammo=%d\n",
-		engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(best), bestDist, m_iEmpiresTurretRocketHealth,
-		m_iEmpiresTurretRocketAmmo);
+		engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(best), bestDist, m_turretAttack.rocketHealth,
+		m_turretAttack.rocketAmmo);
 	return true;
 }
 
@@ -1980,16 +2005,16 @@ bool CBotEmpires::handleEmpiresGrenadeVehicle()
 		return false;
 	const float now = gpGlobals->curtime;
 	trackEmpiresGrenadeVehicle(now);
-	if (m_bGrenadeVehicleActive)
+	if (m_grenadeVehicle.active)
 	{
-		if (m_iEmpiresBuildingActionMode != 0 && handleEmpiresBuildingAttack())
+		if (m_buildingAttack.mode != 0 && handleEmpiresBuildingAttack())
 			return true;
-		m_bGrenadeVehicleActive = false;
+		m_grenadeVehicle.active = false;
 		// A stun needs 6 s to go off and lasts 10 s: no second one on top (it has only two).
 		int thrownClass = -1;
 		bool thrownDesired = false, thrownKnown = false;
 		const char* thrownProp = nullptr;
-		const bool stunThrown = m_flGrenadeVehicleHitAt > now + 5.0f &&
+		const bool stunThrown = m_grenadeVehicle.hitAt > now + 5.0f &&
 			readEmpiresClass(m_pEdict, thrownClass, thrownDesired, thrownKnown, thrownProp) && thrownClass == EMP_CLASS_SCOUT;
 		// Rifleman sticky grenade backoff: step back to >= 420 HU so we don't blow ourselves up on the tank.
 		if (!stunThrown)
@@ -2016,29 +2041,28 @@ bool CBotEmpires::handleEmpiresGrenadeVehicle()
 				}
 			}
 		}
-		m_flGrenadeVehicleNext = now + (stunThrown ? 14.0f : 1.5f);
+		m_grenadeVehicle.next = now + (stunThrown ? 14.0f : 1.5f);
 		return false;
 	}
-	if (!rcbot_empires_infantry_vehicle_grenades.GetBool() || now < m_flGrenadeVehicleNext ||
-		now < m_flEmpiresBuildingAttackNext)
+	if (!rcbot_empires_infantry_vehicle_grenades.GetBool() || now < m_grenadeVehicle.next ||
+		now < m_buildingAttack.next)
 		return false;
-	m_flGrenadeVehicleNext = now + 0.5f;
+	m_grenadeVehicle.next = now + 0.5f;
 	int classId = -1;
 	bool desired = false, desiredKnown = false;
 	const char* prop = nullptr;
 	if (!readEmpiresClass(m_pEdict, classId, desired, desiredKnown, prop) ||
 		(classId != EMP_CLASS_SCOUT && classId != EMP_CLASS_RIFLEMAN))
 		return false;
-	if (m_iEmpiresBuildingActionMode != 0 || m_bShakenActive || m_iReviveTarget != 0 || m_iHealTarget != 0 ||
-		m_iAmmoCrateStage != 0 || m_deploy.stage != 0 || m_iBuildAssignStage > 0 || commanderVehicleEntryActive() ||
-		empiresVehicleOwnsBot() || isEmpiresVehicleActionActive() || lawlietBlocksWeapons() ||
-		empiresHealPatientWaiting() || empiresSeekMedicActive() || now < m_flMeshCoverUntil ||
+	if (m_buildingAttack.mode != 0 || m_shaken.active || now < m_hurtCover.meshCoverUntil ||
 		EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0)
 		return false;
 	const EmpiresActionArbitration::EvaluationResult curEval = evaluateEmpiresActionOwner();
-	if (curEval.owner != EmpiresActionOwner::NONE &&
-		curEval.capabilities.priorityRank <
-			EmpiresActionArbitration::CapabilitiesFor(EmpiresActionOwner::OBJECTIVE_ATTACK).priorityRank)
+	if (curEval.owner == EmpiresActionOwner::MEDIC_SEEK_WAIT ||
+		curEval.owner == EmpiresActionOwner::COVER ||
+		(curEval.owner != EmpiresActionOwner::NONE &&
+			curEval.capabilities.priorityRank <
+				EmpiresActionArbitration::CapabilitiesFor(EmpiresActionOwner::OBJECTIVE_ATTACK).priorityRank))
 		return false;
 	int humanOrderType = 0;
 	int humanOrderTargetEnt = 0;
@@ -2068,10 +2092,10 @@ bool CBotEmpires::handleEmpiresGrenadeVehicle()
 		}
 	if (grenade == nullptr || ammoType < 0 || getAmmo(ammoType) <= 0)
 	{
-		m_flGrenadeVehicleNext = now + 2.0f;
-		if (now >= m_flGrenadeVehicleLogAt)
+		m_grenadeVehicle.next = now + 2.0f;
+		if (now >= m_grenadeVehicle.logAt)
 		{
-			m_flGrenadeVehicleLogAt = now + 60.0f;
+			m_grenadeVehicle.logAt = now + 60.0f;
 			RCBOT_DIAG("[RCBOT2] vehicle-grenade skip userid=%d scout=%d reason=%s dist=-1\n",
 				engine->GetPlayerUserId(m_pEdict), scout ? 1 : 0, grenade == nullptr ? "no-weapon" : "no-ammo");
 		}
@@ -2145,7 +2169,7 @@ bool CBotEmpires::handleEmpiresGrenadeVehicle()
 			if (mate != nullptr && mate->inUse())
 			{
 				CBotEmpires* emp = static_cast<CBotEmpires*>(mate);
-				if (emp->m_bGrenadeVehicleActive && emp->m_hEmpiresBuildingActionTarget.get() == e)
+				if (emp->m_grenadeVehicle.active && emp->m_buildingAttack.target.get() == e)
 					++in.othersOnTarget;
 			}
 		}
@@ -2172,9 +2196,9 @@ bool CBotEmpires::handleEmpiresGrenadeVehicle()
 	}
 	if (best == nullptr)
 	{
-		if (blocked != nullptr && now >= m_flGrenadeVehicleLogAt)
+		if (blocked != nullptr && now >= m_grenadeVehicle.logAt)
 		{
-			m_flGrenadeVehicleLogAt = now + 10.0f;
+			m_grenadeVehicle.logAt = now + 10.0f;
 			RCBOT_DIAG("[RCBOT2] vehicle-grenade skip userid=%d scout=%d reason=%s dist=%.0f\n",
 				engine->GetPlayerUserId(m_pEdict), scout ? 1 : 0, blocked, blockedDist);
 		}
@@ -2182,48 +2206,48 @@ bool CBotEmpires::handleEmpiresGrenadeVehicle()
 	}
 
 	releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::OBJECTIVE_ATTACK, "vehicle-grenade");
-	if (m_bEmpiresCommanderMoveRouteIssued && !m_bEmpiresCommanderMoveFinished && !m_bEmpiresCommanderMoveFailed)
+	if (m_commanderMove.routeIssued && !m_commanderMove.finished && !m_commanderMove.failed)
 	{
 		// Keep the order: marked stuck, the existing retry plans it again from here after the throw.
 		cancelNavigationAttempt("vehicle-grenade");
-		m_bEmpiresCommanderMoveFailed = true;
-		m_bEmpiresCommanderMoveStuck = true;
-		m_fEmpiresCommanderMoveRetryAt = engine->Time() + 8.0f;
-		m_fEmpiresCommanderOrderRearmAt = engine->Time() + 8.0f;
+		m_commanderMove.failed = true;
+		m_commanderMove.stuck = true;
+		m_commanderMove.retryAt = engine->Time() + 8.0f;
+		m_commanderMove.orderRearmAt = engine->Time() + 8.0f;
 	}
 	takeEmpiresMovement("vehicle-grenade");
-	if (m_bEmpiresNavGoalActive)
+	if (m_navGoal.active)
 		endEmpiresNavmeshGoal("drop", "vehicle-grenade", 0.0f);
 	// Walk up with the grenade out (mode 3), throw inside the class distance (mode 1).
-	m_hEmpiresBuildingActionTarget = best;
-	m_iEmpiresBuildingActionMode = 3;
-	m_flEmpiresBuildingActionUntil = now + 8.0f;
-	m_flEmpiresBuildingActionPressUntil = 0.0f;
-	m_bEmpiresBuildingActionThrown = false;
-	m_bGrenadeVehicleActive = true;
-	m_flGrenadeVehicleProgressAt = now;
-	m_flGrenadeVehicleProgressDist = bestDist;
+	m_buildingAttack.target = best;
+	m_buildingAttack.mode = 3;
+	m_buildingAttack.until = now + 8.0f;
+	m_buildingAttack.pressUntil = 0.0f;
+	m_buildingAttack.thrown = false;
+	m_grenadeVehicle.active = true;
+	m_grenadeVehicle.progressAt = now;
+	m_grenadeVehicle.progressDist = bestDist;
 	selectWeaponName(grenade);
 	RCBOT_DIAG("[RCBOT2] vehicle-grenade start userid=%d scout=%d target=%d dist=%.0f ammo=%d order=%d\n",
 		engine->GetPlayerUserId(m_pEdict), scout ? 1 : 0, engine->IndexOfEdict(best), bestDist, getAmmo(ammoType),
-		m_bEmpiresCommanderMoveStuck ? 1 : 0);
+		m_commanderMove.stuck ? 1 : 0);
 	return true;
 }
 
 // Result 7.5 s after the throw (fuse 6 s): vehicle hull and stun, so a log shows hits without a recorder.
 void CBotEmpires::trackEmpiresGrenadeVehicle(float now)
 {
-	if (m_flGrenadeVehicleHitAt <= 0.0f || now < m_flGrenadeVehicleHitAt)
+	if (m_grenadeVehicle.hitAt <= 0.0f || now < m_grenadeVehicle.hitAt)
 		return;
-	m_flGrenadeVehicleHitAt = 0.0f;
-	edict_t* e = m_hGrenadeVehicleHit.get();
+	m_grenadeVehicle.hitAt = 0.0f;
+	edict_t* e = m_grenadeVehicle.hit.get();
 	const bool same = e != nullptr && !e->IsFree();
 	const int index = same ? engine->IndexOfEdict(e) : -1;
 	float hp = 0.0f;
 	if (same)
 		EmpiresVehicleDamageTotal(e, hp);
 	RCBOT_DIAG("[RCBOT2] vehicle-grenade result userid=%d target=%d gone=%d hp=%.0f->%.0f stun_left=%.1f\n",
-		engine->GetPlayerUserId(m_pEdict), index, same ? 0 : 1, m_flGrenadeVehicleHpBefore, hp,
+		engine->GetPlayerUserId(m_pEdict), index, same ? 0 : 1, m_grenadeVehicle.hpBefore, hp,
 		same ? EmpiresVehicleStunLeft(e) : 0.0f);
 }
 
@@ -2234,15 +2258,15 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 		return false;
 	if (EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0)
 		return false;
-	if (isEmpiresMortarActionActive() || m_flEmpiresTurretRocketUntil > 0.0f)
+	if (isEmpiresMortarActionActive() || m_turretAttack.rocketUntil > 0.0f)
 		return true;
 	const float now = gpGlobals->curtime;
 	const int userId = engine->GetPlayerUserId(m_pEdict);
 
 	// Tick active Rifleman sticky throw (mode 1), Scout sabotage (mode 2) or Scout stun approach (mode 3).
-	if (m_iEmpiresBuildingActionMode != 0)
+	if (m_buildingAttack.mode != 0)
 	{
-		edict_t* target = m_hEmpiresBuildingActionTarget.get();
+		edict_t* target = m_buildingAttack.target.get();
 		const char* targetClass = (target != nullptr && !target->IsFree()) ? target->GetClassName() : nullptr;
 		int health = 0;
 		const bool isCv = targetClass != nullptr &&
@@ -2253,18 +2277,18 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 		const bool alive = target != nullptr && !target->IsFree() && targetClass != nullptr &&
 			(isVehicleTarget ? EmpiresVehicleAlive(this, target) :
 				(readEmpiresEntityIntProperty(target, "m_iHealth", health) && health > 0));
-		if (!alive || now >= m_flEmpiresBuildingActionUntil)
+		if (!alive || now >= m_buildingAttack.until)
 		{
-			if (m_iEmpiresBuildingActionMode == 3)
+			if (m_buildingAttack.mode == 3)
 				RCBOT_DIAG("[RCBOT2] scout-stun end userid=%d reason=%s\n", userId, alive ? "timeout" : "target-gone");
-			else if (m_iEmpiresBuildingActionMode == 2 && alive && target != nullptr)
+			else if (m_buildingAttack.mode == 2 && alive && target != nullptr)
 			{
 				// Sabotage timed out (unreachable +use, wall/prop or non-sabotageable): back off
 				// for 30 s instead of freezing in an 8 s loop (canyon 20261128-222418: 13/14 timeouts).
-				m_iSabotageSkipEntity = engine->IndexOfEdict(target);
-				m_flSabotageSkipUntil = now + 30.0f;
+				m_buildingAttack.sabotageSkipEntity = engine->IndexOfEdict(target);
+				m_buildingAttack.sabotageSkipUntil = now + 30.0f;
 				RCBOT_DIAG("[RCBOT2] stall-escalate who=sabotage stage=1 reason=timeout userid=%d target=%d class=%s dist=%.0f\n",
-					userId, m_iSabotageSkipEntity, targetClass != nullptr ? targetClass : "?",
+					userId, m_buildingAttack.sabotageSkipEntity, targetClass != nullptr ? targetClass : "?",
 					empiresNavGoalDistance2D(getOrigin(), CBotGlobals::entityOrigin(target)));
 			}
 			abortEmpiresBuildingAction(alive ? "timeout" : "target-gone");
@@ -2274,7 +2298,7 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 		if (ICollideable* col = target->GetCollideable())
 			targetCenter = col->GetCollisionOrigin() + (col->OBBMins() + col->OBBMaxs()) * 0.5f;
 		const float dist = empiresNavGoalDistance2D(getOrigin(), targetCenter);
-		if (m_iEmpiresBuildingActionMode == 3)
+		if (m_buildingAttack.mode == 3)
 		{
 			// Scout closing in on an enemy vehicle with the stun grenade out; a sticky arc from 420
 			// rarely touched a moving vehicle (user 21.11.).
@@ -2282,10 +2306,10 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 			{
 				RCBOT_DIAG("[RCBOT2] scout-stun lost userid=%d target=%d dist=%.0f\n", userId,
 					engine->IndexOfEdict(target), dist);
-				m_hEmpiresBuildingActionTarget = nullptr;
-				m_iEmpiresBuildingActionMode = 0;
-				m_flEmpiresBuildingActionUntil = 0.0f;
-				m_flEmpiresBuildingAttackNext = now + 3.0f;
+				m_buildingAttack.target = nullptr;
+				m_buildingAttack.mode = 0;
+				m_buildingAttack.until = 0.0f;
+				m_buildingAttack.next = now + 3.0f;
 				return false;
 			}
 			setLookAtTask(LOOK_VECTOR, 0.25f);
@@ -2295,49 +2319,49 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 			const char* closingProp = nullptr;
 			const float throwDist = readEmpiresClass(m_pEdict, closingClass, closingDesired, closingKnown, closingProp) &&
 				closingClass == EMP_CLASS_RIFLEMAN ? EmpiresSkirmishLogic::kRiflemanStickyThrowDist : kScoutStunThrow;
-			if (m_bGrenadeVehicleActive && dist > throwDist)
+			if (m_grenadeVehicle.active && dist > throwDist)
 			{
 				// The walk is a straight line: no progress for 1.5 s (wall, ledge, vehicle drives off) ends it.
-				if (dist < m_flGrenadeVehicleProgressDist - 60.0f)
+				if (dist < m_grenadeVehicle.progressDist - 60.0f)
 				{
-					m_flGrenadeVehicleProgressDist = dist;
-					m_flGrenadeVehicleProgressAt = now;
+					m_grenadeVehicle.progressDist = dist;
+					m_grenadeVehicle.progressAt = now;
 				}
-				else if (now - m_flGrenadeVehicleProgressAt > 1.5f)
+				else if (now - m_grenadeVehicle.progressAt > 1.5f)
 				{
 					RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle-grenade stage=1 reason=no-progress userid=%d target=%d dist=%.0f\n",
 						userId, engine->IndexOfEdict(target), dist);
 					abortEmpiresBuildingAction("no-progress");
-					m_flEmpiresBuildingAttackNext = now + 10.0f;
+					m_buildingAttack.next = now + 10.0f;
 					return false;
 				}
 			}
 			if (dist > throwDist)
 			{
-				if (now >= m_flKillSpawnNextBlockLog)
+				if (now >= m_killSpawn.nextBlockLog)
 				{
-					m_flKillSpawnNextBlockLog = now + 1.0f;
+					m_killSpawn.nextBlockLog = now + 1.0f;
 					RCBOT_DIAG("[RCBOT2] scout-stun closing userid=%d dist=%.0f\n", userId, dist);
 				}
 				setMoveTo(targetCenter);
-				m_flEmpiresSprintForceUntil = now + 0.3f; // catch a moving vehicle (tickEmpiresSprint)
+				m_sprint.forceUntil = now + 0.3f; // catch a moving vehicle (tickEmpiresSprint)
 				return true;
 			}
 			stopMoving();
-			m_iEmpiresBuildingActionMode = 1;
-			m_flEmpiresBuildingActionUntil = now + 3.0f;
-			m_flEmpiresBuildingActionReadyAt = now + 0.2f;
-			m_flEmpiresBuildingActionPressUntil = 0.0f;
-			m_bEmpiresBuildingActionThrown = false;
+			m_buildingAttack.mode = 1;
+			m_buildingAttack.until = now + 3.0f;
+			m_buildingAttack.readyAt = now + 0.2f;
+			m_buildingAttack.pressUntil = 0.0f;
+			m_buildingAttack.thrown = false;
 			RCBOT_DIAG("[RCBOT2] scout-stun armed userid=%d target=%d dist=%.0f\n", userId,
 				engine->IndexOfEdict(target), dist);
 			return true;
 		}
-		if (m_iEmpiresBuildingActionMode == 1)
+		if (m_buildingAttack.mode == 1)
 		{
-			const bool seismic = m_bEmpiresBuildingActionSeismic;
-			const bool seismicRunning = seismic && m_bEmpiresBuildingActionSeismicRunning &&
-				!m_bEmpiresBuildingActionThrown && m_flEmpiresBuildingActionPressUntil <= 0.0f;
+			const bool seismic = m_seismic.active;
+			const bool seismicRunning = seismic && m_seismic.running &&
+				!m_buildingAttack.thrown && m_buildingAttack.pressUntil <= 0.0f;
 			if (!seismicRunning)
 				stopMoving();
 			Vector aimPoint = targetCenter;
@@ -2346,14 +2370,14 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 			{
 				// Ballistic view pitch from armEmpiresSeismicThrow (bot_empires_seismic.cpp).
 				const Vector eye = getEyePosition();
-				const float yaw = std::atan2(m_vSeismicTrackTargetAt.y - eye.y, m_vSeismicTrackTargetAt.x - eye.x);
-				const float pitchRad = m_flEmpiresSeismicPitch * 3.14159265f / 180.0f;
+				const float yaw = std::atan2(m_seismic.trackTargetAt.y - eye.y, m_seismic.trackTargetAt.x - eye.x);
+				const float pitchRad = m_seismic.pitch * 3.14159265f / 180.0f;
 				aimPoint = eye + Vector(std::cos(yaw) * std::cos(pitchRad), std::sin(yaw) * std::cos(pitchRad),
 					-std::sin(pitchRad)) * 200.0f;
 			}
 			setLookAtTask(LOOK_VECTOR, 0.25f);
 			setLookVector(aimPoint);
-			if (now < m_flEmpiresBuildingActionReadyAt)
+			if (now < m_buildingAttack.readyAt)
 			{
 				if (seismicRunning)
 					stopMoving();
@@ -2369,7 +2393,7 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 				if (!seismicRunning)
 					holdEmpiresHealPosition();
 			}
-			if (seismic && !m_bEmpiresBuildingActionThrown && m_flEmpiresBuildingActionPressUntil <= 0.0f)
+			if (seismic && !m_buildingAttack.thrown && m_buildingAttack.pressUntil <= 0.0f)
 			{
 				QAngle want;
 				VectorAngles(aimPoint - getEyePosition(), want);
@@ -2380,15 +2404,15 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 					// Running throw (5.31.1): sprint toward the target until forward velocity reaches
 					// kRunReleaseMinSpeed, then release so the added speed carries the grenade past
 					// an MG turret's 2000-HU range; stop immediately after pressing attack.
-					setMoveTo(m_vSeismicTrackTargetAt);
-					Vector dir2d(m_vSeismicTrackTargetAt.x - getOrigin().x,
-						m_vSeismicTrackTargetAt.y - getOrigin().y, 0.0f);
+					setMoveTo(m_seismic.trackTargetAt);
+					Vector dir2d(m_seismic.trackTargetAt.x - getOrigin().x,
+						m_seismic.trackTargetAt.y - getOrigin().y, 0.0f);
 					const float dirLen = dir2d.Length2D();
 					Vector vel(0, 0, 0);
 					float fwdSpeed = 0.0f;
 					if (dirLen > 1.0f && CClassInterface::getVelocity(m_pEdict, &vel))
 						fwdSpeed = (vel.x * dir2d.x + vel.y * dir2d.y) / dirLen;
-					const bool runTimeout = (now - m_flEmpiresBuildingActionReadyAt) > 1.25f;
+					const bool runTimeout = (now - m_buildingAttack.readyAt) > 1.25f;
 					if (dPitch > 3.5f || dYaw > 6.0f ||
 						(!runTimeout && fwdSpeed < EmpiresSeismic::kRunReleaseMinSpeed))
 						return true;
@@ -2403,12 +2427,12 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 						return true;
 				}
 			}
-			if (!m_bEmpiresBuildingActionThrown)
+			if (!m_buildingAttack.thrown)
 			{
 				// Press only with the grenade in hand: the 0.75 s after selectWeaponName were not
 				// always enough, the press then went to the rifle (Palmbay 170243: 2x thrown, ammo 3
 				// and refinery health 150 unchanged).
-				if (m_flEmpiresBuildingActionPressUntil <= 0.0f)
+				if (m_buildingAttack.pressUntil <= 0.0f)
 				{
 					const edict_t* active = CClassInterface::getCurrentWeapon(m_pEdict);
 					const char* activeClass = active != nullptr && !active->IsFree() ? active->GetClassName() : nullptr;
@@ -2462,17 +2486,17 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 							}
 						}
 						selectWeaponName(wanted);
-						if (now >= m_flKillSpawnNextBlockLog)
+						if (now >= m_killSpawn.nextBlockLog)
 						{
-							m_flKillSpawnNextBlockLog = now + 1.0f;
+							m_killSpawn.nextBlockLog = now + 1.0f;
 							RCBOT_DIAG("[RCBOT2] building-sticky wait-weapon userid=%d active=%s\n", userId,
 								activeClass != nullptr ? activeClass : "-");
 						}
 						return true;
 					}
-					m_flEmpiresBuildingActionPressUntil = now + 0.45f;
+					m_buildingAttack.pressUntil = now + 0.45f;
 				}
-				if (now < m_flEmpiresBuildingActionPressUntil)
+				if (now < m_buildingAttack.pressUntil)
 				{
 					if (m_pButtons != nullptr)
 						m_pButtons->holdButton(IN_ATTACK, 0.2f);
@@ -2482,9 +2506,9 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 				if (m_pButtons != nullptr)
 					m_pButtons->letGo(IN_ATTACK);
 				m_iButtons &= ~IN_ATTACK;
-				m_bEmpiresBuildingActionThrown = true;
-				m_flEmpiresBuildingActionReadyAt = now + 0.6f;
-				if (seismic && m_flSeismicTrackStart > 0.0f)
+				m_buildingAttack.thrown = true;
+				m_buildingAttack.readyAt = now + 0.6f;
+				if (seismic && m_seismic.trackStart > 0.0f)
 				{
 					RCBOT_DIAG("[RCBOT2] seismic thrown userid=%d target=%d class=%s dist=%.0f health=%d untracked\n",
 						userId, engine->IndexOfEdict(target), targetClass, dist, health);
@@ -2492,23 +2516,23 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 				}
 				if (seismic)
 				{
-					m_iSeismicTrackTarget = engine->IndexOfEdict(target);
-					m_iSeismicTrackHealth = health;
-					m_iSeismicTrackProjectile = 0;
-					m_flSeismicTrackStart = now;
-					m_flSeismicTrackResultAt = 0.0f;
+					m_seismic.trackTarget = engine->IndexOfEdict(target);
+					m_seismic.trackHealth = health;
+					m_seismic.trackProjectile = 0;
+					m_seismic.trackStart = now;
+					m_seismic.trackResultAt = 0.0f;
 					RCBOT_DIAG("[RCBOT2] seismic thrown userid=%d target=%d class=%s dist=%.0f health=%d view_pitch=%.1f view_yaw=%.1f "
-						"eye=(%.0f %.0f %.0f)\n", userId, m_iSeismicTrackTarget, targetClass, dist, health,
+						"eye=(%.0f %.0f %.0f)\n", userId, m_seismic.trackTarget, targetClass, dist, health,
 						AngleNormalize(m_vViewAngles.x), AngleNormalize(m_vViewAngles.y), getEyePosition().x,
 						getEyePosition().y, getEyePosition().z);
 					return true;
 				}
 				RCBOT_DIAG("[RCBOT2] building-sticky thrown userid=%d target=%d class=%s dist=%.0f health=%d\n",
 					userId, engine->IndexOfEdict(target), targetClass, dist, health);
-				if (isVehicleTarget && m_flGrenadeVehicleHitAt <= 0.0f && EmpiresVehicleDamageTotal(target, m_flGrenadeVehicleHpBefore))
+				if (isVehicleTarget && m_grenadeVehicle.hitAt <= 0.0f && EmpiresVehicleDamageTotal(target, m_grenadeVehicle.hpBefore))
 				{
-					m_hGrenadeVehicleHit = target;
-					m_flGrenadeVehicleHitAt = now + 7.5f;
+					m_grenadeVehicle.hit = target;
+					m_grenadeVehicle.hitAt = now + 7.5f;
 				}
 				const edict_t* thrownWep = CClassInterface::getCurrentWeapon(m_pEdict);
 				const char* thrownCls = thrownWep != nullptr && !thrownWep->IsFree() ? thrownWep->GetClassName() : nullptr;
@@ -2523,16 +2547,16 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 					EmpiresLawlietNoteStunThrown(getTeam(), engine->IndexOfEdict(target), dist);
 				return true;
 			}
-			m_hEmpiresBuildingActionTarget = nullptr;
-			m_iEmpiresBuildingActionMode = 0;
-			m_flEmpiresBuildingActionUntil = 0.0f;
-			m_flEmpiresBuildingAttackNext = now + (seismic ? 1.0f : 0.8f);
-			m_flEmpiresSeismicHoldUntil = seismic ? now + 1.2f : 0.0f;
-			m_bEmpiresBuildingActionSeismic = false;
-	m_bEmpiresBuildingActionSeismicRunning = false;
+			m_buildingAttack.target = nullptr;
+			m_buildingAttack.mode = 0;
+			m_buildingAttack.until = 0.0f;
+			m_buildingAttack.next = now + (seismic ? 1.0f : 0.8f);
+			m_seismic.holdUntil = seismic ? now + 1.2f : 0.0f;
+			m_seismic.active = false;
+	m_seismic.running = false;
 			return false;
 		}
-		if (m_iEmpiresBuildingActionMode == 2)
+		if (m_buildingAttack.mode == 2)
 		{
 			bool sabotaged = false;
 			if (readEmpiresEntityBoolProperty(target, "m_bSabotaged", sabotaged) && sabotaged)
@@ -2542,10 +2566,10 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 				m_iButtons &= ~IN_USE;
 				RCBOT_DIAG("[RCBOT2] building-sabotage done userid=%d target=%d class=%s dist=%.0f\n",
 					userId, engine->IndexOfEdict(target), targetClass, dist);
-				m_hEmpiresBuildingActionTarget = nullptr;
-				m_iEmpiresBuildingActionMode = 0;
-				m_flEmpiresBuildingActionUntil = 0.0f;
-				m_flEmpiresBuildingAttackNext = now + 2.0f;
+				m_buildingAttack.target = nullptr;
+				m_buildingAttack.mode = 0;
+				m_buildingAttack.until = 0.0f;
+				m_buildingAttack.next = now + 2.0f;
 				return false;
 			}
 			stopMoving();
@@ -2558,10 +2582,10 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 		}
 	}
 
-	if (now < m_flEmpiresBuildingAttackNext)
+	if (now < m_buildingAttack.next)
 	{
 		// Engineer between two seismic throws: stay put for the next one.
-		if (now < m_flEmpiresSeismicHoldUntil)
+		if (now < m_seismic.holdUntil)
 		{
 			// The navmesh follower rewrites the move target every frame: release the route.
 			if (!m_pSchedules->isEmpty() || m_navigationIntent.active)
@@ -2574,8 +2598,8 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 		}
 		// Between rapid follow-up shots on a building/CV, hold position instead of
 		// letting goal-roam walk away for half a second.
-		if (!m_bEmpiresTurretRocketIsThreat && m_hEmpiresTurretRocketTarget.get() != nullptr &&
-			(m_flEmpiresBuildingAttackNext - now) <= 1.0f)
+		if (!m_turretAttack.rocketIsThreat && m_turretAttack.rocketTarget.get() != nullptr &&
+			(m_buildingAttack.next - now) <= 1.0f)
 		{
 			stopMoving();
 			return true;
@@ -2627,7 +2651,7 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 		}
 		if (stickyWeapon == nullptr || stickyAmmoType < 0 || getAmmo(stickyAmmoType) <= 0)
 		{
-			m_flEmpiresBuildingAttackNext = now + 2.0f;
+			m_buildingAttack.next = now + 2.0f;
 			return false;
 		}
 		edict_t* best = nullptr;
@@ -2687,15 +2711,15 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 			releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::OBJECTIVE_ATTACK, "building-sticky");
 			cancelNavigationAttempt("building-sticky");
 			m_pSchedules->freeMemory();
-			if (m_bEmpiresNavGoalActive)
+			if (m_navGoal.active)
 				endEmpiresNavmeshGoal("drop", "building-sticky", 0.0f);
 			stopMoving();
-			m_hEmpiresBuildingActionTarget = best;
-			m_iEmpiresBuildingActionMode = 1;
-			m_flEmpiresBuildingActionUntil = now + 4.0f;
-			m_flEmpiresBuildingActionReadyAt = now + 0.75f;
-			m_flEmpiresBuildingActionPressUntil = 0.0f;
-			m_bEmpiresBuildingActionThrown = false;
+			m_buildingAttack.target = best;
+			m_buildingAttack.mode = 1;
+			m_buildingAttack.until = now + 4.0f;
+			m_buildingAttack.readyAt = now + 0.75f;
+			m_buildingAttack.pressUntil = 0.0f;
+			m_buildingAttack.thrown = false;
 			selectWeaponName(stickyName);
 			if (bestIsApc)
 				RCBOT_DIAG("[RCBOT2] anti-apc-priority who=rifleman-sticky userid=%d apc=%d chassis=%d dist=%.0f\n",
@@ -2704,7 +2728,7 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 				userId, engine->IndexOfEdict(best), bestClass, bestDist, bestHealth, getAmmo(stickyAmmoType));
 			return true;
 		}
-		m_flEmpiresBuildingAttackNext = now + 1.0f;
+		m_buildingAttack.next = now + 1.0f;
 		return false;
 	}
 
@@ -2770,9 +2794,9 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 				bestVehicleDist = dist;
 			}
 			// Why a scout near an enemy vehicle does not go for it (every 10 s at most).
-			if (!vehicleGrenadesElsewhere && (bestVehicle == nullptr || !stunReady) && nearestAny < 1500.0f && now >= m_flKillSpawnNextBlockLog)
+			if (!vehicleGrenadesElsewhere && (bestVehicle == nullptr || !stunReady) && nearestAny < 1500.0f && now >= m_killSpawn.nextBlockLog)
 			{
-				m_flKillSpawnNextBlockLog = now + 10.0f;
+				m_killSpawn.nextBlockLog = now + 10.0f;
 				RCBOT_DIAG("[RCBOT2] scout-stun skip userid=%d reason=%s nearest=%.0f seen=%.0f\n", userId,
 					stunWeapon == nullptr ? "no-weapon" : (!stunReady ? "no-ammo" :
 					(nearestSeen < kScoutStunApproach ? "moving" : (nearestSeen < 1.0e9f ? "far" : "no-sight"))), nearestAny, nearestSeen < 1.0e9f ? nearestSeen : -1.0f);
@@ -2782,14 +2806,14 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 				releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::OBJECTIVE_ATTACK, "scout-stun");
 				cancelNavigationAttempt("scout-stun");
 				m_pSchedules->freeMemory();
-				if (m_bEmpiresNavGoalActive)
+				if (m_navGoal.active)
 					endEmpiresNavmeshGoal("drop", "scout-stun", 0.0f);
 				// Walk up with the grenade out (mode 3), throw from <= kScoutStunThrow (mode 1).
-				m_hEmpiresBuildingActionTarget = bestVehicle;
-				m_iEmpiresBuildingActionMode = 3;
-				m_flEmpiresBuildingActionUntil = now + 8.0f;
-				m_flEmpiresBuildingActionPressUntil = 0.0f;
-				m_bEmpiresBuildingActionThrown = false;
+				m_buildingAttack.target = bestVehicle;
+				m_buildingAttack.mode = 3;
+				m_buildingAttack.until = now + 8.0f;
+				m_buildingAttack.pressUntil = 0.0f;
+				m_buildingAttack.thrown = false;
 				selectWeaponName(stunName);
 				RCBOT_DIAG("[RCBOT2] scout-stun approach userid=%d target=%d dist=%.0f ammo=%d\n",
 					userId, engine->IndexOfEdict(bestVehicle), bestVehicleDist, getAmmo(stunAmmoType));
@@ -2833,7 +2857,7 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 			bool canSabotage = true;
 			if (readEmpiresEntityBoolProperty(e, "m_bCanBeSabotaged", canSabotage) && !canSabotage)
 				continue;
-			if (index == m_iSabotageSkipEntity && now < m_flSabotageSkipUntil)
+			if (index == m_buildingAttack.sabotageSkipEntity && now < m_buildingAttack.sabotageSkipUntil)
 				continue;
 			const Vector at = CBotGlobals::entityOrigin(e);
 			const float dist = empiresNavGoalDistance2D(origin, at);
@@ -2857,20 +2881,20 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 			releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::OBJECTIVE_ATTACK, "building-sabotage");
 			cancelNavigationAttempt("building-sabotage");
 			m_pSchedules->freeMemory();
-			if (m_bEmpiresNavGoalActive)
+			if (m_navGoal.active)
 				endEmpiresNavmeshGoal("drop", "building-sabotage", 0.0f);
 			stopMoving();
-			m_hEmpiresBuildingActionTarget = best;
-			m_iEmpiresBuildingActionMode = 2;
-			m_flEmpiresBuildingActionUntil = now + 8.0f;
-			m_flEmpiresBuildingActionReadyAt = now;
-			m_flEmpiresBuildingActionPressUntil = 0.0f;
-			m_bEmpiresBuildingActionThrown = false;
+			m_buildingAttack.target = best;
+			m_buildingAttack.mode = 2;
+			m_buildingAttack.until = now + 8.0f;
+			m_buildingAttack.readyAt = now;
+			m_buildingAttack.pressUntil = 0.0f;
+			m_buildingAttack.thrown = false;
 			RCBOT_DIAG("[RCBOT2] building-sabotage start userid=%d target=%d class=%s dist=%.0f\n",
 				userId, engine->IndexOfEdict(best), bestClass, bestDist);
 			return true;
 		}
-		m_flEmpiresBuildingAttackNext = now + 1.0f;
+		m_buildingAttack.next = now + 1.0f;
 		return false;
 	}
 
@@ -2898,7 +2922,7 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 	int humanOrderTargetEnt = 0;
 	const bool hasHumanAttackTarget = hasActiveHumanCommanderOrder(&humanOrderType, &humanOrderTargetEnt) &&
 		humanOrderType == EmpiresPriority::kOrderAttackTarget && humanOrderTargetEnt > 0;
-	edict_t* breachWallEdict = (m_flEmpiresBreachWallUntil > now) ? m_hEmpiresBreachWall.get() : nullptr;
+	edict_t* breachWallEdict = (m_wallDeconstruct.breachWallUntil > now) ? m_wallDeconstruct.breachWall.get() : nullptr;
 
 	struct TargetCandidate
 	{
@@ -3005,7 +3029,7 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 				RCBOT_DIAG("[RCBOT2] anti-apc-priority who=grenadier-rpg userid=%d apc=%d chassis=%d dist=%.0f\n",
 					userId, engine->IndexOfEdict(c.edict), c.chassis, c.dist);
 			RCBOT_DIAG("[RCBOT2] building-rpg armed userid=%d target=%d class=%s dist=%.0f health=%d ammo=%d\n",
-				userId, engine->IndexOfEdict(c.edict), c.className, c.dist, c.health, m_iEmpiresTurretRocketAmmo);
+				userId, engine->IndexOfEdict(c.edict), c.className, c.dist, c.health, m_turretAttack.rocketAmmo);
 			return true;
 		}
 	}
@@ -3017,7 +3041,7 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 			continue;
 		if (requestEmpiresMineFireOnce())
 		{
-			m_flEmpiresBuildingAttackNext = now + 2.5f;
+			m_buildingAttack.next = now + 2.5f;
 			RCBOT_DIAG("[RCBOT2] wall-breach mine userid=%d target=%d class=%s dist=%.0f\n",
 				userId, engine->IndexOfEdict(c.edict), c.className, c.dist);
 			return true;
@@ -3069,9 +3093,9 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 					EmpiresTeamIntelReportSight(this, c.edict);
 				else if (!EmpiresTeamIntelKnownPos(team, c.edict, knownAt))
 				{
-					if (now >= m_flMortarHiddenLogAt)
+					if (now >= m_mortar.hiddenLogAt)
 					{
-						m_flMortarHiddenLogAt = now + 10.0f;
+						m_mortar.hiddenLogAt = now + 10.0f;
 						RCBOT_DIAG("[RCBOT2] building-mortar skip userid=%d target=%d class=%s dist=%.0f reason=not-known\n",
 							userId, engine->IndexOfEdict(c.edict), c.className, c.dist);
 					}
@@ -3087,12 +3111,12 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 				continue;
 			cancelNavigationAttempt("building-mortar");
 			m_pSchedules->freeMemory();
-			if (m_bEmpiresNavGoalActive)
+			if (m_navGoal.active)
 				endEmpiresNavmeshGoal("drop", "building-mortar", 0.0f);
 			stopMoving();
 			if (requestEmpiresMortarAtPointOnce(targetPoint, true))
 			{
-				m_flEmpiresBuildingAttackNext = now + 2.0f;
+				m_buildingAttack.next = now + 2.0f;
 				if (c.isApc)
 					RCBOT_DIAG("[RCBOT2] anti-apc-priority who=grenadier-mortar userid=%d apc=%d chassis=%d dist=%.0f\n",
 						userId, engine->IndexOfEdict(c.edict), c.chassis, c.dist);
@@ -3149,12 +3173,12 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 				{
 					cancelNavigationAttempt("infantry-mortar");
 					m_pSchedules->freeMemory();
-					if (m_bEmpiresNavGoalActive)
+					if (m_navGoal.active)
 						endEmpiresNavmeshGoal("drop", "infantry-mortar", 0.0f);
 					stopMoving();
 					if (requestEmpiresMortarAtPointOnce(targetPoint, true))
 					{
-						m_flEmpiresBuildingAttackNext = now + 2.2f;
+						m_buildingAttack.next = now + 2.2f;
 						RCBOT_DIAG("[RCBOT2] infantry-mortar fire userid=%d score=%d dist=%.0f\n",
 							userId, bestScore, empiresNavGoalDistance2D(origin, bestInfTarget));
 						return true;
@@ -3164,7 +3188,7 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 		}
 	}
 
-	m_flEmpiresBuildingAttackNext = now + 1.5f;
+	m_buildingAttack.next = now + 1.5f;
 	return false;
 }
 
@@ -3180,39 +3204,39 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 	const float now = gpGlobals->curtime;
 
 	// Holding a capture point: stay put until the hold ends.
-	if (m_flEmpiresNavGoalHoldUntil > now && m_pSchedules->isEmpty() && m_iEmpiresDefendHoldEntity > 0)
+	if (m_navGoal.holdUntil > now && m_pSchedules->isEmpty() && m_navGoal.defendHoldEntity > 0)
 	{
 		const CEmpiresMod* pHoldMod = static_cast<const CEmpiresMod*>(CBotGlobals::getCurrentMod());
 		bool alarm = false;
 		for (const CEmpiresMod::CapturePointObservation& point : pHoldMod->getCapturePoints())
-			if (point.entityIndex == m_iEmpiresDefendHoldEntity)
+			if (point.entityIndex == m_navGoal.defendHoldEntity)
 			{
 				alarm = empiresPointUnderAttack(point, team) &&
-					empiresNavGoalDistance2D(getOrigin(), m_vEmpiresDefendHoldOrigin) > 200.0f;
+					empiresNavGoalDistance2D(getOrigin(), m_navGoal.defendHoldOrigin) > 200.0f;
 				break;
 			}
 		if (alarm)
 		{
 			RCBOT_DIAG("[RCBOT2] goal-roam defend-hold-break userid=%d entity=%d reason=alarm\n",
-				engine->GetPlayerUserId(m_pEdict), m_iEmpiresDefendHoldEntity);
-			m_flEmpiresNavGoalHoldUntil = 0.0f;
+				engine->GetPlayerUserId(m_pEdict), m_navGoal.defendHoldEntity);
+			m_navGoal.holdUntil = 0.0f;
 		}
 		else
 			handleEmpiresDefendMines(now);
 	}
-	if (m_flEmpiresNavGoalHoldUntil > now && m_pSchedules->isEmpty())
+	if (m_navGoal.holdUntil > now && m_pSchedules->isEmpty())
 	{
-		if (m_bEmpiresNavGoalArrivedAtCapture)
+		if (m_navGoal.arrivedAtCapture)
 		{
 			const CEmpiresMod* pMod = static_cast<const CEmpiresMod*>(CBotGlobals::getCurrentMod());
 			for (const CEmpiresMod::CapturePointObservation& point : pMod->getCapturePoints())
 			{
-				if (point.entityIndex != m_iEmpiresNavGoalEntity)
+				if (point.entityIndex != m_navGoal.entity)
 					continue;
 				if (point.teamOwnerKnown && point.teamOwner == team)
 				{
-					m_bEmpiresNavGoalArrivedAtCapture = false;
-					m_flEmpiresNavGoalHoldUntil = 0.0f;
+					m_navGoal.arrivedAtCapture = false;
+					m_navGoal.holdUntil = 0.0f;
 					const std::string detail = "point=" +
 						std::to_string(point.pointIndex) + ";navmesh-goal";
 					EmpiresAnalysis::RecordBotEvent(this, "CAPTURE_COMPLETED",
@@ -3222,43 +3246,43 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 				const Vector anchor = point.groundApproachKnown ? point.groundApproachOrigin : point.origin;
 				const float dist2D = empiresNavGoalDistance2D(getOrigin(), anchor);
 				EmpiresGoalRoam::CaptureHoldTracker tr;
-				tr.lastProgressAt = m_flCaptureHoldProgressAt;
-				tr.lastProgress = m_iCaptureHoldProgress;
-				tr.nudged = m_bCaptureHoldNudged;
+				tr.lastProgressAt = m_navGoal.captureHoldProgressAt;
+				tr.lastProgress = m_navGoal.captureHoldProgress;
+				tr.nudged = m_navGoal.captureHoldNudged;
 				const EmpiresGoalRoam::CaptureHoldAction action = EmpiresGoalRoam::TickCaptureHoldProgress(
 					tr, now, point.progressKnown, point.progress, dist2D);
-				m_flCaptureHoldProgressAt = tr.lastProgressAt;
-				m_iCaptureHoldProgress = tr.lastProgress;
-				m_bCaptureHoldNudged = tr.nudged;
+				m_navGoal.captureHoldProgressAt = tr.lastProgressAt;
+				m_navGoal.captureHoldProgress = tr.lastProgress;
+				m_navGoal.captureHoldNudged = tr.nudged;
 				if (action == EmpiresGoalRoam::CAPTURE_HOLD_NUDGE_CLOSER)
 				{
 					RCBOT_DIAG("[RCBOT2] stall-escalate who=capture-hold stage=1 reason=no-progress userid=%d entity=%d dist=%.0f progress=%d\n",
 						engine->GetPlayerUserId(m_pEdict), point.entityIndex, dist2D, point.progress);
 					if (!requestNavigation(anchor, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, point.entityIndex))
 						setMoveTo(anchor);
-					m_flEmpiresNavGoalHoldUntil = (std::max)(m_flEmpiresNavGoalHoldUntil, now + 10.0f);
+					m_navGoal.holdUntil = (std::max)(m_navGoal.holdUntil, now + 10.0f);
 				}
 				else if (action == EmpiresGoalRoam::CAPTURE_HOLD_END_STALLED)
 				{
 					RCBOT_DIAG("[RCBOT2] stall-escalate who=capture-hold stage=2 reason=no-progress userid=%d entity=%d dist=%.0f progress=%d\n",
 						engine->GetPlayerUserId(m_pEdict), point.entityIndex, dist2D, point.progress);
-					m_bEmpiresNavGoalArrivedAtCapture = false;
-					m_flEmpiresNavGoalHoldUntil = 0.0f;
+					m_navGoal.arrivedAtCapture = false;
+					m_navGoal.holdUntil = 0.0f;
 				}
 				break;
 			}
 		}
-		if (m_flEmpiresNavGoalHoldUntil > now)
+		if (m_navGoal.holdUntil > now)
 			return true;
 	}
-	m_flEmpiresNavGoalHoldUntil = 0.0f;
-	m_bEmpiresNavGoalArrivedAtCapture = false;
-	m_iEmpiresDefendHoldEntity = -1;
-	m_flEmpiresDefendMineAimUntil = 0.0f;
+	m_navGoal.holdUntil = 0.0f;
+	m_navGoal.arrivedAtCapture = false;
+	m_navGoal.defendHoldEntity = -1;
+	m_navGoal.defendMineAimUntil = 0.0f;
 
 	// Boarded a vehicle with a running goal: end it without a failure penalty, a foot
 	// route from the seat position would only fail.
-	if (m_bEmpiresNavGoalActive && EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0)
+	if (m_navGoal.active && EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0)
 	{
 		endEmpiresNavmeshGoal("drop", "in-vehicle", 0.0f);
 		cancelNavigationAttempt("goal-roam-drop");
@@ -3266,47 +3290,47 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 		return true;
 	}
 
-	if (m_bEmpiresNavGoalActive)
+	if (m_navGoal.active)
 	{
 		// Target still valid?
 		const char* dropReason = nullptr;
-		edict_t* pTarget = m_iEmpiresNavGoalEntity > 0 ?
-			INDEXENT(m_iEmpiresNavGoalEntity) : nullptr;
+		edict_t* pTarget = m_navGoal.entity > 0 ?
+			INDEXENT(m_navGoal.entity) : nullptr;
 		if (pTarget == nullptr || pTarget->IsFree() ||
 			pTarget->GetClassName() == nullptr ||
-			std::strcmp(pTarget->GetClassName(), m_szEmpiresNavGoalClass) != 0)
+			std::strcmp(pTarget->GetClassName(), m_navGoal.cls) != 0)
 		{
 			dropReason = "entity-gone";
 		}
-		else if (m_iEmpiresNavGoalType == NAVGOAL_CAPTURE)
+		else if (m_navGoal.type == NAVGOAL_CAPTURE)
 		{
 			const CEmpiresMod* pMod = static_cast<const CEmpiresMod*>(CBotGlobals::getCurrentMod());
 			for (const CEmpiresMod::CapturePointObservation& point : pMod->getCapturePoints())
 			{
-				if (point.entityIndex != m_iEmpiresNavGoalEntity)
+				if (point.entityIndex != m_navGoal.entity)
 					continue;
 				if (point.teamOwnerKnown && point.teamOwner == team)
 					dropReason = "captured-by-team";
 				break;
 			}
 		}
-		else if (m_iEmpiresNavGoalType == NAVGOAL_DEFEND)
+		else if (m_navGoal.type == NAVGOAL_DEFEND)
 		{
 			const CEmpiresMod* pMod = static_cast<const CEmpiresMod*>(CBotGlobals::getCurrentMod());
 			for (const CEmpiresMod::CapturePointObservation& point : pMod->getCapturePoints())
 			{
-				if (point.entityIndex != m_iEmpiresNavGoalEntity)
+				if (point.entityIndex != m_navGoal.entity)
 					continue;
 				if (EmpiresGoalRoam::DefendPointLost(point.teamOwnerKnown, point.teamOwner, team))
 					dropReason = "point-lost";
 				else if (empiresPointUnderAttack(point, team) &&
-					empiresNavGoalDistance2D(m_vEmpiresNavGoalOrigin,
+					empiresNavGoalDistance2D(m_navGoal.origin,
 						point.groundApproachKnown ? point.groundApproachOrigin : point.origin) > 200.0f)
 					dropReason = "alarm";
 				break;
 			}
 		}
-		else if (m_iEmpiresNavGoalType == NAVGOAL_BUILDING)
+		else if (m_navGoal.type == NAVGOAL_BUILDING)
 		{
 			int buildingTeam = -1, health = 0;
 			if ((readEmpiresEntityIntProperty(pTarget, "m_iTeamNum", buildingTeam) &&
@@ -3314,12 +3338,12 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 				!readEmpiresEntityIntProperty(pTarget, "m_iHealth", health) || health <= 0)
 				dropReason = "building-gone-or-friendly";
 		}
-		else if (m_iEmpiresNavGoalType == NAVGOAL_COMMANDER)
+		else if (m_navGoal.type == NAVGOAL_COMMANDER)
 		{
 			if (!EmpiresVehicleAlive(this, pTarget))
 				dropReason = "commander-dead";
 		}
-		else if (m_iEmpiresNavGoalType == NAVGOAL_REPAIR)
+		else if (m_navGoal.type == NAVGOAL_REPAIR)
 		{
 			int health = 0, maxHealth = 0;
 			if (!readEmpiresEntityIntProperty(pTarget, "m_iHealth", health) ||
@@ -3332,41 +3356,41 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 		{
 			// Dropped right after the pick: the target was never valid; wait before the next pick so no
 			// drop reason can loop every think (palmbay 20261128-145417, bot_empires_goal_roam.h).
-			const float sincePick = now - m_flEmpiresNavGoalStart;
-			const float wait = EmpiresGoalRoam::QuickDropDelay(sincePick, m_iEmpiresNavGoalQuickDrops);
+			const float sincePick = now - m_navGoal.start;
+			const float wait = EmpiresGoalRoam::QuickDropDelay(sincePick, m_navGoal.quickDrops);
 			endEmpiresNavmeshGoal("drop", dropReason, 0.0f);
 			cancelNavigationAttempt("goal-roam-drop");
 			m_pSchedules->freeMemory();
 			if (wait > 0.0f)
 			{
-				m_flEmpiresNavGoalNextPick = now + wait;
+				m_navGoal.nextPick = now + wait;
 				RCBOT_DIAG("[RCBOT2] goal-roam quick-drop userid=%d reason=%s since_pick=%.1f wait=%.0f streak=%d\n",
-					engine->GetPlayerUserId(m_pEdict), dropReason, sincePick, wait, m_iEmpiresNavGoalQuickDrops);
+					engine->GetPlayerUserId(m_pEdict), dropReason, sincePick, wait, m_navGoal.quickDrops);
 			}
 			return true;
 		}
 
 		const Vector origin = getOrigin();
-		const float dist = empiresNavGoalDistance2D(origin, m_vEmpiresNavGoalOrigin);
-		const bool defendPatrol = m_iEmpiresNavGoalType == NAVGOAL_DEFEND && rcbot_empires_defend_patrol.GetBool();
-		const float radius = defendPatrol ? kNavGoalDefendPatrolRadius : empiresNavGoalArriveRadius(m_iEmpiresNavGoalType);
+		const float dist = empiresNavGoalDistance2D(origin, m_navGoal.origin);
+		const bool defendPatrol = m_navGoal.type == NAVGOAL_DEFEND && rcbot_empires_defend_patrol.GetBool();
+		const float radius = defendPatrol ? kNavGoalDefendPatrolRadius : empiresNavGoalArriveRadius(m_navGoal.type);
 		// Swimming 125 under a boat deck counted as arrived; the bot held there and drowned
 		// (emp_palmbay cp_boat, run 20261122-050235-...-p49931).
-		const bool closeInHeight = std::fabs(origin.z - m_vEmpiresNavGoalOrigin.z) < 150.0f &&
-			!(CClassInterface::getWaterLevel(m_pEdict) >= 1 && m_vEmpiresNavGoalOrigin.z - origin.z > 64.0f);
+		const bool closeInHeight = std::fabs(origin.z - m_navGoal.origin.z) < 150.0f &&
+			!(CClassInterface::getWaterLevel(m_pEdict) >= 1 && m_navGoal.origin.z - origin.z > 64.0f);
 		const bool drained = m_pSchedules->isEmpty();
 		// Repair needs the building's floor: the kit reaches 100 (as_escort: a route
 		// that ended one storey above turret 292 counted as arrived).
-		const bool repair = m_iEmpiresNavGoalType == NAVGOAL_REPAIR;
+		const bool repair = m_navGoal.type == NAVGOAL_REPAIR;
 		// Flags too: a route that ended on the sea floor 312 under the boat deck (palmbay cp_boat)
 		// counted as arrived and the bot held there until it drowned (reverse-engineering/notes/maps.md).
-		const bool needHeight = repair || m_iEmpiresNavGoalType == NAVGOAL_CAPTURE ||
-			m_iEmpiresNavGoalType == NAVGOAL_DEFEND;
+		const bool needHeight = repair || m_navGoal.type == NAVGOAL_CAPTURE ||
+			m_navGoal.type == NAVGOAL_DEFEND;
 		if ((dist <= radius && closeInHeight) || (drained && dist <= radius * 2.0f && (!needHeight || closeInHeight)))
 		{
-			const bool capture = m_iEmpiresNavGoalType == NAVGOAL_CAPTURE;
-			const bool defend = m_iEmpiresNavGoalType == NAVGOAL_DEFEND;
-			const int heldEntity = m_iEmpiresNavGoalEntity;
+			const bool capture = m_navGoal.type == NAVGOAL_CAPTURE;
+			const bool defend = m_navGoal.type == NAVGOAL_DEFEND;
+			const int heldEntity = m_navGoal.entity;
 			endEmpiresNavmeshGoal("arrive", drained ? "route-complete" : "in-radius",
 				capture || defend ? 0.0f : kNavGoalArrivedAvoid);
 			if (defend)
@@ -3374,13 +3398,13 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 				cancelNavigationAttempt("goal-roam-arrive");
 				m_pSchedules->freeMemory();
 				const float holdSeconds = defendPatrol ? kNavGoalDefendPatrolHold : kNavGoalCaptureHold;
-				m_flEmpiresNavGoalHoldUntil = now + holdSeconds;
-				m_iEmpiresDefendHoldEntity = heldEntity;
-				m_vEmpiresDefendHoldOrigin = m_vEmpiresNavGoalOrigin;
+				m_navGoal.holdUntil = now + holdSeconds;
+				m_navGoal.defendHoldEntity = heldEntity;
+				m_navGoal.defendHoldOrigin = m_navGoal.origin;
 				const CEmpiresMod* pHeldMod = static_cast<const CEmpiresMod*>(CBotGlobals::getCurrentMod());
 				for (const CEmpiresMod::CapturePointObservation& point : pHeldMod->getCapturePoints())
 					if (point.entityIndex == heldEntity)
-						m_vEmpiresDefendHoldOrigin = point.groundApproachKnown ? point.groundApproachOrigin : point.origin;
+						m_navGoal.defendHoldOrigin = point.groundApproachKnown ? point.groundApproachOrigin : point.origin;
 				RCBOT_DIAG("[RCBOT2] goal-roam defend-hold userid=%d entity=%d seconds=%.0f\n",
 					engine->GetPlayerUserId(m_pEdict), heldEntity, holdSeconds);
 				return true;
@@ -3391,37 +3415,37 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 			{
 				// Hand over to the nearby Engineer support now, before the next
 				// goal pick takes the bot away again.
-				m_flEmpiresNextEngineerSupportTime = 0.0f;
-				m_flEmpiresNavGoalNextPick = now + 3.0f;
+				m_engSupport.nextTime = 0.0f;
+				m_navGoal.nextPick = now + 3.0f;
 			}
 			if (capture)
 			{
-				m_flEmpiresNavGoalHoldUntil = now + kNavGoalCaptureHold;
-				m_bEmpiresNavGoalArrivedAtCapture = true;
-				m_flCaptureHoldProgressAt = now;
-				m_iCaptureHoldProgress = -1;
-				m_bCaptureHoldNudged = false;
+				m_navGoal.holdUntil = now + kNavGoalCaptureHold;
+				m_navGoal.arrivedAtCapture = true;
+				m_navGoal.captureHoldProgressAt = now;
+				m_navGoal.captureHoldProgress = -1;
+				m_navGoal.captureHoldNudged = false;
 				const CEmpiresMod* pCapMod = static_cast<const CEmpiresMod*>(CBotGlobals::getCurrentMod());
 				for (const CEmpiresMod::CapturePointObservation& point : pCapMod->getCapturePoints())
 				{
-					if (point.entityIndex == m_iEmpiresNavGoalEntity && point.progressKnown)
+					if (point.entityIndex == m_navGoal.entity && point.progressKnown)
 					{
-						m_iCaptureHoldProgress = point.progress;
+						m_navGoal.captureHoldProgress = point.progress;
 						break;
 					}
 				}
 				const std::string startDetail = "entity=" +
-					std::to_string(m_iEmpiresNavGoalEntity) + ";navmesh-goal";
+					std::to_string(m_navGoal.entity) + ";navmesh-goal";
 				EmpiresAnalysis::RecordBotEvent(this, "CAPTURE_STARTED",
 					nullptr, startDetail.c_str());
 				RCBOT_DIAG("[RCBOT2] goal-roam hold userid=%d entity=%d seconds=%.0f\n",
-					engine->GetPlayerUserId(m_pEdict), m_iEmpiresNavGoalEntity,
+					engine->GetPlayerUserId(m_pEdict), m_navGoal.entity,
 					kNavGoalCaptureHold);
 			}
 			return true;
 		}
 
-		if (now > m_flEmpiresNavGoalDeadline)
+		if (now > m_navGoal.deadline)
 		{
 			endEmpiresNavmeshGoal("fail", "timeout", kNavGoalFailAvoid);
 			cancelNavigationAttempt("goal-roam-timeout");
@@ -3451,7 +3475,7 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 				gin.valid = myGoal != nullptr && myGoal->entity > 0 && !isEmpiresEngineerClass() &&
 					!isEmpiresMineActionActive() &&
 					!commanderDutyBlocksSideTasks() && !EmpiresLawlietBlocksSideTasks(team, selfClient) &&
-					m_iEmpiresNavGoalType != NAVGOAL_REPAIR && m_iEmpiresNavGoalType != NAVGOAL_DEFEND;
+					m_navGoal.type != NAVGOAL_REPAIR && m_navGoal.type != NAVGOAL_DEFEND;
 				gin.goalDist = dist;
 				if (gin.enabled && gin.valid)
 				{
@@ -3569,40 +3593,40 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 					engine->GetPlayerUserId(m_pEdict), prevBuddy);
 			}
 			clearNavigationAttemptCooldownForStartAnchorRetry();
-			requestNavigation(m_vEmpiresNavGoalOrigin, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY,
-				m_iEmpiresNavGoalEntity);
+			requestNavigation(m_navGoal.origin, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY,
+				m_navGoal.entity);
 			return true;
 		}
 
 		// A stuck that taught the mesh a new block (door, crate, wall) makes the next
 		// route different: that retry is free. as_escort BE base: gate, crate and
 		// wall used up both retries although each one moved the route.
-		const bool learned = RCBotNavMesh::BlockGeneration() != m_uEmpiresNavGoalBlockMark;
-		if (m_iEmpiresNavGoalAttempts == 0 && !learned && (now - m_flEmpiresNavGoalStart) < 0.5f &&
+		const bool learned = RCBotNavMesh::BlockGeneration() != m_navGoal.blockMark;
+		if (m_navGoal.attempts == 0 && !learned && (now - m_navGoal.start) < 0.5f &&
 			!hasSomeConditions(CONDITION_SEE_CUR_ENEMY) && m_pEnemy.get() == nullptr)
 		{
 			endEmpiresNavmeshGoal("fail", "no-path", kNavGoalFailAvoid);
 			return true;
 		}
-		if (m_iEmpiresNavGoalAttempts < kNavGoalMaxAttempts &&
-			(learned || m_iEmpiresNavGoalRetries < kNavGoalMaxRetries))
+		if (m_navGoal.attempts < kNavGoalMaxAttempts &&
+			(learned || m_navGoal.retries < kNavGoalMaxRetries))
 		{
 			if (!EmpiresHeavyBudgetCanStart(false, dist))
 				return true; // defer long retry to next server tick (+15 ms) without consuming attempt
 			if (!learned)
-				++m_iEmpiresNavGoalRetries;
-			++m_iEmpiresNavGoalAttempts;
-			m_uEmpiresNavGoalBlockMark = RCBotNavMesh::BlockGeneration();
+				++m_navGoal.retries;
+			++m_navGoal.attempts;
+			m_navGoal.blockMark = RCBotNavMesh::BlockGeneration();
 			// This is a bounded, deliberate retry after the previous route
 			// drained; do not spend it on the same attempt's failure cooldown.
 			clearNavigationAttemptCooldownForStartAnchorRetry();
 			RCBOT_DIAG("[RCBOT2] goal-roam retry userid=%d type=%s entity=%d attempt=%d learned=%d dist=%.0f\n",
 				engine->GetPlayerUserId(m_pEdict),
-				empiresNavGoalTypeName(m_iEmpiresNavGoalType),
-				m_iEmpiresNavGoalEntity, m_iEmpiresNavGoalAttempts, learned ? 1 : 0, dist);
-			if (requestNavigation(m_vEmpiresNavGoalOrigin,
+				empiresNavGoalTypeName(m_navGoal.type),
+				m_navGoal.entity, m_navGoal.attempts, learned ? 1 : 0, dist);
+			if (requestNavigation(m_navGoal.origin,
 				RCBotNavigation::NavigationPolicy::NAVMESH_ONLY,
-				m_iEmpiresNavGoalEntity))
+				m_navGoal.entity))
 				return true;
 			endEmpiresNavmeshGoal("fail", "request-rejected", kNavGoalFailAvoid);
 			return true;
@@ -3612,7 +3636,7 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 		return true;
 	}
 
-	if (!m_pSchedules->isEmpty() || now < m_flEmpiresNavGoalNextPick)
+	if (!m_pSchedules->isEmpty() || now < m_navGoal.nextPick)
 		return false;
 
 	// Wave 9: Combined-arms tank support — pushing infantry without a conflicting human order
@@ -3660,7 +3684,7 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 				else
 					toMe = Vector(std::cos(sideAng), std::sin(sideAng), 0.0f);
 				const Vector stageSpot = tPos + toMe * 300.0f;
-				m_flEmpiresNavGoalNextPick = now + 2.5f;
+				m_navGoal.nextPick = now + 2.5f;
 				if (RCBotNavMesh::IsLoaded() &&
 					requestNavigation(stageSpot, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
 				{
@@ -3674,13 +3698,13 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 
 	// Wave 1 rollout lag stagger: spread the very first route planning across ~3.6 s by bot index
 	// so 22-31 bots do not spike A* pathfinding on the same frame after round start.
-	if (!m_bEmpiresInitialRolloutStaggered && m_pEdict != nullptr && engine != nullptr)
+	if (!m_normalStart.initialRolloutStaggered && m_pEdict != nullptr && engine != nullptr)
 	{
-		m_bEmpiresInitialRolloutStaggered = true;
+		m_normalStart.initialRolloutStaggered = true;
 		const float stagger = EmpiresCommanderEconomy::RolloutStaggerDelay(engine->IndexOfEdict(m_pEdict));
 		if (stagger > 0.01f)
 		{
-			m_flEmpiresNavGoalNextPick = now + stagger;
+			m_navGoal.nextPick = now + stagger;
 			if (m_deploy.nextSearch < now + stagger)
 				m_deploy.nextSearch = now + stagger + 1.0f;
 			if (m_vehicle.nextDecision < now + stagger)
@@ -3693,7 +3717,7 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 	// the origin is not a world position, so planning on foot fails with start-area-not-found.
 	if (EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0)
 	{
-		m_flEmpiresNavGoalNextPick = now + 2.0f;
+		m_navGoal.nextPick = now + 2.0f;
 		return false;
 	}
 
@@ -3726,10 +3750,12 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 	const Vector origin = getOrigin();
 	const int userId = engine->GetPlayerUserId(m_pEdict);
 
+	const unsigned curBlockGen = RCBotNavMesh::BlockGeneration();
 	auto avoided = [&](const int entity)
 	{
-		for (const EmpiresNavGoalAvoid& slot : m_EmpiresNavGoalAvoid)
-			if (slot.entity == entity && slot.until > now)
+		for (const EmpiresNavGoalAvoid& slot : m_navGoal.avoid)
+			if (slot.entity == entity && EmpiresGoalRoam::NoPathAvoidStillActive(
+				now, slot.until, slot.resetOnBlockGen, slot.blockGen, curBlockGen))
 				return true;
 		return false;
 	};
@@ -3740,7 +3766,8 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 	const CEmpiresMod* pMod = static_cast<const CEmpiresMod*>(CBotGlobals::getCurrentMod());
 	for (const CEmpiresMod::CapturePointObservation& point : pMod->getCapturePoints())
 	{
-		if (!point.originKnown || point.entityIndex <= 0 || avoided(point.entityIndex))
+		if (!point.originKnown || point.entityIndex <= 0 || avoided(point.entityIndex) ||
+			EmpiresTeamDirectorIsFlagNoPath(team, point.entityIndex, curBlockGen))
 			continue;
 		const bool cappableKnown = team == EMP_TEAM_NF ? point.nfCappableKnown : point.beCappableKnown;
 		const int cappable = team == EMP_TEAM_NF ? point.nfCappable : point.beCappable;
@@ -3825,9 +3852,9 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 			const char* classProperty = nullptr;
 			const bool grenadier = readEmpiresClass(m_pEdict, classId, classDesired, classDesiredKnown,
 				classProperty) && classId == EMP_CLASS_GRENADIER;
-			const bool layMines = grenadier && countOwnEmpiresMines() < 8 && now >= m_flEmpiresDefendMineNext;
+			const bool layMines = grenadier && countOwnEmpiresMines() < 8 && now >= m_navGoal.defendMineNext;
 			Vector spot;
-			if (!layMines && pickEmpiresDefendSpot(guard.origin, (m_iEmpiresNavGoalPicks + teamRank) % 2 == 0, spot))
+			if (!layMines && pickEmpiresDefendSpot(guard.origin, (m_navGoal.picks + teamRank) % 2 == 0, spot))
 			{
 				RCBOT_DIAG("[RCBOT2] goal-roam defend-spot userid=%d entity=%d flag=(%.0f %.0f %.0f) spot=(%.0f %.0f %.0f) dist=%.0f dz=%.0f\n",
 					userId, guard.entity, guard.origin.x, guard.origin.y, guard.origin.z, spot.x, spot.y, spot.z,
@@ -3862,16 +3889,16 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 			if (alertClass != nullptr && rcbot_empires_goal_alert_respect_avoid.GetBool() &&
 				avoided(board->alert.entity))
 			{
-				if (m_iEmpiresNavGoalAlertSkipEntity != board->alert.entity)
+				if (m_navGoal.alertSkipEntity != board->alert.entity)
 				{
-					m_iEmpiresNavGoalAlertSkipEntity = board->alert.entity;
+					m_navGoal.alertSkipEntity = board->alert.entity;
 					RCBOT_DIAG("[RCBOT2] stall-escalate who=goal-roam stage=2 reason=base-alert-unreachable userid=%d entity=%d kind=%s dist=%.0f\n",
 						userId, board->alert.entity, board->alert.kind, empiresNavGoalDistance2D(origin, spot));
 				}
 			}
 			else if (alertClass != nullptr && empiresNavGoalDistance2D(origin, spot) > 600.0f)
 			{
-				m_iEmpiresNavGoalAlertSkipEntity = 0;
+				m_navGoal.alertSkipEntity = 0;
 				tiers[NAVGOAL_DEFEND].clear();
 				tiers[NAVGOAL_DEFEND].push_back({ board->alert.entity, spot, empiresNavGoalDistance2D(origin, spot),
 					alertClass });
@@ -4022,7 +4049,7 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 	// Team director sector (TODO 5.8): a bot on its own bot commander's sector order stays in the sector
 	// once there: goals farther than kSectorRadius from the order spot go, with none left it holds a defend
 	// spot there (no blind push past a hold goal; palmbay 20261121-153845: 75 leash rearms in 15 min).
-	if (m_iEmpiresCommanderOrderType == 2 && m_bEmpiresCommanderMoveRouteIssued && !m_bEmpiresCommanderMoveFailed &&
+	if (m_commanderMove.orderType == 2 && m_commanderMove.routeIssued && !m_commanderMove.failed &&
 		EmpiresCommanderOrderIsOurs(team, engine->IndexOfEdict(m_pEdict)))
 	{
 		const EmpiresTeamDirector::Board* board = EmpiresTeamDirectorBoard(team);
@@ -4036,7 +4063,7 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 		if (goalClass != nullptr)
 		{
 			constexpr float kSectorRadius = 450.0f;
-			const Vector sector = m_vEmpiresCommanderMoveTarget;
+			const Vector sector = m_commanderMove.target;
 			bool any = false;
 			for (std::vector<EmpiresNavGoalCandidate>& list : tiers)
 			{
@@ -4067,8 +4094,8 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 				}
 				Vector spot;
 				if (goalClass != nullptr &&
-					(pickEmpiresDefendSpot(sector, (m_iEmpiresNavGoalPicks % 2) == 0, spot, 120.0f, 420.0f, &origin) ||
-					 pickEmpiresDefendSpot(origin, (m_iEmpiresNavGoalPicks % 2) == 0, spot, 150.0f, 420.0f, &origin)))
+					(pickEmpiresDefendSpot(sector, (m_navGoal.picks % 2) == 0, spot, 120.0f, 420.0f, &origin) ||
+					 pickEmpiresDefendSpot(origin, (m_navGoal.picks % 2) == 0, spot, 150.0f, 420.0f, &origin)))
 				{
 					// Real class name: the goal tick drops goals whose entity class differs (entity-gone loop,
 					// palmbay 20261121-154453: 18249 picks with class sector-hold).
@@ -4087,7 +4114,7 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 	if (tier >= NAVGOAL_TYPES && defendFallback.entity > 0 && rcbot_empires_defend_fallback.GetBool())
 	{
 		Vector spot;
-		if (pickEmpiresDefendSpot(defendFallback.origin, m_iEmpiresNavGoalPicks % 2 == 0, spot))
+		if (pickEmpiresDefendSpot(defendFallback.origin, m_navGoal.picks % 2 == 0, spot))
 		{
 			defendFallback.origin = spot;
 			defendFallback.distance = empiresNavGoalDistance2D(origin, spot);
@@ -4099,7 +4126,7 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 	}
 	if (tier >= NAVGOAL_TYPES)
 	{
-		m_flEmpiresNavGoalNextPick = now + kNavGoalNoneRetry;
+		m_navGoal.nextPick = now + kNavGoalNoneRetry;
 		RCBOT_DIAG("[RCBOT2] goal-roam none userid=%d team=%d reason=no-candidates\n", userId, team);
 		return false;
 	}
@@ -4123,32 +4150,32 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 			return a.distance < b.distance;
 		});
 	const EmpiresNavGoalCandidate& choice =
-		candidates[(static_cast<unsigned>(rank) + m_iEmpiresNavGoalPicks) % candidates.size()];
-	++m_iEmpiresNavGoalPicks;
+		candidates[(static_cast<unsigned>(rank) + m_navGoal.picks) % candidates.size()];
+	++m_navGoal.picks;
 
 	if (!requestNavigation(choice.origin, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY,
 		choice.entity))
 	{
-		m_flEmpiresNavGoalNextPick = now + kNavGoalNoneRetry;
+		m_navGoal.nextPick = now + kNavGoalNoneRetry;
 		RCBOT_DIAG("[RCBOT2] goal-roam none userid=%d team=%d reason=request-rejected\n", userId, team);
 		return false;
 	}
 
-	m_bEmpiresNavGoalActive = true;
-	m_iEmpiresNavGoalType = tier;
-	m_iEmpiresNavGoalEntity = choice.entity;
-	snprintf(m_szEmpiresNavGoalClass, sizeof(m_szEmpiresNavGoalClass), "%s", choice.className);
-	m_vEmpiresNavGoalOrigin = choice.origin;
-	m_flEmpiresNavGoalStart = now;
+	m_navGoal.active = true;
+	m_navGoal.type = tier;
+	m_navGoal.entity = choice.entity;
+	snprintf(m_navGoal.cls, sizeof(m_navGoal.cls), "%s", choice.className);
+	m_navGoal.origin = choice.origin;
+	m_navGoal.start = now;
 	// Generous: bots run ~190 u/s; allow detours and short fights.
-	m_flEmpiresNavGoalDeadline = now + 30.0f + choice.distance / 100.0f;
-	m_iEmpiresNavGoalRetries = 0;
-	m_iEmpiresNavGoalAttempts = 0;
-	m_uEmpiresNavGoalBlockMark = RCBotNavMesh::BlockGeneration();
+	m_navGoal.deadline = now + 30.0f + choice.distance / 100.0f;
+	m_navGoal.retries = 0;
+	m_navGoal.attempts = 0;
+	m_navGoal.blockMark = RCBotNavMesh::BlockGeneration();
 	RCBOT_DIAG("[RCBOT2] goal-roam pick userid=%d team=%d type=%s entity=%d class=%s pos=(%.0f %.0f %.0f) dist=%.0f rank=%d candidates=%d deadline=%.0f intel_hidden=%d\n",
 		userId, team, empiresNavGoalTypeName(tier), choice.entity, choice.className,
 		choice.origin.x, choice.origin.y, choice.origin.z, choice.distance, rank,
-		static_cast<int>(candidates.size()), m_flEmpiresNavGoalDeadline - now, intelHiddenGoals);
+		static_cast<int>(candidates.size()), m_navGoal.deadline - now, intelHiddenGoals);
 	return true;
 }
 
@@ -4186,9 +4213,9 @@ void CBotEmpires::handleEmpiresDefendMines(const float now)
 {
 	constexpr int kMaxMines = 8;
 	constexpr float kRingRadius = 250.0f;
-	if (isEmpiresMineActionActive() || now < m_flEmpiresDefendMineNext)
+	if (isEmpiresMineActionActive() || now < m_navGoal.defendMineNext)
 		return;
-	if (empiresNavGoalDistance2D(getOrigin(), m_vEmpiresDefendHoldOrigin) > 400.0f)
+	if (empiresNavGoalDistance2D(getOrigin(), m_navGoal.defendHoldOrigin) > 400.0f)
 		return; // holding a spread spot, too far to throw onto the flag ring
 	int classId = -1;
 	bool classDesired = false;
@@ -4197,7 +4224,7 @@ void CBotEmpires::handleEmpiresDefendMines(const float now)
 	if (!readEmpiresClass(m_pEdict, classId, classDesired, classDesiredKnown, classProperty) ||
 		classId != EMP_CLASS_GRENADIER)
 	{
-		m_flEmpiresDefendMineNext = now + 30.0f;
+		m_navGoal.defendMineNext = now + 30.0f;
 		return;
 	}
 	const int userId = engine->GetPlayerUserId(m_pEdict);
@@ -4205,44 +4232,44 @@ void CBotEmpires::handleEmpiresDefendMines(const float now)
 	const int own = countOwnEmpiresMines(&mines);
 	if (own >= kMaxMines)
 	{
-		if (!m_bEmpiresDefendMineFullLogged)
+		if (!m_navGoal.defendMineFullLogged)
 		{
-			m_bEmpiresDefendMineFullLogged = true;
+			m_navGoal.defendMineFullLogged = true;
 			std::string list;
 			for (const Vector& mine : mines)
-				list += " " + std::to_string(static_cast<int>((mine - m_vEmpiresDefendHoldOrigin).Length2D()));
+				list += " " + std::to_string(static_cast<int>((mine - m_navGoal.defendHoldOrigin).Length2D()));
 			RCBOT_DIAG("[RCBOT2] defend-mine full userid=%d flag=%d own=%d dist_to_flag=%s\n",
-				userId, m_iEmpiresDefendHoldEntity, own, list.c_str());
+				userId, m_navGoal.defendHoldEntity, own, list.c_str());
 		}
-		m_flEmpiresDefendMineNext = now + 5.0f;
+		m_navGoal.defendMineNext = now + 5.0f;
 		return;
 	}
-	m_bEmpiresDefendMineFullLogged = false;
+	m_navGoal.defendMineFullLogged = false;
 
 	const float angle = static_cast<float>(own) * (2.0f * static_cast<float>(M_PI) / kMaxMines);
-	const Vector aim = m_vEmpiresDefendHoldOrigin +
+	const Vector aim = m_navGoal.defendHoldOrigin +
 		Vector(std::cos(angle) * kRingRadius, std::sin(angle) * kRingRadius, 0.0f);
 	setLookVector(aim);
 	setLookAtTask(LOOK_VECTOR, 1.0f);
-	if (m_flEmpiresDefendMineAimUntil <= 0.0f)
+	if (m_navGoal.defendMineAimUntil <= 0.0f)
 	{
-		m_flEmpiresDefendMineAimUntil = now + 0.8f; // turn toward the slot first
+		m_navGoal.defendMineAimUntil = now + 0.8f; // turn toward the slot first
 		return;
 	}
-	if (now < m_flEmpiresDefendMineAimUntil)
+	if (now < m_navGoal.defendMineAimUntil)
 		return;
-	m_flEmpiresDefendMineAimUntil = 0.0f;
+	m_navGoal.defendMineAimUntil = 0.0f;
 	if (requestEmpiresMineFireOnce())
 	{
-		m_flEmpiresDefendMineNext = now + 1.5f;
+		m_navGoal.defendMineNext = now + 1.5f;
 		RCBOT_DIAG("[RCBOT2] defend-mine throw userid=%d flag=%d slot=%d own_before=%d aim=(%.0f %.0f %.0f)\n",
-			userId, m_iEmpiresDefendHoldEntity, own, own, aim.x, aim.y, aim.z);
+			userId, m_navGoal.defendHoldEntity, own, own, aim.x, aim.y, aim.z);
 	}
 	else
 	{
-		m_flEmpiresDefendMineNext = now + 15.0f;
+		m_navGoal.defendMineNext = now + 15.0f;
 		RCBOT_DIAG("[RCBOT2] defend-mine unavailable userid=%d flag=%d own=%d\n",
-			userId, m_iEmpiresDefendHoldEntity, own);
+			userId, m_navGoal.defendHoldEntity, own);
 	}
 }
 
@@ -4250,11 +4277,11 @@ void CBotEmpires::handleEmpiresDefendMines(const float now)
 // capture points, mid-map resource nodes and known enemy vehicle routes (up to 8 live mines).
 void CBotEmpires::handleEmpiresRoadMines(const float now)
 {
-	if (!rcbot_empires_road_mines.GetBool() || isEmpiresMineActionActive() || now < m_flEmpiresRoadMineNext ||
+	if (!rcbot_empires_road_mines.GetBool() || isEmpiresMineActionActive() || now < m_mine.roadMineNext ||
 		m_pEdict == nullptr || m_pEdict->IsFree() || engine == nullptr || gpGlobals == nullptr)
 		return;
-	if (commanderDutyBlocksSideTasks() || m_iEmpiresBuildingActionMode != 0 ||
-		m_flEmpiresTurretRocketUntil > 0.0f || isEmpiresMortarActionActive())
+	if (commanderDutyBlocksSideTasks() || m_buildingAttack.mode != 0 ||
+		m_turretAttack.rocketUntil > 0.0f || isEmpiresMortarActionActive())
 		return;
 	int classId = -1;
 	bool classDesired = false, classDesiredKnown = false;
@@ -4262,10 +4289,10 @@ void CBotEmpires::handleEmpiresRoadMines(const float now)
 	if (!readEmpiresClass(m_pEdict, classId, classDesired, classDesiredKnown, classProperty) ||
 		classId != EMP_CLASS_GRENADIER)
 	{
-		m_flEmpiresRoadMineNext = now + 30.0f;
+		m_mine.roadMineNext = now + 30.0f;
 		return;
 	}
-	m_flEmpiresRoadMineNext = now + 6.0f;
+	m_mine.roadMineNext = now + 6.0f;
 	const int team = getTeam();
 	const Vector origin = getOrigin();
 	std::vector<Vector> mines;
@@ -4344,13 +4371,13 @@ void CBotEmpires::handleEmpiresRoadMines(const float now)
 	setLookAtTask(LOOK_VECTOR, 0.8f);
 	if (requestEmpiresMineFireOnce())
 	{
-		m_flEmpiresRoadMineNext = now + 14.0f;
+		m_mine.roadMineNext = now + 14.0f;
 		RCBOT_DIAG("[RCBOT2] road-mine throw userid=%d own_before=%d pos=(%.0f %.0f %.0f)\n",
 			engine->GetPlayerUserId(m_pEdict), own, origin.x, origin.y, origin.z);
 	}
 	else
 	{
-		m_flEmpiresRoadMineNext = now + 20.0f;
+		m_mine.roadMineNext = now + 20.0f;
 	}
 }
 
@@ -4383,15 +4410,15 @@ bool CBotEmpires::handleEmpiresDoorButton()
 	};
 	auto finish = [&](const char* reason, float retry) {
 		RCBOT_DIAG("[RCBOT2] door-button end userid=%d button=%d door=%d reason=%s bot=(%.0f %.0f %.0f)\n",
-			userId, m_iEmpiresDoorButton, m_iEmpiresDoorButtonDoor, reason, origin.x, origin.y, origin.z);
-		std::pair<int, float>* claim = claimOf(m_iEmpiresDoorButton);
+			userId, m_doorButton.button, m_doorButton.door, reason, origin.x, origin.y, origin.z);
+		std::pair<int, float>* claim = claimOf(m_doorButton.button);
 		if (claim->first == userId)
 			claim->second = 0.0f;
-		m_iEmpiresDoorButton = -1;
-		m_flEmpiresDoorButtonNext = now + retry;
-		if (m_bEmpiresDoorButtonMoving)
+		m_doorButton.button = -1;
+		m_doorButton.next = now + retry;
+		if (m_doorButton.moving)
 			cancelNavigationAttempt("door-button-end");
-		m_bEmpiresDoorButtonMoving = false;
+		m_doorButton.moving = false;
 	};
 
 	auto buttonClearFrom = [&](const Vector& fromStand, const Vector& buttonPos, int buttonEntIndex, bool* directHit = nullptr) -> bool {
@@ -4433,16 +4460,16 @@ bool CBotEmpires::handleEmpiresDoorButton()
 
 	if (m_vehicle.stage != EmpiresVehicleStage::NONE)
 	{
-		if (m_iEmpiresDoorButton >= 0)
+		if (m_doorButton.button >= 0)
 			finish("vehicle-busy", 5.0f);
 		return false;
 	}
 	RCBotNavMeshProvider::DoorButton entry;
-	if (m_iEmpiresDoorButton < 0)
+	if (m_doorButton.button < 0)
 	{
-		if (now < m_flEmpiresDoorButtonNext)
+		if (now < m_doorButton.next)
 			return false;
-		m_flEmpiresDoorButtonNext = now + 2.0f;
+		m_doorButton.next = now + 2.0f;
 		if (!RCBotNavMeshProvider::FindDoorButton(team, origin, 3000.0f, entry))
 			return false;
 		std::pair<int, float>* claim = claimOf(entry.button);
@@ -4481,101 +4508,101 @@ bool CBotEmpires::handleEmpiresDoorButton()
 		}
 		if (!foundStand)
 		{
-			m_flEmpiresDoorButtonNext = now + 10.0f;
+			m_doorButton.next = now + 10.0f;
 			return false;
 		}
-		m_vEmpiresDoorButtonStand = chosenStand;
+		m_doorButton.stand = chosenStand;
 		*claim = std::make_pair(userId, now + 95.0f);
-		m_iEmpiresDoorButton = entry.button;
-		m_iEmpiresDoorButtonDoor = entry.door;
-		m_vEmpiresDoorButtonOrigin = entry.origin;
+		m_doorButton.button = entry.button;
+		m_doorButton.door = entry.door;
+		m_doorButton.origin = entry.origin;
 		// A locked button may unlock on a map timer; wait at it for a while.
-		m_flEmpiresDoorButtonUntil = now + 90.0f;
-		m_flEmpiresDoorButtonLastUse = 0.0f;
-		m_bEmpiresDoorButtonMoving = false;
+		m_doorButton.until = now + 90.0f;
+		m_doorButton.lastUse = 0.0f;
+		m_doorButton.moving = false;
 		RCBOT_DIAG("[RCBOT2] door-button start userid=%d team=%d button=%d door=%d at=(%.0f %.0f %.0f) stand=(%.0f %.0f %.0f) dist=%.0f\n",
 			userId, team, entry.button, entry.door, entry.origin.x, entry.origin.y, entry.origin.z,
-			m_vEmpiresDoorButtonStand.x, m_vEmpiresDoorButtonStand.y, m_vEmpiresDoorButtonStand.z, (entry.origin - origin).Length2D());
+			m_doorButton.stand.x, m_doorButton.stand.y, m_doorButton.stand.z, (entry.origin - origin).Length2D());
 	}
-	entry.button = m_iEmpiresDoorButton;
-	entry.door = m_iEmpiresDoorButtonDoor;
-	entry.origin = m_vEmpiresDoorButtonOrigin;
+	entry.button = m_doorButton.button;
+	entry.door = m_doorButton.door;
+	entry.origin = m_doorButton.origin;
 	if (!RCBotNavMeshProvider::DoorButtonPressable(entry))
 	{
-		finish(m_flEmpiresDoorButtonLastUse > 0.0f ? "door-moving" : "not-pressable", 5.0f);
+		finish(m_doorButton.lastUse > 0.0f ? "door-moving" : "not-pressable", 5.0f);
 		return false;
 	}
-	if (now > m_flEmpiresDoorButtonUntil)
+	if (now > m_doorButton.until)
 	{
-		finish(m_flEmpiresDoorButtonLastUse > 0.0f ? "pressed-no-effect" :
+		finish(m_doorButton.lastUse > 0.0f ? "pressed-no-effect" :
 			RCBotNavMeshProvider::DoorButtonLocked(entry) ? "still-locked" : "timeout", 120.0f);
 		return false;
 	}
 
-	const Vector button = m_vEmpiresDoorButtonOrigin;
-	if ((button - origin).Length2D() > useRange || !buttonClearFrom(origin, button, m_iEmpiresDoorButton))
+	const Vector button = m_doorButton.origin;
+	if ((button - origin).Length2D() > useRange || !buttonClearFrom(origin, button, m_doorButton.button))
 	{
-		if (m_bEmpiresDoorButtonMoving && m_pSchedules->isEmpty())
+		if (m_doorButton.moving && m_pSchedules->isEmpty())
 		{
 			// Navmesh arrival tolerance (64 HU) can finish the route just short of the stand
 			// or around a pillar corner (as_escort control pillar tunnel): close in directly.
-			const float standDist = (m_vEmpiresDoorButtonStand - origin).Length2D();
+			const float standDist = (m_doorButton.stand - origin).Length2D();
 			if (standDist > 14.0f && standDist < 120.0f)
 			{
-				setMoveTo(m_vEmpiresDoorButtonStand);
-				setLookVector(m_vEmpiresDoorButtonStand);
+				setMoveTo(m_doorButton.stand);
+				setLookVector(m_doorButton.stand);
 				setLookAtTask(LOOK_VECTOR, 0.5f);
 				return true;
 			}
 			// A stuck edge on a long walk clears the schedule; replan from here if still far.
 			RCBotNavMesh::Path retryPath;
 			if ((button - origin).Length2D() > 160.0f &&
-				RCBotNavMesh::BuildPath(origin, m_vEmpiresDoorButtonStand, retryPath, this) == RCBotNavMesh::PathResult::SUCCESS &&
+				RCBotNavMesh::BuildPath(origin, m_doorButton.stand, retryPath, this) == RCBotNavMesh::PathResult::SUCCESS &&
 				!retryPath.points.empty() && (retryPath.points.back() - button).Length2D() <= useRange &&
 				requestNavigation(retryPath.points.back(), RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
 			{
-				m_vEmpiresDoorButtonStand = retryPath.points.back();
+				m_doorButton.stand = retryPath.points.back();
 				return true;
 			}
 			finish("arrived-too-far", 30.0f);
 			return false;
 		}
-		if (!m_bEmpiresDoorButtonMoving)
+		if (!m_doorButton.moving)
 		{
-			if (m_bEmpiresNavGoalActive)
+			if (m_navGoal.active)
 				endEmpiresNavmeshGoal("drop", "door-button", 0.0f);
 			m_pSchedules->freeMemory();
-			if (!requestNavigation(m_vEmpiresDoorButtonStand, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
+			if (!requestNavigation(m_doorButton.stand, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
 			{
 				finish("no-navigation", 30.0f);
 				return false;
 			}
-			m_bEmpiresDoorButtonMoving = true;
+			m_doorButton.moving = true;
 		}
 		return true;
 	}
 
-	if (m_bEmpiresDoorButtonMoving)
+	if (m_doorButton.moving)
 	{
 		cancelNavigationAttempt("door-button-arrived");
 		m_pSchedules->freeMemory();
-		m_bEmpiresDoorButtonMoving = false;
+		m_doorButton.moving = false;
 	}
 	stopMoving();
 	setLookVector(button);
 	setLookAtTask(LOOK_VECTOR, 1.0f);
 	if (RCBotNavMeshProvider::DoorButtonLocked(entry))
 		return true;
-	if (isFacing(button) && now - m_flEmpiresDoorButtonLastUse > 1.5f)
+	if (isFacing(button) && now - m_doorButton.lastUse > 1.5f)
 	{
 		// Held like the engineer crate use; a one-frame tap did nothing (19 presses, door stayed).
 		m_pButtons->holdButton(IN_USE, 0.0f, 0.25f, 0.0f);
-		m_flEmpiresDoorButtonLastUse = now;
+		m_doorButton.lastUse = now;
 		const QAngle eyeAngles = CBotGlobals::playerAngles(m_pEdict);
 		QAngle want;
 		VectorAngles(button - getEyePosition(), want);
 		RCBOT_DIAG("[RCBOT2] door-button press userid=%d button=%d door=%d bot=(%.0f %.0f %.0f) eye_dist=%.0f eye=(%.1f %.1f) want=(%.1f %.1f) lastcmd_buttons=0x%x\n",
-			userId, m_iEmpiresDoorButton, m_iEmpiresDoorButtonDoor, origin.x, origin.y, origin.z,
+			userId, m_doorButton.button, m_doorButton.door, origin.x, origin.y, origin.z,
 			(button - getEyePosition()).Length(), eyeAngles.x, eyeAngles.y, want.x, want.y,
 			m_pPlayerInfo != nullptr ? m_pPlayerInfo->GetLastUserCommand().buttons : -1);
 	}

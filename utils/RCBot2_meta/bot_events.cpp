@@ -261,8 +261,6 @@ void CRoundFreezeEndEvent :: execute ( IBotEventInterface *pEvent )
 void CPlayerHurtEvent :: execute ( IBotEventInterface *pEvent )
 {
 	CBot *pBot = CBots::getBotPointer(m_pActivator);
-	if (pBot != nullptr && pBot->isControlledTestOnly())
-		return;
 	const int iAttacker = pEvent->getInt("attacker",0);
 	const int iWeaponId = pEvent->getInt("weaponid",-1);
 
@@ -294,8 +292,7 @@ void CPlayerHurtEvent :: execute ( IBotEventInterface *pEvent )
 				CBotGlobals::getCurrentMod() != nullptr &&
 				CBotGlobals::getCurrentMod()->getBotType() == BOTTYPE_EMPIRES;
 			const bool normalBotInvolved =
-				(pBot != nullptr && !pBot->isControlledTestOnly()) ||
-				(pAttackerBot != nullptr && !pAttackerBot->isControlledTestOnly());
+				pBot != nullptr || pAttackerBot != nullptr;
 			if (combatTelemetryEmpires && normalBotInvolved && logger != nullptr)
 			{
 				int damage = pEvent->getInt("damageamount", -1);
@@ -314,14 +311,14 @@ void CPlayerHurtEvent :: execute ( IBotEventInterface *pEvent )
 					iWeaponId);
 			}
 
-			if ( pBot != nullptr && !pBot->isControlledTestOnly() )
+			if ( pBot != nullptr )
 			{
 				pBot->hurt(pAttacker,pEvent->getInt("health"));
 			}
 
 			pBot = CBots::getBotPointer(pAttacker);
 
-			if ( pBot != nullptr && !pBot->isControlledTestOnly() )
+			if ( pBot != nullptr )
 			{
 				pBot->shot(m_pActivator);
 			}
@@ -337,7 +334,7 @@ void CPlayerHurtEvent :: execute ( IBotEventInterface *pEvent )
 		}
 		// Empires reports damage from map turrets with the victim as attacker (the kill is
 		// logged as suicide with "world"); the bot still has to notice it was hit.
-		else if ( pBot != nullptr && !pBot->isControlledTestOnly() &&
+		else if ( pBot != nullptr &&
 			CBotGlobals::getCurrentMod() != nullptr &&
 			CBotGlobals::getCurrentMod()->getBotType() == BOTTYPE_EMPIRES )
 		{
@@ -356,8 +353,6 @@ void CPlayerHurtEvent :: execute ( IBotEventInterface *pEvent )
 void CPlayerDeathEvent :: execute ( IBotEventInterface *pEvent )
 {
 	CBot *pBot = CBots::getBotPointer(m_pActivator);
-	if (pBot != nullptr && pBot->isControlledTestOnly())
-		return;
 	const char *weapon = pEvent->getString("weapon", nullptr);
 	CBotSquad *pPrevSquadLeadersSquad;
 	const int iAttacker = pEvent->getInt("attacker",0);
@@ -369,8 +364,7 @@ void CPlayerDeathEvent :: execute ( IBotEventInterface *pEvent )
 			CBotGlobals::getCurrentMod() != nullptr &&
 			CBotGlobals::getCurrentMod()->getBotType() == BOTTYPE_EMPIRES;
 		const bool normalBotInvolved =
-			(pVictimBot != nullptr && !pVictimBot->isControlledTestOnly()) ||
-			(pAttackerBot != nullptr && !pAttackerBot->isControlledTestOnly());
+			pVictimBot != nullptr || pAttackerBot != nullptr;
 		if (combatTelemetryEmpires && normalBotInvolved && logger != nullptr)
 		{
 			logger->Log(LogLevel::INFO,
@@ -444,12 +438,12 @@ void CPlayerDeathEvent :: execute ( IBotEventInterface *pEvent )
 	if ( combatTelemetryEmpires )
 		EmpiresNoteFriendlyDeath(m_pActivator, pAttacker);
 
-	if ( pBot != nullptr && !pBot->isControlledTestOnly() )
+	if ( pBot != nullptr )
 		pBot->died(pAttacker,weapon);
 
 	pBot = CBots::getBotPointer(pAttacker);
 
-	if ( pBot != nullptr && !pBot->isControlledTestOnly() )
+	if ( pBot != nullptr )
 	{
 		pBot->killed(m_pActivator,const_cast<char*>(weapon));
 
@@ -494,8 +488,7 @@ void CWeaponFireEvent :: execute ( IBotEventInterface *pEvent )
 	const bool combatTelemetryEmpires =
 		CBotGlobals::getCurrentMod() != nullptr &&
 		CBotGlobals::getCurrentMod()->getBotType() == BOTTYPE_EMPIRES;
-	if (!combatTelemetryEmpires || pBot == nullptr ||
-		pBot->isControlledTestOnly() || logger == nullptr)
+	if (!combatTelemetryEmpires || pBot == nullptr || logger == nullptr)
 		return;
 
 	logger->Log(LogLevel::INFO,
@@ -523,7 +516,7 @@ void CPlayerSpawnEvent :: execute ( IBotEventInterface *pEvent )
 {
 	if (m_pActivator != nullptr)
 		EmpiresOnEngibotSpawnEvent(m_pActivator);
-	if ( CBot *pBot = CBots::getBotPointer(m_pActivator); pBot != nullptr && !pBot->isControlledTestOnly() )
+	if ( CBot *pBot = CBots::getBotPointer(m_pActivator); pBot != nullptr )
 		pBot->spawnInit();
 
 	#if SOURCE_ENGINE == SE_TF2
@@ -537,7 +530,7 @@ void CPlayerSpawnEvent :: execute ( IBotEventInterface *pEvent )
 
 void CBulletImpactEvent :: execute ( IBotEventInterface *pEvent )
 {
-	if ( CBot *pBot = CBots::getBotPointer(m_pActivator); pBot != nullptr && !pBot->isControlledTestOnly() )
+	if ( CBot *pBot = CBots::getBotPointer(m_pActivator); pBot != nullptr )
 	{
 		pBot->shotmiss();
 	}

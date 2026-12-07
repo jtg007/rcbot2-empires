@@ -88,8 +88,6 @@ extern IVDebugOverlay *debugoverlay;
 
 namespace
 {
-	bool g_bCountCheckDiagnostics = false;
-
 	int usableClientLimit()
 	{
 		if (gpGlobals == nullptr)
@@ -161,11 +159,6 @@ char *CBotGlobals :: getMapName ()
 bool CBotGlobals :: isCurrentMod (const eModId modid)
 {
 	return m_pCurrentMod->getModId() == modid;
-}
-
-void CBotGlobals :: setCountCheckDiagnostics (const bool bEnabled)
-{
-	g_bCountCheckDiagnostics = bEnabled;
 }
 
 int CBotGlobals ::numPlayersPlaying()
@@ -728,118 +721,24 @@ int CBotGlobals :: numClients ()
 		return 0;
 
 	const int iMaxClients = usableClientLimit();
-	if (g_bCountCheckDiagnostics)
-		logger->Log(LogLevel::WARN, "Empires countcheck numClients valid_client_limit=%d", iMaxClients);
-
-	int iFirstSkippedIndex = -1;
-	const char* pszFirstSkipReason = nullptr;
-	const char* pszFirstEdictState = "none";
-	const char* pszFirstPlayerInfoState = "none";
-	int iFirstConnected = -1;
-	int iFirstPlayer = -1;
-	int iFirstHLTV = -1;
-	int iFirstUserId = -1;
-
-	const bool bBootstrapDiagnostics = CBots::bootstrapLifecycleActive();
-	static float flNextBootstrapDiagnostic = 0.0f;
-	if (!bBootstrapDiagnostics)
-		flNextBootstrapDiagnostic = 0.0f;
-
-	auto noteSkip = [&](const int iIndex, const char* pszReason, const char* pszEdictState,
-		const char* pszPlayerInfoState, const int iConnected, const int iPlayer,
-		const int iHLTV, const int iUserId)
-	{
-		if (g_bCountCheckDiagnostics)
-		{
-			logger->Log(LogLevel::WARN,
-				"Empires countcheck numClients slot=%d result=skipped reason=%s edict=%s playerinfo=%s connected=%d player=%d hltv=%d userid=%d",
-				iIndex, pszReason, pszEdictState, pszPlayerInfoState, iConnected, iPlayer,
-				iHLTV, iUserId);
-		}
-
-		if (iFirstSkippedIndex != -1)
-			return;
-
-		iFirstSkippedIndex = iIndex;
-		pszFirstSkipReason = pszReason;
-		pszFirstEdictState = pszEdictState;
-		pszFirstPlayerInfoState = pszPlayerInfoState;
-		iFirstConnected = iConnected;
-		iFirstPlayer = iPlayer;
-		iFirstHLTV = iHLTV;
-		iFirstUserId = iUserId;
-	};
 
 	for (int i = 1; i <= iMaxClients; ++i)
 	{
 		edict_t* pEdict = INDEXENT(i);
-		if (pEdict == nullptr)
-		{
-			noteSkip(i, "null-edict", "null", "not-queried", -1, -1, -1, -1);
-			continue;
-		}
-
 		// Do not ask the game DLL for IPlayerInfo for a free or transitioning
 		// slot. GetPlayerInfo() may return a non-null object whose vtable is no
 		// longer usable during this window.
-		if (pEdict->IsFree())
-		{
-			noteSkip(i, "free-edict", "free", "not-queried", -1, -1, -1, -1);
+		if (pEdict == nullptr || pEdict->IsFree())
 			continue;
-		}
 
 		IPlayerInfo* p = playerinfomanager->GetPlayerInfo(pEdict);
-		if (p == nullptr)
-		{
-			noteSkip(i, "missing-playerinfo", "valid", "null", -1, -1, -1, -1);
+		if (p == nullptr || !p->IsConnected() || !p->IsPlayer() || p->IsHLTV())
 			continue;
-		}
 
-		const int iConnected = p->IsConnected() ? 1 : 0;
-		if (!iConnected)
-		{
-			noteSkip(i, "not-connected", "valid", "fresh", iConnected, -1, -1, -1);
+		if (engine->GetPlayerUserId(pEdict) <= 0)
 			continue;
-		}
-
-		const int iPlayer = p->IsPlayer() ? 1 : 0;
-		if (!iPlayer)
-		{
-			noteSkip(i, "not-player", "valid", "fresh", iConnected, iPlayer, -1, -1);
-			continue;
-		}
-
-		const int iHLTV = p->IsHLTV() ? 1 : 0;
-		if (iHLTV)
-		{
-			noteSkip(i, "hltv", "valid", "fresh", iConnected, iPlayer, iHLTV, -1);
-			continue;
-		}
-
-		const int iUserId = engine->GetPlayerUserId(pEdict);
-		if (iUserId <= 0)
-		{
-			noteSkip(i, "no-userid", "valid", "fresh", iConnected, iPlayer, iHLTV, iUserId);
-			continue;
-		}
 
 		iCount++;
-		if (g_bCountCheckDiagnostics)
-		{
-			logger->Log(LogLevel::WARN,
-				"Empires countcheck numClients slot=%d result=counted reason=connected-player-not-hltv-userid",
-				i);
-		}
-	}
-
-	if (bBootstrapDiagnostics && engine->Time() >= flNextBootstrapDiagnostic)
-	{
-		flNextBootstrapDiagnostic = engine->Time() + 5.0f;
-		logger->Log(LogLevel::INFO,
-			"Player count diagnostic: counted=%d first_skipped_index=%d reason=%s edict=%s playerinfo=%s connected=%d player=%d hltv=%d userid=%d",
-			iCount, iFirstSkippedIndex, pszFirstSkipReason != nullptr ? pszFirstSkipReason : "none",
-			pszFirstEdictState, pszFirstPlayerInfoState, iFirstConnected, iFirstPlayer,
-			iFirstHLTV, iFirstUserId);
 	}
 
 	return iCount;
@@ -1314,14 +1213,19 @@ std::fstream CBotGlobals::openFile(const char* szFile, const std::ios_base::open
 	{
 		logger->Log(LogLevel::INFO, "file not found/opening error '%s' mode %d", szFile, mode);
 
-		makeFolders(szFile);
+		// Only attempt to create parent folders when opening for writing; missing optional
+		// read-only files (e.g. legacy profiles or .rcw waypoints on NavMesh maps) are expected.
+		if ((mode & std::ios_base::out) != 0)
+		{
+			makeFolders(szFile);
 
-		// try again
-		fp.open(szFile, mode);
+			// try again
+			fp.open(szFile, mode);
 
-		if (!fp)
-			logger->Log(LogLevel::WARN, "failed to make folders for %s", szFile);
-		} else {
+			if (!fp)
+				logger->Log(LogLevel::WARN, "failed to make folders for %s", szFile);
+		}
+	} else {
 		logger->Log(LogLevel::INFO, "Opened file '%s' mode %i", szFile, mode); // `mode %i` fix by caxanga334
 	}
 

@@ -48,27 +48,6 @@ namespace RCBotEmpiresVacancyRevive
 		UNCONTROLLED_LEADER
 	};
 
-	inline const char* VacancyEligibilityName(const VacancyEligibility value)
-	{
-		switch (value)
-		{
-		case VacancyEligibility::ELIGIBLE: return "ELIGIBLE";
-		case VacancyEligibility::LIVING_LEADER: return "LIVING_LEADER";
-		case VacancyEligibility::NO_POSITION_ZERO:
-			return "NO_POSITION_ZERO";
-		case VacancyEligibility::LEADER_ONLY_DEAD:
-			return "LEADER_ONLY_DEAD";
-		case VacancyEligibility::INSUFFICIENT_BALANCE:
-			return "INSUFFICIENT_BALANCE";
-		case VacancyEligibility::BALANCE_UNKNOWN:
-			return "BALANCE_UNKNOWN";
-		case VacancyEligibility::NO_ENGINEER: return "NO_ENGINEER";
-		case VacancyEligibility::UNCONTROLLED_LEADER:
-			return "UNCONTROLLED_LEADER";
-		}
-		return "NO_ENGINEER";
-	}
-
 	struct VacancyEvaluation
 	{
 		VacancyEligibility eligibility =
@@ -282,20 +261,6 @@ namespace RCBotEmpiresVacancyRevive
 		COMPLETE,
 		ABORTED
 	};
-
-	inline const char* VacancyPhaseName(const VacancyPhase phase)
-	{
-		switch (phase)
-		{
-		case VacancyPhase::IDLE: return "IDLE";
-		case VacancyPhase::PROMOTING: return "PROMOTING";
-		case VacancyPhase::REVIVING: return "REVIVING";
-		case VacancyPhase::RESTORING: return "RESTORING";
-		case VacancyPhase::COMPLETE: return "COMPLETE";
-		case VacancyPhase::ABORTED: return "ABORTED";
-		}
-		return "ABORTED";
-	}
 
 	// Bounded Revive verification window in driver passes. Revive applies
 	// server-side synchronously, so a handful of passes is ample; expiry

@@ -1,8 +1,10 @@
 #include "bot_local_yielding.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <string>
 
 using namespace RCBotLocalAvoidance;
@@ -216,4 +218,145 @@ int main()
 	require(forward.winnerBot == backward.winnerBot &&
 		forward.waiterBot == backward.waiterBot,
 		"LYLD-26 deterministic output");
+
+	// LYLD-27: fixed 4 Hz (0.25 s) curtime scan cadence rejects invalid times
+	// and throttles 66 Hz intermediate frames deterministically.
+	ScanCadence cadence;
+	require(std::fabs(cadence.IntervalSeconds() - 0.25) < 1e-9 &&
+		cadence.LastScanTime() < 0.0 && cadence.Generation() == 0,
+		"LYLD-27a scan cadence defaults to 0.25 s");
+	require(!cadence.ShouldScan(-0.1) &&
+		!cadence.ShouldScan(std::numeric_limits<double>::quiet_NaN()) &&
+		cadence.Generation() == 0,
+		"LYLD-27b scan cadence rejects negative and NaN game times");
+	require(cadence.ShouldScan(10.0) && cadence.Generation() == 1 &&
+		std::fabs(cadence.LastScanTime() - 10.0) < 1e-9,
+		"LYLD-27c first valid tick scans immediately");
+	bool prematureScan = false;
+	for (int tick = 1; tick <= 16; ++tick)
+	{
+		const double t = 10.0 + tick * 0.015; // 10.015 .. 10.240 (< 10.25)
+		if (cadence.ShouldScan(t))
+			prematureScan = true;
+	}
+	require(!prematureScan && !cadence.ShouldScan(10.249999) &&
+		cadence.Generation() == 1,
+		"LYLD-27d intermediate 66 Hz ticks within 0.25 s window do not rescan");
+	require(cadence.ShouldScan(10.25) && cadence.Generation() == 2 &&
+		std::fabs(cadence.LastScanTime() - 10.25) < 1e-9,
+		"LYLD-27e boundary tick at +0.25 s advances generation");
+
+	// LYLD-28: map change / clock rewind and explicit Reset() resume immediately.
+	require(cadence.ShouldScan(180.5) && cadence.Generation() == 3,
+		"LYLD-28a advance to late-match timestamp");
+	require(cadence.ShouldScan(1.0) && cadence.Generation() == 4 &&
+		std::fabs(cadence.LastScanTime() - 1.0) < 1e-9,
+		"LYLD-28b curtime rewind after map change scans immediately");
+	cadence.Reset();
+	require(cadence.LastScanTime() < 0.0 && cadence.Generation() == 0 &&
+		cadence.ShouldScan(0.0) && cadence.Generation() == 1,
+		"LYLD-28c explicit Reset clears cadence state");
+
+	// LYLD-29: runtime yielding trajectory over 66 Hz game ticks (including
+	// timescale drift, passive recorder correlation, and mid-match recorder
+	// Stop/EndAll) is bit-for-bit identical to DEV_NO_RECORDER=1.
+	ScanCadence noRecorderCadence;
+	LocalConflictEpisodeTracker noRecorderTracker;
+	Controller noRecorderYield;
+
+	ScanCadence withRecorderCadence;
+	LocalConflictEpisodeTracker withRecorderRuntimeTracker;
+	LocalConflictEpisodeTracker passiveSessionTracker;
+	Controller withRecorderYield;
+
+	bool recorderActive = true;
+	bool parityMaintained = true;
+	int scansExecuted = 0;
+	bool sawWait = false;
+	bool sawRotation = false;
+	const int initialLow = 10;
+	const int initialHigh = 20;
+	int firstWaiter = -1;
+
+	for (int frame = 0; frame <= 380; ++frame)
+	{
+		const double gameNow = frame * (1.0 / 66.0); // 0.0 .. ~5.75 s curtime
+		const bool conflictPresent = gameNow < 4.9;
+
+		// Simulate DEV_NO_RECORDER=1 runtime frame.
+		if (noRecorderCadence.ShouldScan(gameNow))
+		{
+			++scansExecuted;
+			const std::uint64_t gen = noRecorderCadence.Generation();
+			if (conflictPresent)
+			{
+				LocalBotConflictObservation obs = baseObservation();
+				obs.timestamp = gameNow;
+				for (const auto& upd : noRecorderTracker.Observe(obs, gameNow, gen))
+					noRecorderYield.Observe(upd.episode.lastObservation,
+						upd.episode, upd.episode.lastSampleTime);
+			}
+			for (const auto& upd : noRecorderTracker.EndUnseen(gen, gameNow))
+				noRecorderYield.End(upd.episode, upd.episode.endTime,
+					Reason::WAIT_RESOLVED);
+		}
+
+		// Simulate active-recorder runtime frame with passive telemetry tap,
+		// asynchronous Correlate() mutations, and mid-run recorder Stop() at 2.3 s.
+		if (recorderActive && gameNow >= 1.2 && frame == 80)
+		{
+			passiveSessionTracker.Correlate(initialLow, 101, 1001, gameNow,
+				CorrelationSignal::PATH_STUCK);
+		}
+		if (recorderActive && gameNow >= 2.3)
+		{
+			passiveSessionTracker.EndAll(gameNow, Lifecycle::ENDED_BY_LIFECYCLE);
+			recorderActive = false;
+		}
+		if (withRecorderCadence.ShouldScan(gameNow))
+		{
+			const std::uint64_t gen = withRecorderCadence.Generation();
+			if (conflictPresent)
+			{
+				LocalBotConflictObservation obs = baseObservation();
+				obs.timestamp = gameNow;
+				if (recorderActive)
+					passiveSessionTracker.Observe(obs, gameNow, gen);
+				for (const auto& upd : withRecorderRuntimeTracker.Observe(obs,
+					gameNow, gen))
+					withRecorderYield.Observe(upd.episode.lastObservation,
+						upd.episode, upd.episode.lastSampleTime);
+			}
+			if (recorderActive)
+				passiveSessionTracker.EndUnseen(gen, gameNow);
+			for (const auto& upd : withRecorderRuntimeTracker.EndUnseen(gen,
+				gameNow))
+				withRecorderYield.End(upd.episode, upd.episode.endTime,
+					Reason::WAIT_RESOLVED);
+		}
+
+		const bool waitLowA = noRecorderYield.IsWaiting(initialLow);
+		const bool waitHighA = noRecorderYield.IsWaiting(initialHigh);
+		const bool waitLowB = withRecorderYield.IsWaiting(initialLow);
+		const bool waitHighB = withRecorderYield.IsWaiting(initialHigh);
+		if (waitLowA != waitLowB || waitHighA != waitHighB ||
+			noRecorderYield.StateCount() != withRecorderYield.StateCount())
+		{
+			parityMaintained = false;
+			break;
+		}
+		if (waitLowA || waitHighA)
+		{
+			sawWait = true;
+			const int currentWaiter = waitLowA ? initialLow : initialHigh;
+			if (firstWaiter < 0)
+				firstWaiter = currentWaiter;
+			else if (currentWaiter != firstWaiter)
+				sawRotation = true;
+		}
+	}
+
+	require(parityMaintained && scansExecuted >= 20 && sawWait && sawRotation &&
+		noRecorderYield.StateCount() == 0 && withRecorderYield.StateCount() == 0,
+		"LYLD-29 runtime yielding matches identically with and without recorder");
 }

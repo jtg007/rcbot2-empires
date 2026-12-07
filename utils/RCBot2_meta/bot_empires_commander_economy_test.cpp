@@ -405,6 +405,21 @@ int main()
 		awaySpot.dotTowardCv = -0.7f;
 		Require(ScoreSiteDriveGoalCandidate(flatPlateau) > ScoreSiteDriveGoalCandidate(awaySpot),
 			"SITEDRIVE-7 safe spot aligned toward CV beats opposite-side spot");
+
+		// AP 4: Refinery waitEngineer holds even while team field engineers are dead/spawning.
+		Require(ClassifyRefinerySite(true, 7366.0f, 1200.0f, 1.0e9f, 0, kNearVehicleRange, 250.0f,
+			kRefineryEngineerReadyDist, true) == RefinerySiteStatus::NeedsEngineer,
+			"REF-8 distant resource point waits when field engineers exist/expected even if 0 alive right now");
+		Require(ClassifyRefinerySite(true, 7366.0f, 1200.0f, 1.0e9f, 0, kNearVehicleRange, 250.0f,
+			kRefineryEngineerReadyDist, false) == RefinerySiteStatus::Ready,
+			"REF-9 no-engineer roster still allows placement when expectFieldEngineers is false");
+		Require(ClassifyRefinerySite(true, 2000.0f, 1200.0f, 1.0e9f, 0, kNearVehicleRange, 250.0f,
+			kRefineryEngineerReadyDist, true) == RefinerySiteStatus::Ready,
+			"REF-10 resource point inside CV reach stays Ready regardless of expectFieldEngineers");
+
+		// AP 4: CV clearance gap protects both turrets and buildings from boxing in the CV.
+		Require(RequiredCvBoxGap(true) >= 250.0f && RequiredCvBoxGap(false) >= 300.0f,
+			"CVGAP-1 turret and building CV clearance gaps keep CV drive-out lane open");
 	}
 
 	std::cout << "PASS commander economy policy\n";

@@ -1,7 +1,7 @@
 // Team director (TODO 5.4 / 5.8 / 5.28): one small picture of the situation per team ("blackboard"),
 // rebuilt every ~1.5 s from that team's own buildings, CV and capture points. Other modules only read it:
 // the seated bot commander orders the roles (bot_empires_commander_orders.cpp), the spawn choice prefers
-// the base on an alert (resolveBootstrapSpawnId) and free defenders walk to the threatened building
+// the base on an alert (resolveEmpiresLiveSpawnId) and free defenders walk to the threatened building
 // (pickEmpiresNavmeshGoal). Kill-spawn re-deploys a defender or a far vehicle buyer by `kill`.
 //
 // This header is SDK-free (unit test: scripts/run_team_director_tests.sh); the runtime is in
@@ -1222,6 +1222,11 @@ void EmpiresTeamDirectorNotifyFactoryReady(int team);
 void EmpiresMatchFlowLevelReset(); // bot_empires_match_flow.cpp
 // TODO 8.1: a team member on foot was killed at pos (rcbot_empires_hot_zones).
 void EmpiresTeamDirectorRecordDeath(int team, float x, float y, float z, int userId, const char* how);
+// TODO 28c: a driven friendly combat vehicle was destroyed at pos (rcbot_empires_vehicle_danger_cost).
+void EmpiresTeamDirectorRecordVehicleLoss(int team, float x, float y, float z, int vehicleIndex, const char* how);
+// TODO 5.16: team-wide suppression for capture flags behind closed map gates (clears on BlockGeneration change).
+void EmpiresTeamDirectorMarkFlagNoPath(int team, int entity, unsigned blockGen);
+bool EmpiresTeamDirectorIsFlagNoPath(int team, int entity, unsigned blockGen);
 // Test only (rcbotd empires_test_kill_zone): a living bot of the armed team inside the zone is killed once
 // (Hit marks it, Take reads the mark back in died()).
 struct edict_t;

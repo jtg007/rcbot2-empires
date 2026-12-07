@@ -97,18 +97,6 @@ inline const char* RoleName(int role)
 	}
 }
 
-inline const char* BoardingActionName(int action)
-{
-	switch (action)
-	{
-	case BOARDING_GO_FULL: return "go-full";
-	case BOARDING_GO_PARTIAL: return "go-partial";
-	case BOARDING_REASSIGN_SCOUT: return "reassign-scout";
-	case BOARDING_ABORT: return "abort";
-	default: return "wait";
-	}
-}
-
 struct DesperationInput
 {
 	int team = 0;
@@ -177,19 +165,19 @@ inline const char* TriggerReason(const DesperationInput& in)
 		(in.enemyFlags * 100 >= in.totalFlags * 65 || (in.ownFlags == 0 && in.enemyFlags >= 2));
 
 	const bool refsBehind = in.enemyRefineries >= in.ownRefineries + 2 &&
-		(in.ownRefineries == 0 || in.enemyRefineries >= in.ownRefineries * 2);
+		(in.ownRefineries <= 2 || in.enemyRefineries >= in.ownRefineries * 2);
 
 	const bool mapBehind = (in.totalFlags >= 2 ? flagsBehind : refsBehind) || (flagsBehind && refsBehind);
 
 	const bool ticketsCritical = in.ticketsKnown && in.ownTicketsMax > 0.0f &&
-		(in.ownTickets <= in.ownTicketsMax * 0.28f || in.ownTickets <= 30.0f) &&
-		(!in.enemyTicketsKnown || in.enemyTickets >= in.ownTickets * 1.5f);
+		(in.ownTickets <= in.ownTicketsMax * 0.35f || in.ownTickets <= 30.0f) &&
+		(!in.enemyTicketsKnown || in.enemyTickets >= in.ownTickets * 1.45f);
 
 	if (researchBehind && (mapBehind || ticketsCritical))
 		return "desperation-research-map";
 	if (ticketsCritical && mapBehind)
 		return "desperation-tickets";
-	if (in.ownCvHealthShare < 0.35f && mapBehind)
+	if (in.ownCvHealthShare < 0.35f && (mapBehind || researchBehind))
 		return "desperation-cv";
 	return nullptr;
 }
@@ -436,8 +424,6 @@ bool EmpiresLawlietShouldDisembark(int team, int client, int vehicleIndex);
 bool EmpiresLawlietOverrideDriving(int team, int client, int vehicleIndex, Vector& driveTo, float& arrive,
 	float& throttle, bool& holdPosition);
 bool EmpiresLawlietWantsSpawnAnchor(int team, int client, Vector& anchor, int& apcEntity);
-// Crew member (not the driver) that still has to reach the APC / rally point: goal for a kill-spawn.
-bool EmpiresLawlietBoardingGoal(int team, int client, Vector& goal);
 bool EmpiresLawlietForceGrenadeLoadout(int team, int classId, int& preferredVariant);
 void EmpiresLawlietNoteStunThrown(int team, int targetEntity, float dist);
 

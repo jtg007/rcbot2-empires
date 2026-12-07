@@ -6,6 +6,7 @@
 // vehicles within 1000 every second (RE vehicle-driving.md "Vehicle ammo"); the driver then picks
 // it as its nearest source (step 2). Cooldown: m_flEngineerNextSupply.
 #include "bot_empires.h"
+#include "bot_empires_internal.h"
 #include "bot_buttons.h"
 #include "bot_empires_world_snapshot.h"
 #include "bot_globals.h"
@@ -37,11 +38,6 @@ private:
 constexpr float kSearchRange = 16000.0f; // same as the repair call; the tank drives home meanwhile
 constexpr float kPlaceRange = 450.0f; // from the vehicle's origin; the crate reaches 1000
 constexpr int kMaxTries = 4;
-
-float Dist2D(const Vector& a, const Vector& b)
-{
-	return (a - b).Length2D();
-}
 
 bool IsCrate(edict_t* e)
 {
@@ -244,20 +240,20 @@ void EmpiresRecordInfantryAmmoCall(edict_t* player)
 void CBotEmpires::abortEmpiresAmmoCrate(const char* reason)
 {
 	const char* why = (reason != nullptr && reason[0] != '\0') ? reason : "preempted";
-	if (m_iAmmoCrateStage != 0)
+	if (m_ammoCrate.stage != 0)
 	{
 		const int userId = (engine != nullptr && m_pEdict != nullptr && !m_pEdict->IsFree())
 			? engine->GetPlayerUserId(m_pEdict) : -1;
-		EmpiresAmmoRequest* r = EmpiresAmmoRequestForVehicle(getTeam(), m_iAmmoCrateVehicle, false);
+		EmpiresAmmoRequest* r = EmpiresAmmoRequestForVehicle(getTeam(), m_ammoCrate.vehicle, false);
 		if (r != nullptr && r->engineerUserId == userId)
 			r->engineerUserId = -1;
 		RCBOT_DIAG("[RCBOT2] ammo-crate end userid=%d veh=%d reason=preempted-%s tries=%d\n",
-			userId, m_iAmmoCrateVehicle, why, m_iAmmoCrateTries);
-		if (m_iAmmoCrateStage >= 3 && m_pButtons != nullptr)
+			userId, m_ammoCrate.vehicle, why, m_ammoCrate.tries);
+		if (m_ammoCrate.stage >= 3 && m_pButtons != nullptr)
 			m_pButtons->letGo(IN_ATTACK);
-		m_iAmmoCrateStage = 0;
-		m_iAmmoCrateVehicle = -1;
-		m_bAmmoCrateMove = false;
+		m_ammoCrate.stage = 0;
+		m_ammoCrate.vehicle = -1;
+		m_ammoCrate.move = false;
 	}
 	if (isEmpiresEngineerResupplyActionActive())
 		failEmpiresEngineerResupplyAction(why);
@@ -266,89 +262,89 @@ void CBotEmpires::abortEmpiresAmmoCrate(const char* reason)
 bool CBotEmpires::handleEmpiresAmmoRequest()
 {
 	const char* busy = gpGlobals == nullptr || engine == nullptr || m_pPlayerInfo == nullptr || m_pPlayerInfo->IsDead() ||
-		!isEmpiresEngineerClass() ? "" : empiresVehicleOwnsBot() ? "vehicle" : m_iReviveTarget != 0 ? "revive" :
-		m_iBuildAssignStage > 0 ? "build-assign" : m_deploy.stage >= 2 ? "deploy" :
-		commanderDutyBlocksSideTasks() ? "commander" : m_bTurretBuildArmed || m_iTurretBuilding > 0 ? "turret" : nullptr;
+		!isEmpiresEngineerClass() ? "" : empiresVehicleOwnsBot() ? "vehicle" : m_revive.target != 0 ? "revive" :
+		m_buildAssign.stage > 0 ? "build-assign" : m_deploy.stage >= 2 ? "deploy" :
+		commanderDutyBlocksSideTasks() ? "commander" : m_turretBuild.armed || m_turretBuild.building > 0 ? "turret" : nullptr;
 	if (busy != nullptr)
 	{
 		float openDist = 0.0f;
-		if (busy[0] != '\0' && gpGlobals->curtime >= m_flAmmoCrateNextNav + 10.0f &&
+		if (busy[0] != '\0' && gpGlobals->curtime >= m_ammoCrate.nextNav + 10.0f &&
 			OpenRequest(this, getTeam(), engine->GetPlayerUserId(m_pEdict), getOrigin(), openDist) != nullptr)
 		{
-			m_flAmmoCrateNextNav = gpGlobals->curtime;
+			m_ammoCrate.nextNav = gpGlobals->curtime;
 			RCBOT_DIAG("[RCBOT2] ammo-crate busy userid=%d reason=%s\n", engine->GetPlayerUserId(m_pEdict), busy);
 		}
-		if (m_iAmmoCrateStage != 0)
+		if (m_ammoCrate.stage != 0)
 			abortEmpiresAmmoCrate(busy[0] != '\0' ? busy : "ineligible");
 		return false;
 	}
 	const float now = gpGlobals->curtime;
 	const int team = getTeam();
 	const int userId = engine->GetPlayerUserId(m_pEdict);
-	EmpiresAmmoRequest* req = m_iAmmoCrateStage != 0 ? EmpiresAmmoRequestForVehicle(team, m_iAmmoCrateVehicle, false) : nullptr;
+	EmpiresAmmoRequest* req = m_ammoCrate.stage != 0 ? EmpiresAmmoRequestForVehicle(team, m_ammoCrate.vehicle, false) : nullptr;
 
 	auto stop = [&](const char* reason, float pause) {
-		RCBOT_DIAG("[RCBOT2] ammo-crate end userid=%d veh=%d reason=%s tries=%d\n", userId, m_iAmmoCrateVehicle, reason,
-			m_iAmmoCrateTries);
+		RCBOT_DIAG("[RCBOT2] ammo-crate end userid=%d veh=%d reason=%s tries=%d\n", userId, m_ammoCrate.vehicle, reason,
+			m_ammoCrate.tries);
 		if (req != nullptr && req->engineerUserId == userId)
 			req->engineerUserId = -1;
-		m_iAmmoCrateStage = 0;
-		m_iAmmoCrateVehicle = -1;
-		m_flAmmoCrateNextSearch = now + pause;
+		m_ammoCrate.stage = 0;
+		m_ammoCrate.vehicle = -1;
+		m_ammoCrate.nextSearch = now + pause;
 		cancelNavigationAttempt("ammo-crate-end");
 		return false;
 	};
 
-	if (m_iAmmoCrateStage == 0)
+	if (m_ammoCrate.stage == 0)
 	{
-		if (now < m_flAmmoCrateNextSearch)
+		if (now < m_ammoCrate.nextSearch)
 			return false;
 		float dist = 0.0f;
 		req = OpenRequest(this, team, userId, getOrigin(), dist, true);
 		if (req == nullptr)
 		{
-			m_flAmmoCrateNextSearch = now + 1.0f; // only unservable calls may be open: not every think
+			m_ammoCrate.nextSearch = now + 1.0f; // only unservable calls may be open: not every think
 			return false;
 		}
 		if (dist > kSearchRange)
 		{
 			RCBOT_DIAG("[RCBOT2] ammo-crate far userid=%d veh=%d dist=%.0f\n", userId, req->vehicle, dist);
-			m_flAmmoCrateNextSearch = now + 5.0f;
+			m_ammoCrate.nextSearch = now + 5.0f;
 			return false;
 		}
 		float nextSupply = 0.0f;
 		if (readEmpiresFloatProperty(m_pEdict, "m_flEngineerNextSupply", nextSupply) && nextSupply > now)
 		{
-			m_flAmmoCrateNextSearch = now + 2.0f;
+			m_ammoCrate.nextSearch = now + 2.0f;
 			return false; // cooldown: another engineer may take it
 		}
 		releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::AMMO_CRATE_PLACE, "ammo-crate");
-		m_iAmmoCrateStage = 1;
-		m_iAmmoCrateVehicle = req->vehicle;
-		m_iAmmoCrateTries = 0;
-		m_bAmmoCrateMove = false;
-		m_flAmmoCrateNextNav = 0.0f;
-		m_flAmmoCrateStageAt = now;
-		m_flAmmoCrateBestDist = dist;
-		m_flAmmoCrateProgressAt = now;
+		m_ammoCrate.stage = 1;
+		m_ammoCrate.vehicle = req->vehicle;
+		m_ammoCrate.tries = 0;
+		m_ammoCrate.move = false;
+		m_ammoCrate.nextNav = 0.0f;
+		m_ammoCrate.stageAt = now;
+		m_ammoCrate.bestDist = dist;
+		m_ammoCrate.progressAt = now;
 		RCBOT_DIAG("[RCBOT2] ammo-crate start userid=%d veh=%d dist=%.0f\n", userId, req->vehicle, dist);
 	}
 
 	// The driver clears the call as soon as it sees the crate: check our result first.
-	if (m_iAmmoCrateStage == 4 && NewOwnCrateNear(team, getOrigin(), m_ammoCrateBefore))
+	if (m_ammoCrate.stage == 4 && NewOwnCrateNear(team, getOrigin(), m_ammoCrate.before))
 	{
-		RCBOT_DIAG("[RCBOT2] ammo-crate placed userid=%d veh=%d tries=%d\n", userId, m_iAmmoCrateVehicle, m_iAmmoCrateTries);
+		RCBOT_DIAG("[RCBOT2] ammo-crate placed userid=%d veh=%d tries=%d\n", userId, m_ammoCrate.vehicle, m_ammoCrate.tries);
 		if (req && req->infantry && req->engineerUserId == userId)
 		{
-			m_iAmmoCrateStage = 5;
-			m_flAmmoCrateStageAt = now;
+			m_ammoCrate.stage = 5;
+			m_ammoCrate.stageAt = now;
 			return true;
 		}
 		if (req != nullptr && req->engineerUserId == userId)
 			req->engineerUserId = -1;
-		m_iAmmoCrateStage = 0;
-		m_iAmmoCrateVehicle = -1;
-		m_flAmmoCrateNextSearch = now + 5.0f;
+		m_ammoCrate.stage = 0;
+		m_ammoCrate.vehicle = -1;
+		m_ammoCrate.nextSearch = now + 5.0f;
 		return false;
 	}
 	edict_t* vehicle = RequestTarget(this, req);
@@ -366,9 +362,9 @@ bool CBotEmpires::handleEmpiresAmmoRequest()
 			r.until = now - 1;
 			return stop("reserve-increased", 3.0f);
 		}
-		if (m_iAmmoCrateStage == 5)
+		if (m_ammoCrate.stage == 5)
 		{
-			if (now - m_flAmmoCrateStageAt > 6.0f)
+			if (now - m_ammoCrate.stageAt > 6.0f)
 			{
 				r.until = now - 1;
 				return stop("refill-unconfirmed", 3.0f);
@@ -376,7 +372,7 @@ bool CBotEmpires::handleEmpiresAmmoRequest()
 			r.claimUntil = now + 3;
 			return true;
 		}
-		if (m_iAmmoCrateStage == 1 && Dist2D(getOrigin(), CBotGlobals::entityOrigin(vehicle)) < 400)
+		if (m_ammoCrate.stage == 1 && Dist2D(getOrigin(), CBotGlobals::entityOrigin(vehicle)) < 400)
 		{
 			for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 			{
@@ -386,15 +382,15 @@ bool CBotEmpires::handleEmpiresAmmoRequest()
 				{
 					r.engineerUserId = userId;
 					r.claimUntil = now + 3;
-					m_iAmmoCrateStage = 5;
-					m_flAmmoCrateStageAt = now;
+					m_ammoCrate.stage = 5;
+					m_ammoCrate.stageAt = now;
 					return true;
 				}
 			}
 		}
 	}
-	if (now - m_flAmmoCrateStageAt > (m_iAmmoCrateStage == 1 ? 120.0f : 6.0f))
-		return stop(m_iAmmoCrateStage == 1 ? "walk-timeout" : "place-timeout", 20.0f);
+	if (now - m_ammoCrate.stageAt > (m_ammoCrate.stage == 1 ? 120.0f : 6.0f))
+		return stop(m_ammoCrate.stage == 1 ? "walk-timeout" : "place-timeout", 20.0f);
 	// Back after death, a repair job or a seat: another engineer may hold the call by now (expert).
 	if (r.engineerUserId >= 0 && r.engineerUserId != userId && now <= r.claimUntil)
 		return stop("claimed-other", 5.0f);
@@ -407,83 +403,83 @@ bool CBotEmpires::handleEmpiresAmmoRequest()
 
 	// After a miss: walk to a new spot right beside the vehicle (human test 15.11.: three tries from
 	// the same spot on a factory platform all failed, the engineer only turned).
-	if (m_iAmmoCrateStage == 1 && m_bAmmoCrateMove)
+	if (m_ammoCrate.stage == 1 && m_ammoCrate.move)
 	{
-		const float left = Dist2D(origin, m_vAmmoCrateStand);
-		if (left > 40.0f && now - m_flAmmoCrateStageAt < 12.0f)
+		const float left = Dist2D(origin, m_ammoCrate.stand);
+		if (left > 40.0f && now - m_ammoCrate.stageAt < 12.0f)
 		{
-			if (now >= m_flAmmoCrateNextNav)
+			if (now >= m_ammoCrate.nextNav)
 			{
-				m_flAmmoCrateNextNav = now + 3.0f;
-				if (m_bEmpiresNavGoalActive)
+				m_ammoCrate.nextNav = now + 3.0f;
+				if (m_navGoal.active)
 					endEmpiresNavmeshGoal("drop", "ammo-crate", 0.0f);
 				cancelNavigationAttempt("ammo-crate-respot");
 				if (m_pSchedules != nullptr && !m_pSchedules->isEmpty())
 					m_pSchedules->freeMemory();
-				if (left < 200.0f || !requestNavigation(m_vAmmoCrateStand, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
-					setMoveTo(m_vAmmoCrateStand);
+				if (left < 200.0f || !requestNavigation(m_ammoCrate.stand, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
+					setMoveTo(m_ammoCrate.stand);
 			}
 			if (left < 200.0f)
-				setMoveTo(m_vAmmoCrateStand);
+				setMoveTo(m_ammoCrate.stand);
 			return true;
 		}
-		m_bAmmoCrateMove = false;
-		RCBOT_DIAG("[RCBOT2] ammo-crate respot userid=%d veh=%d left=%.0f\n", userId, m_iAmmoCrateVehicle, left);
+		m_ammoCrate.move = false;
+		RCBOT_DIAG("[RCBOT2] ammo-crate respot userid=%d veh=%d left=%.0f\n", userId, m_ammoCrate.vehicle, left);
 		cancelNavigationAttempt("ammo-crate-place");
 		if (m_pSchedules != nullptr && !m_pSchedules->isEmpty())
 			m_pSchedules->freeMemory();
-		m_iAmmoCrateStage = 2;
-		m_flAmmoCrateStageAt = now;
-		m_flAmmoCrateNextNav = 0.0f;
+		m_ammoCrate.stage = 2;
+		m_ammoCrate.stageAt = now;
+		m_ammoCrate.nextNav = 0.0f;
 	}
-	else if (m_iAmmoCrateStage == 1)
+	else if (m_ammoCrate.stage == 1)
 	{
 		if (dist > (r.infantry ? 90.0f : kPlaceRange))
 		{
 			// No 200 units gained for 20 s (run 002901: navmesh-stuck at 1757 for 100 s while the
 			// tank waited): give the call up; another engineer or the pad takes over.
-			if (dist < m_flAmmoCrateBestDist - 200.0f)
+			if (dist < m_ammoCrate.bestDist - 200.0f)
 			{
-				m_flAmmoCrateBestDist = dist;
-				m_flAmmoCrateProgressAt = now;
+				m_ammoCrate.bestDist = dist;
+				m_ammoCrate.progressAt = now;
 			}
-			else if (now - m_flAmmoCrateProgressAt > 20.0f && (r.infantry || dist >= 900.0f))
+			else if (now - m_ammoCrate.progressAt > 20.0f && (r.infantry || dist >= 900.0f))
 			{
 				RCBOT_DIAG("[RCBOT2] stall-escalate who=ammo-crate stage=2 reason=walk-stuck\n");
 				return stop("walk-stuck", 30.0f);
 			}
 			// Stuck close by (run 20261115-0035: 688, the tank in the way): place here, the crate
 			// reaches 1000 and the tank drives up to it (850).
-			const bool placeHere = !r.infantry && now - m_flAmmoCrateProgressAt > 6.0f && dist < 900.0f;
+			const bool placeHere = !r.infantry && now - m_ammoCrate.progressAt > 6.0f && dist < 900.0f;
 			const bool idle = m_pSchedules == nullptr || m_pSchedules->isEmpty();
-			if (now >= m_flAmmoCrateNextNav && (idle || now >= m_flAmmoCrateNextNav + 10.0f))
+			if (now >= m_ammoCrate.nextNav && (idle || now >= m_ammoCrate.nextNav + 10.0f))
 			{
-				m_flAmmoCrateNextNav = now + 3.0f;
+				m_ammoCrate.nextNav = now + 3.0f;
 				Vector away = origin - at;
 				away.z = 0.0f;
 				Vector spot = at + (away.Length() > 1.0f ? away.Normalized() : Vector(1, 0, 0)) * (r.infantry ? 50.0f : 250.0f);
 				Vector onMesh;
 				if (RCBotNavMesh::ClosestPointOnMesh(spot, 250.0f, onMesh))
 					spot = onMesh;
-				if (m_bEmpiresNavGoalActive)
+				if (m_navGoal.active)
 					endEmpiresNavmeshGoal("drop", "ammo-crate", 0.0f);
 				cancelNavigationAttempt("ammo-crate");
 				if (m_pSchedules != nullptr && !m_pSchedules->isEmpty())
 					m_pSchedules->freeMemory();
 				if (!requestNavigation(spot, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
 					setMoveTo(spot);
-				RCBOT_DIAG("[RCBOT2] ammo-crate walk userid=%d veh=%d dist=%.0f\n", userId, m_iAmmoCrateVehicle, dist);
+				RCBOT_DIAG("[RCBOT2] ammo-crate walk userid=%d veh=%d dist=%.0f\n", userId, m_ammoCrate.vehicle, dist);
 			}
 			if (!placeHere)
 				return true;
-			RCBOT_DIAG("[RCBOT2] ammo-crate stuck-place userid=%d veh=%d dist=%.0f\n", userId, m_iAmmoCrateVehicle, dist);
+			RCBOT_DIAG("[RCBOT2] ammo-crate stuck-place userid=%d veh=%d dist=%.0f\n", userId, m_ammoCrate.vehicle, dist);
 		}
 		cancelNavigationAttempt("ammo-crate-place");
 		if (m_pSchedules != nullptr && !m_pSchedules->isEmpty())
 			m_pSchedules->freeMemory();
-		m_iAmmoCrateStage = 2;
-		m_flAmmoCrateStageAt = now;
-		m_flAmmoCrateNextNav = 0.0f;
+		m_ammoCrate.stage = 2;
+		m_ammoCrate.stageAt = now;
+		m_ammoCrate.nextNav = 0.0f;
 	}
 
 	stopMoving();
@@ -492,7 +488,7 @@ bool CBotEmpires::handleEmpiresAmmoRequest()
 	const bool kitActive = weapon != nullptr && !weapon->IsFree() && weapon->GetClassName() != nullptr &&
 		std::strcmp(weapon->GetClassName(), kit) == 0;
 
-	if (m_iAmmoCrateStage == 2)
+	if (m_ammoCrate.stage == 2)
 	{
 		if (!kitActive)
 		{
@@ -503,9 +499,9 @@ bool CBotEmpires::handleEmpiresAmmoRequest()
 		readEmpiresDebugIntProperty(m_pEdict, "m_iEngineerBuildItem", item);
 		if (item != 7)
 		{
-			if (now >= m_flAmmoCrateNextNav && helpers != nullptr)
+			if (now >= m_ammoCrate.nextNav && helpers != nullptr)
 			{
-				m_flAmmoCrateNextNav = now + 0.5f;
+				m_ammoCrate.nextNav = now + 0.5f;
 				helpers->ClientCommand(m_pEdict, "engSelect 7\n");
 			}
 			return true;
@@ -514,51 +510,51 @@ bool CBotEmpires::handleEmpiresAmmoRequest()
 		Vector dir = at - origin;
 		dir.z = 0.0f;
 		dir = dir.Length() > 1.0f ? dir.Normalized() : Vector(1, 0, 0);
-		const float turn = 40.0f * static_cast<float>(m_iAmmoCrateTries) * 3.14159265f / 180.0f;
+		const float turn = 40.0f * static_cast<float>(m_ammoCrate.tries) * 3.14159265f / 180.0f;
 		dir = Vector(dir.x * std::cos(turn) - dir.y * std::sin(turn), dir.x * std::sin(turn) + dir.y * std::cos(turn), 0.0f);
 		// From the eye, 80 ahead at foot height: about 100 from the eye (trace 150) and clear of
 		// the engineer's own box (GetBuildLocation 0x3cd800 checks +-25 against players).
 		const Vector eyeAt = getEyePosition();
-		m_vAmmoCrateTarget = Vector(eyeAt.x, eyeAt.y, origin.z) + dir * 80.0f;
-		OwnCratesNear(team, origin, m_ammoCrateBefore);
-		m_iAmmoCrateBaseline = static_cast<int>(m_ammoCrateBefore.size());
-		m_iAmmoCrateStage = 3;
-		m_flAmmoCrateStageAt = now;
+		m_ammoCrate.target = Vector(eyeAt.x, eyeAt.y, origin.z) + dir * 80.0f;
+		OwnCratesNear(team, origin, m_ammoCrate.before);
+		m_ammoCrate.baseline = static_cast<int>(m_ammoCrate.before.size());
+		m_ammoCrate.stage = 3;
+		m_ammoCrate.stageAt = now;
 	}
 
-	if (m_iAmmoCrateStage == 3)
+	if (m_ammoCrate.stage == 3)
 	{
-		setLookVector(m_vAmmoCrateTarget);
+		setLookVector(m_ammoCrate.target);
 		setLookAtTask(LOOK_VECTOR);
-		if (now - m_flAmmoCrateStageAt < 0.8f || !kitActive)
+		if (now - m_ammoCrate.stageAt < 0.8f || !kitActive)
 			return true;
 		primaryAttack(true, 0.35f);
-		m_iAmmoCrateStage = 4;
-		m_flAmmoCrateStageAt = now;
-		RCBOT_DIAG("[RCBOT2] ammo-crate place userid=%d veh=%d dist=%.0f try=%d\n", userId, m_iAmmoCrateVehicle, dist,
-			m_iAmmoCrateTries);
+		m_ammoCrate.stage = 4;
+		m_ammoCrate.stageAt = now;
+		RCBOT_DIAG("[RCBOT2] ammo-crate place userid=%d veh=%d dist=%.0f try=%d\n", userId, m_ammoCrate.vehicle, dist,
+			m_ammoCrate.tries);
 		return true;
 	}
 
 	// m_iAmmoCrateStage == 4: a new crate near us is the success signal.
-	setLookVector(m_vAmmoCrateTarget);
+	setLookVector(m_ammoCrate.target);
 	setLookAtTask(LOOK_VECTOR);
-	if (NewOwnCrateNear(team, origin, m_ammoCrateBefore))
+	if (NewOwnCrateNear(team, origin, m_ammoCrate.before))
 	{
-		RCBOT_DIAG("[RCBOT2] ammo-crate placed userid=%d veh=%d dist=%.0f\n", userId, m_iAmmoCrateVehicle, dist);
+		RCBOT_DIAG("[RCBOT2] ammo-crate placed userid=%d veh=%d dist=%.0f\n", userId, m_ammoCrate.vehicle, dist);
 		if (r.infantry)
 		{
-			m_iAmmoCrateStage = 5;
-			m_flAmmoCrateStageAt = now;
+			m_ammoCrate.stage = 5;
+			m_ammoCrate.stageAt = now;
 			return true;
 		}
 		r = EmpiresAmmoRequest(); // this vehicle's call is answered; the driver now sees the crate
-		m_iAmmoCrateStage = 0;
-		m_iAmmoCrateVehicle = -1;
-		m_flAmmoCrateNextSearch = now + 5.0f;
+		m_ammoCrate.stage = 0;
+		m_ammoCrate.vehicle = -1;
+		m_ammoCrate.nextSearch = now + 5.0f;
 		return false;
 	}
-	if (now - m_flAmmoCrateStageAt < 2.0f)
+	if (now - m_ammoCrate.stageAt < 2.0f)
 		return true;
 	{
 		int item = -1;
@@ -576,12 +572,12 @@ bool CBotEmpires::handleEmpiresAmmoRequest()
 		RCBOT_DIAG("[RCBOT2] ammo-crate miss userid=%d item=%d weapon=%s next_supply=%.1f now=%.1f view=(%.0f %.0f) "
 			"target=(%.0f %.0f %.0f) eye=(%.0f %.0f %.0f) trace=%.2f end=(%.0f %.0f %.0f) crates=%d/%d all=%d\n", userId, item,
 			weapon != nullptr && weapon->GetClassName() != nullptr ? weapon->GetClassName() : "-", nextSupply, now,
-			m_vViewAngles.x, m_vViewAngles.y, m_vAmmoCrateTarget.x, m_vAmmoCrateTarget.y, m_vAmmoCrateTarget.z, eye.x,
+			m_vViewAngles.x, m_vViewAngles.y, m_ammoCrate.target.x, m_ammoCrate.target.y, m_ammoCrate.target.z, eye.x,
 			eye.y, eye.z, tr != nullptr ? tr->fraction : -1.0f, tr != nullptr ? tr->endpos.x : 0.0f,
 			tr != nullptr ? tr->endpos.y : 0.0f, tr != nullptr ? tr->endpos.z : 0.0f, static_cast<int>(ownNow.size()),
-			m_iAmmoCrateBaseline, CratesNear(origin, 1.0e9f));
+			m_ammoCrate.baseline, CratesNear(origin, 1.0e9f));
 	}
-	if (++m_iAmmoCrateTries >= kMaxTries)
+	if (++m_ammoCrate.tries >= kMaxTries)
 		return stop("no-crate", 30.0f);
 	// Next try from a new spot beside the vehicle, each time on another side.
 	Vector side = origin - at;
@@ -591,13 +587,13 @@ bool CBotEmpires::handleEmpiresAmmoRequest()
 	side = Vector(side.x * std::cos(turn) - side.y * std::sin(turn), side.x * std::sin(turn) + side.y * std::cos(turn), 0.0f);
 	ICollideable* hull = vehicle->GetCollideable();
 	const float reach = (hull != nullptr ? (std::max)(hull->OBBMaxs().Length2D(), hull->OBBMins().Length2D()) : 150.0f) + 70.0f;
-	m_vAmmoCrateStand = at + side * reach;
+	m_ammoCrate.stand = at + side * reach;
 	Vector onMesh;
-	if (RCBotNavMesh::ClosestPointOnMesh(m_vAmmoCrateStand, 150.0f, onMesh))
-		m_vAmmoCrateStand = onMesh;
-	m_bAmmoCrateMove = true;
-	m_iAmmoCrateStage = 1;
-	m_flAmmoCrateStageAt = now;
-	m_flAmmoCrateNextNav = 0.0f;
+	if (RCBotNavMesh::ClosestPointOnMesh(m_ammoCrate.stand, 150.0f, onMesh))
+		m_ammoCrate.stand = onMesh;
+	m_ammoCrate.move = true;
+	m_ammoCrate.stage = 1;
+	m_ammoCrate.stageAt = now;
+	m_ammoCrate.nextNav = 0.0f;
 	return true;
 }

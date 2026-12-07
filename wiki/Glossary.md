@@ -27,4 +27,3 @@ Sources: [README.md](../README.md), [AGENTS.md](../AGENTS.md), [docs/OPEN_WORK.m
 | `stall-escalate` | Log line every escalation step writes: `who=... stage=... reason=...` |
 | `dev-runs` | Run folders in the test server: `YYYYMMDD-HHMMSS-<map>-<bots>b-<min>m` |
 | Item IDs | Stable work-item IDs used in commits, logs and `docs/OPEN_WORK.md`: `1.x` commander/economy, `3.x` vehicles/navigation/combat, `5.x` features and acceptance, `6.x` cleanup, `7.x` human checks (grouping inferred from the list) |
-| Expert / tester | Optional Claude Code agents in `.claude/agents/` (`expert.md`: strong model for root cause; `tester.md`: small model for runs) |

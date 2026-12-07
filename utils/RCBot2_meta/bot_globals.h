@@ -199,7 +199,6 @@ public:
 	static bool isBrushEntity( edict_t *pEntity );
 	static int countTeamMatesNearOrigin (const Vector& vOrigin, float fRange, int iTeam, const edict_t *pIgnore = nullptr);
 	static int numClients ();
-	static void setCountCheckDiagnostics (const bool bEnabled);
 	static void levelInit();
 
 	static void setClientMax (const int iMaxClients) { m_iMaxClients = iMaxClients; }

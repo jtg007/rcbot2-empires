@@ -744,42 +744,80 @@ void CEmpiresMod::updateCapturePoints()
 		// entity or writes Empires state.
 		if (captureBoundsKnown)
 		{
-			CTraceFilterWorldAndPropsOnly groundFilter;
+			// TODO 5.17 (emp_slaughtered): Accept built solid emp_eng_map_brush (e.g. tower stairs)
+			// alongside world/static props, while skipping unbuilt holograms (FSOLID_NOT_SOLID).
+			extern IServerGameEnts* servergameents;
+			class CCaptureGroundTraceFilter : public CTraceFilter
+			{
+			public:
+				bool ShouldHitEntity(IHandleEntity* pEntity, int contentsMask) override
+				{
+					if (pEntity == nullptr || servergameents == nullptr)
+						return false;
+					IServerUnknown* unknown = static_cast<IServerUnknown*>(pEntity);
+					CBaseEntity* base = unknown->GetBaseEntity();
+					edict_t* ed = base != nullptr ? servergameents->BaseEntityToEdict(base) : nullptr;
+					if (ed == nullptr || ed->IsFree() || ed->GetClassName() == nullptr)
+						return false;
+					const char* cls = ed->GetClassName();
+					if (std::strcmp(cls, "emp_eng_map_brush") == 0)
+					{
+						ICollideable* col = ed->GetCollideable();
+						return col != nullptr && (col->GetSolidFlags() & FSOLID_NOT_SOLID) == 0;
+					}
+					return false;
+				}
+			};
+			CCaptureGroundTraceFilter groundFilter;
 			const float tracePadding =
 				static_cast<float>(CWaypointLocations::REACHABLE_RANGE);
-			Vector traceStart = observation.origin + Vector(0.0f, 0.0f, tracePadding);
-			const Vector traceEnd = observation.origin - Vector(0.0f, 0.0f, tracePadding);
-			// Probe from the volume center first: a trace from above stops on a
-			// roof when the zone holds a building (emp_coast "Bunker": roof 824
-			// has no way up, floor 664 inside is the reachable part of the zone).
-			for (float z = observation.origin.z; z > captureMins.z; z -= 16.0f)
+			const float halfX = (captureMaxs.x - captureMins.x) * 0.30f;
+			const float halfY = (captureMaxs.y - captureMins.y) * 0.30f;
+			const float probeOffsets[5][2] = {
+				{ 0.0f, 0.0f },
+				{ halfX, 0.0f },
+				{ -halfX, 0.0f },
+				{ 0.0f, halfY },
+				{ 0.0f, -halfY }
+			};
+			for (int pi = 0; pi < 5 && !observation.groundApproachKnown; ++pi)
 			{
-				const Vector probe(observation.origin.x, observation.origin.y, z);
-				CBotGlobals::traceLine(probe, traceEnd,
-					MASK_NPCSOLID_BRUSHONLY, &groundFilter);
-				const trace_t* probeTrace = CBotGlobals::getTraceResult();
-				if (probeTrace == nullptr)
-					break;
-				if (!probeTrace->startsolid && !probeTrace->allsolid)
+				const float px = observation.origin.x + probeOffsets[pi][0];
+				const float py = observation.origin.y + probeOffsets[pi][1];
+				Vector traceStart(px, py, observation.origin.z + tracePadding);
+				const Vector traceEnd(px, py, observation.origin.z - tracePadding);
+				// Probe from the volume center first: a trace from above stops on a
+				// roof when the zone holds a building (emp_coast "Bunker": roof 824
+				// has no way up, floor 664 inside is the reachable part of the zone).
+				for (float z = observation.origin.z; z > captureMins.z; z -= 16.0f)
 				{
-					traceStart = probe;
-					break;
+					const Vector probe(px, py, z);
+					CBotGlobals::traceLine(probe, traceEnd,
+						MASK_NPCSOLID_BRUSHONLY, &groundFilter);
+					const trace_t* probeTrace = CBotGlobals::getTraceResult();
+					if (probeTrace == nullptr)
+						break;
+					if (!probeTrace->startsolid && !probeTrace->allsolid)
+					{
+						traceStart = probe;
+						break;
+					}
 				}
-			}
-			CBotGlobals::traceLine(traceStart, traceEnd,
-				MASK_NPCSOLID_BRUSHONLY, &groundFilter);
-			const trace_t* groundTrace = CBotGlobals::getTraceResult();
-			if (groundTrace != nullptr && !groundTrace->startsolid &&
-				!groundTrace->allsolid && groundTrace->fraction < 1.0f)
-			{
-				const Vector candidate = groundTrace->endpos + Vector(0.0f, 0.0f, 1.0f);
-				if (candidate.IsValid() &&
-					candidate.x >= captureMins.x && candidate.x <= captureMaxs.x &&
-					candidate.y >= captureMins.y && candidate.y <= captureMaxs.y &&
-					candidate.z >= captureMins.z && candidate.z <= captureMaxs.z)
+				CBotGlobals::traceLine(traceStart, traceEnd,
+					MASK_NPCSOLID_BRUSHONLY, &groundFilter);
+				const trace_t* groundTrace = CBotGlobals::getTraceResult();
+				if (groundTrace != nullptr && !groundTrace->startsolid &&
+					!groundTrace->allsolid && groundTrace->fraction < 1.0f)
 				{
-					observation.groundApproachOrigin = candidate;
-					observation.groundApproachKnown = true;
+					const Vector candidate = groundTrace->endpos + Vector(0.0f, 0.0f, 1.0f);
+					if (candidate.IsValid() &&
+						candidate.x >= captureMins.x && candidate.x <= captureMaxs.x &&
+						candidate.y >= captureMins.y && candidate.y <= captureMaxs.y &&
+						candidate.z >= captureMins.z && candidate.z <= captureMaxs.z)
+					{
+						observation.groundApproachOrigin = candidate;
+						observation.groundApproachKnown = true;
+					}
 				}
 			}
 		}
@@ -1034,7 +1072,7 @@ void CEmpiresMod::clientCommand(edict_t* pEntity, const int argc,
 	{
 		CBot* pCandidate = CBots::get(i);
 		if (pCandidate == nullptr || !pCandidate->inUse() ||
-			pCandidate->isControlledTestOnly() || pCandidate->getEdict() == nullptr)
+			pCandidate->getEdict() == nullptr)
 			continue;
 
 		// The current Empires bot type is CBotEmpires for every normal slot;

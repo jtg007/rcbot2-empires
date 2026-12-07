@@ -1,0 +1,315 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+namespace RCBotNavPerf
+{
+
+// Vehicles (half-width >= 48 HU) plan detours on a 64-HU grid (~4x fewer cells).
+// Huge footprints (> 1.1M sq HU: vehicle factory / repair station) use 48-HU on foot;
+// barracks (~850k sq HU) and smaller buildings/walls keep 32-HU doorway precision.
+inline float DetourCellSize(const float detourHalf, const float boxArea2D = 0.0f)
+{
+	if (detourHalf >= 48.0f)
+		return 64.0f;
+	if (boxArea2D > 1100000.0f)
+		return 48.0f;
+	return 32.0f;
+}
+
+// Round planeZ UP to an 8-HU boundary so sloped-ground routes share cached detour grids
+// without clipping into ground slightly below the quantized plane.
+inline float QuantizeDetourPlaneZ(const float z)
+{
+	return std::ceil(z / 8.0f) * 8.0f;
+}
+
+// Coarse quantization (16 HU) for nearby-building signature so small CV nudges do not
+// thrash every building's detour grid cache in base.
+inline int QuantizeDetourSigCoord(const float v)
+{
+	return static_cast<int>(std::floor(v / 16.0f));
+}
+
+// 10-HU bucket for StaticClutterCounts so alternating chassis (AFV/APC/Medium/Heavy/CV)
+// never thrash a single global clutter map.
+inline int StaticClutterHalfBucket(const float vehicleHalf)
+{
+	const float clamped = (std::max)(16.0f, vehicleHalf);
+	return static_cast<int>(std::lround(clamped / 10.0f));
+}
+
+// Upper Z search bound for one detour grid cell. Vehicles never spawn on elevated
+// infantry barracks floors (+128 HU); infantry outside the building only needs a local
+// slope rise allowance, while cells inside a spawn building cover up to spawnCeiling.
+inline float DetourLocalCeiling(const float localFloorZ, const float spawnCeiling,
+	const bool forVehicle, const bool isWall, const bool fromInBox, const bool cellInBox)
+{
+	if (forVehicle)
+		return localFloorZ + (fromInBox && cellInBox ? 32.0f : 16.0f);
+	float ceilZ = localFloorZ + (isWall ? 64.0f : 32.0f);
+	if (fromInBox && cellInBox && spawnCeiling > ceilZ)
+		ceilZ = spawnCeiling;
+	return ceilZ;
+}
+
+// Standing hulls are 72 HU tall and bots step up 18 HU, so 32-HU coarse Z stepping with
+// 8-HU downward refinement never misses a walkable floor while halving traces on solid cells.
+inline float DetourCoarseStep() { return 32.0f; }
+inline float DetourFineStep() { return 8.0f; }
+
+// Early termination for PlanDetourFast when target lies inside the padded building box.
+// Replaces the old 0-heuristic full-grid Dijkstra flood with guided A* that stops once
+// it reaches the target (non-solid) or the closest reachable building perimeter (solid).
+inline bool ShouldStopTargetInBoxSearch(const bool targetSolid, const float bestDist,
+	const float cellSize, const int expansionsSinceBest)
+{
+	if (!targetSolid)
+		return bestDist <= cellSize * 1.5f;
+	if (bestDist <= cellSize * 2.5f)
+		return true;
+	return expansionsSinceBest >= 96;
+}
+
+// Build candidate (dx, dy) grid offsets around (entryCellX, entryCellY) within maxDist,
+// ordered nearest-first so start-cell search evaluates only 1-4 cells instead of 144.
+struct GridCellOffset
+{
+	int dx = 0;
+	int dy = 0;
+	float dist2 = 0.0f;
+};
+
+inline std::vector<GridCellOffset> BuildNearestStartOffsets(const float fracX, const float fracY,
+	const float cellSize, const float maxDist)
+{
+	const int r = static_cast<int>(std::ceil(maxDist / cellSize)) + 1;
+	const float maxDist2 = maxDist * maxDist;
+	std::vector<GridCellOffset> out;
+	out.reserve(static_cast<std::size_t>((2 * r + 1) * (2 * r + 1)));
+	for (int dy = -r; dy <= r; ++dy)
+		for (int dx = -r; dx <= r; ++dx)
+		{
+			const float rx = (static_cast<float>(dx) - fracX) * cellSize;
+			const float ry = (static_cast<float>(dy) - fracY) * cellSize;
+			const float d2 = rx * rx + ry * ry;
+			if (d2 <= maxDist2)
+				out.push_back({dx, dy, d2});
+		}
+	std::sort(out.begin(), out.end(), [](const GridCellOffset& a, const GridCellOffset& b) {
+		if (a.dist2 != b.dist2)
+			return a.dist2 < b.dist2;
+		if (a.dy != b.dy)
+			return a.dy < b.dy;
+		return a.dx < b.dx;
+	});
+	return out;
+}
+
+// Redundant vehicle A* pass filters:
+// - Dropping blockedStartExits can only help if Pass 1 failed to visit at least one of them.
+// - Relaxing strictNarrow can only help if the strict pass actually hit a strict-narrow block.
+inline bool ShouldRetryWithoutStartBlocks(const bool hadBlockedStartExits,
+	const bool anyBlockedStartUnvisited)
+{
+	return hadBlockedStartExits && anyBlockedStartUnvisited;
+}
+
+inline bool ShouldRetryRelaxedNarrow(const bool sawStrictNarrowBlock)
+{
+	return sawStrictNarrowBlock;
+}
+
+// Directed reachability summary computed via iterative Tarjan SCC + forward/reverse BFS
+// from the largest SCC (main playable ground). Catches one-way high cliff ledges that
+// undirected component checks misclassify as reachable from ground (e.g. Palmbay 127174).
+struct DirectedMainReachability
+{
+	int sccCount = 0;
+	int mainScc = -1;
+	int mainSccSize = 0;
+	std::vector<int> sccOf;
+	std::vector<bool> reachableFromMain; // mainScc ->* node
+	std::vector<bool> canReachMain;      // node ->* mainScc
+
+	// True when 'goal' is provably unreachable from 'start' in the static directed graph.
+	bool IsDefinitelyUnreachable(const int start, const int goal) const
+	{
+		if (start < 0 || goal < 0 ||
+			static_cast<std::size_t>(start) >= sccOf.size() ||
+			static_cast<std::size_t>(goal) >= sccOf.size())
+			return false;
+		if (sccOf[start] == sccOf[goal])
+			return false;
+		// From inside the main SCC, only nodes in reachableFromMain can ever be reached.
+		if (sccOf[start] == mainScc && !reachableFromMain[goal])
+			return true;
+		// From a sink outside mainScc that cannot reach mainScc, nothing in canReachMain
+		// (wait: only mainScc and ancestors of mainScc are guaranteed unreachable from a sink!).
+		// Specifically, if start cannot reach mainScc AND goal CAN reach mainScc (including mainScc itself),
+		// then if start could reach goal, start would reach mainScc — contradiction!
+		if (!canReachMain[start] && canReachMain[goal])
+			return true;
+		return false;
+	}
+};
+
+inline DirectedMainReachability ComputeDirectedMainReachability(
+	const int nodeCount, const std::vector<std::vector<int>>& adj)
+{
+	DirectedMainReachability res;
+	if (nodeCount <= 0)
+		return res;
+
+	const std::size_t n = static_cast<std::size_t>(nodeCount);
+	std::vector<int> index(n, -1);
+	std::vector<int> lowlink(n, 0);
+	std::vector<bool> onStack(n, false);
+	std::vector<int> tarjanStack;
+	tarjanStack.reserve(n);
+	res.sccOf.assign(n, -1);
+
+	struct Frame { int v; std::size_t nextEdge; };
+	std::vector<Frame> callStack;
+	callStack.reserve(n);
+	int nextIndex = 0;
+	std::vector<int> sccSizes;
+
+	for (int root = 0; root < nodeCount; ++root)
+	{
+		if (index[root] != -1)
+			continue;
+		index[root] = lowlink[root] = nextIndex++;
+		tarjanStack.push_back(root);
+		onStack[root] = true;
+		callStack.push_back({root, 0});
+
+		while (!callStack.empty())
+		{
+			Frame& f = callStack.back();
+			const int v = f.v;
+			if (f.nextEdge < adj[v].size())
+			{
+				const int w = adj[v][f.nextEdge++];
+				if (w < 0 || w >= nodeCount)
+					continue;
+				if (index[w] == -1)
+				{
+					index[w] = lowlink[w] = nextIndex++;
+					tarjanStack.push_back(w);
+					onStack[w] = true;
+					callStack.push_back({w, 0});
+				}
+				else if (onStack[w])
+				{
+					if (index[w] < lowlink[v])
+						lowlink[v] = index[w];
+				}
+			}
+			else
+			{
+				if (lowlink[v] == index[v])
+				{
+					const int cid = res.sccCount++;
+					int sz = 0;
+					while (true)
+					{
+						const int w = tarjanStack.back();
+						tarjanStack.pop_back();
+						onStack[w] = false;
+						res.sccOf[w] = cid;
+						++sz;
+						if (w == v)
+							break;
+					}
+					sccSizes.push_back(sz);
+					if (sz > res.mainSccSize)
+					{
+						res.mainSccSize = sz;
+						res.mainScc = cid;
+					}
+				}
+				callStack.pop_back();
+				if (!callStack.empty())
+				{
+					const int p = callStack.back().v;
+					if (lowlink[v] < lowlink[p])
+						lowlink[p] = lowlink[v];
+				}
+			}
+		}
+	}
+
+	res.reachableFromMain.assign(n, false);
+	res.canReachMain.assign(n, false);
+	if (res.mainScc < 0)
+		return res;
+
+	// Forward BFS from mainScc
+	std::vector<int> queue;
+	queue.reserve(n);
+	for (int i = 0; i < nodeCount; ++i)
+		if (res.sccOf[i] == res.mainScc)
+		{
+			res.reachableFromMain[i] = true;
+			queue.push_back(i);
+		}
+	for (std::size_t q = 0; q < queue.size(); ++q)
+	{
+		const int v = queue[q];
+		for (const int w : adj[v])
+			if (w >= 0 && w < nodeCount && !res.reachableFromMain[w])
+			{
+				res.reachableFromMain[w] = true;
+				queue.push_back(w);
+			}
+	}
+
+	// Reverse adjacency + reverse BFS into mainScc
+	std::vector<std::vector<int>> radj(n);
+	for (int v = 0; v < nodeCount; ++v)
+		for (const int w : adj[v])
+			if (w >= 0 && w < nodeCount)
+				radj[w].push_back(v);
+
+	queue.clear();
+	for (int i = 0; i < nodeCount; ++i)
+		if (res.sccOf[i] == res.mainScc)
+		{
+			res.canReachMain[i] = true;
+			queue.push_back(i);
+		}
+	for (std::size_t q = 0; q < queue.size(); ++q)
+	{
+		const int v = queue[q];
+		for (const int w : radj[v])
+			if (!res.canReachMain[w])
+			{
+				res.canReachMain[w] = true;
+				queue.push_back(w);
+			}
+	}
+
+	return res;
+}
+
+// TODO 5.16 (AP 6): Crouch-jump step-up rescue for unreachable high pockets (e.g. emp_dmz_b1
+// northflag rock: 31717 -> 18257 drop is 60.7 HU; Empires max crouch-jump is 68 HU).
+constexpr float kMaxCrouchJumpClimbHeight = 64.0f;
+
+inline bool IsCrouchJumpRescueStep(float dropDz)
+{
+	return dropDz > 40.0f && dropDz <= kMaxCrouchJumpClimbHeight;
+}
+
+inline bool NeedsLedgeCrouchJump(float stepDz, float dist2D)
+{
+	return stepDz > 36.0f && stepDz <= 66.0f && dist2D < 96.0f;
+}
+
+} // namespace RCBotNavPerf

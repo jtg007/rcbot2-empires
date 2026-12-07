@@ -699,7 +699,7 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 						home.z = 0.0f;
 						const float homeYaw = home.Length() > 1.0f ? RAD2DEG(std::atan2(home.y, home.x)) : 0.0f;
 						static const float kOffsets[] = {0.0f, 30.0f, -30.0f, 60.0f, -60.0f, 90.0f, -90.0f};
-						static const float kFlanks[] = {60, -60, 90, -90, 30, -30, 0};
+						static const float kFlanks[] = {60.0f, -60.0f, 90.0f, -90.0f, 30.0f, -30.0f, 110.0f, -110.0f, 0.0f};
 						v.nextParkSearch = now + 5.0f;
 						Vector fallback(0, 0, 0);
 						bool fallbackKnown = false;
@@ -714,14 +714,19 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 						{
 							if (radius > 1900.0f && !enemyAnchor)
 								break; // third ring only around an enemy building (narrow Crossroads road)
-							for (float offset : (spawnApc ? kFlanks : kOffsets))
+							const float* offsets = spawnApc ? kFlanks : kOffsets;
+							const std::size_t offsetCount = spawnApc
+								? (sizeof(kFlanks) / sizeof(kFlanks[0]))
+								: (sizeof(kOffsets) / sizeof(kOffsets[0]));
+							for (std::size_t oi = 0; oi < offsetCount; ++oi)
 							{
+								const float offset = offsets[oi];
 								Vector mesh;
 								const Vector probe = front + YawDir(homeYaw + offset) * radius;
 								// Room for a vehicle, not only infantry mesh (emp_coast: BE tank stuck at the bunker
 								// support spot (1650 1275), run 143630).
 								if (!RCBotNavMesh::ClosestPointOnMesh(probe, 400.0f, mesh) || Dist2D(mesh, front) < 900.0f ||
-									!VehicleSpotFree(mesh))
+									!(spawnApc ? ApcParkSpotFree(mesh, v.width) : VehicleSpotFree(mesh)))
 								{
 									++rejMesh;
 									continue;
@@ -747,8 +752,11 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 										continue;
 									}
 									// Behind a crest/building: the enemy building (and its turrets) must not see the hull.
-									if (enemyAnchor && (worldClear(front + Vector(0, 0, 64), mesh + Vector(0, 0, 64)) ||
-										worldClear(front + Vector(0, 0, 160), mesh + Vector(0, 0, 90))))
+									if (enemyAnchor &&
+										(worldClear(front + Vector(0, 0, EmpiresVehicleAim::kApcCoverLowSightZ),
+											mesh + Vector(0, 0, EmpiresVehicleAim::kApcCoverLowSightZ)) ||
+										 worldClear(front + Vector(0, 0, EmpiresVehicleAim::kApcCoverHighSightZ),
+											mesh + Vector(0, 0, EmpiresVehicleAim::kApcCoverHullTopZ))))
 									{
 										++rejSeen;
 										continue;

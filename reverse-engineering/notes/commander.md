@@ -38,3 +38,10 @@ not leave for ~10 minutes. The bot now keeps the CV drive goal 150 away from bui
   - The commander kick vote is a game-DLL `ConCommand` named `emp_kick_commander` (not `emp_vote`, which calls `CEmpParams::VoteKickPlayer` at `0x64a830`). Because it is a game-DLL `ConCommand`, `IServerGameClients::ClientCommand` never receives it; plugins must hook `ConCommand::Dispatch` via `icvar->FindCommand("emp_kick_commander")` + `SetCommandClient`.
 - **Vehicle factory restriction (`Command_emp_factory_restrict` `0x64e7a0`):**
   - Sets `emp_params::m_bTeamRestrictFactory[team - 2]` (`SendPropArray3`, 1-byte bool at `CEmpParams + 0x368`, index `0` = NF, `1` = BE). `emp_eng_restrict` (`m_iRestrict_NF`/`m_iRestrict_Imp`) is unrelated (map brush for engineer turret/wall limits).
+
+## `Bad SetLocalAngles(..., -nan)` on CV transitions (2026-12-07)
+
+- `CBaseEntity::SetAbsAngles(QAngle const&)` (`0x5b49d0`) converts world angles into parent-local angles via `AngleMatrix` -> `MatrixInvert(parent)` -> `ConcatTransforms` -> `MatrixAngles` -> `CBaseEntity::SetLocalAngles` (`0x5b55d0`, warning string `0x9b1864`).
+- Two occurrences observed in Palmbay logs (`20261207-125129`):
+  1. `Bad SetLocalAngles(nan,nan,0.000000)` inside `CEmpTank::EnterVehicle` (`0x695020` -> `0x695191`) calling `CEmpPlayer::CommanderInterface(true)` (`0x661d10` -> `0x661d41` `SetAbsAngles(0,0,0)`) while the entering player is still parented to the CV seat. This occurs inside `server_srv.so` itself.
+  2. `Bad SetLocalAngles(1.249147,90.994858,-nan)` at `cv-drive start` (`Command_emp_comm_exit` `0x64bc20` -> `GetInVehicle(sv, 0)`): calling `IBotController::SetAbsAngles` in `updateCommanderCamera` / `debugAfterRunPlayerMove` while seated/parented to the tilted CV caused `MatrixInvert` + `MatrixAngles` to emit `-nan` roll. Because only `SetAbsOrigin` is needed to keep the commander RTS camera off `(0,0,0)`, skipping `SetAbsAngles` and re-verifying `m_bInCommanderInterface` in `debugAfterRunPlayerMove` eliminates the bot-induced `-nan` roll.

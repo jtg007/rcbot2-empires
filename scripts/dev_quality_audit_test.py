@@ -166,6 +166,98 @@ def main():
         expect({c["name"]: c["level"] for c in nobuild["checks"]}["lane_buildup"] == "WARN",
                "lanes active but build-up never finished warns")
 
+        # 4. Etappe 2 blind-spot regression tests:
+        # 4a. MATCH_FLOW VIOLATION (R3/R4), multi-level split_levels(), and parser error visibility.
+        mf_dir = os.path.join(tmp, "match-flow-run")
+        os.makedirs(mf_dir)
+        with open(os.path.join(mf_dir, "server.log"), "w") as f:
+            f.write(
+                # Map 1: clean short opening before map change
+                "[RCBOT2] match-flow event=start t=0 curtime=1\n"
+                "[RCBOT2] match-flow state t=10 team=2 tickets=300 res=200 research=active built=ref:1,radar:0,vf:0,bar:1,arm:0,pad:0 raw=ref:0,radar:0,vf:0,bar:0,arm:0,pad:0 rawlist=- vehicles=0 phase=PUSH\n"
+                # Map 2: clock resets to t=0; team 2 hoards with research=idle for 240s -> R4 VIOLATION
+                "[RCBOT2] match-flow event=start t=0 curtime=500\n"
+                "[RCBOT2] match-flow state t=60 team=2 tickets=300 res=1200 research=idle built=ref:1,radar:1,vf:1,bar:1,arm:0,pad:0 raw=ref:0,radar:0,vf:0,bar:0,arm:0,pad:0 rawlist=- vehicles=0 phase=PUSH\n"
+                "[RCBOT2] match-flow state t=300 team=2 tickets=300 res=1200 research=idle built=ref:1,radar:1,vf:1,bar:1,arm:0,pad:0 raw=ref:0,radar:0,vf:0,bar:0,arm:0,pad:0 rawlist=- vehicles=0 phase=PUSH\n"
+            )
+        mf = qa.audit_run(mf_dir)
+        mf_levels = {c["name"]: c["level"] for c in mf["checks"]}
+        expect(mf_levels["match_flow"] == "WARN", "MATCH_FLOW VIOLATION surfaces as WARN")
+        expect(any("VIOLATION" in d and "[map 2]" in d for d in mf["match_flow_deviations"]),
+               f"captures VIOLATION with multi-map prefix (got {mf['match_flow_deviations']})")
+        expect(mf["crashes"] == "none (log-only)" and mf_levels["crashes"] == "PASS",
+               "clean log-only run without summary.txt passes as none (log-only)")
+
+        bad_flow = os.path.join(tmp, "BROKEN_FLOW.md")
+        with open(bad_flow, "w") as f:
+            f.write("# incomplete table with missing keys\n")
+        mf_err = qa.audit_run(mf_dir, flow_path=bad_flow)
+        mf_err_levels = {c["name"]: c["level"] for c in mf_err["checks"]}
+        expect(mf_err["match_flow_error"] is not None and mf_err_levels["match_flow"] == "FAIL",
+               "MATCH_FLOW parser error fails visibly instead of being swallowed")
+
+        # 4b. Direct server.log crash detection without summary.txt (DEV_NO_RECORDER=1),
+        #     plus SM exceptions, viewangles non-finite, void-suicide, engine errors, and warnings.
+        sec_dir = os.path.join(tmp, "safety-run")
+        os.makedirs(sec_dir)
+        with open(os.path.join(sec_dir, "server.log"), "w") as f:
+            f.write(
+                "Segmentation fault (core dumped)\n"
+                "L 12/07/2026 - 12:00:01: [SM] Exception reported: Client index 0 is invalid\n"
+                "L 12/07/2026 - 12:00:01: [SM] Blaming: rcbot2_empires.smx\n"
+                "[RCBOT2] viewangles non-finite bot=NF_01 axis=0 angles=(nan 0.0 0.0)\n"
+                "[RCBOT2] void-suicide userid=7 pos=(0 0 -9000)\n"
+                "Failed to load plugin addons/rcbot2/bin/rcbot.2.sdk2013.so: undefined symbol: _ZN11CBotEmpires3FooEv\n"
+                "[RCBOT2] WARNING: unknown game binary, Linux-only offset features are OFF\n"
+                "DataTable warning: player: Out-of-range value\n"
+            )
+        sec = qa.audit_run(sec_dir, short_scenario=True)
+        sec_levels = {c["name"]: c["level"] for c in sec["checks"]}
+        expect(sec_levels["crashes"] == "FAIL" and sec["log_crashes"] == 1,
+               "detects crash in server.log without summary.txt")
+        expect(sec_levels["sm_exceptions"] == "FAIL" and sec["sm_exceptions"] == 1,
+               "detects SM exception + Blaming as 1 exception")
+        expect(sec_levels["viewangles_non_finite"] == "FAIL" and sec["viewangles_non_finite"] == 1,
+               "detects viewangles non-finite")
+        expect(sec_levels["void_suicide"] == "FAIL" and sec["void_suicides"] == 1,
+               "detects void-suicide")
+        expect(sec_levels["engine_plugin_errors"] == "FAIL" and sec["engine_plugin_errors"] == 1,
+               "detects Failed to load plugin / undefined symbol")
+        expect(sec_levels["log_warnings"] == "WARN" and sec["rcbot_warnings"] == 1 and sec["datatable_warnings"] == 1,
+               "surfaces RCBOT2 WARNING and DataTable warning as WARN")
+
+        # 4c. nav-path-slow, nav-vehicle-slow, threat-map us_max, suppressed counts, and stall-escalate storm.
+        perf_dir = os.path.join(tmp, "perf-suppressed-run")
+        os.makedirs(perf_dir)
+        stall_lines = [
+            f"[RCBOT2] stall-escalate who=vehicle stage=3 reason=pad-no-progress-give-up userid=3 veh=500 stalls={i}"
+            for i in range(10)
+        ]
+        with open(os.path.join(perf_dir, "server.log"), "w") as f:
+            f.write(
+                "[RCBOT2] nav-path-slow us=185000 nearest_us=100 astar_us=184000 detour_us=900 cost_calls=90000 astar_ok=1 result=0 start_area=1 goal_area=2 from=(0 0 0) to=(100 0 0) dist=100 userid=2\n"
+                "[RCBOT2] nav-vehicle-slow us=31200 passes=1 full=1 snapped=0 strict_hit=0 allow_partial=1 from=(0 0) to=(100 0)\n"
+                "[RCBOT2] threat-map team=2 updates=20 us_avg=5000.0 us_max=42000.4 sources=5 peak=3.0 hot=10 blocks=0\n"
+                "[RCBOT_DIAG] owner-conflict userid=2 phase=handleWeapons winner=a second=b count=2 active=a+b suppressed=9\n"
+                "[RCBOT_DIAG] cmd-clobber userid=4 owner=commander_move reason=attack-stripped before_btn=0x1 after_btn=0x0 stripped=0x1 move=(0,0)->(0,0) view=(0,0)->(0,0) enemy=1 ladder=0 conflict=0 suppressed=4\n"
+                + "\n".join(stall_lines) + "\n"
+            )
+        perf = qa.audit_run(perf_dir, short_scenario=True)
+        perf_levels = {c["name"]: c["level"] for c in perf["checks"]}
+        expect(perf["nav_path_slow"] == 1 and perf["nav_path_slow_max_us"] == 185000,
+               "parses nav-path-slow")
+        expect(perf["nav_vehicle_slow"] == 1 and perf["nav_vehicle_slow_max_us"] == 31200,
+               "parses nav-vehicle-slow")
+        expect(perf["threat_map_max_us"] == 42000, "parses threat-map us_max")
+        expect(perf["cpu_spikes_15ms"] == 3 and perf_levels["cpu_spikes_>=15ms"] == "FAIL",
+               "severe nav-path-slow (>=150ms) fails cpu_spikes_>=15ms")
+        expect(perf["owner_conflicts"] == 10 and perf["owner_conflicts_logged"] == 1 and perf["owner_conflicts_suppressed"] == 9,
+               "includes suppressed count in owner_conflicts")
+        expect(perf["cmd_clobbers"] == 5 and perf["cmd_clobbers_severe"] == 5 and perf["cmd_clobbers_suppressed"] == 4,
+               "includes suppressed count in cmd_clobbers and cmd_clobbers_severe")
+        expect(perf["stall_escalate_total"] == 10 and perf["stall_escalate_stage3"] == 10 and perf_levels["stall_escalations"] == "FAIL",
+               "stage=3 stall-escalate storm fails stall_escalations")
+
     print("quality audit tests PASS")
 
 

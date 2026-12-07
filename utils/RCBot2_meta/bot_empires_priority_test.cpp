@@ -77,6 +77,16 @@ int main()
 	Expect(!IsStrictHumanOrder(false, kOrderMove, false), "cvar off disables strict human order");
 	Expect(HumanOrderSuppressesSideTasks(true) && !HumanOrderSuppressesSideTasks(false),
 		"strict human order suppresses side detours");
+	Expect(!HumanOrderAllowsDeconstruct(true, kOrderMove),
+		"Etappe 3b: human move aborts autonomous wreck/wall deconstruction");
+	Expect(!HumanOrderAllowsDeconstruct(true, kOrderGuard),
+		"Etappe 3b: human guard aborts autonomous wreck/wall deconstruction");
+	Expect(HumanOrderAllowsDeconstruct(true, kOrderAttackTarget),
+		"Etappe 3b: human attack-target keeps ordered wall/structure/carcass deconstruction");
+	Expect(HumanOrderAllowsDeconstruct(true, kOrderAttackLocation),
+		"Etappe 3b: human attack-location keeps ordered wall-breach deconstruction");
+	Expect(HumanOrderAllowsDeconstruct(false, kOrderMove),
+		"Etappe 3b: non-strict order does not force-abort deconstruction");
 	Expect(!HumanOrderAllowsSkirmishPause(true, kOrderMove, false),
 		"human move marches without pausing for ranged skirmish");
 	Expect(HumanOrderAllowsSkirmishPause(true, kOrderMove, true),

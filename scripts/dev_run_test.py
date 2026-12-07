@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Offline checks for the dev runner's log-driven control flow."""
 import argparse
 import contextlib

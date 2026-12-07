@@ -7,6 +7,7 @@
 #include "bot_buttons.h"
 #include "bot_cvars.h"
 #include "bot_empires.h"
+#include "bot_empires_internal.h"
 #include "bot_empires_binary.h"
 #include "bot_empires_lawliet.h"
 #include "bot_empires_team_director.h"
@@ -140,27 +141,6 @@ struct BotLawlietAction
 
 TeamLawlietState s_team[4];
 BotLawlietAction s_bot[kMaxClients];
-
-float Dist2D(const Vector& a, const Vector& b)
-{
-	return (a - b).Length2D();
-}
-
-bool IsClass(const edict_t* e, const char* name)
-{
-	return e != nullptr && !e->IsFree() && e->GetClassName() != nullptr &&
-		std::strcmp(e->GetClassName(), name) == 0;
-}
-
-bool IsApcChassis(int chassis)
-{
-	return chassis == 1 || chassis == 9;
-}
-
-bool IsCommanderChassis(int chassis)
-{
-	return chassis >= 14 && chassis <= 16;
-}
 
 bool ContainsCaseInsensitive(const char* haystack, const char* needle)
 {
@@ -433,16 +413,6 @@ bool FindCarriedWeapon(const CBotEmpires* bot, edict_t* player, const char* need
 	return false;
 }
 
-bool BuildingTeam(const CBotEmpires* reader, edict_t* e, const char* cls, int& team)
-{
-	team = EmpiresVehicleReadInt(reader, e, "m_iTeamNum", -1);
-	if (team == EMP_TEAM_NF || team == EMP_TEAM_BE)
-		return true;
-	team = std::strncmp(cls, "emp_building_nf_", 16) == 0 ? EMP_TEAM_NF :
-		(std::strncmp(cls, "emp_building_imp_", 17) == 0 ? EMP_TEAM_BE : -1);
-	return team > 0;
-}
-
 void ApplyPreferredLoadoutCmds(edict_t* player, int team, int classId)
 {
 	if (helpers == nullptr || player == nullptr || player->IsFree())
@@ -618,8 +588,8 @@ struct EmpiresLawlietImpl
 		if (baseBot == nullptr)
 			return false;
 		CBotEmpires* emp = static_cast<CBotEmpires*>(baseBot);
-		if (emp->commanderDutyBlocksSideTasks() || emp->m_iCommanderEntryStage != 0 ||
-			emp->m_iCommanderBuildStage != 0 || emp->isEmpiresBillNye())
+		if (emp->commanderDutyBlocksSideTasks() || emp->m_commanderEntry.stage != 0 ||
+			emp->m_commanderBuild.stage != 0 || emp->isEmpiresBillNye())
 			return false;
 		const int client = engine->IndexOfEdict(e);
 		int order = 0;
@@ -648,7 +618,7 @@ struct EmpiresLawlietImpl
 			return;
 		act.nextNav = now + 2.5f;
 		act.navGoal = target;
-		if (bot->m_bEmpiresNavGoalActive)
+		if (bot->m_navGoal.active)
 			bot->endEmpiresNavmeshGoal("drop", "lawliet", 0.0f);
 		bot->cancelNavigationAttempt("lawliet");
 		if (bot->m_pSchedules != nullptr && !bot->m_pSchedules->isEmpty())
@@ -660,7 +630,7 @@ struct EmpiresLawlietImpl
 
 	static void IssueDirectMove(CBotEmpires* bot, const Vector& goal)
 	{
-		if (bot->m_bEmpiresNavGoalActive)
+		if (bot->m_navGoal.active)
 			bot->endEmpiresNavmeshGoal("drop", "lawliet", 0.0f);
 		bot->cancelNavigationAttempt("lawliet");
 		if (bot->m_pSchedules != nullptr && !bot->m_pSchedules->isEmpty())
@@ -670,7 +640,7 @@ struct EmpiresLawlietImpl
 
 	static void ClearNavForAction(CBotEmpires* bot, const char* reason)
 	{
-		if (bot->m_bEmpiresNavGoalActive)
+		if (bot->m_navGoal.active)
 			bot->endEmpiresNavmeshGoal("drop", reason, 0.0f);
 		bot->cancelNavigationAttempt(reason);
 		if (bot->m_pSchedules != nullptr && !bot->m_pSchedules->isEmpty())
@@ -994,6 +964,9 @@ struct EmpiresLawlietImpl
 				st.rallyPoint = CBotGlobals::entityOrigin(existingApc);
 				st.rallyValid = true;
 				st.phase = PHASE_BOARDING;
+				st.crewProgressAt = now;
+				for (int k = 0; k < kMaxCrew; ++k)
+					st.crewBestDist[k] = 1.0e9f;
 			}
 			else
 			{
@@ -1184,15 +1157,37 @@ struct EmpiresLawlietImpl
 					int pc = -1;
 					if (!IsEligibleBot(reader, pe, team, pb, pi, pc) || pi->IsDead() || pc != EMP_CLASS_SCOUT)
 						continue;
+					int targetSlot = -1;
 					if (st.crewCount < kMaxCrew)
 					{
-						st.crewClients[st.crewCount] = i;
-						st.crewRoles[st.crewCount] = ROLE_SCOUT;
-						st.crewBestDist[st.crewCount] = 1.0e9f;
-						++st.crewCount;
+						targetSlot = st.crewCount++;
+					}
+					else
+					{
+						// Crew full: replace an unboarded non-driver, non-scout member so reassignment never silently fails.
+						for (int k = 0; k < st.crewCount; ++k)
+						{
+							if (st.crewClients[k] == st.driverClient || st.crewRoles[k] == ROLE_SCOUT)
+								continue;
+							edict_t* oldE = engine->PEntityOfEntIndex(st.crewClients[k]);
+							if (oldE == nullptr || oldE->IsFree() ||
+								EmpiresVehiclePlayerVehicle(reader, oldE) != st.apcEntity)
+							{
+								ResetBotAction(st.crewClients[k]);
+								targetSlot = k;
+								break;
+							}
+						}
+					}
+					if (targetSlot >= 0)
+					{
+						st.crewClients[targetSlot] = i;
+						st.crewRoles[targetSlot] = ROLE_SCOUT;
+						st.crewBestDist[targetSlot] = 1.0e9f;
+						st.crewProgressAt = now;
 						ResetBotAction(i);
 						ApplyPreferredLoadoutCmds(pe, team, EMP_CLASS_SCOUT);
-						RCBOT_DIAG("[RCBOT2] lawliet scout-added team=%d client=%d\n", team, i);
+						RCBOT_DIAG("[RCBOT2] lawliet scout-added team=%d client=%d slot=%d\n", team, i, targetSlot);
 						LawlietCrewRecall(reader, team, st, i, "scout-added");
 						break;
 					}
@@ -1482,18 +1477,6 @@ bool EmpiresLawlietWantsSpawnAnchor(int team, int client, Vector& anchor, int& a
 		return true;
 	}
 	return false;
-}
-
-bool EmpiresLawlietBoardingGoal(int team, int client, Vector& goal)
-{
-	if (team != EMP_TEAM_NF && team != EMP_TEAM_BE)
-		return false;
-	const TeamLawlietState& st = s_team[team];
-	if ((st.phase != PHASE_ACQUIRE_APC && st.phase != PHASE_BOARDING) || !st.rallyValid ||
-		client == st.driverClient || FindCrewSlot(st, client) < 0)
-		return false;
-	goal = st.rallyPoint;
-	return true;
 }
 
 bool EmpiresLawlietForceGrenadeLoadout(int team, int classId, int& preferredVariant)
@@ -1791,28 +1774,18 @@ bool CBotEmpires::handleEmpiresLawlietTask()
 				Dist2D(CBotGlobals::entityOrigin(e), cvCenter) < 700.0f)
 				++projectiles;
 		}
-		// Armor absorbs damage before hull HP: sum of the four sides (emp_vehicle +0xfe4, as in
-		// bot_empires_vehicle.cpp VehicleArmorSides).
+		// Armor absorbs damage before hull HP: sum of the four sides (portable DT_EmpTank::m_flVehicleArmor).
 		int cvArmor = -1;
-		if (EmpiresBinaryOffsetsTrusted() && enemyCv->GetUnknown() != nullptr)
-			if (const CBaseEntity* cvBase = enemyCv->GetUnknown()->GetBaseEntity())
-			{
-				const float* sides = reinterpret_cast<const float*>(reinterpret_cast<const char*>(cvBase) + 0xfe4);
-				cvArmor = static_cast<int>(sides[0] + sides[1] + sides[2] + sides[3]);
-			}
-		// DecrementAmmo (0x38cf50) takes the ammo type from weapon +0x4c0; compare with the SendProp type.
+		if (const float* sides = static_cast<const float*>(EmpiresFindEntityPropPtr(enemyCv, "m_flVehicleArmor", 0xfe4u)))
+			cvArmor = static_cast<int>(sides[0] + sides[1] + sides[2] + sides[3]);
+		// DecrementAmmo (0x38cf50) takes the ammo type from m_iPrimaryAmmoType (weapon +0x4c0).
 		int gameType = -1, gameAmmo = -1;
-		if (EmpiresBinaryOffsetsTrusted() && activeWep != nullptr && !activeWep->IsFree() &&
-			const_cast<edict_t*>(activeWep)->GetUnknown() != nullptr && m_pEdict->GetUnknown() != nullptr)
+		if (const int* typePtr = static_cast<const int*>(EmpiresFindEntityPropPtr(activeWep, "m_iPrimaryAmmoType", 0x4c0u)))
 		{
-			const CBaseEntity* wb = const_cast<edict_t*>(activeWep)->GetUnknown()->GetBaseEntity();
-			const CBaseEntity* pb = m_pEdict->GetUnknown()->GetBaseEntity();
-			if (wb != nullptr && pb != nullptr)
-			{
-				gameType = *reinterpret_cast<const int*>(reinterpret_cast<const char*>(wb) + 0x4c0);
-				if (gameType >= 0 && gameType < 32)
+			gameType = *typePtr;
+			if (gameType >= 0 && gameType < 32 && EmpiresBinaryOffsetsTrusted() && m_pEdict->GetUnknown() != nullptr)
+				if (const CBaseEntity* pb = m_pEdict->GetUnknown()->GetBaseEntity())
 					gameAmmo = *reinterpret_cast<const int*>(reinterpret_cast<const char*>(pb) + 0x6bc + 4 * gameType);
-			}
 		}
 		RCBOT_DIAG("[RCBOT2] lawliet %s-%s t=%.1f userid=%d team=%d cv=%d dist=%.0f ammo=%d->%d type=%d game_type=%d game_ammo=%d dropped=%d active=%s proj=%d->%d near=%d cv_hp=%.2f cv_armor=%d\n",
 			act.isStunThrow ? "stun" : "sticky", confirmed ? "thrown" : "press-failed", now, uid, team, st.enemyCvEntity, cvDist,

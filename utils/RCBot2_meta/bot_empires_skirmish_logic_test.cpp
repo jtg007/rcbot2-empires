@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 
 namespace
 {
@@ -414,6 +415,65 @@ int main()
 			"barracks repair breaks out on close-range fire (< 450 HU)");
 		Expect(!ShouldBreakBarracksRepairUnderFire(85, true, 1200.0f),
 			"healthy barracks repair holds against distant grazing hit");
+
+		// TODO 26 & 3.25 (AP 6): Continuous skirmish sight grace & anti-infantry HE grenade gating.
+		Expect(SkirmishSightGrace(true, false) == 2.5f && SkirmishSightGrace(false, true) == 2.5f &&
+			SkirmishSightGrace(false, false) == 1.0f,
+			"AP6-1 skirmish sight grace stays 2.5 s when continuity or paused-order is active");
+
+		InfantryGrenadeInput g;
+		g.hasHeGrenade = true;
+		g.ammo = 2;
+		g.dist = 550.0f;
+		g.healthFraction = 0.85f;
+		g.clusteredEnemies = 2;
+		Expect(ShouldThrowInfantryGrenade(g), "AP6-2 throws HE grenade at 2+ clustered enemies in range");
+		g.allyTooClose = true;
+		Expect(!ShouldThrowInfantryGrenade(g), "AP6-3 blocks HE grenade when ally is within splash radius");
+		g.allyTooClose = false;
+		g.clusteredEnemies = 1;
+		g.enemyDuckedInCover = false;
+		Expect(!ShouldThrowInfantryGrenade(g), "AP6-4 does not waste HE grenade on single open-ground enemy");
+		g.enemyDuckedInCover = true;
+		Expect(ShouldThrowInfantryGrenade(g), "AP6-5 throws HE grenade at enemy who ducked behind cover");
+		g.dist = 250.0f;
+		Expect(!ShouldThrowInfantryGrenade(g), "AP6-6 blocks HE grenade too close (< 340 HU)");
+		g.dist = 550.0f;
+		g.healthFraction = 0.20f;
+		Expect(!ShouldThrowInfantryGrenade(g), "AP6-7 skips grenade swap when critically low HP");
+
+		// Etappe 3b: HE grenade lob pitch normalizes Source VectorAngles (270..360) upward
+		// pitches via NormalizePitchDeg() instead of clamping 345 deg down to +45 deg.
+		const float kNan = (std::numeric_limits<float>::quiet_NaN)();
+		const float kInf = (std::numeric_limits<float>::infinity)();
+		Expect(Near(ClampInfantryGrenadePitchDeg(345.0f), -15.0f),
+			"Etappe3b-1 upward VectorAngles 345 deg normalizes to -15 deg lob");
+		Expect(Near(ClampInfantryGrenadePitchDeg(355.3f), -4.7f),
+			"Etappe3b-2 shallow upward 355.3 deg normalizes to -4.7 deg");
+		Expect(Near(ClampInfantryGrenadePitchDeg(300.0f), -60.0f),
+			"Etappe3b-3 high upward 300 deg normalizes to -60 deg");
+		Expect(Near(ClampInfantryGrenadePitchDeg(290.0f), -70.0f),
+			"Etappe3b-4 exact upward clamp boundary 290 deg -> -70 deg");
+		Expect(Near(ClampInfantryGrenadePitchDeg(280.0f), -70.0f),
+			"Etappe3b-5 steep upward 280 deg clamps to -70 deg");
+		Expect(Near(ClampInfantryGrenadePitchDeg(270.0f), -70.0f),
+			"Etappe3b-6 straight up 270 deg clamps to -70 deg");
+		Expect(Near(ClampInfantryGrenadePitchDeg(0.0f), 0.0f),
+			"Etappe3b-7 level 0 deg stays 0 deg");
+		Expect(Near(ClampInfantryGrenadePitchDeg(360.0f), 0.0f),
+			"Etappe3b-8 wraparound 360 deg normalizes to 0 deg");
+		Expect(Near(ClampInfantryGrenadePitchDeg(-375.0f), -15.0f),
+			"Etappe3b-9 negative wraparound -375 deg normalizes to -15 deg");
+		Expect(Near(ClampInfantryGrenadePitchDeg(30.0f), 30.0f),
+			"Etappe3b-10 downward 30 deg stays 30 deg");
+		Expect(Near(ClampInfantryGrenadePitchDeg(45.0f), 45.0f),
+			"Etappe3b-11 exact downward clamp boundary 45 deg stays 45 deg");
+		Expect(Near(ClampInfantryGrenadePitchDeg(65.0f), 45.0f),
+			"Etappe3b-12 steep downward 65 deg clamps to +45 deg");
+		Expect(Near(ClampInfantryGrenadePitchDeg(kNan), 0.0f) &&
+			Near(ClampInfantryGrenadePitchDeg(kInf), 0.0f) &&
+			Near(ClampInfantryGrenadePitchDeg(-kInf), 0.0f),
+			"Etappe3b-13 non-finite pitch guards cleanly to 0 deg");
 	}
 
 	if (g_failures != 0)

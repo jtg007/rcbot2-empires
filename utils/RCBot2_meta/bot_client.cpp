@@ -358,7 +358,9 @@ void CClient :: think ()
 
 				giveMessage(CStrings::getString(BOT_WELCOME_MESSAGE));
 
-				giveMessage(CStrings::getString(CWaypoints::getWelcomeMessage()),5.0f);
+				const char* welcomeMsg = CWaypoints::getWelcomeMessage();
+				if (welcomeMsg != nullptr && welcomeMsg[0] != '\0')
+					giveMessage(CStrings::getString(welcomeMsg),5.0f);
 			}
 		}
 

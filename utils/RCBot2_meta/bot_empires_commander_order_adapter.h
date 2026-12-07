@@ -77,7 +77,6 @@ namespace RCBotCommanderOrder
 		bool BeginMoveAnchorHold(double now, double durationSeconds,
 			const RCBotOrder::TargetPosition& origin);
 		bool IsMoveAnchorHoldActive(double now) const;
-		RCBotOrder::TargetPosition MoveAnchorOrigin() const;
 		void ClearMoveAnchorHold();
 
 	private:

@@ -111,6 +111,110 @@ inline CaptureHoldAction TickCaptureHoldProgress(CaptureHoldTracker& tr, float n
 	return CAPTURE_HOLD_WAIT;
 }
 
+// TODO 5.16 (AP 6): Gate-aware escalating no-path avoid (emp_dmz_b1 closed func_movelinear gates).
+// Doubles avoid cooldown on repeated instant no-path failures (60 -> 120 -> 240 -> 300 s),
+// and expires immediately whenever RCBotNavMesh::BlockGeneration() changes (gate opened).
+constexpr float kNoPathBaseAvoid = 60.0f;
+constexpr float kNoPathMaxAvoid = 300.0f;
+constexpr float kTeamGatedFlagSeconds = 240.0f;
+constexpr int kTeamGatedFlagThreshold = 2;
+constexpr int kMaxTeamGatedFlags = 8;
+
+inline float NoPathBackoffSeconds(int consecutiveNoPath)
+{
+	float sec = kNoPathBaseAvoid;
+	for (int i = 1; i < consecutiveNoPath && sec < kNoPathMaxAvoid; ++i)
+		sec *= 2.0f;
+	return sec < kNoPathMaxAvoid ? sec : kNoPathMaxAvoid;
+}
+
+inline bool NoPathAvoidStillActive(float now, float until, bool resetOnBlockGen,
+	unsigned savedBlockGen, unsigned curBlockGen)
+{
+	if (until <= now)
+		return false;
+	if (resetOnBlockGen && savedBlockGen != curBlockGen)
+		return false;
+	return true;
+}
+
+struct TeamGatedFlagSlot
+{
+	int entity = -1;
+	int noPathCount = 0;
+	unsigned blockGen = 0u;
+	float expiresAt = 0.0f;
+};
+
+struct TeamGatedFlagMemory
+{
+	TeamGatedFlagSlot slots[kMaxTeamGatedFlags];
+
+	void Reset()
+	{
+		for (TeamGatedFlagSlot& s : slots)
+			s = TeamGatedFlagSlot();
+	}
+
+	bool RecordNoPath(int entity, unsigned blockGen, float now)
+	{
+		if (entity <= 0)
+			return false;
+		TeamGatedFlagSlot* target = nullptr;
+		for (TeamGatedFlagSlot& s : slots)
+		{
+			if (s.entity == entity)
+			{
+				target = &s;
+				break;
+			}
+		}
+		if (target == nullptr)
+		{
+			for (TeamGatedFlagSlot& s : slots)
+			{
+				if (s.entity <= 0 || s.expiresAt <= now || s.blockGen != blockGen)
+				{
+					target = &s;
+					break;
+				}
+			}
+		}
+		if (target == nullptr)
+		{
+			target = &slots[0];
+			for (TeamGatedFlagSlot& s : slots)
+				if (s.expiresAt < target->expiresAt)
+					target = &s;
+		}
+		if (target->entity != entity || target->blockGen != blockGen || target->expiresAt <= now)
+		{
+			target->entity = entity;
+			target->blockGen = blockGen;
+			target->noPathCount = 1;
+		}
+		else if (target->noPathCount < 16)
+		{
+			++target->noPathCount;
+		}
+		target->expiresAt = now + kTeamGatedFlagSeconds;
+		return target->noPathCount == kTeamGatedFlagThreshold;
+	}
+
+	bool IsBlocked(int entity, unsigned blockGen, float now) const
+	{
+		if (entity <= 0)
+			return false;
+		for (const TeamGatedFlagSlot& s : slots)
+		{
+			if (s.entity == entity && s.blockGen == blockGen && s.expiresAt > now &&
+				s.noPathCount >= kTeamGatedFlagThreshold)
+				return true;
+		}
+		return false;
+	}
+};
+
 } // namespace EmpiresGoalRoam
 
 #endif

@@ -6,6 +6,7 @@
 #include "bot.h"
 #include "bot_cvars.h"
 #include "bot_empires.h"
+#include "bot_empires_internal.h"
 #include "bot_empires_build_request.h"
 #include "bot_empires_native_placement.h"
 #include "bot_empires_team_director.h"
@@ -55,11 +56,6 @@ bool HumanCommander(const int team)
 			return true;
 	}
 	return false;
-}
-
-int Serial(const edict_t* e)
-{
-	return static_cast<int>(e->m_NetworkSerialNumber);
 }
 
 // Own building or engineer structure that could be recycled.
@@ -245,7 +241,7 @@ void EmpiresBuildRequestLevelReset()
 // Requests without a building, answered by the seated commander.
 void CBotEmpires::tickPlayerRequests(const int team)
 {
-	if (team < 2 || team > 3 || m_iCommanderEntryStage != 4 || helpers == nullptr || playerinfomanager == nullptr)
+	if (team < 2 || team > 3 || m_commanderEntry.stage != 4 || helpers == nullptr || playerinfomanager == nullptr)
 		return;
 	const float now = engine->Time();
 	Queue& queue = s_queues[team];
@@ -527,7 +523,7 @@ void EmpiresBotNamesFrame()
 	{
 		CBot* bot = CBots::getBot(slot);
 		edict_t* e = bot != nullptr && bot->inUse() ? bot->getEdict() : nullptr;
-		if (e == nullptr || bot->isControlledTestOnly() || EmpiresIsEngibot(e) || !EmpiresBotNameGenerated(e))
+		if (e == nullptr || EmpiresIsEngibot(e) || !EmpiresBotNameGenerated(e))
 			continue;
 		const int team = CClassInterface::getTeam(e);
 		if (team != 2 && team != 3)

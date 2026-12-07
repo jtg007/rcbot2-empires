@@ -39,7 +39,6 @@
 #include "bot_navmesh_api.h"
 #include "bot_navmesh_provider.h"
 #include "bot_local_explorer.h"
-#include "bot_navmesh_poc.h"
 
 #if defined(_WIN64) || defined(_WIN32)
 	#include <ctime>
@@ -529,7 +528,7 @@ void RCBotPluginMeta::Hook_PlayerRunCmd(CUserCmd *ucmd, IMoveHelper *moveHelper)
 
 	pBot = CBots::getBotPointer(pEdict);
 	
-	if ( pBot && !pBot->isControlledTestOnly() )
+	if ( pBot )
 	{
 		static CBotCmd *cmd;
 		
@@ -1397,7 +1396,6 @@ void RCBotPluginMeta::Hook_GameFrame(const bool simulating)
 	if (simulating && CBotGlobals::IsMapRunning())
 	{
 		RCBotNavMesh::Frame(true);
-		RCBotNavMeshPoc::Frame();
 	}
 
 	/**
@@ -1469,13 +1467,6 @@ void RCBotPluginMeta::Hook_GameFrame(const bool simulating)
 			BotQuotaCheck();
 		}
 	}
-	else if (!simulating && CBotGlobals::IsMapRunning() && CBots::hasControlledTestOnlyBot())
-	{
-		// Native Empires hibernates with zero human clients and reports
-		// simulating=false. Keep the controlled bootstrap state machine
-		// observable without running normal AI, movement, client think or quota.
-		CBots::observeBootstrapOnly();
-	}
 }
 
 void RCBotPluginMeta::BotQuotaCheck() {
@@ -1509,7 +1500,7 @@ void RCBotPluginMeta::BotQuotaCheck() {
 			const CClient* client = CClients::get(i);
 			const CBot* bot = CBots::get(i);
 
-			if (bot != nullptr && bot->getEdict() != nullptr && bot->inUse() && !bot->isControlledTestOnly()) {
+			if (bot != nullptr && bot->getEdict() != nullptr && bot->inUse()) {
 				edict_t* pEdict = bot->getEdict();
 				if (pEdict->IsFree())
 					continue;
@@ -1664,7 +1655,6 @@ void RCBotPluginMeta::Hook_LevelShutdown()
 	RCBotNavMeshProvider::LevelShutdown();
 	RCBotLocalExplorer::LevelShutdown();
 	RCBotNavMesh::LevelShutdown();
-	RCBotNavMeshPoc::LevelShutdown();
 	EmpiresWorldSnapshotLevelReset();
 	EmpiresCpuProfile::Reset("cpu-profile-final");
 	g_bEmpiresDeferredCommanderBot = false;

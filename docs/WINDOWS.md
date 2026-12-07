@@ -25,8 +25,9 @@ Features that depend on the Linux binary are listed in section 2.
 5. Look for `[RCBOT2] empires binary size=0 crc=00000000 trusted=0` in the log. That line is expected
    on Windows (see section 2). Then watch whether bots spawn, walk, shoot and capture.
 
-**Do not set `rcbot_empires_force_offsets 1` on Windows.** It forces the Linux memory offsets onto the
-Windows game objects, which can read garbage or crash the server.
+Setting `rcbot_empires_force_offsets 1` on Windows is safely ignored (guarded by `#ifdef __linux__` in
+`bot_empires_binary.cpp`): Linux-only memory offsets never run on Windows, and the plugin logs a warning
+while keeping portable SendProp features active.
 
 If the plugin does not load at all, `meta list` shows the error. Typical causes: Metamod version
 mismatch (see README, Build) or a missing MSVC runtime (install the current *Visual C++
@@ -36,45 +37,46 @@ Redistributable x86*).
 
 Several features read or write fields of game objects that no SendProp or datamap describes, at
 fixed byte offsets found in the Linux `server_srv.so`. A wrong offset would silently corrupt the game,
-so `bot_empires_binary.cpp` checks the binary first: `EmpiresBinaryOffsetsTrusted()` reads
+so `bot_empires_binary.cpp` checks the binary first: on Linux, `EmpiresBinaryOffsetsTrusted()` reads
 `empires/bin/server_srv.so`, compares size and CRC with `kKnownBinaries`, and only then allows those
-reads. On Windows that file does not exist, so the check says "untrusted" and every guarded place uses
-its fallback. The Windows `server.dll` is built with MSVC; class layouts and function addresses differ,
-so the Linux numbers cannot simply be reused.
+reads. On Windows (non-Linux builds), `EmpiresBinaryOffsetsTrusted()` always returns `false` (even if
+`rcbot_empires_force_offsets 1` is set), so every guarded place uses its fallback. The Windows `server.dll`
+is built with MSVC; class layouts and function addresses differ, so the Linux numbers cannot simply be reused.
 
 ### Works on Windows (no fixed offsets)
 
-Windows reads the named `m_bCommander` SendProp to tell whether a player holds
-the commander role. With `rcbot_empires_debug_log 1`, the bot logs `COMPLETE`
-when it acquires the role and `LEFT_SEAT` when it loses it. The game tracks
-whether commander view is open separately in `m_bInCommanderInterface`.
+Windows reads named SendProps and DataMap keyvalues (via `EmpiresFindEntityPropPtr` / `EmpiresIsSpawnPointEnabled`), so the following work portably on Linux, Windows, and across game updates:
 
-Other portable paths include navmesh navigation, combat, classes, captures and
-command vehicle driving.
+- **Commander role & view:** `m_bCommander`, `m_bInCommanderInterface`, and RTS camera tracking (`COMPLETE` / `LEFT_SEAT` logged under `rcbot_empires_debug_log 1`).
+- **Commander economy & research:** `CEmpTeam` SendProps `m_iTeamNum`, `resource_balance`, `tickets_balance`, `m_iResearchItem`, `m_iResearchTimeRemaining`, `m_bResearchBuildingBuilt`, `m_bResearchPaused`, `m_bResearched[128]`.
+- **Resource points / refineries:** `DT_ResourcePoint` SendProps `m_bEnabled`, `m_flResSecond`, `m_iResIndex`.
+- **Non-refinery commander base building (Barracks, VF, Radar, Armory, Repair Pad, Turrets):** Additive geometric placement fallback (`bot_empires_placement_fallback.{h,cpp}`) runs automatically whenever `EmpiresNativePlacement::CanPlaceNative()` returns `Unavailable`, checking ground flatness/slope, water/void exclusion, 8-point perimeter ring support, 3D building hull clearance, entity AABB overlap, and CV/teammate/enemy range rules, backed by an escalating per-spot rejection cooldown (60–300 s) for invisible map no-build zones. On known Linux servers the native placement path stays 100 % unchanged.
+- **Vehicle armor, health & factory restrictions:** `DT_EmpTank` SendProps `m_flVehicleArmor[4]`, `m_iArmorInches[4]`, `m_iArmorInchesMax[4]`, `m_iMaxArmorHealth`, `m_flTotalHealth`, and `DT_EmpParams::m_bTeamRestrictFactory`.
+- **Spawn points, respawn gate, turret zones & walk velocity:** `CEmpSpawn` DataMap keyvalue `spawnEnabled`, `DT_SDKPlayer::m_flTimeToRespawn`, `DT_BasePlayer::deadflag`, `DT_SDKLocalPlayerExclusive::m_iTurretRestrict`, `CClassInterface::getVelocity`, and `DT_PlayerResource::m_flWages` (wages read + `sm_give` handover).
+- **Navigation, combat, classes, captures, vehicles & EngiBot ticket refunds.**
 
 ### Off or reduced on Windows
 
 | Feature | File | Fixed data used (Linux) | Fallback on Windows |
 |---|---|---|---|
-| Revive | `bot_empires_revive.cpp` | player +0x1e34 ragdoll handle, +0x1e3c/+0x1e45 flags, +0x121f revive skill, entity +0x294 abs origin | no revives |
-| Team resources (read/give) | `bot_empires_commander_economy.cpp` | CEmpTeam +0x3a8 team, +0x3b4 ledger -> +0x30 float | team pool unavailable, so bot commanders skip automatic infantry orders and spending decisions that require the pool |
-| Research state | `bot_empires_commander_economy.cpp` | CEmpTeam +0x3d0/+0x3d4/+0x3d8/+0x3d9, +0x3e4+i | research not tracked |
-| Resource points / refinery spots | `bot_empires_commander_economy.cpp` | entity +0x118 flags, +0x4a8 built, +0x4b0 resource index | fewer refinery placements |
-| EngiBot purchase | `bot_empires_engibot.cpp` | team ledger as above | purchase refused |
-| Engineer skills by rank | `bot_empires.cpp` (~6480) | player +0x12c0 rank points, +0x11f0.. active, +0x1200.. wanted, +0x121d..+0x121f | default skills only |
-| Vehicle armor per side, ammo | `bot_empires_vehicle.cpp` | tank +0xfe4 armor float[4], +0x1004, +0x1024, +0x90c/+0x92c ammo | no side/armor-aware retreat |
-| Wages hand-over | `bot_empires_vehicle.cpp` | player +0x12c8 wages | only through a chat/give plugin |
-| Spawn point enabled | `bot_empires.cpp` (~13590) | CEmpSpawn +0x354 | every spawn treated as enabled |
-| Native build placement | `bot_empires_native_placement.cpp` | calls `CanBuildAt`, `GetAllObstructions`, vtables, by address; needs `dladdr` and ELF headers | compiled out (`#if __linux__`), RCBot's own placement checks are used |
+| Revive (skill check & ragdoll origin) | `bot_empires_revive.cpp` | player +0x121f active revive skill byte, +0x1e45 guard, ragdoll +0x294 abs origin (`m_hRagdoll`/`m_bForceKilled` are SendProps; `m_vecAbsOrigin` uses DataMap if configured) | no revives |
+| EngiBot purchase (team resource deduction) | `bot_empires_commander_economy.cpp`, `bot_empires_engibot.cpp` | CEmpTeam +0x3b4 ledger -> +0x30 float write (`EmpiresModifyTeamResources`) | purchase refused (free round-start EngiBots via `rcbot_empires_engibot_start_count` and ticket refunds still work via SendProps) |
+| Engineer skills by rank | `bot_empires.cpp` (~8280) | player +0x12c0 rank points, +0x1200.. wanted, +0x121d..+0x121f active skill bytes | default skills only |
+| Direct wages transfer (without `sm_give`) | `bot_empires_vehicle.cpp` | player +0x12c8 wages write | works via `sm_give` plugin (reading wages uses `DT_PlayerResource::m_flWages`) |
+| Vehicle stun timer & debug ammo set | `bot_empires_vehicle.cpp`, `bot_empires_lawliet.cpp` | tank +0x954 stun end time, +0x90c/+0x92c internal ammo arrays, player +0x6bc grenade ammo fallback | stun duration unknown; generic ammo read used |
+| Bot round-stats dedup on join | `bot_empires_binary.cpp` | CEmpParams +0x33bc round-stats record array | skipped |
+| Native build placement | `bot_empires_native_placement.cpp`, `bot_empires_placement_fallback.{h,cpp}` | calls `CanBuildAt`, `GetAllObstructions`, vtables, by address; needs `dladdr` and ELF headers | native hooks compiled out (`#if __linux__`); `CanPlaceNative()` returns `Unavailable` and automatically activates the additive geometric placement fallback (terrain slope/flatness, water/void, 8-point perimeter ring, 3D hull & entity overlap, CV/teammate/enemy range, plus per-spot server-rejection backoff for invisible no-build zones). Refineries continue via `DT_ResourcePoint` SendProps |
 | Placement diagnosis `empires_commander_build obstruct` | `bot_commands.cpp` | calls a game function by address | compiled out |
 
-Each offset has a comment with the Linux function address it was read from (for example
-`CEmpTank::SetArmorSide 0x68e8f0`). More background is in `reverse-engineering/notes/`.
+Each remaining offset has a comment with the Linux function address it was read from (for example
+`CEmpTank::GiveAmmo 0x697ce0`). More background is in `reverse-engineering/notes/`.
 
 ## 3. How to port a feature
 
-Work feature by feature, smallest first. Recommended order: spawn enabled, rank/skills, team
-resources (unlocks economy and EngiBots), revive, vehicles, native placement last.
+Work feature by feature, smallest first. With `spawnEnabled`, `CEmpTeam` resources/research,
+`DT_ResourcePoint`, `DT_EmpTank` armor, and the geometric non-refinery placement fallback already
+working portably, the remaining port order is: revive skill/ragdoll origin, EngiBot team-ledger
+deduction, engineer rank/skills, direct wages transfer.
 
 ### Option A, preferred: replace the fixed offset by a name
 

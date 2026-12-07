@@ -475,11 +475,6 @@ bool CommanderMoveOrderAdapter::IsMoveAnchorHoldActive(const double now) const
 	return m_anchorHoldActive && now < m_anchorHoldUntil;
 }
 
-RCBotOrder::TargetPosition CommanderMoveOrderAdapter::MoveAnchorOrigin() const
-{
-	return m_anchorOrigin;
-}
-
 void CommanderMoveOrderAdapter::ClearMoveAnchorHold()
 {
 	m_anchorHoldActive = false;

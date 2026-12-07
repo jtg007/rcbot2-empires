@@ -1,6 +1,7 @@
 #include "bot_empires_native_placement.h"
 
 #include "bot.h"
+#include "bot_cvars.h"
 #include "bot_empires.h"
 #include "bot_globals.h"
 #include "bot_mods.h"
@@ -286,7 +287,18 @@ bool ReadCommanderMode(const ContextIdentity& context, bool& commander, Diagnost
 	if (diagnostics != nullptr) { *diagnostics = Diagnostics{}; diagnostics->player = context; }
 #if defined(__linux__) && defined(__i386__)
 	std::uintptr_t base = 0;
-	if (!CurrentImage(base)) return Reject(diagnostics, UnavailableReason::BinaryIdentityUnavailable);
+	if (!CurrentImage(base))
+	{
+		// Portable SendProp fallback when running on an updated Linux server_srv.so build.
+		ContextIdentity current;
+		if (!CaptureContext(context.index, current, diagnostics))
+			return false;
+		if (!context.matches(current))
+			return Reject(diagnostics, UnavailableReason::StalePlayer);
+		if (!CEmpiresMod::readCommanderFlag(engine->PEntityOfEntIndex(context.index), commander))
+			return Reject(diagnostics, UnavailableReason::CommanderFlagUnavailable);
+		return true;
+	}
 	edict_t* edict = nullptr;
 	void* player = nullptr;
 	if (!ReadIdentity(context, edict, player, base, diagnostics)) return false;
@@ -321,6 +333,8 @@ Result CanPlaceNative(const ContextIdentity& context, const Vector& origin, int 
 #if defined(__linux__) && defined(__i386__)
 	static_assert(sizeof(void*) == 4 && sizeof(bool) == 1, "Empires native ABI requires x86");
 	static_assert(sizeof(Vector) == sizeof(Point), "Empires Vector ABI mismatch");
+	if (rcbot_empires_placement_force_fallback.GetBool())
+		return Unavailable(diagnostics, UnavailableReason::FallbackForced);
 	if (CBotGlobals::getCurrentMod() == nullptr ||
 		CBotGlobals::getCurrentMod()->getBotType() != BOTTYPE_EMPIRES)
 		return Unavailable(diagnostics, UnavailableReason::WrongMod);

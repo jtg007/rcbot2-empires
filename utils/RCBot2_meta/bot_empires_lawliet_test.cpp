@@ -130,6 +130,22 @@ int main()
 		unknownRes.researchKnown = false;
 		Check(TriggerReason(unknownRes) == nullptr,
 			"unknown research alone without ticket/CV emergency does not trigger");
+
+		// AP 5 (5.14b): flagless map with 2 vs 4 refineries (behind by 2, own <= 2) triggers when behind in research.
+		DesperationInput ref2v4 = noflag;
+		ref2v4.ownRefineries = 2;
+		ref2v4.enemyRefineries = 4;
+		r = TriggerReason(ref2v4);
+		Check(r != nullptr && std::strcmp(r, "desperation-research-map") == 0,
+			"5.14b flagless 2 vs 4 refineries counts as map behind");
+
+		// AP 5 (5.14b): 32% tickets + 1.5x enemy ticket lead triggers before match is already over.
+		DesperationInput t32 = tickets;
+		t32.ownTickets = 48.0f; // 32% of 150
+		t32.enemyTickets = 90.0f;
+		r = TriggerReason(t32);
+		Check(r != nullptr && std::strcmp(r, "desperation-tickets") == 0,
+			"5.14b triggers desperation-tickets at 32% own tickets with 1.8x deficit");
 	}
 
 	// 2. SelectCrew

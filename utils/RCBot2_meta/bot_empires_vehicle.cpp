@@ -159,10 +159,9 @@ bool ReadVehicleMaxHealth(const edict_t* e, float& out)
 	return true;
 }
 
-// Armor per side (CEmpTank::SetArmorSide 0x68e8f0): float[4] at +0xfe4, a
-// rounded int[4] mirror at +0x1004, max m_iMaxArmorHealth (+0x1024). Server
-// only, no send props. Side order as emp_vehicle_armor_levels: front, rear,
-// left, right. Returns false without an armored CEmpTank.
+// Armor per side (DT_EmpTank::m_flVehicleArmor float[4] at +0xfe4, m_iArmorInches int[4]
+// at +0x1004, m_iMaxArmorHealth at +0x1024). Side order as emp_vehicle_armor_levels:
+// front, rear, left, right. Returns nullptr without an armored CEmpTank.
 float* VehicleArmorSides(const edict_t* e)
 {
 	edict_t* edict = const_cast<edict_t*>(e);
@@ -174,10 +173,7 @@ float* VehicleArmorSides(const edict_t* e)
 		std::strcmp(cls, "emp_nf_commander") != 0 &&
 		std::strcmp(cls, "emp_imp_commander") != 0)
 		return nullptr;
-	if (!EmpiresBinaryOffsetsTrusted())
-		return nullptr;
-	CBaseEntity* base = edict->GetUnknown()->GetBaseEntity();
-	return base != nullptr ? reinterpret_cast<float*>(reinterpret_cast<char*>(base) + 0xfe4) : nullptr;
+	return static_cast<float*>(EmpiresFindEntityPropPtr(edict, "m_flVehicleArmor", 0xfe4u));
 }
 
 int ReadArmorSide(const edict_t* e, int side)
@@ -385,27 +381,54 @@ const char* ProbeHitName(const trace_t& t)
 	return e != nullptr && e->GetClassName() != nullptr ? e->GetClassName() : "?";
 }
 
-// CEmpPlayer::m_flWages, player +0x12c8 (RE vehicle-driving.md "Wages and team pool"). -1 = unknown.
+// Player wages: portable DT_PlayerResource::m_flWages[slot] read, falling back to
+// CEmpPlayer +0x12c8 on a trusted binary. -1 = unknown.
 float EmpiresPlayerWages(edict_t* player)
 {
-	if (!EmpiresBinaryOffsetsTrusted() || player == nullptr || player->GetUnknown() == nullptr)
+	if (player == nullptr || player->IsFree() || engine == nullptr || gpGlobals == nullptr)
+		return -1.0f;
+	const int slot = engine->IndexOfEdict(player);
+	if (slot >= 1 && slot <= gpGlobals->maxClients)
+	{
+		for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+		{
+			edict_t* e = engine->PEntityOfEntIndex(i);
+			if (e == nullptr || e->IsFree() || e->GetClassName() == nullptr)
+				continue;
+			if (std::strcmp(e->GetClassName(), "emp_player_manager") != 0 &&
+				std::strcmp(e->GetClassName(), "player_manager") != 0)
+				continue;
+			const float* wagesArr = static_cast<const float*>(EmpiresFindEntityPropPtr(e, "m_flWages", 0u));
+			if (wagesArr != nullptr)
+			{
+				const float w = wagesArr[slot];
+				if (std::isfinite(w) && w >= 0.0f && w < 1.0e7f)
+					return w;
+			}
+			break;
+		}
+	}
+	if (!EmpiresBinaryOffsetsTrusted() || player->GetUnknown() == nullptr)
 		return -1.0f;
 	const char* p = reinterpret_cast<const char*>(player->GetUnknown()->GetBaseEntity());
 	if (p == nullptr)
 		return -1.0f;
 	const float wages = *reinterpret_cast<const float*>(p + 0x12c8);
-	return wages >= 0.0f && wages < 1.0e7f ? wages : -1.0f;
+	return std::isfinite(wages) && wages >= 0.0f && wages < 1.0e7f ? wages : -1.0f;
 }
 
 // A human teammate asks for wages in chat ("wages" anywhere in the text, user 14.11.): every
 // bot of his team with wages hands them over. With the servers' give plugin loaded (chat
-// trigger !give <name> = console command sm_give) the bot uses it like a player would;
-// without it the wages are moved directly (player +0x12c8, network state marked changed).
+// trigger !give <name> = console command sm_give) the bot uses it like a player would (portable);
+// without it the wages are moved directly (player +0x12c8, Linux trusted binary only).
 void HandleWagesChat(edict_t* speaker, const char* text, bool testBotSpeaker)
 {
 	if (speaker == nullptr || text == nullptr || (!testBotSpeaker && CBots::getBotPointer(speaker) != nullptr) ||
 		CBotGlobals::getCurrentMod() == nullptr || CBotGlobals::getCurrentMod()->getBotType() != BOTTYPE_EMPIRES ||
-		!EmpiresBinaryOffsetsTrusted() || helpers == nullptr || playerinfomanager == nullptr)
+		helpers == nullptr || playerinfomanager == nullptr)
+		return;
+	const bool givePlugin = g_pCVar != nullptr && g_pCVar->FindCommandBase("sm_give") != nullptr;
+	if (!givePlugin && !EmpiresBinaryOffsetsTrusted())
 		return;
 	bool asked = false;
 	for (const char* c = text; *c != '\0' && !asked; ++c)
@@ -430,7 +453,6 @@ void HandleWagesChat(edict_t* speaker, const char* text, bool testBotSpeaker)
 	// SourceMod target by #userid: a plain name can match several players (expert 14.11.).
 	char target[32];
 	snprintf(target, sizeof(target), "#%d", speakerId);
-	const bool givePlugin = g_pCVar != nullptr && g_pCVar->FindCommandBase("sm_give") != nullptr;
 
 	char* to = reinterpret_cast<char*>(speaker->GetUnknown() != nullptr ? speaker->GetUnknown()->GetBaseEntity() : nullptr);
 	if (to == nullptr)
@@ -590,17 +612,6 @@ Vector YawDir(float yaw)
 {
 	const float r = yaw * kPi / 180.0f;
 	return Vector(std::cos(r), std::sin(r), 0.0f);
-}
-
-float Dist2D(const Vector& a, const Vector& b)
-{
-	return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y));
-}
-
-bool IsClass(const edict_t* e, const char* name)
-{
-	return e != nullptr && !e->IsFree() && e->GetClassName() != nullptr &&
-		std::strcmp(e->GetClassName(), name) == 0;
 }
 
 // World ground under p within kRoadProbeDown of refZ. World only: the road is
@@ -1184,19 +1195,9 @@ namespace EmpiresVehicleInternal
 {
 bool DebugBuildVehicles();
 
-bool IsCommanderChassis(int chassis)
-{
-	return chassis >= 14 && chassis <= 16;
-}
-
 bool IsArtilleryChassis(int chassis)
 {
 	return chassis == 4 || chassis == 12;
-}
-
-bool IsApcChassis(int chassis)
-{
-	return chassis == 1 || chassis == 9;
 }
 
 // Wave 4b: Tracks total vehicles bought per team during the current match so the team's
@@ -2787,6 +2788,27 @@ bool VehicleSpotFree(const Vector& spot)
 	return !hit.startsolid && !hit.allsolid && hit.fraction >= 1.0f;
 }
 
+// TODO 8.4 (AP 5): APC-sized parking spot clearance (avoids rejecting tucked cover spots behind
+// buildings/walls/ridges with the 440x440x320 debug-drop skybox used by VehicleSpotFree).
+bool ApcParkSpotFree(const Vector& spot, float vehicleWidth)
+{
+	const float half = EmpiresVehicleAim::ApcParkClearanceHalf(vehicleWidth);
+	const float corners[][2] = {{0.0f, 0.0f}, {half, half}, {half, -half}, {-half, half}, {-half, -half}};
+	for (const auto& c : corners)
+		if (!GroundAt(spot + Vector(c[0], c[1], 0.0f), spot.z))
+			return false;
+	if (enginetrace == nullptr)
+		return true;
+	Ray_t ray;
+	const float lift = EmpiresVehicleAim::kApcParkTraceLift;
+	ray.Init(spot + Vector(0.0f, 0.0f, lift), spot + Vector(0.0f, 0.0f, lift + 1.0f),
+		Vector(-half, -half, 0.0f), Vector(half, half, EmpiresVehicleAim::kApcParkClearanceHeight));
+	CTraceFilterNoPlayers filter;
+	trace_t hit;
+	enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &filter, &hit);
+	return !hit.startsolid && !hit.allsolid && hit.fraction >= 1.0f;
+}
+
 bool EnemyCommanderOrigin(int enemyTeam, Vector& out)
 {
 	const char* cls = enemyTeam == 2 ? "emp_nf_commander" : "emp_imp_commander";
@@ -2933,12 +2955,14 @@ void CBotEmpires::resetEmpiresVehicle(const char* reason, float cooldown)
 	const int abandonedVehicle = m_vehicle.abandonedVehicle;
 	const float abandonedUntil = m_vehicle.abandonedUntil;
 	const float buyRollCooldownUntil = m_vehicle.buyRollCooldownUntil;
+	const float squadRideCooldownUntil = m_vehicle.squadRideCooldownUntil;
 	m_vehicle = EmpiresVehicleBrain();
 	m_vehicle.failures = failures;
 	m_vehicle.wantJeep = wantJeep;
 	m_vehicle.abandonedVehicle = abandonedVehicle;
 	m_vehicle.abandonedUntil = abandonedUntil;
 	m_vehicle.buyRollCooldownUntil = buyRollCooldownUntil;
+	m_vehicle.squadRideCooldownUntil = squadRideCooldownUntil;
 	m_vehicle.cooldownUntil = now + cooldown;
 	m_vehicle.nextDecision = now + 1.0f;
 }
@@ -2989,16 +3013,16 @@ void CBotEmpires::tickEmpiresVoidSuicide()
 	const float now = gpGlobals->curtime;
 	if (!isAlive() || m_pPlayerInfo == nullptr || m_pPlayerInfo->IsDead() ||
 		!RCBotNavMesh::IsLoaded() || m_vehicle.stage != EmpiresVehicleStage::NONE ||
-		commanderVehicleEntryActive() || m_iCommanderEntryStage != 0 ||
+		commanderVehicleEntryActive() || m_commanderEntry.stage != 0 ||
 		EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0)
 	{
-		m_flVoidSince = -1.0f;
-		m_bVoidKilled = false;
+		m_voidWatch.since = -1.0f;
+		m_voidWatch.killed = false;
 		return;
 	}
-	if (now < m_flVoidNextCheck)
+	if (now < m_voidWatch.nextCheck)
 		return;
-	m_flVoidNextCheck = now + 1.0f;
+	m_voidWatch.nextCheck = now + 1.0f;
 	const Vector pos = getOrigin();
 	Ray_t ray;
 	ray.Init(pos, pos - Vector(0, 0, 2000.0f));
@@ -3009,15 +3033,15 @@ void CBotEmpires::tickEmpiresVoidSuicide()
 	const bool floor = hit.fraction < 1.0f || hit.startsolid || hit.allsolid;
 	if (floor || RCBotNavMesh::ClosestPointOnMesh(pos, 1500.0f, mesh))
 	{
-		m_flVoidSince = -1.0f;
-		m_bVoidKilled = false;
+		m_voidWatch.since = -1.0f;
+		m_voidWatch.killed = false;
 		return;
 	}
-	if (m_flVoidSince < 0.0f)
-		m_flVoidSince = now;
-	if (now - m_flVoidSince < 2.0f || m_bVoidKilled)
+	if (m_voidWatch.since < 0.0f)
+		m_voidWatch.since = now;
+	if (now - m_voidWatch.since < 2.0f || m_voidWatch.killed)
 		return;
-	m_bVoidKilled = true;
+	m_voidWatch.killed = true;
 	RCBOT_DIAG("[RCBOT2] void-suicide userid=%d pos=(%.0f %.0f %.0f)\n", engine->GetPlayerUserId(m_pEdict),
 		pos.x, pos.y, pos.z);
 	helpers->ClientCommand(m_pEdict, "kill\n");
@@ -3357,8 +3381,8 @@ void CBotEmpires::setEmpiresVehicleStage(EmpiresVehicleStage stage, float timeou
 			engine != nullptr && m_pEdict != nullptr &&
 			EmpiresCommanderOrderIsOurs(getTeam(), engine->IndexOfEdict(m_pEdict)))
 		{
-			m_bEmpiresCommanderMoveFailed = true;
-			m_bEmpiresCommanderMoveStuck = false;
+			m_commanderMove.failed = true;
+			m_commanderMove.stuck = false;
 			cancelNavigationAttempt("vehicle-director-drop");
 			if (m_pSchedules != nullptr)
 				m_pSchedules->freeMemory();
@@ -3389,10 +3413,10 @@ void CBotEmpires::takeEmpiresVehicleMovement(bool directorOrder)
 {
 	if (directorOrder)
 	{
-		m_bEmpiresCommanderMoveFailed = true; // the walk to the factory replaces the director order
-		m_bEmpiresCommanderMoveStuck = false;
+		m_commanderMove.failed = true; // the walk to the factory replaces the director order
+		m_commanderMove.stuck = false;
 	}
-	if (m_bEmpiresNavGoalActive)
+	if (m_navGoal.active)
 		endEmpiresNavmeshGoal("drop", "vehicle-goto-factory", 0.0f);
 	cancelNavigationAttempt("vehicle-goto-factory");
 	if (m_pSchedules != nullptr && !m_pSchedules->isEmpty())
@@ -3426,8 +3450,8 @@ void CBotEmpires::tickEmpiresVehicle()
 	{
 		RCBOT_DIAG("[RCBOT2] vehicle director-order-dropped userid=%d stage=%s\n", engine->GetPlayerUserId(m_pEdict),
 			StageName(v.stage));
-		m_bEmpiresCommanderMoveFailed = true;
-		m_bEmpiresCommanderMoveStuck = false;
+		m_commanderMove.failed = true;
+		m_commanderMove.stuck = false;
 		// The dropped order's route and schedule must not keep steering the buyer/driver away.
 		cancelNavigationAttempt("vehicle-director-drop");
 		if (m_pSchedules != nullptr)
@@ -3436,12 +3460,12 @@ void CBotEmpires::tickEmpiresVehicle()
 			m_pNavigator->clear();
 	}
 	const bool commanderMoveBlocks = isEmpiresCommanderMoveActive() && !directorOrder;
-	const bool buildAssignPassengerExit = m_iBuildAssignStage > 0 && !commanderVehicleEntryActive() &&
-		!commanderMoveBlocks && !isEmpiresVehicleActionActive() &&
+	const bool buildAssignPassengerExit = m_buildAssign.stage > 0 && !commanderVehicleEntryActive() &&
+		!commanderMoveBlocks &&
 		((v.stage == EmpiresVehicleStage::NONE && EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0) ||
 		 (v.stage == EmpiresVehicleStage::GIVE_UP_EXIT && v.passengerExit));
-	if (!buildAssignPassengerExit && (commanderVehicleEntryActive() || m_iBuildAssignStage > 0 ||
-		commanderMoveBlocks || isEmpiresVehicleActionActive()))
+	if (!buildAssignPassengerExit && (commanderVehicleEntryActive() || m_buildAssign.stage > 0 ||
+		commanderMoveBlocks))
 	{
 		if (v.stage != EmpiresVehicleStage::NONE &&
 			v.stage != EmpiresVehicleStage::DRIVING)
@@ -3620,28 +3644,35 @@ bool FactoryBuildAttachmentPos(edict_t* factory, Vector& build)
 
 void CBotEmpires::abortEmpiresWreckAndWallDeconstruct(const char* reason)
 {
+	// Strictly idempotent fast-path: safe to invoke every ~33 Hz tick while a strict human
+	// commander order is active without emitting logs, resetting timers, or switching weapons.
+	const bool wreckActive = m_wreckClear.target != 0 || m_wreckClear.attacking;
+	const bool wallActive = m_wallDeconstruct.target.get() != nullptr || m_wallDeconstruct.attacking;
+	if (!wreckActive && !wallActive)
+		return;
+
 	const char* why = (reason != nullptr && reason[0] != '\0') ? reason : "preempted";
 	const int userId = (engine != nullptr && m_pEdict != nullptr && !m_pEdict->IsFree())
 		? engine->GetPlayerUserId(m_pEdict) : -1;
-	if (m_iWreckClearTarget != 0 || m_bWreckClearAttacking)
+	if (wreckActive)
 	{
 		RCBOT_DIAG("[RCBOT2] wreck-clear end userid=%d veh=%d bay=%d reason=preempted-%s hp=%d\n",
-			userId, m_iWreckClearTarget, m_bWreckClearBay ? 1 : 0, why, m_iWreckClearLastHp);
-		if (m_bWreckClearAttacking && m_pButtons != nullptr)
+			userId, m_wreckClear.target, m_wreckClear.bay ? 1 : 0, why, m_wreckClear.lastHp);
+		if (m_wreckClear.attacking && m_pButtons != nullptr)
 			m_pButtons->letGo(IN_ATTACK);
-		m_iWreckClearTarget = 0;
-		m_iWreckClearLastHp = -1;
-		m_bWreckClearBay = false;
-		m_bWreckClearAttacking = false;
-		m_bWreckClearProgressLogged = false;
+		m_wreckClear.target = 0;
+		m_wreckClear.lastHp = -1;
+		m_wreckClear.bay = false;
+		m_wreckClear.attacking = false;
+		m_wreckClear.progressLogged = false;
 	}
-	if (m_hEmpiresDeconstructTarget.get() != nullptr || m_bEmpiresDeconstructAttacking)
+	if (wallActive)
 	{
 		RCBOT_DIAG("[RCBOT2] wall-breach deconstruct-abort userid=%d reason=preempted-%s\n", userId, why);
-		if (m_bEmpiresDeconstructAttacking && m_pButtons != nullptr)
+		if (m_wallDeconstruct.attacking && m_pButtons != nullptr)
 			m_pButtons->letGo(IN_ATTACK);
-		m_hEmpiresDeconstructTarget = nullptr;
-		m_bEmpiresDeconstructAttacking = false;
+		m_wallDeconstruct.target = nullptr;
+		m_wallDeconstruct.attacking = false;
 	}
 }
 
@@ -3650,14 +3681,14 @@ void CBotEmpires::abortEmpiresWreckAndWallDeconstruct(const char* reason)
 // (server_srv.so 0x3d0d61..0x3d1096 removes the carcass and refunds resources for any team's wreck).
 bool CBotEmpires::handleEmpiresWreckDeconstruct()
 {
-	m_bWreckClearAttacking = false;
+	m_wreckClear.attacking = false;
 	if (gpGlobals == nullptr || engine == nullptr || !isEmpiresEngineerClass() ||
-		m_iReviveTarget != 0 || m_iHealTarget != 0 || m_iBuildAssignStage > 0 || m_iAmmoCrateStage != 0 ||
-		m_deploy.stage >= 2 || m_iTurretRefinery != 0 || m_iTurretBuilding != 0 ||
-		m_bTurretBuildArmed || m_iTurretUpgrade != 0 || commanderDutyBlocksSideTasks() ||
+		m_revive.target != 0 || m_heal.target != 0 || m_buildAssign.stage > 0 || m_ammoCrate.stage != 0 ||
+		m_deploy.stage >= 2 || m_turretBuild.refinery != 0 || m_turretBuild.building != 0 ||
+		m_turretBuild.armed || m_turretBuild.upgrade != 0 || commanderDutyBlocksSideTasks() ||
 		m_vehicle.stage != EmpiresVehicleStage::NONE)
 	{
-		m_iWreckClearTarget = 0;
+		m_wreckClear.target = 0;
 		return false;
 	}
 	const float now = gpGlobals->curtime;
@@ -3668,26 +3699,26 @@ bool CBotEmpires::handleEmpiresWreckDeconstruct()
 
 	auto stopWreck = [&](const char* reason, float cooldown)
 	{
-		if (m_iWreckClearTarget > 0 && m_iWreckClearTarget < MAX_EDICTS)
-			s_wreckClaim[m_iWreckClearTarget] = {userId, now + cooldown};
+		if (m_wreckClear.target > 0 && m_wreckClear.target < MAX_EDICTS)
+			s_wreckClaim[m_wreckClear.target] = {userId, now + cooldown};
 		RCBOT_DIAG("[RCBOT2] wreck-clear end userid=%d veh=%d bay=%d reason=%s hp=%d\n",
-			userId, m_iWreckClearTarget, m_bWreckClearBay ? 1 : 0, reason, m_iWreckClearLastHp);
-		m_iWreckClearTarget = 0;
-		m_iWreckClearLastHp = -1;
-		m_bWreckClearBay = false;
-		m_bWreckClearAttacking = false;
-		m_bWreckClearProgressLogged = false;
-		m_flWreckClearNextSearch = now + 2.0f;
+			userId, m_wreckClear.target, m_wreckClear.bay ? 1 : 0, reason, m_wreckClear.lastHp);
+		m_wreckClear.target = 0;
+		m_wreckClear.lastHp = -1;
+		m_wreckClear.bay = false;
+		m_wreckClear.attacking = false;
+		m_wreckClear.progressLogged = false;
+		m_wreckClear.nextSearch = now + 2.0f;
 		cancelNavigationAttempt("wreck-clear-end");
 		setLookAtTask(LOOK_NONE);
 		return false;
 	};
 
-	if (m_iWreckClearTarget == 0)
+	if (m_wreckClear.target == 0)
 	{
-		if (now < m_flWreckClearNextSearch)
+		if (now < m_wreckClear.nextSearch)
 			return false;
-		m_flWreckClearNextSearch = now + 2.0f;
+		m_wreckClear.nextSearch = now + 2.0f;
 
 		edict_t* factory = nullptr;
 		Vector factoryOrigin, factoryBuild;
@@ -3820,37 +3851,37 @@ bool CBotEmpires::handleEmpiresWreckDeconstruct()
 		if (bestIdx == 0)
 			return false;
 		releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::WRECK_DECONSTRUCT, "wreck-clear");
-		m_iWreckClearTarget = bestIdx;
-		m_iWreckClearLastHp = bestHp;
-		m_bWreckClearBay = bestBay;
-		m_bWreckClearProgressLogged = false;
-		m_flWreckClearNextNav = 0.0f;
-		m_flWreckClearProgressAt = now;
-		m_flWreckClearBestDist = bestDist;
+		m_wreckClear.target = bestIdx;
+		m_wreckClear.lastHp = bestHp;
+		m_wreckClear.bay = bestBay;
+		m_wreckClear.progressLogged = false;
+		m_wreckClear.nextNav = 0.0f;
+		m_wreckClear.progressAt = now;
+		m_wreckClear.bestDist = bestDist;
 		s_wreckClaim[bestIdx] = {userId, now + 4.0f};
 		RCBOT_DIAG("[RCBOT2] wreck-clear start userid=%d veh=%d bay=%d hp=%d dist=%.0f\n",
 			userId, bestIdx, bestBay ? 1 : 0, bestHp, bestDist);
 	}
 
-	edict_t* carcass = m_iWreckClearTarget > 0 && m_iWreckClearTarget < MAX_EDICTS ?
-		engine->PEntityOfEntIndex(m_iWreckClearTarget) : nullptr;
+	edict_t* carcass = m_wreckClear.target > 0 && m_wreckClear.target < MAX_EDICTS ?
+		engine->PEntityOfEntIndex(m_wreckClear.target) : nullptr;
 	int carcassHp = 0;
 	if (!IsClass(carcass, "emp_vehicle") || EmpiresVehicleAlive(this, carcass) ||
 		!readEmpiresEntityIntProperty(carcass, "m_iCarcassHealth", carcassHp) || carcassHp <= 0)
 	{
 		RCBOT_DIAG("[RCBOT2] wreck-clear done userid=%d veh=%d bay=%d reason=removed\n",
-			userId, m_iWreckClearTarget, m_bWreckClearBay ? 1 : 0);
-		if (m_iWreckClearTarget > 0 && m_iWreckClearTarget < MAX_EDICTS)
-			s_wreckClaim[m_iWreckClearTarget] = WreckClaim();
-		m_iWreckClearTarget = 0;
-		m_iWreckClearLastHp = -1;
-		m_bWreckClearBay = false;
-		m_flWreckClearNextSearch = now + 2.0f;
+			userId, m_wreckClear.target, m_wreckClear.bay ? 1 : 0);
+		if (m_wreckClear.target > 0 && m_wreckClear.target < MAX_EDICTS)
+			s_wreckClaim[m_wreckClear.target] = WreckClaim();
+		m_wreckClear.target = 0;
+		m_wreckClear.lastHp = -1;
+		m_wreckClear.bay = false;
+		m_wreckClear.nextSearch = now + 2.0f;
 		cancelNavigationAttempt("wreck-clear-done");
 		setLookAtTask(LOOK_NONE);
 		return false;
 	}
-	s_wreckClaim[m_iWreckClearTarget] = {userId, now + 4.0f};
+	s_wreckClaim[m_wreckClear.target] = {userId, now + 4.0f};
 
 	const Vector eye = getEyePosition();
 	Vector kitAim = CBotGlobals::worldCenter(carcass);
@@ -3859,21 +3890,21 @@ bool CBotEmpires::handleEmpiresWreckDeconstruct()
 	if (!haveKitAim)
 	{
 		const float dist = Dist2D(getOrigin(), CBotGlobals::entityOrigin(carcass));
-		if (dist < m_flWreckClearBestDist - 40.0f)
+		if (dist < m_wreckClear.bestDist - 40.0f)
 		{
-			m_flWreckClearBestDist = dist;
-			m_flWreckClearProgressAt = now;
+			m_wreckClear.bestDist = dist;
+			m_wreckClear.progressAt = now;
 		}
-		else if (now - m_flWreckClearProgressAt > 15.0f)
+		else if (now - m_wreckClear.progressAt > 15.0f)
 		{
 			RCBOT_DIAG("[RCBOT2] stall-escalate who=wreck-clear stage=2 reason=walk-stuck userid=%d veh=%d dist=%.0f reach=%.0f\n",
-				userId, m_iWreckClearTarget, dist, reach);
+				userId, m_wreckClear.target, dist, reach);
 			return stopWreck("walk-stuck", 45.0f);
 		}
 		const bool idle = m_pSchedules == nullptr || m_pSchedules->isEmpty();
-		if (now >= m_flWreckClearNextNav && (idle || now >= m_flWreckClearNextNav + 8.0f))
+		if (now >= m_wreckClear.nextNav && (idle || now >= m_wreckClear.nextNav + 8.0f))
 		{
-			m_flWreckClearNextNav = now + 3.0f;
+			m_wreckClear.nextNav = now + 3.0f;
 			Vector spot = NearestOnVehicle(carcass, getOrigin());
 			Vector away = getOrigin() - spot;
 			away.z = 0.0f;
@@ -3882,7 +3913,7 @@ bool CBotEmpires::handleEmpiresWreckDeconstruct()
 			Vector onMesh;
 			if (RCBotNavMesh::IsLoaded() && RCBotNavMesh::ClosestPointOnMesh(spot, 160.0f, onMesh))
 				spot = onMesh;
-			if (m_bEmpiresNavGoalActive)
+			if (m_navGoal.active)
 				endEmpiresNavmeshGoal("drop", "wreck-clear", 0.0f);
 			if (dist < 220.0f || !requestNavigation(spot, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
 				setMoveTo(spot);
@@ -3915,21 +3946,21 @@ bool CBotEmpires::handleEmpiresWreckDeconstruct()
 	if (readEmpiresDebugIntProperty(m_pEdict, "m_iEngineerBuildItem", buildItem) && buildItem != 0 && helpers != nullptr)
 		helpers->ClientCommand(m_pEdict, "engSelect 0\n");
 
-	if (carcassHp < m_iWreckClearLastHp)
+	if (carcassHp < m_wreckClear.lastHp)
 	{
-		if (!m_bWreckClearProgressLogged)
+		if (!m_wreckClear.progressLogged)
 		{
-			m_bWreckClearProgressLogged = true;
+			m_wreckClear.progressLogged = true;
 			RCBOT_DIAG("[RCBOT2] wreck-clear progress userid=%d veh=%d hp=%d->%d\n",
-				userId, m_iWreckClearTarget, m_iWreckClearLastHp, carcassHp);
+				userId, m_wreckClear.target, m_wreckClear.lastHp, carcassHp);
 		}
-		m_iWreckClearLastHp = carcassHp;
-		m_flWreckClearProgressAt = now;
+		m_wreckClear.lastHp = carcassHp;
+		m_wreckClear.progressAt = now;
 	}
-	else if (now - m_flWreckClearProgressAt > 10.0f)
+	else if (now - m_wreckClear.progressAt > 10.0f)
 	{
 		RCBOT_DIAG("[RCBOT2] stall-escalate who=wreck-clear stage=2 reason=no-progress userid=%d veh=%d hp=%d reach=%.0f aim=%d kit=%d item=%d\n",
-			userId, m_iWreckClearTarget, carcassHp, reach, haveKitAim ? 1 : 0, kitActive ? 1 : 0, buildItem);
+			userId, m_wreckClear.target, carcassHp, reach, haveKitAim ? 1 : 0, kitActive ? 1 : 0, buildItem);
 		return stopWreck("no-progress", 45.0f);
 	}
 
@@ -3939,10 +3970,10 @@ bool CBotEmpires::handleEmpiresWreckDeconstruct()
 		(!EmpiresIsEngibot(m_pEdict) ||
 			EmpiresTeamDirector::EngibotBuildDutyActive(now, rcbot_empires_engibot_build_rate.GetFloat())))
 	{
-		if (m_bSkirmishActive || m_iSkirmishPhase != 0)
+		if (m_skirmish.active || m_skirmish.phase != 0)
 			releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::WRECK_DECONSTRUCT, "wreck-clear-attack");
 		primaryAttack(true, 0.35f);
-		m_bWreckClearAttacking = true;
+		m_wreckClear.attacking = true;
 	}
 	return true;
 }
@@ -4010,9 +4041,9 @@ bool CBotEmpires::handleEmpiresFactoryBayEnemy()
 	if (blocker == nullptr)
 		return false;
 	const float now = gpGlobals->curtime;
-	if (now < m_flBayEnemyNextNav)
+	if (now < m_wreckClear.bayEnemyNextNav)
 		return true;
-	m_flBayEnemyNextNav = now + 4.0f;
+	m_wreckClear.bayEnemyNextNav = now + 4.0f;
 	const Vector targetPos = CBotGlobals::entityOrigin(blocker);
 	Vector stand = targetPos;
 	Vector away = getOrigin() - targetPos;
@@ -4022,7 +4053,7 @@ bool CBotEmpires::handleEmpiresFactoryBayEnemy()
 	Vector onMesh;
 	if (RCBotNavMesh::IsLoaded() && RCBotNavMesh::ClosestPointOnMesh(stand, 250.0f, onMesh))
 		stand = onMesh;
-	if (m_bEmpiresNavGoalActive)
+	if (m_navGoal.active)
 		endEmpiresNavmeshGoal("drop", "bay-enemy-clear", 0.0f);
 	if (!requestNavigation(stand, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
 		return false;
@@ -4096,13 +4127,14 @@ int EmpiresVehicleDebugScaleHealth(float factor, const float* sideFactors)
 		int armor[4] = {-1, -1, -1, -1};
 		if (float* sides = VehicleArmorSides(e))
 		{
-			int* mirror = reinterpret_cast<int*>(reinterpret_cast<char*>(sides) + 0x20); // +0x1004
+			int* mirror = static_cast<int*>(EmpiresFindEntityPropPtr(e, "m_iArmorInches", 0x1004u));
 			for (int k = 0; k < 4; ++k)
 			{
 				if (sideFactors != nullptr && sides[k] > 0.0f)
 				{
 					sides[k] = (std::max)(1.0f, std::floor(sides[k] * sideFactors[k]));
-					mirror[k] = static_cast<int>(sides[k]);
+					if (mirror != nullptr)
+						mirror[k] = static_cast<int>(sides[k]);
 				}
 				armor[k] = static_cast<int>(sides[k]);
 			}
@@ -4336,7 +4368,7 @@ void CBotEmpires::handleHumanHorn(edict_t* driver)
 			continue;
 		CBotEmpires* bot = static_cast<CBotEmpires*>(raw);
 		edict_t* pe = bot->getEdict();
-		if (pe == nullptr || pe->IsFree() || pe == driver || bot->isControlledTestOnly() ||
+		if (pe == nullptr || pe->IsFree() || pe == driver ||
 			bot->getTeam() != team || EmpiresIsEngibot(pe))
 			continue;
 		// Refresh bots already heading to this honking vehicle so repeated honks do not over-assign.
@@ -4350,7 +4382,7 @@ void CBotEmpires::handleHumanHorn(edict_t* driver)
 			continue;
 		}
 		if (bot->empiresVehicleOwnsBot() || bot->commanderVehicleEntryActive() ||
-			bot->m_iBuildAssignStage > 0 || bot->m_iReviveTarget > 0 ||
+			bot->m_buildAssign.stage > 0 || bot->m_revive.target > 0 ||
 			bot->empiresVehicleRepairClaimed() || EmpiresVehiclePlayerVehicle(bot, pe) >= 0)
 			continue;
 		const int botIdx = engine->IndexOfEdict(pe);
@@ -4381,7 +4413,7 @@ void CBotEmpires::handleHumanHorn(edict_t* driver)
 		const int ci = picked[i];
 		CBotEmpires* bot = candBots[ci];
 		EmpiresVehicleBrain& v = bot->m_vehicle;
-		if (bot->m_bEmpiresNavGoalActive)
+		if (bot->m_navGoal.active)
 			bot->endEmpiresNavmeshGoal("drop", "horn-board", 0.0f);
 		bot->cancelNavigationAttempt("horn-board");
 		if (bot->m_pSchedules != nullptr && !bot->m_pSchedules->isEmpty())

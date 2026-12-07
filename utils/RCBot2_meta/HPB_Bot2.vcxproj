@@ -300,7 +300,6 @@
     <ClCompile Include="..\..\sm_ext\smsdk_config.cpp" />
     <ClCompile Include="bot.cpp" />
     <ClCompile Include="bot_accessclient.cpp" />
-    <ClCompile Include="bot_black_mesa.cpp" />
     <ClCompile Include="bot_buttons.cpp" />
     <ClCompile Include="bot_client.cpp" />
     <ClCompile Include="bot_commands.cpp" />
@@ -324,7 +323,6 @@
     <ClCompile Include="bot_mods.cpp" />
     <ClCompile Include="bot_mtrand.cpp" />
     <ClCompile Include="bot_navigation_attempt.cpp" />
-    <ClCompile Include="bot_navmesh.cpp" />
     <ClCompile Include="bot_perceptron.cpp" />
     <ClCompile Include="bot_profile.cpp" />
     <ClCompile Include="bot_profiling.cpp" />
@@ -367,7 +365,6 @@
     <ClInclude Include="bot.h" />
     <ClInclude Include="bot_accessclient.h" />
     <ClInclude Include="bot_belief.h" />
-    <ClInclude Include="bot_black_mesa.h" />
     <ClInclude Include="bot_buttons.h" />
     <ClInclude Include="bot_client.h" />
     <ClInclude Include="bot_commands.h" />
@@ -385,7 +382,6 @@
     <ClInclude Include="bot_ga.h" />
     <ClInclude Include="bot_ga_ind.h" />
     <ClInclude Include="bot_ga_nn_const.h" />
-    <ClInclude Include="bot_genclass.h" />
     <ClInclude Include="bot_getprop.h" />
     <ClInclude Include="bot_globals.h" />
     <ClInclude Include="bot_hl1dmsrc_bot.h" />
@@ -400,8 +396,6 @@
     <ClInclude Include="bot_plugin_meta.h" />
     <ClInclude Include="bot_profile.h" />
     <ClInclude Include="bot_profiling.h" />
-    <ClInclude Include="bot_rb.h" />
-    <ClInclude Include="bot_recipients.h" />
     <ClInclude Include="bot_schedule.h" />
     <ClInclude Include="bot_sigscan.h" />
     <ClInclude Include="bot_som.h" />

@@ -79,33 +79,47 @@ CBaseEntity* BaseOf(edict_t* e)
 	return e != nullptr && !e->IsFree() && e->GetUnknown() != nullptr ? e->GetUnknown()->GetBaseEntity() : nullptr;
 }
 
-// Server CEmpRagdoll of a dead player (handle at +0x1e34), nullptr if none.
+// Server CEmpRagdoll of a dead player (portable DT_SDKPlayer::m_hRagdoll + m_bForceKilled;
+// internal +0x1e45 guard checked on trusted Linux binary), nullptr if none.
 edict_t* PlayerRagdoll(edict_t* player)
 {
 	CBaseEntity* base = BaseOf(player);
-	if (base == nullptr || engine == nullptr || !EmpiresBinaryOffsetsTrusted())
+	if (base == nullptr || engine == nullptr)
 		return nullptr;
-	const char* p = reinterpret_cast<const char*>(base);
-	const unsigned int handle = *reinterpret_cast<const unsigned int*>(p + 0x1e34);
+	const unsigned int* handlePtr = static_cast<const unsigned int*>(EmpiresFindEntityPropPtr(player, "m_hRagdoll", 0x1e34u));
+	if (handlePtr == nullptr)
+		return nullptr;
+	const unsigned int handle = *handlePtr;
 	if (handle == 0xffffffffu || (handle & 0xfff) == 0xfff)
 		return nullptr;
-	if (p[0x1e3c] != 0 || p[0x1e45] != 0)
-		return nullptr; // Command_emp_revive refuses these
+	const unsigned char* forceKilledPtr = static_cast<const unsigned char*>(EmpiresFindEntityPropPtr(player, "m_bForceKilled", 0x1e3cu));
+	if (forceKilledPtr != nullptr && *forceKilledPtr != 0)
+		return nullptr; // Command_emp_revive refuses force-killed players
+	if (EmpiresBinaryOffsetsTrusted() && reinterpret_cast<const char*>(base)[0x1e45] != 0)
+		return nullptr; // Command_emp_revive refuses this internal state
 	edict_t* ragdoll = engine->PEntityOfEntIndex(static_cast<int>(handle & 0xfff));
 	return BaseOf(ragdoll) != nullptr ? ragdoll : nullptr;
 }
 
 // Ragdoll position. CBotGlobals::entityOrigin() returns (0 0 0) for the
-// sdk_ragdoll (no collision); read CBaseEntity::m_vecAbsOrigin (+0x294, the
-// field Command_emp_revive 0x64d8bd reads) and fall back to the dead body.
+// sdk_ragdoll (no collision); read CBaseEntity::m_vecAbsOrigin via DataMap first
+// (or +0x294 on trusted Linux binary) and fall back to the dead body.
 Vector RagdollOrigin(edict_t* ragdoll, edict_t* player)
 {
-	const CBaseEntity* base = BaseOf(ragdoll);
-	if (base != nullptr && EmpiresBinaryOffsetsTrusted())
+	CBaseEntity* base = BaseOf(ragdoll);
+	if (base != nullptr)
 	{
-		const Vector v = *reinterpret_cast<const Vector*>(reinterpret_cast<const char*>(base) + 0x294);
-		if (v.x != 0.0f || v.y != 0.0f || v.z != 0.0f)
-			return v;
+		unsigned absOff = 0u;
+		if (const datamap_t* map = CBaseEntity_GetDataDescMap(base))
+			absOff = UTIL_FindInDataMap(map, "m_vecAbsOrigin");
+		if (absOff == 0u && EmpiresBinaryOffsetsTrusted())
+			absOff = 0x294u;
+		if (absOff != 0u)
+		{
+			const Vector v = *reinterpret_cast<const Vector*>(reinterpret_cast<const char*>(base) + absOff);
+			if (v.x != 0.0f || v.y != 0.0f || v.z != 0.0f)
+				return v;
+		}
 	}
 	return CBotGlobals::entityOrigin(player);
 }
@@ -113,19 +127,19 @@ Vector RagdollOrigin(edict_t* ragdoll, edict_t* player)
 
 void CBotEmpires::abortEmpiresRevive(const char* reason)
 {
-	if (m_iReviveTarget == 0)
+	if (m_revive.target == 0)
 		return;
 	const int userId = (engine != nullptr && m_pEdict != nullptr && !m_pEdict->IsFree())
 		? engine->GetPlayerUserId(m_pEdict) : -1;
 	RCBOT_DIAG("[RCBOT2] revive end kind=%s userid=%d target=%d reason=preempted-%s sent=%d\n",
-		RCBotEmpiresVacancyRevive::EngineerToolReviveLogTag(), userId, m_iReviveTarget,
+		RCBotEmpiresVacancyRevive::EngineerToolReviveLogTag(), userId, m_revive.target,
 		(reason != nullptr && reason[0] != '\0') ? reason : "preempted",
-		m_flReviveSent > 0.0f ? 1 : 0);
-	if (m_iReviveTarget > 0 && m_iReviveTarget <= MAX_PLAYERS &&
-		s_reviveClaim[m_iReviveTarget].engineerUserId == userId)
-		s_reviveClaim[m_iReviveTarget].until = 0.0f;
-	m_iReviveTarget = 0;
-	m_flReviveSent = 0.0f;
+		m_revive.sent > 0.0f ? 1 : 0);
+	if (m_revive.target > 0 && m_revive.target <= MAX_PLAYERS &&
+		s_reviveClaim[m_revive.target].engineerUserId == userId)
+		s_reviveClaim[m_revive.target].until = 0.0f;
+	m_revive.target = 0;
+	m_revive.sent = 0.0f;
 }
 
 bool CBotEmpires::handleEmpiresRevive()
@@ -145,65 +159,65 @@ bool CBotEmpires::handleEmpiresRevive()
 	const int userId = engine->GetPlayerUserId(m_pEdict);
 
 	// Keep the current target while it stays revivable.
-	edict_t* target = m_iReviveTarget > 0 ? engine->PEntityOfEntIndex(m_iReviveTarget) : nullptr;
+	edict_t* target = m_revive.target > 0 ? engine->PEntityOfEntIndex(m_revive.target) : nullptr;
 	edict_t* ragdoll = nullptr;
-	if (m_iReviveTarget > 0)
+	if (m_revive.target > 0)
 	{
 		const bool sameTeammate = target != nullptr && !target->IsFree() &&
-			engine->GetPlayerUserId(target) == m_iReviveTargetUserId && CClassInterface::getTeam(target) == team;
+			engine->GetPlayerUserId(target) == m_revive.targetUserId && CClassInterface::getTeam(target) == team;
 		IPlayerInfo* info = sameTeammate ? playerinfomanager->GetPlayerInfo(target) : nullptr;
 		ragdoll = info != nullptr && info->IsConnected() && !CBotGlobals::entityIsAlive(target) ? PlayerRagdoll(target) : nullptr;
-		const ReviveClaim& activeClaim = s_reviveClaim[m_iReviveTarget];
+		const ReviveClaim& activeClaim = s_reviveClaim[m_revive.target];
 		const bool taken = activeClaim.engineerUserId != userId && activeClaim.until > now;
 		if (ragdoll != nullptr && !taken)
 		{
 			const float distance = (RagdollOrigin(ragdoll, target) - getOrigin()).Length();
-			if (distance <= m_flReviveBestDistance - kReviveProgressDistance ||
-				(distance <= kReviveSendRange && m_flReviveBestDistance > kReviveSendRange))
+			if (distance <= m_revive.bestDistance - kReviveProgressDistance ||
+				(distance <= kReviveSendRange && m_revive.bestDistance > kReviveSendRange))
 			{
-				m_flReviveBestDistance = distance;
-				m_flReviveUntil = now + kReviveProgressWindow;
-				m_bReviveReplanned = false;
+				m_revive.bestDistance = distance;
+				m_revive.until = now + kReviveProgressWindow;
+				m_revive.replanned = false;
 			}
-			else if (now >= m_flReviveUntil && distance > kReviveSendRange && !m_bReviveReplanned)
+			else if (now >= m_revive.until && distance > kReviveSendRange && !m_revive.replanned)
 			{
-				m_bReviveReplanned = true;
-				m_flReviveNextNav = now;
-				m_flReviveUntil = now + kReviveProgressWindow;
+				m_revive.replanned = true;
+				m_revive.nextNav = now;
+				m_revive.until = now + kReviveProgressWindow;
 				RCBOT_DIAG("[RCBOT2] stall-escalate who=reviver stage=1 reason=no-approach userid=%d target=%d dist=%.0f\n",
-					userId, m_iReviveTarget, distance);
+					userId, m_revive.target, distance);
 			}
 		}
-		const bool stalled = ragdoll != nullptr && !taken && now >= m_flReviveUntil;
+		const bool stalled = ragdoll != nullptr && !taken && now >= m_revive.until;
 		if (ragdoll == nullptr || taken || stalled)
 		{
 			const bool alive = info != nullptr && info->IsConnected() && CBotGlobals::entityIsAlive(target);
 			RCBOT_DIAG("[RCBOT2] revive end kind=%s userid=%d target=%d reason=%s sent=%d\n",
-				RCBotEmpiresVacancyRevive::EngineerToolReviveLogTag(), userId, m_iReviveTarget,
-				taken ? "claimed" : !sameTeammate ? "target-gone" : alive ? (m_flReviveSent > 0.0f ? "revived" : "alive") : (ragdoll == nullptr ? "no-ragdoll" : "timeout"),
-				m_flReviveSent > 0.0f ? 1 : 0);
-			ReviveClaim& claim = s_reviveClaim[m_iReviveTarget];
+				RCBotEmpiresVacancyRevive::EngineerToolReviveLogTag(), userId, m_revive.target,
+				taken ? "claimed" : !sameTeammate ? "target-gone" : alive ? (m_revive.sent > 0.0f ? "revived" : "alive") : (ragdoll == nullptr ? "no-ragdoll" : "timeout"),
+				m_revive.sent > 0.0f ? 1 : 0);
+			ReviveClaim& claim = s_reviveClaim[m_revive.target];
 			if (claim.engineerUserId == userId)
 				claim.until = 0.0f;
 			if (stalled)
 			{
 				RCBOT_DIAG("[RCBOT2] stall-escalate who=reviver stage=2 reason=no-revive-progress userid=%d target=%d\n",
-					userId, m_iReviveTarget);
-				m_reviveRetries.push_back({m_iReviveTargetUserId, now + 15.0f});
+					userId, m_revive.target);
+				m_revive.retries.push_back({m_revive.targetUserId, now + 15.0f});
 			}
-			m_iReviveTarget = 0;
-			m_flReviveSent = 0.0f;
+			m_revive.target = 0;
+			m_revive.sent = 0.0f;
 			cancelNavigationAttempt("revive-end");
 			return false;
 		}
 	}
-	if (m_iReviveTarget == 0)
+	if (m_revive.target == 0)
 	{
-		if (now < m_flReviveNextSearch)
+		if (now < m_revive.nextSearch)
 			return false;
-		m_flReviveNextSearch = now + 0.5f;
-		m_reviveRetries.erase(std::remove_if(m_reviveRetries.begin(), m_reviveRetries.end(),
-			[now](const ReviveRetry& retry) { return now >= retry.until; }), m_reviveRetries.end());
+		m_revive.nextSearch = now + 0.5f;
+		m_revive.retries.erase(std::remove_if(m_revive.retries.begin(), m_revive.retries.end(),
+			[now](const ReviveRetry& retry) { return now >= retry.until; }), m_revive.retries.end());
 		float best = kReviveSearchRange;
 		for (int i = 1; i <= gpGlobals->maxClients; ++i)
 		{
@@ -220,19 +234,19 @@ bool CBotEmpires::handleEmpiresRevive()
 			if (CBot* targetBot = CBots::getBotPointer(player))
 			{
 				const CBotEmpires* targetEmp = static_cast<const CBotEmpires*>(targetBot);
-				if (targetEmp->m_bEmpiresClassSwitchRespawn || targetEmp->m_bEmpiresClassSwitchPending)
+				if (targetEmp->m_classSwitch.respawn || targetEmp->m_classSwitch.pending)
 					continue;
 			}
 			const int targetUserId = engine->GetPlayerUserId(player);
-			if (std::any_of(m_reviveRetries.begin(), m_reviveRetries.end(),
+			if (std::any_of(m_revive.retries.begin(), m_revive.retries.end(),
 				[targetUserId](const ReviveRetry& retry) { return retry.targetUserId == targetUserId; }))
 				continue;
 			edict_t* r = PlayerRagdoll(player);
 			if (r == nullptr)
 			{
-				if (now >= m_flReviveNextLog)
+				if (now >= m_revive.nextLog)
 				{
-					m_flReviveNextLog = now + 5.0f;
+					m_revive.nextLog = now + 5.0f;
 					const char* p = EmpiresBinaryOffsetsTrusted() ? reinterpret_cast<const char*>(BaseOf(player)) : nullptr;
 					RCBOT_DIAG("[RCBOT2] revive skip userid=%d target=%d handle=%08x f1e3c=%d f1e45=%d\n", userId, i,
 						p != nullptr ? *reinterpret_cast<const unsigned int*>(p + 0x1e34) : 0u,
@@ -250,7 +264,7 @@ bool CBotEmpires::handleEmpiresRevive()
 					if (RCBotNavMesh::BuildPath(getOrigin(), body, path, this) != RCBotNavMesh::PathResult::SUCCESS ||
 						path.points.empty() || (path.points.back() - body).Length() > kReviveSendRange)
 					{
-						m_reviveRetries.push_back({targetUserId, now + 3.0f});
+						m_revive.retries.push_back({targetUserId, now + 3.0f});
 						continue;
 					}
 				}
@@ -261,31 +275,31 @@ bool CBotEmpires::handleEmpiresRevive()
 		}
 		if (target == nullptr)
 		{
-			if (now >= m_flReviveNextLog)
+			if (now >= m_revive.nextLog)
 			{
-				m_flReviveNextLog = now + 10.0f;
+				m_revive.nextLog = now + 10.0f;
 				RCBOT_DIAG("[RCBOT2] revive scan userid=%d none\n", userId);
 			}
 			return false;
 		}
 		releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::HEAL_REVIVE, "revive");
-		if (m_iBuildAssignStage > 0)
+		if (m_buildAssign.stage > 0)
 			abortEmpiresBuildAssignment("revive");
-		if (m_iHealTarget != 0 || m_bHealAttacking)
+		if (m_heal.target != 0 || m_heal.attacking)
 			endEmpiresHeal("revive", 0.0f);
-		m_iReviveTarget = engine->IndexOfEdict(target);
-		m_iReviveTargetUserId = engine->GetPlayerUserId(target);
-		m_flReviveUntil = now + kReviveProgressWindow;
-		m_flReviveBestDistance = best;
-		m_bReviveReplanned = false;
-		m_flReviveNextNav = 0.0f;
-		m_flReviveSent = 0.0f;
+		m_revive.target = engine->IndexOfEdict(target);
+		m_revive.targetUserId = engine->GetPlayerUserId(target);
+		m_revive.until = now + kReviveProgressWindow;
+		m_revive.bestDistance = best;
+		m_revive.replanned = false;
+		m_revive.nextNav = 0.0f;
+		m_revive.sent = 0.0f;
 		const Vector at = RagdollOrigin(ragdoll, target);
 		RCBOT_DIAG("[RCBOT2] revive start kind=%s userid=%d target=%d target_userid=%d at=(%.0f %.0f %.0f) dist=%.0f\n",
 			RCBotEmpiresVacancyRevive::EngineerToolReviveLogTag(), userId,
-			m_iReviveTarget, engine->GetPlayerUserId(target), at.x, at.y, at.z, best);
+			m_revive.target, engine->GetPlayerUserId(target), at.x, at.y, at.z, best);
 	}
-	s_reviveClaim[m_iReviveTarget] = {userId, now + 3.0f};
+	s_reviveClaim[m_revive.target] = {userId, now + 3.0f};
 
 	const Vector at = RagdollOrigin(ragdoll, target);
 	const Vector selfOrigin = getOrigin();
@@ -301,10 +315,10 @@ bool CBotEmpires::handleEmpiresRevive()
 		{
 			setMoveTo(at);
 		}
-		if (now >= m_flReviveNextNav && (idle || m_bReviveReplanned || now >= m_flReviveNextNav + 10.0f))
+		if (now >= m_revive.nextNav && (idle || m_revive.replanned || now >= m_revive.nextNav + 10.0f))
 		{
-			m_flReviveNextNav = now + 3.0f;
-			if (m_bEmpiresNavGoalActive)
+			m_revive.nextNav = now + 3.0f;
+			if (m_navGoal.active)
 				endEmpiresNavmeshGoal("drop", "revive", 0.0f);
 			cancelNavigationAttempt("revive");
 			if (m_pSchedules != nullptr && !m_pSchedules->isEmpty())
@@ -312,14 +326,14 @@ bool CBotEmpires::handleEmpiresRevive()
 			if (!requestNavigation(at, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
 			{
 				RCBOT_DIAG("[RCBOT2] stall-escalate who=reviver stage=2 reason=no-route userid=%d target=%d\n",
-					userId, m_iReviveTarget);
-				s_reviveClaim[m_iReviveTarget].until = 0.0f;
-				m_reviveRetries.push_back({m_iReviveTargetUserId, now + 3.0f});
-				m_iReviveTarget = 0;
+					userId, m_revive.target);
+				s_reviveClaim[m_revive.target].until = 0.0f;
+				m_revive.retries.push_back({m_revive.targetUserId, now + 3.0f});
+				m_revive.target = 0;
 				return false;
 			}
 			RCBOT_DIAG("[RCBOT2] revive walk kind=%s userid=%d target=%d dist=%.0f dz=%.0f los=%d\n",
-				RCBotEmpiresVacancyRevive::EngineerToolReviveLogTag(), userId, m_iReviveTarget, dist, absDz, hasLos ? 1 : 0);
+				RCBotEmpiresVacancyRevive::EngineerToolReviveLogTag(), userId, m_revive.target, dist, absDz, hasLos ? 1 : 0);
 		}
 		return true;
 	}
@@ -338,21 +352,21 @@ bool CBotEmpires::handleEmpiresRevive()
 	if (clip < kReviveClip)
 	{
 		RCBOT_DIAG("[RCBOT2] revive end kind=%s userid=%d target=%d reason=low-clip clip=%d sent=0\n",
-			RCBotEmpiresVacancyRevive::EngineerToolReviveLogTag(), userId, m_iReviveTarget, clip);
-		s_reviveClaim[m_iReviveTarget].until = 0.0f;
-		m_iReviveTarget = 0;
-		m_flReviveNextSearch = now + 15.0f;
+			RCBotEmpiresVacancyRevive::EngineerToolReviveLogTag(), userId, m_revive.target, clip);
+		s_reviveClaim[m_revive.target].until = 0.0f;
+		m_revive.target = 0;
+		m_revive.nextSearch = now + 15.0f;
 		return false;
 	}
-	if (now >= m_flReviveSent + 1.5f)
+	if (now >= m_revive.sent + 1.5f)
 	{
 		char command[96];
-		snprintf(command, sizeof(command), "emp_revive %d %d %d %d\n", m_iReviveTarget, static_cast<int>(at.x),
+		snprintf(command, sizeof(command), "emp_revive %d %d %d %d\n", m_revive.target, static_cast<int>(at.x),
 			static_cast<int>(at.y), static_cast<int>(at.z + 8.0f));
 		helpers->ClientCommand(m_pEdict, command);
-		m_flReviveSent = now;
+		m_revive.sent = now;
 		RCBOT_DIAG("[RCBOT2] revive send kind=%s userid=%d target=%d clip=%d dist=%.0f dz=%.0f los=1\n",
-			RCBotEmpiresVacancyRevive::EngineerToolReviveLogTag(), userId, m_iReviveTarget, clip, dist, absDz);
+			RCBotEmpiresVacancyRevive::EngineerToolReviveLogTag(), userId, m_revive.target, clip, dist, absDz);
 	}
 	return true;
 }
@@ -362,10 +376,10 @@ bool CBotEmpires::handleEmpiresRevive()
 bool CBotEmpires::holdRespawnForRevive()
 {
 	if (gpGlobals == nullptr || engine == nullptr || m_pEdict == nullptr ||
-		m_bEmpiresClassSwitchRespawn || m_bEmpiresClassSwitchPending)
+		m_classSwitch.respawn || m_classSwitch.pending)
 		return false;
 	const float now = gpGlobals->curtime;
-	const float dead = now - m_flReviveDeathTime;
+	const float dead = now - m_revive.deathTime;
 	if (dead >= 10.0f)
 		return false;
 	const int me = engine->IndexOfEdict(m_pEdict);
@@ -381,22 +395,22 @@ bool CBotEmpires::holdRespawnForRevive()
 		const CBaseEntity* base = BaseOf(bot->getEdict());
 		if (base == nullptr || !EmpiresBinaryOffsetsTrusted() || reinterpret_cast<const char*>(base)[0x121f] == 0)
 			continue;
-		if (eng->m_iReviveTarget == me && eng->m_iReviveTargetUserId == engine->GetPlayerUserId(m_pEdict) &&
+		if (eng->m_revive.target == me && eng->m_revive.targetUserId == engine->GetPlayerUserId(m_pEdict) &&
 			s_reviveClaim[me].until > now && s_reviveClaim[me].engineerUserId == engine->GetPlayerUserId(bot->getEdict()))
 			targeted = true;
-		else if (eng->m_iReviveTarget == 0 && dead < 3.0f &&
-			eng->m_flReviveNextSearch < m_flReviveDeathTime + 3.0f &&
+		else if (eng->m_revive.target == 0 && dead < 3.0f &&
+			eng->m_revive.nextSearch < m_revive.deathTime + 3.0f &&
 			(eng->getOrigin() - getOrigin()).Length() < kReviveSearchRange)
 			candidate = true;
 	}
 	const bool hold = targeted || (candidate && dead < 3.0f);
-	if (hold && targeted && !m_bReviveHoldLogged)
+	if (hold && targeted && !m_revive.holdLogged)
 	{
-		m_bReviveHoldLogged = true;
+		m_revive.holdLogged = true;
 		RCBOT_DIAG("[RCBOT2] revive hold-respawn userid=%d dead=%.1f\n", engine->GetPlayerUserId(m_pEdict), dead);
 	}
 	if (!hold)
-		m_bReviveHoldLogged = false;
+		m_revive.holdLogged = false;
 	return hold;
 }
 

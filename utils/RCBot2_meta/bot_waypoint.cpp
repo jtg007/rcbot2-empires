@@ -2455,7 +2455,11 @@ bool CWaypoints :: load (const char *szMapName)
 {
 	char filename[1024];	
 
-	std::strcpy(m_szWelcomeMessage,"No waypoints for this map");
+	if (CBotGlobals::getCurrentMod() != nullptr &&
+		CBotGlobals::getCurrentMod()->getBotType() == BOTTYPE_EMPIRES)
+		m_szWelcomeMessage[0] = '\0';
+	else
+		std::strcpy(m_szWelcomeMessage,"No waypoints for this map");
 
 	// open explicit map name waypoints
 	if (szMapName == nullptr)

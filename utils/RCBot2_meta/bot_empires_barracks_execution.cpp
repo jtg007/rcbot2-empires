@@ -12,7 +12,8 @@ Status ExecuteNative(Attempt& attempt, const EmpiresNativePlacement::ContextIden
 	const bool resolved = EmpiresNativePlacement::ReadCommanderMode(context, commander, &diagnostics);
 	return Execute(attempt, search, resolved && commander && helpers != nullptr,
 		[&](const EmpiresSpatial::Point& p) {
-			return EmpiresNativePlacement::CanPlaceBarracksNative(context, Vector(p.x,p.y,p.z), &diagnostics);
+			return EmpiresPlacementFallback::CanPlaceWithFallback(
+				context, Vector(p.x, p.y, p.z), 1, &diagnostics, false).result;
 		}, [&](const char* command) {
 			if (!EmpiresIsMatchLive())
 				return false;

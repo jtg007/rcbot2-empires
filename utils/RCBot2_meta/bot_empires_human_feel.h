@@ -824,6 +824,101 @@ inline const char* RideAlongDisembarkReason(const RideAlongDisembarkInput& in)
 }
 
 // =============================================================================
+// TODO 3.11 / 3.11a: Squad ride-along boarding & brief driver pickup wait
+// =============================================================================
+
+constexpr float kSquadRideMaxDist = 750.0f;
+constexpr float kSquadRideRainbowMaxDist = 1100.0f;
+constexpr float kSquadRideMaxVehicleSpeed = 260.0f;
+constexpr float kSquadRideMinGoalDist = 1800.0f;
+constexpr float kSquadRideCooldownSeconds = 25.0f;
+constexpr float kSquadRideMaxSeatedSeconds = 45.0f;
+constexpr float kSquadPickupMaxDist = 850.0f;
+constexpr float kSquadPickupMaxWaitSeconds = 5.0f;
+constexpr float kSquadPickupCooldownSeconds = 20.0f;
+
+struct SquadRideAlongInput
+{
+	bool enabled = true;
+	bool sameSquad = false;
+	bool rainbowroadEarlyJeep = false;
+	int chassis = -1;
+	bool driverPresent = false;
+	int freeSeats = 0;
+	float dist2d = 1.0e9f;
+	float vehicleSpeed = 0.0f;
+	bool botBusy = false;
+	bool enemyVisible = false;
+	bool hasGoal = false;
+	float goalDist = 1.0e9f;
+};
+
+inline bool ShouldBoardSquadVehicle(const SquadRideAlongInput& in)
+{
+	if (!in.enabled || !in.driverPresent || in.freeSeats <= 0 || in.botBusy || in.enemyVisible)
+		return false;
+	if (!in.sameSquad && !in.rainbowroadEarlyJeep)
+		return false;
+	if (ChassisTotalSeats(in.chassis) < 2)
+		return false;
+	const float maxDist = in.rainbowroadEarlyJeep ? kSquadRideRainbowMaxDist : kSquadRideMaxDist;
+	if (in.dist2d < 0.0f || in.dist2d > maxDist)
+		return false;
+	if (in.vehicleSpeed > kSquadRideMaxVehicleSpeed)
+		return false;
+	if (in.hasGoal && in.goalDist < kSquadRideMinGoalDist)
+		return false;
+	return true;
+}
+
+struct SquadPickupWaitState
+{
+	bool active = false;
+	int passengerUserId = -1;
+	float since = 0.0f;
+	float cooldownUntil = 0.0f;
+
+	void reset()
+	{
+		active = false;
+		passengerUserId = -1;
+		since = 0.0f;
+	}
+
+	BuddyWaitEvent update(float now, bool enabled, bool valid, bool approaching, int uid, float dist)
+	{
+		if (!enabled || !valid)
+		{
+			if (!active)
+				return BuddyWaitEvent::NONE;
+			reset();
+			return BuddyWaitEvent::ENDED_INTERRUPTED;
+		}
+		if (active)
+		{
+			if (!approaching || dist > kSquadPickupMaxDist)
+			{
+				reset();
+				return BuddyWaitEvent::ENDED_DONE;
+			}
+			if (now - since >= kSquadPickupMaxWaitSeconds)
+			{
+				reset();
+				cooldownUntil = now + kSquadPickupCooldownSeconds;
+				return BuddyWaitEvent::ENDED_TIMEOUT;
+			}
+			return BuddyWaitEvent::NONE;
+		}
+		if (now < cooldownUntil || !approaching || uid <= 0 || dist > kSquadPickupMaxDist)
+			return BuddyWaitEvent::NONE;
+		active = true;
+		passengerUserId = uid;
+		since = now;
+		return BuddyWaitEvent::STARTED;
+	}
+};
+
+// =============================================================================
 // TODO 14: Bot commander RTS camera position stepper (off map origin (0,0,0))
 // =============================================================================
 

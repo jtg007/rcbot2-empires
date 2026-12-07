@@ -53,6 +53,31 @@ namespace RCBotLocalYielding
 	// These defaults are intentionally centralized. The navigation attempt
 	// watchdog is 3 seconds; a 4 second maximum gives a real waiter a bounded
 	// opportunity without making an intentional pause unbounded.
+	static constexpr double kDefaultScanIntervalSeconds = 0.25;
+
+	class ScanCadence
+	{
+	public:
+		explicit constexpr ScanCadence(
+			const double intervalSeconds = kDefaultScanIntervalSeconds)
+			: m_intervalSeconds(intervalSeconds > 0.0 ?
+				intervalSeconds : kDefaultScanIntervalSeconds)
+		{
+		}
+
+		bool ShouldScan(double gameNow);
+		void Reset();
+
+		double IntervalSeconds() const { return m_intervalSeconds; }
+		double LastScanTime() const { return m_lastScanTime; }
+		std::uint64_t Generation() const { return m_generation; }
+
+	private:
+		double m_intervalSeconds = kDefaultScanIntervalSeconds;
+		double m_lastScanTime = -1.0;
+		std::uint64_t m_generation = 0;
+	};
+
 	struct LocalYieldPolicy
 	{
 		float stickySeconds = 0.75f;

@@ -13,10 +13,17 @@ Empires version will have different addresses. No game files are included here.
 | Note | Contents |
 |---|---|
 | [Buildings](notes/buildings.md) | `emp_build`, placement rules, costs, team resources |
-| [Commander seat](notes/commander.md) | Entering and leaving the command vehicle, who is commander |
-| [Commander orders](notes/commander-order-types.md) | Order types, fields, when an order ends |
-| [Engineer](notes/engineer.md) | Engineer kit, repair, revive, deployables, turret upgrade |
-| [Vehicles](notes/vehicle-driving.md) | Driver input, aiming and firing, buying, repair, factory orientation |
+| [Commander seat](notes/commander.md) | Entering and leaving the command vehicle, who is commander, CV `SetLocalAngles` |
+| [Commander orders](notes/commander-order-types.md) | Order types, fields, when an order ends, squad-order flag (`+0x152d`) |
+| [Engineer](notes/engineer.md) | Engineer kit, repair, revive, deployables, wall height, turret upgrade |
+| [Grenades](notes/grenades.md) | Grenade ammo fields (sticky, stun, hand grenades) and resupply |
+| [Maps](notes/maps.md) | Map internals (`emp_palmbay` boat flags/ladders, `emp_dmz_b1`, `emp_coast`) |
+| [Plugin callbacks](notes/plugin-callbacks.md) | Why chat/event work must be queued to `GameFrame` (SourceMod safety) |
 | [Research](notes/research.md) | Starting/resuming research, team research fields, item indices |
-| [Squads](notes/squads.md) | Squad membership, points, powers |
-| [Spawn](notes/spawn.md) | Spawn selection and respawn |
+| [RPG rocket](notes/rpg-rocket.md) | Infantry guided RPG (`CWeaponRPG` / `CEmpBaseMissile`) guidance rules |
+| [Skills](notes/skills.md) | Player skills/perks fields and activation lifecycle |
+| [Sniper scope](notes/sniper-scope.md) | Scout sniper bolt-cycle and scope timing (`m_flNextSecondaryAttack`) |
+| [Spawn](notes/spawn.md) | Spawn selection, respawn timers, and mobile APC spawns |
+| [Sprint](notes/sprint.md) | Infantry sprint mechanics and `sv_maxspeed` (`CGameMovement::Sprint`) |
+| [Squads](notes/squads.md) | Squad membership, leadership, points, powers |
+| [Vehicles](notes/vehicle-driving.md) | Driver input, aiming and firing, buying, repair, factory orientation |

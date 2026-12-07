@@ -1,7 +1,7 @@
 # Build and test
 
 Sources: [AGENTS.md](../AGENTS.md), [EMPIRES_ANALYSIS_RECORDER.md](../EMPIRES_ANALYSIS_RECORDER.md), header comments of
-`scripts/*.sh` and `scripts/dev_run.py`, [README.md](../README.md) (Development), `.claude/agents/`. Refresh from the script headers when scripts change.
+`scripts/*.sh` and `scripts/dev_run.py`, [README.md](../README.md) (Development). Refresh from the script headers when scripts change.
 
 ## Setup
 
@@ -36,7 +36,7 @@ sessions `<test server>/empires/analysis/session-*`. Run folder names look like 
 
 | Variable | Meaning |
 |---|---|
-| `DEV_TIMESCALE=4` | `host_timescale`; minutes and waits count game time, log `engine->Time()` stays real time. Default 1. |
+| `DEV_TIMESCALE=4` | `host_timescale`; minutes and waits count game time, log `engine->Time()` stays real time. Default 1. **Driving/economy only — mortars and tank cannons (`CEmpShell`) detonate at the muzzle when `> 1`.** |
 | `DEV_ROSTER="2:1 2:3"` | Team:class per bot (team 2 NF, 3 BE; class 0 Scout, 1 Rifleman, 2 Grenadier, 3 Engineer) instead of the alternating default; sets the bot count. Bots are named `NF_01`, `BE_01` ... |
 | `DEV_PRE="cmd;cmd"` | Console commands before the bots join (`rcbot_empires_auto_commander 0` to switch the auto commander off). |
 | `DEV_CMDS="wait 10;cmd;waitfor 120 regex;mark;cmd"` | Commands after the bots joined. `waitfor` searches up to N game seconds from run start; `mark` resets that point for repeated results (for example `build-assign result=`); `NOT found` stops the sequence. |
@@ -60,7 +60,7 @@ Each takes `[map] [timescale]` unless noted and ends at the observable result. P
 
 | Script | Checks | Approx. time |
 |---|---|---|
-| `dev_check.sh [map]` | **Regression**: unit tests plus 5 parallel scenarios (chain, move, pad, turret, revive); PASS/FAIL per test | 1-1.5 min |
+| `dev_check.sh [map]` | **Regression (`6/6`)**: 60 offline unit tests plus 5 parallel scenarios (chain, move, pad, turret, revive); PASS/FAIL per test | 1-1.5 min |
 | `dev_quality.sh <fast\|match\|full\|--audit\|--compare>` | Quality and bug audit (`dev_quality_audit.py`): close encounters without a kill, sniper scope, `no-armour-weapon`, CV retreat distance, refinery order distance, field class-switch suicides, vehicle clumping, goal loops, stuck/idle, `stall-escalate`, `MATCH_FLOW.md`, CPU spikes >= 15 ms; `--audit RUN_DIR` / `--compare OLD NEW` read saved runs | 1 s (audit), 3 min (fast), 10 min per match |
 | `dev_chain.sh` | Commander seat, barracks placement, engineer builds it | 1-2 min |
 | `dev_quick.sh [map] [min]` | Short targeted run: few bots (`QUICK_ROSTER`), instant purchase, 1x; `QUICK_PRE/CMDS/UNTIL/SHOW`, `QUICK_FAIR=1` fair tank start | 1-4 min |
@@ -87,8 +87,8 @@ Each takes `[map] [timescale]` unless noted and ends at the observable result. P
 | `dev_navgen.sh <map>` | Generate a navmesh on the test server (`DEV_NAVGEN_PRE`) | up to minutes (20 min timeout hit on `emp_mvalley`) |
 | `dev_maps.sh [out] ["map:min:ts ..."]` | Map sweep, 10 bots per map one after another | - |
 | `manual_match.sh [map] [bots]` | Watch match with a person (production economy + `sv_cheats 0` by default, start resources as set by the map; `MANUAL_FAST_ECON=1` for fast test economy); records server.log, recorder and a SourceTV demo, writes `fehler.txt` error counts | - |
-| `run_unit_tests.sh` | All offline unit tests in parallel (needs only a C++17 compiler and python3); 57 tests in `dev_check` | about 5 s |
-| `run_*_tests.sh` | One header's unit tests (ai_decision, capture_retry, combat_relevance, lawliet, squad_*, team_director, vehicle_loadout ...) | - |
+| `run_unit_tests.sh` | All 60 offline unit tests in parallel (needs only a C++17 compiler and python3); runs inside `dev_check` | about 5 s |
+| `run_*_tests.sh` | One header's unit tests (capture_retry, combat_relevance, lawliet, squad_*, team_director, vehicle_loadout ...) | - |
 | `publish_tree.sh ["subject"] ["extra"]` | Builds the public branch commit (internal notes excluded); pushing is a separate manual step | - |
 
 `dev_check.sh` uses five consecutive ports from `DEV_CHECK_PORT` (default 49925); choose a free range when another run is active.
@@ -131,8 +131,6 @@ deduplicated transitions plus production events (session/game time, bot identity
 1.5 s per bot; writes buffered to 32 KiB. `mark` records a `USER_MARK`. Hang rule in the summary: alive at least 20 s and moved less than 100 units;
 "Stuck" has a task, "Idle" has none.
 
-## Claude Code agents (optional)
+## Binary RE notes
 
-`.claude/agents/tester.md` (small model: starts exactly the given runs, filters, reports only requested lines) and `expert.md` (strongest model:
-root cause after two failed attempts or binary/engine interpretation; it does not know the conversation, so the task must include symptom, numbers, run folder,
-attempts and the concrete question). Expert findings about the game binary go to `reverse-engineering/notes/` in English.
+Confirmed game-binary findings belong in `reverse-engineering/notes/` in English.

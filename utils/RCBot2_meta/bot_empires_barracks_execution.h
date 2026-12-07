@@ -40,15 +40,6 @@ Status Execute(Attempt& attempt, const EmpiresSpatial::SearchResult& search,
 	++attempt.requests;
 	return attempt.status = Status::Requested;
 }
-// Forward only the single synchronously observed creation, never a nearest
-// building guess. The bridge receives the native entity incarnation.
-template<class Assign>
-const char* AssignCreatedBarracks(Status status, int newCount, int index, int serial, int team, Assign assign)
-{
- if (status != Status::Requested || newCount != 1 || index <= 0 || serial < 0)
-  return "BUILDING_REFERENCE_FAILURE";
- return assign(index, serial, team);
-}
 Status ExecuteNative(Attempt& attempt, const EmpiresNativePlacement::ContextIdentity& context,
 	const EmpiresSpatial::SearchResult& search, EmpiresNativePlacement::Diagnostics& diagnostics);
 

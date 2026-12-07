@@ -118,18 +118,18 @@ bool CBotEmpires::empiresSkirmishSpotSafe(const Vector& origin, const Vector& wa
 	{
 		if (!RCBotNavMesh::ClosestPointOnMesh(want, 48.0f, spot) || (spot - want).Length2D() > 48.0f)
 		{
-			m_iSkirmishRejectMask |= 1;
+			m_skirmish.rejectMask |= 1;
 			return false;
 		}
 		const float dz = spot.z - origin.z;
 		if (dz > kMaxStepRise || dz < -kMaxStepDrop)
 		{
-			m_iSkirmishRejectMask |= 2;
+			m_skirmish.rejectMask |= 2;
 			return false;
 		}
 		if (RCBotNavMesh::PointNearBuilding(spot, 24.0f))
 		{
-			m_iSkirmishRejectMask |= 4;
+			m_skirmish.rejectMask |= 4;
 			return false;
 		}
 	}
@@ -147,11 +147,11 @@ bool CBotEmpires::empiresSkirmishSpotSafe(const Vector& origin, const Vector& wa
 	enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &filter, &hit);
 	if (hit.startsolid || hit.fraction < 0.99f)
 	{
-		m_iSkirmishRejectMask |= hit.startsolid ? 32 : 8;
-		if (m_szSkirmishRejectHit[0] == 0 && hit.m_pEnt != nullptr)
+		m_skirmish.rejectMask |= hit.startsolid ? 32 : 8;
+		if (m_skirmish.rejectHit[0] == 0 && hit.m_pEnt != nullptr)
 		{
 			const edict_t* hitEdict = servergameents != nullptr ? servergameents->BaseEntityToEdict(hit.m_pEnt) : nullptr;
-			snprintf(m_szSkirmishRejectHit, sizeof(m_szSkirmishRejectHit), "%s",
+			snprintf(m_skirmish.rejectHit, sizeof(m_skirmish.rejectHit), "%s",
 				hitEdict != nullptr && hitEdict->GetClassName() != nullptr ? hitEdict->GetClassName() : "?");
 		}
 		return false;
@@ -167,7 +167,7 @@ bool CBotEmpires::empiresSkirmishSpotSafe(const Vector& origin, const Vector& wa
 		enginetrace->TraceRay(down, MASK_PLAYERSOLID_BRUSHONLY, &filter, &floor);
 		if (floor.fraction >= 1.0f || floor.startsolid)
 		{
-			m_iSkirmishRejectMask |= 16;
+			m_skirmish.rejectMask |= 16;
 			return false;
 		}
 	}
@@ -177,10 +177,10 @@ bool CBotEmpires::empiresSkirmishSpotSafe(const Vector& origin, const Vector& wa
 
 void CBotEmpires::takeEmpiresMovement(const char* why)
 {
-	if (m_bEmpiresApproachTaskIssued || !m_pSchedules->isEmpty() || m_navigationIntent.active)
+	if (m_footCombat.approachTaskIssued || !m_pSchedules->isEmpty() || m_navigationIntent.active)
 	{
-		m_bEmpiresApproachTaskIssued = false;
-		m_pEmpiresApproachTarget = nullptr;
+		m_footCombat.approachTaskIssued = false;
+		m_footCombat.approachTarget = nullptr;
 		cancelNavigationAttempt(why);
 		// A cancelled provider can hand the intent to a fallback provider that keeps owning the
 		// movement and silently rejects setMoveTo; end the intent outright.
@@ -196,45 +196,45 @@ void CBotEmpires::endEmpiresSkirmish(const char* reason)
 {
 	const bool keepPaused = reason != nullptr && std::strcmp(reason, "new-enemy") == 0;
 	const bool died = reason != nullptr && std::strcmp(reason, "died") == 0;
-	const bool resumeOrder = m_bSkirmishPausedOrder && !keepPaused;
+	const bool resumeOrder = m_skirmish.pausedOrder && !keepPaused;
 	if (!keepPaused)
-		m_bSkirmishPausedOrder = false;
-	if (m_bSkirmishActive)
+		m_skirmish.pausedOrder = false;
+	if (m_skirmish.active)
 	{
 		const float now = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
 		RCBOT_DIAG("[RCBOT2] skirmish end userid=%d reason=%s secs=%.1f steps=%d blocked=%d pauses=%d covers=%d odds_back=%d flanks=%d rear=%d class_mode=%d\n",
-			engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1, reason, now - m_flSkirmishStarted,
-			m_iSkirmishSteps, m_iSkirmishBlocks, m_iSkirmishPauses, m_iSkirmishCovers, m_iSkirmishOddsBack,
-			m_iSkirmishFlanks, m_iSkirmishRearHolds, m_iSkirmishClassMode);
+			engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1, reason, now - m_skirmish.started,
+			m_skirmish.steps, m_skirmish.blocks, m_skirmish.pauses, m_skirmish.covers, m_skirmish.oddsBack,
+			m_skirmish.flanks, m_skirmish.rearHolds, m_skirmish.classMode);
 		if (reason != nullptr && std::strcmp(reason, "enemy-lost") == 0 && rcbot_empires_nav_lookahead.GetBool())
 		{
-			edict_t* lost = m_pSkirmishEnemy.get();
+			edict_t* lost = m_skirmish.enemy.get();
 			if (lost != nullptr && CBotGlobals::entityIsValid(lost) && CBotGlobals::entityIsAlive(lost) &&
 				isEnemy(lost, false))
 			{
 				setLastEnemy(lost);
-				m_bEmpiresLastEnemyReported = false;
+				m_footCombat.lastEnemyReported = false;
 			}
 		}
-		m_bSkirmishActive = false;
-		m_pSkirmishEnemy = nullptr;
-		m_iSkirmishPhase = 0;
-		m_flSkirmishFarSince = -1.0f;
+		m_skirmish.active = false;
+		m_skirmish.enemy = nullptr;
+		m_skirmish.phase = 0;
+		m_skirmish.farSince = -1.0f;
 		const int saved = m_iMoveLookPriority;
 		setMoveLookPriority(MOVELOOK_OVERRIDE);
 		stopMoving();
 		setMoveLookPriority(saved);
 	}
-	if (resumeOrder && !died && m_bEmpiresCommanderMoveRouteIssued && !m_bEmpiresCommanderMoveFinished &&
-		!m_bEmpiresCommanderMoveFailed && isAlive())
+	if (resumeOrder && !died && m_commanderMove.routeIssued && !m_commanderMove.finished &&
+		!m_commanderMove.failed && isAlive())
 	{
 		clearNavigationAttemptCooldownForStartAnchorRetry();
-		m_bEmpiresCommanderMoveRouteIssued = false;
-		m_bEmpiresCommanderMoveRetrying = true;
-		if (m_bEmpiresCommanderMoveSynthetic)
+		m_commanderMove.routeIssued = false;
+		m_commanderMove.retrying = true;
+		if (m_commanderMove.synthetic)
 		{
-			m_bEmpiresCommanderMoveTestActive = true;
-			m_vEmpiresCommanderMoveTestTarget = m_vEmpiresCommanderMoveTarget;
+			m_commanderMove.testActive = true;
+			m_commanderMove.testTarget = m_commanderMove.target;
 		}
 		RCBOT_DIAG("[RCBOT2] skirmish resume-order userid=%d reason=%s\n",
 			engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1, reason != nullptr ? reason : "?");
@@ -254,27 +254,28 @@ bool CBotEmpires::handleEmpiresSkirmish()
 	const float now = gpGlobals->curtime;
 	trackEmpiresRocketShot(now);
 	// Not run for a moment (vehicle, commander, action took the bot): the fight state is stale.
-	if (m_bSkirmishActive && now - m_flSkirmishTick > 0.5f)
+	if (m_skirmish.active && now - m_skirmish.tick > 0.5f)
 		endEmpiresSkirmish("not-ticked");
-	m_flSkirmishTick = now;
+	m_skirmish.tick = now;
 	edict_t* enemy = m_pEnemy.get();
 	const bool seen = enemy != nullptr && hasSomeConditions(CONDITION_SEE_CUR_ENEMY) &&
 		!hasSomeConditions(CONDITION_ENEMY_DEAD) && CBotGlobals::entityIsValid(enemy) &&
 		CBotGlobals::entityIsAlive(enemy) && isEnemy(enemy, false) && isVisible(enemy);
 	// Sight flickers for a moment during every side-step (run 20261123-130203: fights ended after
 	// 0.4-1.5 s with enemy-lost). Keep the fight movement for a short grace while he is alive.
-	const float sightGrace = m_bSkirmishPausedOrder ? 2.5f : kSightGrace;
+	const float sightGrace = EmpiresSkirmishLogic::SkirmishSightGrace(
+		rcbot_empires_skirmish_continuity.GetBool(), m_skirmish.pausedOrder);
 	if (seen)
-		m_flSkirmishLastSeen = now;
-	else if (m_bSkirmishActive && (now - m_flSkirmishLastSeen < sightGrace ||
-		(m_iSkirmishPhase >= 4 && now < m_flSkirmishPhaseUntil)))
+		m_skirmish.lastSeen = now;
+	else if (m_skirmish.active && (now - m_skirmish.lastSeen < sightGrace ||
+		(m_skirmish.phase >= 4 && now < m_skirmish.phaseUntil)))
 	{
-		edict_t* held = m_pSkirmishEnemy.get();
+		edict_t* held = m_skirmish.enemy.get();
 		if (held != nullptr && CBotGlobals::entityIsValid(held) && CBotGlobals::entityIsAlive(held) &&
 			isEnemy(held, false))
 			enemy = held;
 	}
-	const bool valid = seen || (enemy != nullptr && enemy == m_pSkirmishEnemy.get() && m_bSkirmishActive);
+	const bool valid = seen || (enemy != nullptr && enemy == m_skirmish.enemy.get() && m_skirmish.active);
 	// Only soldiers on foot: vehicles and buildings keep their own handling.
 	const int enemyIndex = valid ? engine->IndexOfEdict(enemy) : 0;
 	const bool enemyPlayer = valid && enemyIndex > 0 && enemyIndex <= gpGlobals->maxClients;
@@ -300,13 +301,13 @@ bool CBotEmpires::handleEmpiresSkirmish()
 		curOwner != EmpiresActionOwner::NONE &&
 		curOwner != EmpiresActionOwner::SKIRMISH_COMBAT &&
 		curOwner != EmpiresActionOwner::COMMANDER_MOVE;
-	if (now < m_flSkirmishDisabledUntil || EmpiresIsEngibot(m_pEdict) || ownerBlocksSkirmish)
+	if (now < m_skirmish.disabledUntil || EmpiresIsEngibot(m_pEdict) || ownerBlocksSkirmish)
 	{
 		endEmpiresSkirmish("busy");
 		return false;
 	}
 	// A bot still walking to its capture keeps the existing relevance gate.
-	if (m_bEmpiresCaptureApproachIssued && !m_bEmpiresApproachTaskIssued &&
+	if (m_capture.approachIssued && !m_footCombat.approachTaskIssued &&
 		isEmpiresCaptureApproachPointStillValid())
 	{
 		endEmpiresSkirmish("capture");
@@ -328,9 +329,9 @@ bool CBotEmpires::handleEmpiresSkirmish()
 	// rocket standoff against a vehicle 550..1300.
 	// Wave 2: rcbot_empires_skirmish_min_dist raises close-range floor (except shotguns) without
 	// interfering with active build/flag/revive interactions.
-	const bool activeInteraction = m_iBuildAssignStage >= 2 || isEmpiresEngineerRepairActionActive() ||
-		m_deploy.stage > 0 || m_iReviveTarget != 0 ||
-		(m_bEmpiresNavGoalActive && m_bEmpiresNavGoalArrivedAtCapture && now < m_flEmpiresNavGoalHoldUntil);
+	const bool activeInteraction = m_buildAssign.stage >= 2 || isEmpiresEngineerRepairActionActive() ||
+		m_deploy.stage > 0 || m_revive.target != 0 ||
+		(m_navGoal.active && m_navGoal.arrivedAtCapture && now < m_navGoal.holdUntil);
 	const float minDistOverride = activeInteraction ? 0.0f : (std::max)(0.0f, rcbot_empires_skirmish_min_dist.GetFloat());
 	const EmpiresSkirmishLogic::SkirmishBandResult band = SkirmishBand(getCurrentWeapon(), classId, rocketStandoff,
 		classId == EMP_CLASS_GRENADIER && empiresHasRocket(), minDistOverride);
@@ -351,37 +352,37 @@ bool CBotEmpires::handleEmpiresSkirmish()
 		rcbot_empires_engineer_rear.GetBool() && findEmpiresFrontAlly(enemy, enemyPos, allyPos, allyDist) &&
 		allyDist < dist + 300.0f;
 	// Hysteresis: once skirmishing, the approach takes over only well outside the band.
-	const float leaveDist = EmpiresSkirmishLogic::ComputeLeaveDist(farDist, m_bSkirmishActive, scoutFlank, engineerRear);
+	const float leaveDist = EmpiresSkirmishLogic::ComputeLeaveDist(farDist, m_skirmish.active, scoutFlank, engineerRear);
 	// Use the same contact distance for free movement and for pausing a move order.
 	const float engageDist = rcbot_empires_skirmish_engage_dist.GetFloat();
 	const bool infantryContact = !inVehicle && (seen ||
-		(m_bSkirmishActive && now - m_flSkirmishLastSeen < sightGrace));
+		(m_skirmish.active && now - m_skirmish.lastSeen < sightGrace));
 	const float contactDist = infantryContact ? (std::max)(leaveDist, engageDist) : leaveDist;
-	const bool orderActive = m_bEmpiresCommanderMoveRouteIssued && !m_bEmpiresCommanderMoveFinished &&
-		!m_bEmpiresCommanderMoveFailed;
-	if (orderActive && !m_bSkirmishPausedOrder)
+	const bool orderActive = m_commanderMove.routeIssued && !m_commanderMove.finished &&
+		!m_commanderMove.failed;
+	if (orderActive && !m_skirmish.pausedOrder)
 	{
 		EmpiresSkirmishLogic::OrderPauseInput pauseIn;
 		pauseIn.enabled = rcbot_empires_skirmish_pause_order.GetBool();
 		pauseIn.orderActive = true;
 		pauseIn.busyAction = commanderDutyBlocksSideTasks() || empiresVehicleOwnsBot() ||
-			EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0 || m_iCommanderEntryStage != 0 ||
-			m_iCommanderBuildStage != 0 || m_iBuildAssignStage >= 2 || isEmpiresEngineerRepairActionActive() ||
-			isEmpiresEngineerBuildSelectionActive() || isEmpiresEngineerBuildActionActive() ||
-			isEmpiresMortarActionActive() || m_flEmpiresTurretRocketUntil > 0.0f || m_deploy.stage > 0 ||
+			EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0 || m_commanderEntry.stage != 0 ||
+			m_commanderBuild.stage != 0 || m_buildAssign.stage >= 2 || isEmpiresEngineerRepairActionActive() ||
+			isEmpiresEngineerBuildActionActive() ||
+			isEmpiresMortarActionActive() || m_turretAttack.rocketUntil > 0.0f || m_deploy.stage > 0 ||
 			isEmpiresMineActionActive() || isEmpiresEngineerResupplyActionActive() ||
-			empiresHealPatientWaiting() || empiresSeekMedicActive();
+			isEmpiresHealPatientWaiting() || empiresSeekMedicActive();
 		pauseIn.enemyVisible = seen;
 		pauseIn.enemyInVehicle = inVehicle;
 		pauseIn.rocketStandoff = rocketStandoff;
 		pauseIn.enemyDist = dist;
 		pauseIn.leaveDist = contactDist;
 		pauseIn.classId = classId;
-		pauseIn.recentlyHurt = (now - m_flLastPolledHurtAt) < 3.0f;
+		pauseIn.recentlyHurt = (now - m_skirmish.lastPolledHurtAt) < 3.0f;
 		pauseIn.humanOrderStrict = hasActiveHumanCommanderOrder();
 		if (!EmpiresSkirmishLogic::ShouldSkirmishPauseOrder(pauseIn))
 			return false;
-		m_bSkirmishPausedOrder = true;
+		m_skirmish.pausedOrder = true;
 		RCBOT_DIAG("[RCBOT2] skirmish pause-order userid=%d enemy_userid=%d dist=%.0f class=%d hurt=%d\n",
 			engine->GetPlayerUserId(m_pEdict), engine->GetPlayerUserId(enemy), dist, classId,
 			pauseIn.recentlyHurt ? 1 : 0);
@@ -389,29 +390,29 @@ bool CBotEmpires::handleEmpiresSkirmish()
 	const bool continuity = rcbot_empires_skirmish_continuity.GetBool();
 	if (dist > contactDist)
 	{
-		if (m_flSkirmishFarSince < 0.0f)
-			m_flSkirmishFarSince = now;
-		if (EmpiresSkirmishLogic::ShouldEndSkirmishFar(continuity, m_bSkirmishActive, now - m_flSkirmishFarSince))
+		if (m_skirmish.farSince < 0.0f)
+			m_skirmish.farSince = now;
+		if (EmpiresSkirmishLogic::ShouldEndSkirmishFar(continuity, m_skirmish.active, now - m_skirmish.farSince))
 		{
-			m_flSkirmishFarSince = -1.0f;
+			m_skirmish.farSince = -1.0f;
 			endEmpiresSkirmish("enemy-far");
 		}
 		// Within the grace the fight (and a paused order) stays; the normal attack handling aims meanwhile.
 		return false;
 	}
-	m_flSkirmishFarSince = -1.0f;
+	m_skirmish.farSince = -1.0f;
 
 	IPlayerInfo* enemyInfoProgress = playerinfomanager != nullptr ? playerinfomanager->GetPlayerInfo(enemy) : nullptr;
 	const int enemyHpNow = enemyInfoProgress != nullptr ? enemyInfoProgress->GetHealth() : -1;
 	// Wave 2: seamless target switch on new-enemy without restarting skirmish state or causing zoom hangs.
-	if (m_bSkirmishActive && m_pSkirmishEnemy.get() != enemy)
+	if (m_skirmish.active && m_skirmish.enemy.get() != enemy)
 	{
 		// Same fight, other target: keep phase, cover and step counters (contact cover stays on 12 s cooldown).
 		RCBOT_DIAG("[RCBOT2] skirmish switch userid=%d enemy_userid=%d dist=%.0f secs=%.1f\n",
-			engine->GetPlayerUserId(m_pEdict), engine->GetPlayerUserId(enemy), dist, now - m_flSkirmishStarted);
-		m_pSkirmishEnemy = enemy;
-		m_flSkirmishProgressAt = now;
-		m_iSkirmishLastEnemyHp = enemyHpNow;
+			engine->GetPlayerUserId(m_pEdict), engine->GetPlayerUserId(enemy), dist, now - m_skirmish.started);
+		m_skirmish.enemy = enemy;
+		m_skirmish.progressAt = now;
+		m_skirmish.lastEnemyHp = enemyHpNow;
 		const CBotWeapon* curWep = getCurrentWeapon();
 		const bool curScoped = curWep != nullptr && curWep->getWeaponInfo() != nullptr &&
 			curWep->getWeaponInfo()->isScoped();
@@ -419,23 +420,23 @@ bool CBotEmpires::handleEmpiresSkirmish()
 			resetEmpiresZoomIfNeeded("skirmish-switch", false);
 		calloutEmpiresEnemy(enemy);
 	}
-	else if (!m_bSkirmishActive)
+	else if (!m_skirmish.active)
 	{
-		m_bSkirmishActive = true;
-		m_pSkirmishEnemy = enemy;
-		m_flSkirmishStarted = now;
-		m_flSkirmishProgressAt = now;
-		m_iSkirmishLastEnemyHp = enemyHpNow;
-		m_flSkirmishPhaseUntil = 0.0f;
-		m_iSkirmishPhase = 0;
-		m_iSkirmishSteps = m_iSkirmishBlocks = m_iSkirmishPauses = 0;
-		m_iSkirmishCovers = m_iSkirmishOddsBack = 0;
-		m_iSkirmishFlanks = m_iSkirmishRearHolds = 0;
-		m_iSkirmishClassMode = 0;
-		m_bSkirmishNoStepLogged = false;
-		m_flSkirmishOddsAt = 0.0f;
-		m_iSkirmishStage = 0;
-		m_iSkirmishSide = randomInt(0, 1) == 0 ? -1 : 1;
+		m_skirmish.active = true;
+		m_skirmish.enemy = enemy;
+		m_skirmish.started = now;
+		m_skirmish.progressAt = now;
+		m_skirmish.lastEnemyHp = enemyHpNow;
+		m_skirmish.phaseUntil = 0.0f;
+		m_skirmish.phase = 0;
+		m_skirmish.steps = m_skirmish.blocks = m_skirmish.pauses = 0;
+		m_skirmish.covers = m_skirmish.oddsBack = 0;
+		m_skirmish.flanks = m_skirmish.rearHolds = 0;
+		m_skirmish.classMode = 0;
+		m_skirmish.noStepLogged = false;
+		m_skirmish.oddsAt = 0.0f;
+		m_skirmish.stage = 0;
+		m_skirmish.side = randomInt(0, 1) == 0 ? -1 : 1;
 		RCBOT_DIAG("[RCBOT2] skirmish start userid=%d enemy_userid=%d dist=%.0f band=%.0f-%.0f class=%d vehicle=%d flank=%d rear=%d\n",
 			engine->GetPlayerUserId(m_pEdict), engine->GetPlayerUserId(enemy), dist, nearDist, farDist,
 			classId, inVehicle ? 1 : 0, scoutFlank ? 1 : 0, engineerRear ? 1 : 0);
@@ -443,16 +444,16 @@ bool CBotEmpires::handleEmpiresSkirmish()
 	}
 	else
 	{
-		if (enemyHpNow > 0 && (m_iSkirmishLastEnemyHp < 0 || enemyHpNow < m_iSkirmishLastEnemyHp))
+		if (enemyHpNow > 0 && (m_skirmish.lastEnemyHp < 0 || enemyHpNow < m_skirmish.lastEnemyHp))
 		{
-			m_flSkirmishProgressAt = now;
-			m_iSkirmishLastEnemyHp = enemyHpNow;
+			m_skirmish.progressAt = now;
+			m_skirmish.lastEnemyHp = enemyHpNow;
 		}
-		else if (EmpiresSkirmishLogic::ShouldEscalateSkirmishNoProgress(now - m_flSkirmishProgressAt))
+		else if (EmpiresSkirmishLogic::ShouldEscalateSkirmishNoProgress(now - m_skirmish.progressAt))
 		{
 			RCBOT_DIAG("[RCBOT2] stall-escalate who=skirmish stage=2 reason=no-progress userid=%d secs=%.1f\n",
-				engine->GetPlayerUserId(m_pEdict), now - m_flSkirmishProgressAt);
-			m_flSkirmishDisabledUntil = now + 12.0f;
+				engine->GetPlayerUserId(m_pEdict), now - m_skirmish.progressAt);
+			m_skirmish.disabledUntil = now + 12.0f;
 			endEmpiresSkirmish("no-progress");
 			return false;
 		}
@@ -460,6 +461,87 @@ bool CBotEmpires::handleEmpiresSkirmish()
 	// Helpers with rifles are no use against a vehicle.
 	if (seen && !inVehicle)
 		postEmpiresContact(enemyPos);
+	// TODO 3.25 (AP 6): Rifleman HE frag grenade against clustered enemy infantry or enemies
+	// who just ducked behind cover during a skirmish (owned-weapon only, friendly-fire safe).
+	if (classId == EMP_CLASS_RIFLEMAN && !inVehicle && m_infantryGrenade.throwUntil <= now &&
+		now >= m_infantryGrenade.nextThrowAt && m_rpg.guideUntil <= 0.0f &&
+		!EmpiresIsEngibot(m_pEdict) && playerinfomanager != nullptr)
+	{
+		const int myTeam = getTeam();
+		const int enemyTeam = myTeam == EMP_TEAM_NF ? EMP_TEAM_BE : EMP_TEAM_NF;
+		const char* heName = myTeam == EMP_TEAM_BE ? "weapon_emp_imp_explosive_grenade" : "weapon_emp_nf_explosive_grenade";
+		edict_t* heEnt = nullptr;
+		int ammoType = -1;
+		if (const CBaseHandle* weapons = CClassInterface::getWeaponList(m_pEdict))
+		{
+			for (int s = 0; s < MAX_WEAPONS && heEnt == nullptr; ++s)
+			{
+				if (!weapons[s].IsValid())
+					continue;
+				const int eIdx = weapons[s].GetEntryIndex();
+				if (eIdx <= 0 || eIdx >= gpGlobals->maxEntities)
+					continue;
+				edict_t* w = engine->PEntityOfEntIndex(eIdx);
+				if (w == nullptr || w->IsFree() || w->GetClassName() == nullptr ||
+					w->m_NetworkSerialNumber != weapons[s].GetSerialNumber())
+					continue;
+				if (std::strcmp(w->GetClassName(), heName) == 0)
+				{
+					heEnt = w;
+					int sec = -1;
+					CClassInterface::getAmmoTypes(heEnt, &ammoType, &sec);
+				}
+			}
+		}
+		const int heAmmo = (heEnt != nullptr && ammoType >= 0) ? getAmmo(ammoType) : 0;
+		if (heEnt != nullptr && heAmmo > 0)
+		{
+			int clustered = 0;
+			bool allyClose = false;
+			for (int p = 1; p <= gpGlobals->maxClients; ++p)
+			{
+				edict_t* pe = engine->PEntityOfEntIndex(p);
+				if (pe == nullptr || pe->IsFree() || pe == m_pEdict || !CBotGlobals::entityIsAlive(pe))
+					continue;
+				const int pTeam = CClassInterface::getTeam(pe);
+				const float d = (CBotGlobals::entityOrigin(pe) - enemyPos).Length2D();
+				if (pTeam == myTeam && d < EmpiresSkirmishLogic::kInfantryGrenadeAllySafeDist)
+					allyClose = true;
+				else if (pTeam == enemyTeam && EmpiresVehiclePlayerVehicle(this, pe) < 0 &&
+					d <= EmpiresSkirmishLogic::kInfantryGrenadeClusterRadius)
+					++clustered;
+			}
+			const float maxHp = static_cast<float>((std::max)(1, m_pPlayerInfo->GetMaxHealth()));
+			const float hpFrac = static_cast<float>(m_pPlayerInfo->GetHealth()) / maxHp;
+			const float unseenAgo = now - m_skirmish.lastSeen;
+			EmpiresSkirmishLogic::InfantryGrenadeInput gin;
+			gin.enabled = true;
+			gin.hasHeGrenade = true;
+			gin.ammo = heAmmo;
+			gin.onCooldown = false;
+			gin.dist = dist;
+			gin.healthFraction = hpFrac;
+			gin.clusteredEnemies = clustered;
+			gin.enemyDuckedInCover = !seen && unseenAgo >= 0.35f && unseenAgo <= 2.2f;
+			gin.allyTooClose = allyClose;
+			if (EmpiresSkirmishLogic::ShouldThrowInfantryGrenade(gin))
+			{
+				m_infantryGrenade.weaponName = heName;
+				m_infantryGrenade.target = enemyPos;
+				m_infantryGrenade.releaseAt = now + 0.25f;
+				m_infantryGrenade.throwUntil = now + 0.55f;
+				m_infantryGrenade.nextThrowAt = now + EmpiresSkirmishLogic::kInfantryGrenadeCooldown;
+				if (m_pButtons != nullptr)
+					m_pButtons->letGo(IN_ATTACK);
+				m_iButtons &= ~IN_ATTACK;
+				wantToShoot(false);
+				selectWeaponName(heName);
+				RCBOT_DIAG("[RCBOT2] infantry-grenade throw userid=%d reason=%s dist=%.0f cluster=%d ammo=%d\n",
+					engine->GetPlayerUserId(m_pEdict),
+					gin.clusteredEnemies >= 2 ? "cluster" : "cover", dist, clustered, heAmmo);
+			}
+		}
+	}
 	// Take the movement over from the approach route and any navigation intent, once.
 	takeEmpiresMovement("skirmish");
 
@@ -467,40 +549,40 @@ bool CBotEmpires::handleEmpiresSkirmish()
 	const int userId = engine->GetPlayerUserId(m_pEdict);
 
 	// Progress: a step that does not move flips the side at once and counts as a block.
-	if ((m_iSkirmishPhase == 1 || m_iSkirmishPhase == 4) && now - m_flSkirmishPhaseStarted > kProgressCheck &&
+	if ((m_skirmish.phase == 1 || m_skirmish.phase == 4) && now - m_skirmish.phaseStarted > kProgressCheck &&
 		m_vVelocity.Length2D() < kMinStepSpeed)
 	{
-		++m_iSkirmishBlocks;
+		++m_skirmish.blocks;
 		RCBOT_DIAG("[RCBOT2] skirmish blocked userid=%d at=(%.0f %.0f %.0f) goal=(%.0f %.0f %.0f) vel=%.0f move_valid=%d nav_owned=%d nav_intent=%d ducking=%d\n",
-			userId, origin.x, origin.y, origin.z, m_vSkirmishGoal.x, m_vSkirmishGoal.y, m_vSkirmishGoal.z,
+			userId, origin.x, origin.y, origin.z, m_skirmish.goal.x, m_skirmish.goal.y, m_skirmish.goal.z,
 			m_vVelocity.Length2D(), moveToIsValid() ? 1 : 0, m_navigationMovementOwned ? 1 : 0,
 			m_navigationIntent.active ? 1 : 0, (CClassInterface::getFlags(m_pEdict) & FL_DUCKING) ? 1 : 0);
-		m_iSkirmishSide = -m_iSkirmishSide;
-		m_flSkirmishPhaseUntil = 0.0f;
-		if (m_iSkirmishBlocks == kStage1Blocks && m_iSkirmishStage < 1)
+		m_skirmish.side = -m_skirmish.side;
+		m_skirmish.phaseUntil = 0.0f;
+		if (m_skirmish.blocks == kStage1Blocks && m_skirmish.stage < 1)
 		{
-			m_iSkirmishStage = 1;
+			m_skirmish.stage = 1;
 			RCBOT_DIAG("[RCBOT2] stall-escalate who=skirmish stage=1 reason=steps-blocked userid=%d blocked=%d at=(%.0f %.0f %.0f)\n",
-				userId, m_iSkirmishBlocks, origin.x, origin.y, origin.z);
+				userId, m_skirmish.blocks, origin.x, origin.y, origin.z);
 		}
-		else if (m_iSkirmishBlocks >= kStage2Blocks)
+		else if (m_skirmish.blocks >= kStage2Blocks)
 		{
 			RCBOT_DIAG("[RCBOT2] stall-escalate who=skirmish stage=2 reason=steps-blocked userid=%d blocked=%d at=(%.0f %.0f %.0f)\n",
-				userId, m_iSkirmishBlocks, origin.x, origin.y, origin.z);
-			m_flSkirmishDisabledUntil = now + kStage2Pause;
+				userId, m_skirmish.blocks, origin.x, origin.y, origin.z);
+			m_skirmish.disabledUntil = now + kStage2Pause;
 			endEmpiresSkirmish("blocked");
 			return false;
 		}
 	}
 
-	if (m_iSkirmishPhase >= 4 && now < m_flSkirmishPhaseUntil && now - m_flSkirmishPhaseStarted > 1.0f)
+	if (m_skirmish.phase >= 4 && now < m_skirmish.phaseUntil && now - m_skirmish.phaseStarted > 1.0f)
 	{
 		const CBotWeapon* held = getCurrentWeapon();
 		if (!(held != nullptr && held->clipEmptyWithReserve(this)) && getHealthPercent() >= 0.35f &&
-			!(m_iSkirmishEnemies >= m_iSkirmishAllies + 2) && !empiresShaken(now))
-			m_flSkirmishPhaseUntil = now;
+			!(m_skirmish.enemies >= m_skirmish.allies + 2) && !empiresShaken(now))
+			m_skirmish.phaseUntil = now;
 	}
-	if (now >= m_flSkirmishPhaseUntil)
+	if (now >= m_skirmish.phaseUntil)
 	{
 		const CBotWeapon* weapon = getCurrentWeapon();
 		const bool reloading = weapon != nullptr && weapon->clipEmptyWithReserve(this);
@@ -510,13 +592,13 @@ bool CBotEmpires::handleEmpiresSkirmish()
 		const bool useOdds = rcbot_empires_fight_odds.GetBool();
 		if (useOdds)
 		{
-			if (now >= m_flSkirmishOddsAt)
+			if (now >= m_skirmish.oddsAt)
 			{
-				countEmpiresFightOdds(origin, m_iSkirmishAllies, m_iSkirmishEnemies);
-				m_flSkirmishOddsAt = now + 0.5f;
+				countEmpiresFightOdds(origin, m_skirmish.allies, m_skirmish.enemies);
+				m_skirmish.oddsAt = now + 0.5f;
 			}
-			allies = m_iSkirmishAllies;
-			enemies = (std::max)(1, m_iSkirmishEnemies);
+			allies = m_skirmish.allies;
+			enemies = (std::max)(1, m_skirmish.enemies);
 		}
 		// TODO 8.2: two teammates just fell next to me -> give ground and break the sight like outnumbered.
 		const bool shaken = empiresShaken(now);
@@ -527,7 +609,7 @@ bool CBotEmpires::handleEmpiresSkirmish()
 		{
 			mode = "back";
 			if (outnumbered && !(dist < nearDist || reloading || hurtBadly))
-				++m_iSkirmishOddsBack;
+				++m_skirmish.oddsBack;
 		}
 		else if (dist > (ahead ? nearDist * 1.5f : farDist * 0.8f))
 			mode = "advance";
@@ -540,13 +622,13 @@ bool CBotEmpires::handleEmpiresSkirmish()
 			Vector fwd, right;
 			AngleVectors(enemyInfo->GetAbsAngles(), &fwd, &right, nullptr);
 			const float onRight = (origin - enemyPos).Dot(right);
-			m_iSkirmishSide = side.Dot(right) * onRight >= 0.0f ? 1 : -1;
+			m_skirmish.side = side.Dot(right) * onRight >= 0.0f ? 1 : -1;
 		}
 		if (randomFloat(0.0f, 1.0f) < pw.sideSwapChance)
-			m_iSkirmishSide = -m_iSkirmishSide;
+			m_skirmish.side = -m_skirmish.side;
 
 		// Step 6 class roles.
-		m_iSkirmishClassMode = rocketStandoff ? 2 : 0;
+		m_skirmish.classMode = rocketStandoff ? 2 : 0;
 		if (scoutFlank && mode[0] != 'b')
 		{
 			// Circle away from the teammate (seen from the enemy) until about 100 degrees apart,
@@ -560,10 +642,10 @@ bool CBotEmpires::handleEmpiresSkirmish()
 			if (cosApart > -0.17f)
 			{
 				const float cross = allyRel.x * mineRel.y - allyRel.y * mineRel.x;
-				m_iSkirmishSide = cross > 0.0f ? -1 : 1;
+				m_skirmish.side = cross > 0.0f ? -1 : 1;
 				mode = "flank";
-				m_iSkirmishClassMode = 1;
-				++m_iSkirmishFlanks;
+				m_skirmish.classMode = 1;
+				++m_skirmish.flanks;
 			}
 		}
 		else if (engineerRear)
@@ -573,8 +655,8 @@ bool CBotEmpires::handleEmpiresSkirmish()
 				mode = "back";
 			else if (mode[0] == 'a')
 				mode = "strafe";
-			m_iSkirmishClassMode = 3;
-			++m_iSkirmishRearHolds;
+			m_skirmish.classMode = 3;
+			++m_skirmish.rearHolds;
 		}
 
 		const char* heldWepName = (weapon != nullptr && weapon->getWeaponInfo() != nullptr) ?
@@ -591,14 +673,14 @@ bool CBotEmpires::handleEmpiresSkirmish()
 			rifleCrouchEnable, classId, isLmg, dist,
 			mode[0] == 's' || isLmg, reloading || hurtBadly || outnumbered);
 		bool pause = (wantRifleCrouch && isLmg) ||
-			EmpiresSkirmishLogic::ShouldCrouchPause(m_iSkirmishStage >= 1, mode[0] == 's', dist,
-				m_iSkirmishPhase, effCrouchChance, randomFloat(0.0f, 1.0f));
+			EmpiresSkirmishLogic::ShouldCrouchPause(m_skirmish.stage >= 1, mode[0] == 's', dist,
+				m_skirmish.phase, effCrouchChance, randomFloat(0.0f, 1.0f));
 
 		Vector target;
 		bool found = false;
 		const char* coverReason = nullptr;
-		m_iSkirmishRejectMask = 0;
-		m_szSkirmishRejectHit[0] = 0;
+		m_skirmish.rejectMask = 0;
+		m_skirmish.rejectHit[0] = 0;
 		// Step 3: reloading, badly hurt or outnumbered -> break the line of sight if a safe spot
 		// is close, crouch there until reloaded (max 3.5 s), then the fight resumes or the
 		// last-known search peeks out.
@@ -619,7 +701,7 @@ bool CBotEmpires::handleEmpiresSkirmish()
 			else if (hasActiveEmpiresMoveAnchor())
 			{
 				leashActive = true;
-				leashAnchor = m_vEmpiresMoveAnchorPos;
+				leashAnchor = m_moveAnchor.pos;
 				leashRadius = EmpiresPriority::kMoveAnchorRadius;
 			}
 			else if (getEmpiresFollowHumanSquadLeaderAnchor(leashAnchor, followKind))
@@ -640,22 +722,22 @@ bool CBotEmpires::handleEmpiresSkirmish()
 			rcbot_empires_fight_cover.GetBool();
 		const bool initialCover = !pause && !tacticalCover && rcbot_empires_fight_cover.GetBool() &&
 			EmpiresSkirmishLogic::ShouldTryInitialContactCover(rcbot_empires_skirmish_contact_cover.GetBool(),
-				m_iSkirmishSteps, m_iSkirmishCovers, dist, nearDist, rocketStandoff,
-				now < m_flSkirmishContactCoverCooldownUntil);
+				m_skirmish.steps, m_skirmish.covers, dist, nearDist, rocketStandoff,
+				now < m_skirmish.contactCoverCooldownUntil);
 		if ((tacticalCover || initialCover) && findEmpiresSkirmishCover(origin, enemy, toEnemy, target) &&
 			stepWithinLeash(target))
 		{
 			coverReason = tacticalCover ? (reloading ? "reload" : hurtBadly ? "hurt" : shaken ? "shaken" : "outnumbered") : "contact";
 			if (!tacticalCover)
-				m_flSkirmishContactCoverCooldownUntil = now + EmpiresSkirmishLogic::kContactCoverCooldown;
+				m_skirmish.contactCoverCooldownUntil = now + EmpiresSkirmishLogic::kContactCoverCooldown;
 		}
 		Vector stepDirections[3];
 		for (int attempt = 0; attempt < 3 && !pause && coverReason == nullptr; ++attempt)
 		{
-			const float s = static_cast<float>(attempt == 1 ? -m_iSkirmishSide : m_iSkirmishSide);
+			const float s = static_cast<float>(attempt == 1 ? -m_skirmish.side : m_skirmish.side);
 			Vector dir;
 			if (mode[0] == 'b')
-				dir = attempt < 2 ? side * s * 0.5f - toEnemy : side * static_cast<float>(m_iSkirmishSide);
+				dir = attempt < 2 ? side * s * 0.5f - toEnemy : side * static_cast<float>(m_skirmish.side);
 			else if (mode[0] == 'a')
 				dir = attempt < 2 ? side * s * 0.7f + toEnemy : toEnemy;
 			else if (mode[0] == 'f')
@@ -669,7 +751,7 @@ bool CBotEmpires::handleEmpiresSkirmish()
 			{
 				found = true;
 				if (attempt == 1)
-					m_iSkirmishSide = -m_iSkirmishSide;
+					m_skirmish.side = -m_skirmish.side;
 				break;
 			}
 		}
@@ -684,68 +766,68 @@ bool CBotEmpires::handleEmpiresSkirmish()
 						userId, origin.x, origin.y, origin.z, target.x, target.y, target.z);
 					break;
 				}
-			if (!found && !m_bSkirmishNoStepLogged && seen && !tacticalCover && rcbot_empires_fight_cover.GetBool() &&
+			if (!found && !m_skirmish.noStepLogged && seen && !tacticalCover && rcbot_empires_fight_cover.GetBool() &&
 				findEmpiresSkirmishCover(origin, enemy, toEnemy, target) && stepWithinLeash(target))
 			{
 				coverReason = "blocked-steps";
-				m_bSkirmishNoStepLogged = true;
+				m_skirmish.noStepLogged = true;
 				RCBOT_DIAG("[RCBOT2] stall-escalate who=skirmish stage=2 reason=blocked-steps-cover userid=%d\n", userId);
 			}
 		}
 		if (coverReason != nullptr)
 		{
-			m_iSkirmishPhase = 4;
-			m_vSkirmishGoal = target;
-			++m_iSkirmishCovers;
-			m_flSkirmishPhaseStarted = now;
-			m_flSkirmishPhaseUntil = now + 3.5f;
+			m_skirmish.phase = 4;
+			m_skirmish.goal = target;
+			++m_skirmish.covers;
+			m_skirmish.phaseStarted = now;
+			m_skirmish.phaseUntil = now + 3.5f;
 			RCBOT_DIAG("[RCBOT2] skirmish cover userid=%d reason=%s at=(%.0f %.0f %.0f) spot=(%.0f %.0f %.0f) allies=%d enemies=%d\n",
 				userId, coverReason, origin.x, origin.y, origin.z, target.x, target.y, target.z, allies, enemies);
 		}
 		else if (found)
 		{
-			m_flSkirmishPhaseStarted = now;
-			m_iSkirmishPhase = 1;
-			m_vSkirmishGoal = target;
-			++m_iSkirmishSteps;
-			m_flSkirmishPhaseUntil = now + randomFloat(0.35f, 0.8f);
+			m_skirmish.phaseStarted = now;
+			m_skirmish.phase = 1;
+			m_skirmish.goal = target;
+			++m_skirmish.steps;
+			m_skirmish.phaseUntil = now + randomFloat(0.35f, 0.8f);
 		}
 		else
 		{
 			// Planned crouch burst, or no safe step at all (corridor, ledge): stand and shoot.
-			if (!pause && !m_bSkirmishNoStepLogged)
+			if (!pause && !m_skirmish.noStepLogged)
 			{
-				m_bSkirmishNoStepLogged = true;
+				m_skirmish.noStepLogged = true;
 				RCBOT_DIAG("[RCBOT2] skirmish no-step userid=%d mode=%s at=(%.0f %.0f %.0f) dist=%.0f reject=%s%s%s%s%s%s hit=%s\n",
 					userId, mode, origin.x, origin.y, origin.z, dist,
-					(m_iSkirmishRejectMask & 1) ? "mesh," : "", (m_iSkirmishRejectMask & 2) ? "height," : "",
-					(m_iSkirmishRejectMask & 4) ? "building," : "", (m_iSkirmishRejectMask & 8) ? "hull," : "",
-					(m_iSkirmishRejectMask & 32) ? "startsolid," : "", (m_iSkirmishRejectMask & 16) ? "floor," : "",
-					m_szSkirmishRejectHit[0] != 0 ? m_szSkirmishRejectHit : "-");
+					(m_skirmish.rejectMask & 1) ? "mesh," : "", (m_skirmish.rejectMask & 2) ? "height," : "",
+					(m_skirmish.rejectMask & 4) ? "building," : "", (m_skirmish.rejectMask & 8) ? "hull," : "",
+					(m_skirmish.rejectMask & 32) ? "startsolid," : "", (m_skirmish.rejectMask & 16) ? "floor," : "",
+					m_skirmish.rejectHit[0] != 0 ? m_skirmish.rejectHit : "-");
 			}
-			m_flSkirmishPhaseStarted = now;
-			m_iSkirmishPhase = 2;
-			++m_iSkirmishPauses;
+			m_skirmish.phaseStarted = now;
+			m_skirmish.phase = 2;
+			++m_skirmish.pauses;
 			const float pauseDur = (pause && isLmg) ? randomFloat(0.9f, 1.5f) :
 				(pause ? randomFloat(0.45f, 0.85f) : randomFloat(0.8f, 1.2f));
-			m_flSkirmishPhaseUntil = now + pauseDur;
+			m_skirmish.phaseUntil = now + pauseDur;
 		}
 	}
 
 	const int saved = m_iMoveLookPriority;
 	setMoveLookPriority(MOVELOOK_OVERRIDE);
-	if (m_iSkirmishPhase == 1 || m_iSkirmishPhase == 4)
+	if (m_skirmish.phase == 1 || m_skirmish.phase == 4)
 	{
 		// Arrived early: stand until the phase ends instead of jittering on the spot.
-		if ((m_vSkirmishGoal - origin).Length2D() < 24.0f)
+		if ((m_skirmish.goal - origin).Length2D() < 24.0f)
 		{
 			stopMoving();
-			m_iSkirmishPhase = m_iSkirmishPhase == 4 ? 5 : 3;
+			m_skirmish.phase = m_skirmish.phase == 4 ? 5 : 3;
 		}
 		else
-			setMoveTo(m_vSkirmishGoal);
+			setMoveTo(m_skirmish.goal);
 	}
-	else if (m_iSkirmishPhase == 5)
+	else if (m_skirmish.phase == 5)
 	{
 		stopMoving();
 		if (m_pButtons != nullptr)
@@ -762,7 +844,7 @@ bool CBotEmpires::handleEmpiresSkirmish()
 			 std::strcmp(curWepName, "emp_imp_hmachinegun") == 0);
 		const bool crouchForRifle = EmpiresSkirmishLogic::ShouldRifleCrouchFire(
 			rcbot_empires_rifle_crouch_fire.GetBool(), classId, curIsLmg, dist, true, false);
-		if (((m_iSkirmishPhase == 2 && dist > kCrouchRange) || crouchForRifle) && m_pButtons != nullptr)
+		if (((m_skirmish.phase == 2 && dist > kCrouchRange) || crouchForRifle) && m_pButtons != nullptr)
 			m_pButtons->duck(0.15f);
 	}
 	setLookAtTask(LOOK_ENEMY);
@@ -807,7 +889,7 @@ bool CBotEmpires::findEmpiresSkirmishCover(const Vector& origin, edict_t* enemy,
 	const Vector eye = CBotGlobals::entityOrigin(enemy) + Vector(0, 0, 60);
 	const Vector away = -toEnemy;
 	const Vector side(-toEnemy.y, toEnemy.x, 0.0f);
-	const float sideSign = static_cast<float>(m_iSkirmishSide);
+	const float sideSign = static_cast<float>(m_skirmish.side);
 	const Vector dirs[] = {
 		side * sideSign, side * -sideSign,
 		(away + side * sideSign) * 0.7071f, (away - side * sideSign) * 0.7071f, away };
@@ -883,13 +965,13 @@ void CBotEmpires::calloutEmpiresEnemy(edict_t* enemy)
 		EmpiresTryTacticalCallout(team, EmpiresHumanFeel::CalloutKind::HEAVY_ARMOR, now))
 	{
 		s_nextTeamCallout[team] = (std::max)(s_nextTeamCallout[team], now + 45.0f);
-		m_flNextCallout = now + 120.0f;
+		m_footCombat.nextCallout = now + 120.0f;
 		helpers->ClientCommand(m_pEdict, "emp_menu_quickcmd 2 0\n");
 		RCBOT_DIAG("[RCBOT2] callout userid=%d kind=heavy-armor enemy_userid=%d veh=%d dist=%.0f\n",
 			engine->GetPlayerUserId(m_pEdict), engine->GetPlayerUserId(enemy), enemyVeh, distanceFrom(enemy));
 		return;
 	}
-	if (now < s_nextTeamCallout[team] || now < m_flNextCallout)
+	if (now < s_nextTeamCallout[team] || now < m_footCombat.nextCallout)
 		return;
 	// Only calls that matter (user 23.11.: constant callouts get annoying): a group of enemies,
 	// or one that is close to us; otherwise stay quiet.
@@ -898,7 +980,7 @@ void CBotEmpires::calloutEmpiresEnemy(edict_t* enemy)
 	if (enemies < 2 && distanceFrom(enemy) > 800.0f)
 		return;
 	s_nextTeamCallout[team] = now + 60.0f;
-	m_flNextCallout = now + 180.0f;
+	m_footCombat.nextCallout = now + 180.0f;
 	helpers->ClientCommand(m_pEdict, "emp_menu_quickcmd 2 0\n");
 	RCBOT_DIAG("[RCBOT2] callout userid=%d kind=enemy-spotted enemy_userid=%d dist=%.0f\n",
 		engine->GetPlayerUserId(m_pEdict), engine->GetPlayerUserId(enemy), distanceFrom(enemy));
@@ -931,9 +1013,9 @@ void CBotEmpires::postEmpiresContact(const Vector& enemyPos)
 		return;
 	const int team = getTeam();
 	const float now = gpGlobals->curtime;
-	if (team < 0 || team >= 4 || now < m_flNextContactPost)
+	if (team < 0 || team >= 4 || now < m_joinFight.nextContactPost)
 		return;
-	m_flNextContactPost = now + 1.0f;
+	m_joinFight.nextContactPost = now + 1.0f;
 	FightContact* oldest = &s_contacts[team][0];
 	for (FightContact& c : s_contacts[team])
 	{
@@ -957,7 +1039,7 @@ void CBotEmpires::postEmpiresContact(const Vector& enemyPos)
 bool CBotEmpires::alertEmpiresNearbyContact()
 {
 	if (!rcbot_empires_skirmish_squad_alert.GetBool() || gpGlobals == nullptr || engine == nullptr ||
-		m_bSkirmishActive || hasSomeConditions(CONDITION_SEE_CUR_ENEMY) ||
+		m_skirmish.active || hasSomeConditions(CONDITION_SEE_CUR_ENEMY) ||
 		EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0)
 		return false;
 	const int team = getTeam();
@@ -987,22 +1069,22 @@ bool CBotEmpires::alertEmpiresNearbyContact()
 
 void CBotEmpires::endEmpiresJoinFight(const char* reason)
 {
-	if (m_iJoinContactId == 0)
+	if (m_joinFight.contactId == 0)
 		return;
 	const int team = getTeam();
 	if (team >= 0 && team < 4)
 	{
 		for (FightContact& c : s_contacts[team])
 		{
-			if (c.id == m_iJoinContactId && c.helpers > 0)
+			if (c.id == m_joinFight.contactId && c.helpers > 0)
 				--c.helpers;
 		}
 	}
 	const float now = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
 	RCBOT_DIAG("[RCBOT2] join-fight end userid=%d contact=%d reason=%s secs=%.1f dist=%.0f\n",
-		engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1, m_iJoinContactId, reason,
-		now - m_flJoinStarted, (m_vJoinGoal - getOrigin()).Length2D());
-	m_iJoinContactId = 0;
+		engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1, m_joinFight.contactId, reason,
+		now - m_joinFight.started, (m_joinFight.goal - getOrigin()).Length2D());
+	m_joinFight.contactId = 0;
 	cancelNavigationAttempt("join-fight-end");
 }
 
@@ -1020,7 +1102,7 @@ bool CBotEmpires::handleEmpiresJoinFight()
 		return false;
 	// Engineers keep building/healing; capturers keep their flag; EngiBots stay home.
 	if (getDesiredClass() == EMP_CLASS_ENGINEER || EmpiresIsEngibot(m_pEdict) ||
-		m_bEmpiresCaptureApproachIssued)
+		m_capture.approachIssued)
 	{
 		endEmpiresJoinFight("busy");
 		return false;
@@ -1028,11 +1110,11 @@ bool CBotEmpires::handleEmpiresJoinFight()
 	const Vector origin = getOrigin();
 	const int userId = engine->GetPlayerUserId(m_pEdict);
 
-	if (m_iJoinContactId != 0)
+	if (m_joinFight.contactId != 0)
 	{
 		FightContact* contact = nullptr;
 		for (FightContact& c : s_contacts[team])
-			if (c.id == m_iJoinContactId)
+			if (c.id == m_joinFight.contactId)
 				contact = &c;
 		if (contact == nullptr || now - contact->updated > kContactTtl)
 		{
@@ -1045,30 +1127,30 @@ bool CBotEmpires::handleEmpiresJoinFight()
 			endEmpiresJoinFight("arrived");
 			return false;
 		}
-		if (dist < m_flJoinBestDist - 100.0f)
+		if (dist < m_joinFight.bestDist - 100.0f)
 		{
-			m_flJoinBestDist = dist;
-			m_flJoinProgressAt = now;
+			m_joinFight.bestDist = dist;
+			m_joinFight.progressAt = now;
 		}
-		else if (now - m_flJoinProgressAt > 8.0f)
+		else if (now - m_joinFight.progressAt > 8.0f)
 		{
 			RCBOT_DIAG("[RCBOT2] stall-escalate who=join-fight stage=1 reason=no-progress userid=%d contact=%d dist=%.0f\n",
-				userId, m_iJoinContactId, dist);
-			m_iJoinSkipId = m_iJoinContactId;
+				userId, m_joinFight.contactId, dist);
+			m_joinFight.skipId = m_joinFight.contactId;
 			endEmpiresJoinFight("no-progress");
 			return false;
 		}
 		// Replan when the fight moved or the route ended.
 		const bool idle = m_pSchedules->isEmpty() && !m_navigationIntent.active;
-		if (now >= m_flJoinNextNav && (idle || (contact->pos - m_vJoinGoal).Length2D() > 400.0f))
+		if (now >= m_joinFight.nextNav && (idle || (contact->pos - m_joinFight.goal).Length2D() > 400.0f))
 		{
-			m_flJoinNextNav = now + 2.0f;
-			m_vJoinGoal = contact->pos;
+			m_joinFight.nextNav = now + 2.0f;
+			m_joinFight.goal = contact->pos;
 			cancelNavigationAttempt("join-fight");
 			m_pSchedules->freeMemory();
-			if (!requestNavigation(m_vJoinGoal, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
+			if (!requestNavigation(m_joinFight.goal, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
 			{
-				m_iJoinSkipId = m_iJoinContactId;
+				m_joinFight.skipId = m_joinFight.contactId;
 				endEmpiresJoinFight("no-route");
 				return false;
 			}
@@ -1076,14 +1158,14 @@ bool CBotEmpires::handleEmpiresJoinFight()
 		return true;
 	}
 
-	if (now < m_flJoinNextSearch)
+	if (now < m_joinFight.nextSearch)
 		return false;
-	m_flJoinNextSearch = now + 1.0f;
+	m_joinFight.nextSearch = now + 1.0f;
 	FightContact* best = nullptr;
 	float bestDist = kJoinRadius;
 	for (FightContact& c : s_contacts[team])
 	{
-		if (now - c.updated > 6.0f || c.helpers >= kMaxHelpers || c.id == m_iJoinSkipId)
+		if (now - c.updated > 6.0f || c.helpers >= kMaxHelpers || c.id == m_joinFight.skipId)
 			continue;
 		const float d = (c.pos - origin).Length2D();
 		if (d > kJoinArrive * 1.5f && d < bestDist)
@@ -1094,21 +1176,21 @@ bool CBotEmpires::handleEmpiresJoinFight()
 	}
 	if (best == nullptr)
 		return false;
-	if (m_bEmpiresNavGoalActive)
+	if (m_navGoal.active)
 		endEmpiresNavmeshGoal("drop", "join-fight", 0.0f);
 	cancelNavigationAttempt("join-fight");
 	m_pSchedules->freeMemory();
 	if (!requestNavigation(best->pos, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
 	{
-		m_iJoinSkipId = best->id;
+		m_joinFight.skipId = best->id;
 		return false;
 	}
 	++best->helpers;
-	m_iJoinContactId = best->id;
-	m_vJoinGoal = best->pos;
-	m_flJoinStarted = m_flJoinProgressAt = now;
-	m_flJoinBestDist = bestDist;
-	m_flJoinNextNav = now + 2.0f;
+	m_joinFight.contactId = best->id;
+	m_joinFight.goal = best->pos;
+	m_joinFight.started = m_joinFight.progressAt = now;
+	m_joinFight.bestDist = bestDist;
+	m_joinFight.nextNav = now + 2.0f;
 	RCBOT_DIAG("[RCBOT2] join-fight start userid=%d contact=%d dist=%.0f helpers=%d at=(%.0f %.0f %.0f)\n",
 		userId, best->id, bestDist, best->helpers, best->pos.x, best->pos.y, best->pos.z);
 	return true;
@@ -1129,28 +1211,29 @@ void CBotEmpires::resetEmpiresSkirmishState(bool mapChange)
 		for (EmpiresTeamDirector::NearDeathRing& r : s_nearDeaths)
 			r = EmpiresTeamDirector::NearDeathRing();
 	}
-	m_bShakenActive = false;
-	m_flShakenUntil = 0.0f;
-	m_flShakenNext = 0.0f;
-	m_flShakenAfter = -1.0e9f;
-	m_bSkirmishActive = false;
-	m_bSkirmishPausedOrder = false;
-	m_flSkirmishProgressAt = 0.0f;
-	m_iSkirmishLastEnemyHp = -1;
-	m_flLastPolledHurtAt = -100.0f;
-	m_pSkirmishEnemy = nullptr;
-	m_iSkirmishPhase = 0;
-	m_flSkirmishDisabledUntil = 0.0f;
-	m_flSkirmishTick = 0.0f;
-	m_flSkirmishContactCoverCooldownUntil = 0.0f;
-	m_flSkirmishOddsAt = 0.0f;
-	m_flNextCallout = 0.0f;
-	m_flNextBinocularSpot = 0.0f;
-	m_flNextContactPost = 0.0f;
-	m_iJoinContactId = 0;
-	m_iJoinSkipId = 0;
-	m_flJoinNextNav = 0.0f;
-	m_flJoinNextSearch = 0.0f;
+	m_shaken.active = false;
+	m_shaken.until = 0.0f;
+	m_shaken.next = 0.0f;
+	m_shaken.after = -1.0e9f;
+	m_skirmish.active = false;
+	m_skirmish.pausedOrder = false;
+	m_skirmish.progressAt = 0.0f;
+	m_skirmish.lastEnemyHp = -1;
+	m_skirmish.lastPolledHurtAt = -100.0f;
+	m_skirmish.enemy = nullptr;
+	m_skirmish.phase = 0;
+	m_skirmish.disabledUntil = 0.0f;
+	m_skirmish.tick = 0.0f;
+	m_skirmish.contactCoverCooldownUntil = 0.0f;
+	m_skirmish.oddsAt = 0.0f;
+	m_footCombat.nextCallout = 0.0f;
+	m_footCombat.nextBinocularSpot = 0.0f;
+	m_joinFight.nextContactPost = 0.0f;
+	m_joinFight.contactId = 0;
+	m_joinFight.skipId = 0;
+	m_joinFight.nextNav = 0.0f;
+	m_joinFight.nextSearch = 0.0f;
+	m_infantryGrenade = EmpiresInfantryGrenadeState();
 	resetEmpiresLookState();
 }
 
@@ -1189,25 +1272,25 @@ bool CBotEmpires::findEmpiresFrontAlly(edict_t* enemy, const Vector& enemyPos, V
 
 void CBotEmpires::trackEmpiresRocketShot(float now)
 {
-	if (m_iRpgShotVehicle > 0 && now >= m_flRpgShotCheck)
+	if (m_rpg.shotVehicle > 0 && now >= m_rpg.shotCheck)
 	{
-		edict_t* v = INDEXENT(m_iRpgShotVehicle);
+		edict_t* v = INDEXENT(m_rpg.shotVehicle);
 		float after = -1.0f;
 		const bool read = v != nullptr && !v->IsFree() && EmpiresVehicleDamageTotal(v, after);
 		RCBOT_DIAG("[RCBOT2] rpg-shot userid=%d vehicle=%d dist=%.0f before=%.0f after=%.0f gone=%d hit=%d\n",
-			engine->GetPlayerUserId(m_pEdict), m_iRpgShotVehicle, m_flRpgShotDist, m_flRpgShotBefore, after,
-			read ? 0 : 1, (!read || after < m_flRpgShotBefore - 1.0f) ? 1 : 0);
-		m_iRpgShotVehicle = 0;
+			engine->GetPlayerUserId(m_pEdict), m_rpg.shotVehicle, m_rpg.shotDist, m_rpg.shotBefore, after,
+			read ? 0 : 1, (!read || after < m_rpg.shotBefore - 1.0f) ? 1 : 0);
+		m_rpg.shotVehicle = 0;
 	}
 	CBotWeapon* w = getCurrentWeapon();
 	if (w == nullptr || (w->getID() != 13 && w->getID() != 27))
 	{
-		m_iRpgLastCount = -1;
+		m_rpg.lastCount = -1;
 		return;
 	}
 	const int count = (std::max)(0, w->getClip1(this)) + (std::max)(0, w->getAmmo(this));
-	const bool fired = m_iRpgLastCount >= 0 && count < m_iRpgLastCount;
-	m_iRpgLastCount = count;
+	const bool fired = m_rpg.lastCount >= 0 && count < m_rpg.lastCount;
+	m_rpg.lastCount = count;
 	if (fired && rcbot_empires_rpg_guide.GetBool())
 	{
 		edict_t* target = m_pEnemy.get();
@@ -1215,13 +1298,13 @@ void CBotEmpires::trackEmpiresRocketShot(float now)
 		{
 			// Rocket speed 2000 (rpg-rocket.md); a little margin for the turn-in, at most 2.5 s.
 			const float dist = (CBotGlobals::entityOrigin(target) - getOrigin()).Length();
-			m_flRpgGuideUntil = now + (std::min)(2.5f, dist / 2000.0f + 0.4f);
-			m_hRpgGuideTarget = target;
+			m_rpg.guideUntil = now + (std::min)(2.5f, dist / 2000.0f + 0.4f);
+			m_rpg.guideTarget = target;
 			RCBOT_DIAG("[RCBOT2] rpg-guide start userid=%d target=%d dist=%.0f hold=%.1f\n", engine->GetPlayerUserId(m_pEdict),
-				engine->IndexOfEdict(target), dist, m_flRpgGuideUntil - now);
+				engine->IndexOfEdict(target), dist, m_rpg.guideUntil - now);
 		}
 	}
-	if (!fired || m_iRpgShotVehicle > 0)
+	if (!fired || m_rpg.shotVehicle > 0)
 		return;
 	edict_t* enemy = m_pEnemy.get();
 	if (enemy == nullptr || !CBotGlobals::entityIsValid(enemy))
@@ -1240,10 +1323,10 @@ void CBotEmpires::trackEmpiresRocketShot(float now)
 	const float dist = (CBotGlobals::entityOrigin(v) - getOrigin()).Length2D();
 	if (dist > 3500.0f)
 		return;
-	m_iRpgShotVehicle = vehicle;
-	m_flRpgShotBefore = before;
-	m_flRpgShotDist = dist;
-	m_flRpgShotCheck = now + 3.0f;
+	m_rpg.shotVehicle = vehicle;
+	m_rpg.shotBefore = before;
+	m_rpg.shotDist = dist;
+	m_rpg.shotCheck = now + 3.0f;
 }
 
 bool CBotEmpires::empiresHasRocket() const
@@ -1275,11 +1358,11 @@ bool CBotEmpires::handleEmpiresScoutBinoculars()
 		return true;
 	}
 	if (!rcbot_empires_scout_binoculars.GetBool() || gpGlobals == nullptr || engine == nullptr ||
-		playerinfomanager == nullptr || m_bSkirmishActive || m_pPlayerInfo == nullptr ||
-		m_bEmpiresCoverScheduleActive || hasActiveHumanCommanderOrder())
+		playerinfomanager == nullptr || m_skirmish.active || m_pPlayerInfo == nullptr ||
+		m_hurtCover.coverScheduleActive || hasActiveHumanCommanderOrder())
 		return false;
 	const float now = gpGlobals->curtime;
-	if (now < m_flNextBinocularSpot)
+	if (now < m_footCombat.nextBinocularSpot)
 		return false;
 	edict_t* enemy = m_pEnemy.get();
 	if (enemy == nullptr || !hasSomeConditions(CONDITION_SEE_CUR_ENEMY) ||
@@ -1319,18 +1402,18 @@ bool CBotEmpires::handleEmpiresScoutBinoculars()
 	}
 	if (!requestEmpiresScoutBinocularTarget(enemy, false))
 	{
-		m_flNextBinocularSpot = now + 10.0f;
+		m_footCombat.nextBinocularSpot = now + 10.0f;
 		return false;
 	}
-	m_flNextBinocularSpot = now + 45.0f;
+	m_footCombat.nextBinocularSpot = now + 45.0f;
 	s_nextTeamBinocular[team] = now + 20.0f;
 	RCBOT_DIAG("[RCBOT2] scout-binoculars start userid=%d target_userid=%d dist=%.0f\n",
 		engine->GetPlayerUserId(m_pEdict), engine->GetPlayerUserId(enemy), dist);
 	// Stand while spotting; the approach resumes afterwards.
-	if (m_bEmpiresApproachTaskIssued)
+	if (m_footCombat.approachTaskIssued)
 	{
-		m_bEmpiresApproachTaskIssued = false;
-		m_pEmpiresApproachTarget = nullptr;
+		m_footCombat.approachTaskIssued = false;
+		m_footCombat.approachTarget = nullptr;
 		if (m_pSchedules != nullptr)
 			m_pSchedules->freeMemory();
 		if (m_pNavigator != nullptr)
@@ -1360,7 +1443,7 @@ void CBotEmpires::pickEmpiresLookVector()
 	// A walking bot (LOOK_WAYPOINT) looked 5 s toward every enemy a teammate reported, so in a
 	// big match most bots ran sideways (human test 26.11.). A report still drives the approach;
 	// the view only follows the bot's own sightings. Hide the report from the generic branch.
-	if (m_iLookTask == LOOK_WAYPOINT && m_bEmpiresLastEnemyReported &&
+	if (m_iLookTask == LOOK_WAYPOINT && m_footCombat.lastEnemyReported &&
 		rcbot_empires_move_look_own_sight.GetBool())
 	{
 		const float savedSeen = m_fLastSeeEnemy;
@@ -1388,20 +1471,20 @@ void CBotEmpires::pickEmpiresLookVector()
 			m_vLookAroundOffset = eye + forward * 512.0f;
 		}
 		m_fLookAroundTime = now + randomFloat(3.0f, 5.0f);
-		++m_iCalmLookPicks;
+		++m_look.calmPicks;
 		const Vector to = m_vLookAroundOffset - eye;
 		const float turn = std::fabs(AngleNormalize(RAD2DEG(std::atan2(to.y, to.x)) - m_vViewAngles.y));
 		if (m_pLastEnemy.get() != nullptr && now - m_fLastSeeEnemy < 20.0f)
-			++m_iCalmLookEnemy;
+			++m_look.calmEnemy;
 		else
-			m_flCalmLookMaxTurn = (std::max)(m_flCalmLookMaxTurn, turn);
-		if (now >= m_flCalmLookLogAt)
+			m_look.calmMaxTurn = (std::max)(m_look.calmMaxTurn, turn);
+		if (now >= m_look.calmLogAt)
 		{
 			RCBOT_DIAG("[RCBOT2] calm-look userid=%d picks=%d enemy=%d max_level_turn=%.0f\n",
-				engine->GetPlayerUserId(m_pEdict), m_iCalmLookPicks, m_iCalmLookEnemy, m_flCalmLookMaxTurn);
-			m_iCalmLookPicks = m_iCalmLookEnemy = 0;
-			m_flCalmLookMaxTurn = 0.0f;
-			m_flCalmLookLogAt = now + 30.0f;
+				engine->GetPlayerUserId(m_pEdict), m_look.calmPicks, m_look.calmEnemy, m_look.calmMaxTurn);
+			m_look.calmPicks = m_look.calmEnemy = 0;
+			m_look.calmMaxTurn = 0.0f;
+			m_look.calmLogAt = now + 30.0f;
 		}
 	}
 	setLookAt(m_vLookAroundOffset);
@@ -1451,34 +1534,34 @@ bool CBotEmpires::empiresShaken(float now)
 {
 	if (!rcbot_empires_self_preservation.GetBool())
 		return false;
-	if (now < m_flShakenUntil)
+	if (now < m_shaken.until)
 		return true;
 	const int team = getTeam();
-	if (now < m_flShakenNext || team < 2 || team > 3 || engine == nullptr)
+	if (now < m_shaken.next || team < 2 || team > 3 || engine == nullptr)
 		return false;
 	const Vector origin = getOrigin();
 	const float me[3] = { origin.x, origin.y, origin.z };
 	float newest = 0.0f, threat[3];
-	const int deaths = EmpiresTeamDirector::CountNearDeaths(s_nearDeaths[team], me, now, m_flShakenAfter, newest, threat);
+	const int deaths = EmpiresTeamDirector::CountNearDeaths(s_nearDeaths[team], me, now, m_shaken.after, newest, threat);
 	if (deaths < EmpiresTeamDirector::kShakenDeaths)
 		return false;
-	m_flShakenAfter = newest;
-	m_flShakenStarted = now;
-	m_flShakenUntil = now + kShakenSeconds;
-	m_flShakenNext = now + kShakenCooldown;
-	m_vShakenThreat = Vector(threat[0], threat[1], threat[2]);
-	m_vShakenStart = origin;
-	m_bShakenHasGoal = false;
-	m_iShakenStage = 0;
+	m_shaken.after = newest;
+	m_shaken.started = now;
+	m_shaken.until = now + kShakenSeconds;
+	m_shaken.next = now + kShakenCooldown;
+	m_shaken.threat = Vector(threat[0], threat[1], threat[2]);
+	m_shaken.start = origin;
+	m_shaken.hasGoal = false;
+	m_shaken.stage = 0;
 	RCBOT_DIAG("[RCBOT2] shaken start userid=%d deaths=%d at=(%.0f %.0f %.0f) threat=(%.0f %.0f %.0f) threat_dist=%.0f fight=%d\n",
 		engine->GetPlayerUserId(m_pEdict), deaths, origin.x, origin.y, origin.z, threat[0], threat[1], threat[2],
-		(m_vShakenThreat - origin).Length2D(), m_bSkirmishActive ? 1 : 0);
+		(m_shaken.threat - origin).Length2D(), m_skirmish.active ? 1 : 0);
 	return true;
 }
 
 bool CBotEmpires::pickEmpiresShakenSpot(const Vector& origin, bool avoidCurrent, Vector& out) const
 {
-	Vector away = origin - m_vShakenThreat;
+	Vector away = origin - m_shaken.threat;
 	away.z = 0.0f;
 	if (away.Length2D() < 1.0f)
 		away = Vector(1.0f, 0.0f, 0.0f);
@@ -1486,7 +1569,7 @@ bool CBotEmpires::pickEmpiresShakenSpot(const Vector& origin, bool avoidCurrent,
 	const Vector side(-away.y, away.x, 0.0f);
 	const float s = randomInt(0, 1) == 0 ? -1.0f : 1.0f;
 	const Vector dirs[] = { away, (away + side * s) * 0.7071f, (away - side * s) * 0.7071f, side * s, side * -s };
-	const Vector eye = m_vShakenThreat + Vector(0, 0, 60);
+	const Vector eye = m_shaken.threat + Vector(0, 0, 60);
 	// First a spot the killer cannot see, then any safe spot farther from him.
 	for (int pass = 0; pass < 2; ++pass)
 	{
@@ -1497,7 +1580,7 @@ bool CBotEmpires::pickEmpiresShakenSpot(const Vector& origin, bool avoidCurrent,
 				Vector spot;
 				if (!empiresSkirmishSpotSafe(origin, origin + dir * range, nullptr, spot))
 					continue;
-				if (avoidCurrent && (spot - m_vShakenGoal).Length2D() < 120.0f)
+				if (avoidCurrent && (spot - m_shaken.goal).Length2D() < 120.0f)
 					continue;
 				if (pass == 0 && CBotGlobals::isVisible(m_pEdict, eye, spot + Vector(0, 0, 48)))
 					continue;
@@ -1511,13 +1594,13 @@ bool CBotEmpires::pickEmpiresShakenSpot(const Vector& origin, bool avoidCurrent,
 
 void CBotEmpires::endEmpiresShaken(const char* reason)
 {
-	if (!m_bShakenActive)
+	if (!m_shaken.active)
 		return;
-	m_bShakenActive = false;
+	m_shaken.active = false;
 	const float now = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
 	RCBOT_DIAG("[RCBOT2] shaken end userid=%d reason=%s secs=%.1f moved=%.0f threat_dist=%.0f stage=%d\n",
-		engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1, reason, now - m_flShakenStarted,
-		(getOrigin() - m_vShakenStart).Length2D(), (m_vShakenThreat - getOrigin()).Length2D(), m_iShakenStage);
+		engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1, reason, now - m_shaken.started,
+		(getOrigin() - m_shaken.start).Length2D(), (m_shaken.threat - getOrigin()).Length2D(), m_shaken.stage);
 }
 
 bool CBotEmpires::handleEmpiresShaken()
@@ -1531,51 +1614,51 @@ bool CBotEmpires::handleEmpiresShaken()
 		return false;
 	}
 	// A fight in the weapon band handles it (skirmish backs off); busy actions finish first.
-	if (m_bSkirmishActive || EmpiresIsEngibot(m_pEdict) || m_iAmmoCrateStage != 0 ||
-		m_iEmpiresBuildingActionMode != 0 || lawlietBlocksWeapons() || EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0)
+	if (m_skirmish.active || EmpiresIsEngibot(m_pEdict) || m_ammoCrate.stage != 0 ||
+		m_buildingAttack.mode != 0 || lawlietBlocksWeapons() || EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0)
 	{
-		endEmpiresShaken(m_bSkirmishActive ? "fight" : "busy");
+		endEmpiresShaken(m_skirmish.active ? "fight" : "busy");
 		return false;
 	}
 	const Vector origin = getOrigin();
 	const int userId = engine->GetPlayerUserId(m_pEdict);
-	if (!m_bShakenActive)
+	if (!m_shaken.active)
 	{
-		m_bShakenActive = true;
+		m_shaken.active = true;
 		takeEmpiresMovement("shaken");
 		Vector spot;
 		if (pickEmpiresShakenSpot(origin, false, spot))
 		{
-			m_vShakenGoal = spot;
-			m_bShakenHasGoal = true;
-			m_flShakenGoalSet = now;
+			m_shaken.goal = spot;
+			m_shaken.hasGoal = true;
+			m_shaken.goalSet = now;
 			RCBOT_DIAG("[RCBOT2] shaken fall-back userid=%d at=(%.0f %.0f %.0f) spot=(%.0f %.0f %.0f) hidden=%d\n",
 				userId, origin.x, origin.y, origin.z, spot.x, spot.y, spot.z,
-				CBotGlobals::isVisible(m_pEdict, m_vShakenThreat + Vector(0, 0, 60), spot + Vector(0, 0, 48)) ? 0 : 1);
+				CBotGlobals::isVisible(m_pEdict, m_shaken.threat + Vector(0, 0, 60), spot + Vector(0, 0, 48)) ? 0 : 1);
 		}
 		else
 		{
-			m_iShakenStage = 2;
+			m_shaken.stage = 2;
 			RCBOT_DIAG("[RCBOT2] shaken no-spot userid=%d at=(%.0f %.0f %.0f) reject=%d\n", userId, origin.x, origin.y,
-				origin.z, m_iSkirmishRejectMask);
+				origin.z, m_skirmish.rejectMask);
 		}
 	}
 	// Local progress check: blocked on the way -> another spot -> crouch where we are.
-	if (m_bShakenHasGoal && m_iShakenStage < 2 && now - m_flShakenGoalSet > kShakenProgress &&
-		m_vVelocity.Length2D() < kMinStepSpeed && (m_vShakenGoal - origin).Length2D() > 32.0f)
+	if (m_shaken.hasGoal && m_shaken.stage < 2 && now - m_shaken.goalSet > kShakenProgress &&
+		m_vVelocity.Length2D() < kMinStepSpeed && (m_shaken.goal - origin).Length2D() > 32.0f)
 	{
 		Vector spot;
-		if (m_iShakenStage == 0 && pickEmpiresShakenSpot(origin, true, spot))
+		if (m_shaken.stage == 0 && pickEmpiresShakenSpot(origin, true, spot))
 		{
-			m_iShakenStage = 1;
-			m_vShakenGoal = spot;
-			m_flShakenGoalSet = now;
+			m_shaken.stage = 1;
+			m_shaken.goal = spot;
+			m_shaken.goalSet = now;
 			RCBOT_DIAG("[RCBOT2] stall-escalate who=shaken stage=1 reason=blocked userid=%d at=(%.0f %.0f %.0f) spot=(%.0f %.0f %.0f)\n",
 				userId, origin.x, origin.y, origin.z, spot.x, spot.y, spot.z);
 		}
 		else
 		{
-			m_iShakenStage = 2;
+			m_shaken.stage = 2;
 			RCBOT_DIAG("[RCBOT2] stall-escalate who=shaken stage=2 reason=blocked userid=%d at=(%.0f %.0f %.0f)\n",
 				userId, origin.x, origin.y, origin.z);
 		}
@@ -1583,8 +1666,8 @@ bool CBotEmpires::handleEmpiresShaken()
 
 	const int saved = m_iMoveLookPriority;
 	setMoveLookPriority(MOVELOOK_OVERRIDE);
-	if (m_bShakenHasGoal && m_iShakenStage < 2 && (m_vShakenGoal - origin).Length2D() > 24.0f)
-		setMoveTo(m_vShakenGoal);
+	if (m_shaken.hasGoal && m_shaken.stage < 2 && (m_shaken.goal - origin).Length2D() > 24.0f)
+		setMoveTo(m_shaken.goal);
 	else
 	{
 		stopMoving();
@@ -1596,7 +1679,7 @@ bool CBotEmpires::handleEmpiresShaken()
 		setLookAtTask(LOOK_ENEMY);
 	else
 	{
-		setLookVector(m_vShakenThreat + Vector(0, 0, 48));
+		setLookVector(m_shaken.threat + Vector(0, 0, 48));
 		setLookAtTask(LOOK_VECTOR);
 	}
 	setMoveLookPriority(saved);
@@ -1607,19 +1690,57 @@ bool CBotEmpires::handleEmpiresShaken()
 // look away lets it fly on unguided. During the flight keep the button, the RPG and the view on the target.
 void CBotEmpires::beforePlayerCommand()
 {
-	if (m_flRpgGuideUntil <= 0.0f || gpGlobals == nullptr)
+	if (gpGlobals == nullptr)
 		return;
 	const float now = gpGlobals->curtime;
-	edict_t* target = m_hRpgGuideTarget.get();
+	// TODO 3.25 (AP 6): Brief Rifleman HE frag grenade lob against clusters or cover-ducked targets.
+	if (m_infantryGrenade.throwUntil > 0.0f)
+	{
+		if (now >= m_infantryGrenade.throwUntil || !isAlive() || m_infantryGrenade.weaponName == nullptr)
+		{
+			m_infantryGrenade.throwUntil = 0.0f;
+			m_infantryGrenade.releaseAt = 0.0f;
+			m_infantryGrenade.weaponName = nullptr;
+		}
+		else
+		{
+			const Vector toTgt = m_infantryGrenade.target - getEyePosition();
+			const float horiz = toTgt.Length2D();
+			const Vector lobAim = m_infantryGrenade.target + Vector(0.0f, 0.0f, (std::min)(220.0f, horiz * 0.24f));
+			QAngle angles;
+			VectorAngles(lobAim - getEyePosition(), angles);
+			angles.x = EmpiresSkirmishLogic::ClampInfantryGrenadePitchDeg(angles.x);
+			angles.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(angles.y);
+			angles.z = 0.0f;
+			m_vViewAngles = angles;
+			CBotWeapon* curWep = getCurrentWeapon();
+			const bool holdingHe = curWep != nullptr && curWep->getWeaponInfo() != nullptr &&
+				curWep->getWeaponInfo()->getWeaponName() != nullptr &&
+				std::strcmp(curWep->getWeaponInfo()->getWeaponName(), m_infantryGrenade.weaponName) == 0;
+			if (!holdingHe)
+			{
+				selectWeaponName(m_infantryGrenade.weaponName);
+			}
+			else if (now >= m_infantryGrenade.releaseAt)
+			{
+				m_iButtons |= IN_ATTACK;
+				m_iSelectWeapon = 0;
+			}
+			return;
+		}
+	}
+	if (m_rpg.guideUntil <= 0.0f)
+		return;
+	edict_t* target = m_rpg.guideTarget.get();
 	CBotWeapon* w = getCurrentWeapon();
 	const bool rpgInHand = w != nullptr && (w->getID() == 13 || w->getID() == 27);
 	const bool targetOk = target != nullptr && CBotGlobals::entityIsValid(target) && CBotGlobals::entityIsAlive(target);
-	if (now >= m_flRpgGuideUntil || !isAlive() || !rpgInHand || !targetOk)
+	if (now >= m_rpg.guideUntil || !isAlive() || !rpgInHand || !targetOk)
 	{
 		RCBOT_DIAG("[RCBOT2] rpg-guide end userid=%d reason=%s\n", engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
-			now >= m_flRpgGuideUntil ? "time" : (!isAlive() ? "dead" : (!rpgInHand ? "weapon" : "target")));
-		m_flRpgGuideUntil = 0.0f;
-		m_hRpgGuideTarget = nullptr;
+			now >= m_rpg.guideUntil ? "time" : (!isAlive() ? "dead" : (!rpgInHand ? "weapon" : "target")));
+		m_rpg.guideUntil = 0.0f;
+		m_rpg.guideTarget = nullptr;
 		return;
 	}
 	const int index = engine->IndexOfEdict(target);
@@ -1627,6 +1748,9 @@ void CBotEmpires::beforePlayerCommand()
 	const Vector aim = CBotGlobals::entityOrigin(target) + Vector(0.0f, 0.0f, player ? 40.0f : 60.0f);
 	QAngle angles;
 	VectorAngles(aim - getEyePosition(), angles);
+	angles.x = EmpiresActionArbitration::NormalizePitchDeg(angles.x);
+	angles.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(angles.y);
+	angles.z = 0.0f;
 	m_vViewAngles = angles;
 	m_iButtons |= IN_ATTACK;
 	m_iSelectWeapon = 0;

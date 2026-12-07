@@ -51,10 +51,12 @@ enum class EmpiresActionOwner : unsigned
 	WRECK_DECONSTRUCT = 12,
 	TURRET_REFINERY = 13,
 	OBJECTIVE_ATTACK = 14,
-	COMMANDER_MOVE = 15,
-	COVER = 16,
-	SKIRMISH_COMBAT = 17,
-	COUNT = 18
+	SQUAD_SPATIAL_MOVE = 15,
+	COMMANDER_MOVE = 16,
+	COVER = 17,
+	SKIRMISH_COMBAT = 18,
+	MEDIC_SEEK_WAIT = 19,
+	COUNT = 20
 };
 
 struct EmpiresActionCapabilities
@@ -94,9 +96,11 @@ inline const char* OwnerName(EmpiresActionOwner owner)
 	case EmpiresActionOwner::WRECK_DECONSTRUCT:    return "wreck_deconstruct";
 	case EmpiresActionOwner::TURRET_REFINERY:      return "turret_refinery";
 	case EmpiresActionOwner::OBJECTIVE_ATTACK:     return "objective_attack";
+	case EmpiresActionOwner::SQUAD_SPATIAL_MOVE:   return "squad_spatial_move";
 	case EmpiresActionOwner::COMMANDER_MOVE:       return "commander_move";
 	case EmpiresActionOwner::COVER:                return "cover";
 	case EmpiresActionOwner::SKIRMISH_COMBAT:      return "skirmish_combat";
+	case EmpiresActionOwner::MEDIC_SEEK_WAIT:      return "medic_seek_wait";
 	default:                                       return "unknown";
 	}
 }
@@ -135,12 +139,16 @@ inline EmpiresActionCapabilities CapabilitiesFor(EmpiresActionOwner owner)
 		return { true, false, true, kFootMove | kAttack | kAttack2, kReload | kZoom, 65 };
 	case EmpiresActionOwner::OBJECTIVE_ATTACK:
 		return { true, false, true, kFootMove | kAttack | kAttack2 | kUse, kZoom, 70 };
+	case EmpiresActionOwner::SQUAD_SPATIAL_MOVE:
+		return { true, true, false, kAllTracked, 0u, 72 };
 	case EmpiresActionOwner::COMMANDER_MOVE:
 		return { true, true, false, kJump | kDuck | kSpeed | kFootFire | kUse, kWalk, 75 };
 	case EmpiresActionOwner::COVER:
 		return { true, true, false, kAllTracked, 0u, 80 };
 	case EmpiresActionOwner::SKIRMISH_COMBAT:
 		return { true, true, false, kAllTracked, 0u, 85 };
+	case EmpiresActionOwner::MEDIC_SEEK_WAIT:
+		return { true, true, false, kAllTracked, 0u, 90 };
 	case EmpiresActionOwner::NONE:
 	default:
 		return { false, true, false, kAllTracked, 0u, 100 };
@@ -151,8 +159,6 @@ inline EmpiresActionCapabilities CapabilitiesFor(EmpiresActionOwner owner)
 struct StateSnapshot
 {
 	bool alive = true;
-	bool bootstrapOnly = false;
-	bool controlledTestOnly = false;
 	bool pregameFreeze = false;
 	bool onLadder = false;
 	bool inVehicle = false;
@@ -165,7 +171,6 @@ struct StateSnapshot
 	bool vehicleCommanderCV = false;
 	bool vehicleWalking = false; // GOTO_FACTORY / APPROACH / WAIT_SPAWN on foot
 	bool vehicleRepairAssist = false;
-	bool vehicleActionActive = false;
 	int commanderEntryStage = 0; // 0 none, 1 approach, 2 use, 3 wait, 4 seated
 	bool lawlietActive = false;
 
@@ -174,7 +179,6 @@ struct StateSnapshot
 	int buildAssignStage = 0; // 0 none, 1 walking, >= 2 working on-site
 	bool engineerRepairActionActive = false;
 	int deployStage = 0; // 0 none, 1 walking, >= 2 placing
-	bool engineerBuildSelectionActive = false;
 	bool engineerBuildActionActive = false;
 	int ammoCrateStage = 0; // 0 none, 1-2 approach, >= 3 placing
 	bool engineerResupplyActionActive = false;
@@ -188,17 +192,21 @@ struct StateSnapshot
 
 	// Heavy / special weapons & building attack
 	bool mortarActionActive = false;
-	bool mortarProbeActive = false;
 	bool turretRocketActive = false;
 	bool rpgGuideActive = false;
+	bool infantryGrenadeActive = false;
 	bool mineActionActive = false;
 	bool scoutBinocularActive = false;
 	int buildingActionMode = 0; // 1 sticky/stun, 2 sabotage, 3 stun-approach
 
 	// Tactical foot modes
+	bool squadSpatialMoveActive = false;
 	bool commanderMoveActive = false;
 	bool coverScheduleActive = false;
 	int skirmishPhase = 0;
+	bool healPatientWaiting = false;
+	bool seekMedicActive = false;
+	bool seekMedicArrived = false;
 };
 
 struct EvaluationResult
@@ -209,7 +217,23 @@ struct EvaluationResult
 	std::uint32_t activeMask = 0u;
 	int activeCount = 0;
 	bool hasConflict = false;
+	bool footCombatOverlayActive = false;
 };
+
+// 66-Hz aim/trigger weapon overlays executed in beforePlayerCommand() (guided RPG flight,
+// Rifleman HE grenade lob) that ride cleanly on top of foot movement/combat modes
+// (commander_move, cover, skirmish) without competing for locomotion ownership.
+inline bool HasFootCombatOverlay(const StateSnapshot& snap)
+{
+	return snap.rpgGuideActive || snap.infantryGrenadeActive;
+}
+
+inline bool IsSeatedOrFrozen(EmpiresActionOwner owner, const StateSnapshot& snap)
+{
+	return owner == EmpiresActionOwner::PREGAME_FREEZE ||
+		(owner == EmpiresActionOwner::VEHICLE && snap.inVehicle) ||
+		(owner == EmpiresActionOwner::COMMANDER_CV_ENTRY && snap.commanderEntryStage >= 2);
+}
 
 // Refine static capabilities with dynamic sub-stage & ladder safety context.
 inline EmpiresActionCapabilities EffectiveCapabilities(EmpiresActionOwner owner, const StateSnapshot& snap)
@@ -246,7 +270,7 @@ inline EmpiresActionCapabilities EffectiveCapabilities(EmpiresActionOwner owner,
 		}
 		break;
 	case EmpiresActionOwner::DEPLOYABLE_PLACE:
-		if (snap.deployStage == 1 && !snap.engineerBuildActionActive && !snap.engineerBuildSelectionActive)
+		if (snap.deployStage == 1 && !snap.engineerBuildActionActive)
 		{
 			caps.allowsFootWeapons = true;
 			caps.requiresPrecisionPitch = false;
@@ -286,8 +310,16 @@ inline EmpiresActionCapabilities EffectiveCapabilities(EmpiresActionOwner owner,
 	case EmpiresActionOwner::VEHICLE:
 		if (!snap.inVehicle && snap.vehicleRepairAssist)
 			caps.requiresPrecisionPitch = true;
-		else if (!snap.inVehicle && snap.vehicleWalking && !snap.vehicleActionActive)
+		else if (!snap.inVehicle && snap.vehicleWalking)
 			caps.allowsFootWeapons = true;
+		break;
+	case EmpiresActionOwner::MEDIC_SEEK_WAIT:
+		if (snap.healPatientWaiting || snap.seekMedicArrived)
+		{
+			// Holding position for a nearby medic: keep firearms/self-defense active, suppress sprint.
+			caps.allowedButtonsMask &= ~kSpeed;
+			caps.blockedButtonsMask |= kSpeed;
+		}
 		break;
 	default:
 		break;
@@ -295,10 +327,18 @@ inline EmpiresActionCapabilities EffectiveCapabilities(EmpiresActionOwner owner,
 
 	// Ladder safety: on a ladder, CGameMovement::LadderMove climbs from IN_FORWARD/BACK/MOVELEFT/MOVERIGHT
 	// only. Never silently strip ladder buttons for any active foot mode.
-	const bool seatedOrFrozen =
-		owner == EmpiresActionOwner::PREGAME_FREEZE ||
-		(owner == EmpiresActionOwner::VEHICLE && snap.inVehicle) ||
-		(owner == EmpiresActionOwner::COMMANDER_CV_ENTRY && snap.commanderEntryStage >= 2);
+	const bool seatedOrFrozen = IsSeatedOrFrozen(owner, snap);
+	// 66-Hz foot-combat overlays (guided RPG, Rifleman HE grenade lob) claim vertical pitch
+	// authority and primary fire in beforePlayerCommand() while yielding generic 33-Hz foot
+	// weapon handling so handleWeapons()/handleEmpiresFootCombat() cannot steal the weapon or
+	// release IN_ATTACK mid-throw/mid-flight.
+	if (snap.alive && HasFootCombatOverlay(snap) && !seatedOrFrozen)
+	{
+		caps.allowsFootWeapons = false;
+		caps.requiresPrecisionPitch = true;
+		caps.allowedButtonsMask |= kAttack;
+		caps.blockedButtonsMask &= ~kAttack;
+	}
 	if (snap.onLadder && !seatedOrFrozen)
 	{
 		caps.allowedButtonsMask |= kLadderMove;
@@ -322,7 +362,7 @@ inline EvaluationResult Evaluate(const StateSnapshot& snap)
 		return res;
 	}
 
-	if (snap.pregameFreeze && !snap.bootstrapOnly && !snap.controlledTestOnly)
+	if (snap.pregameFreeze)
 	{
 		res.owner = EmpiresActionOwner::PREGAME_FREEZE;
 		res.activeMask = OwnerBit(EmpiresActionOwner::PREGAME_FREEZE);
@@ -333,8 +373,7 @@ inline EvaluationResult Evaluate(const StateSnapshot& snap)
 
 	std::uint32_t mask = 0u;
 
-	const bool vehicleActive = snap.vehicleOwnsBot || snap.vehicleActionActive;
-	if (vehicleActive)
+	if (snap.vehicleOwnsBot)
 		mask |= OwnerBit(EmpiresActionOwner::VEHICLE);
 
 	// When the seated commander drives the CV (m_vehicle.commanderCV), m_iCommanderEntryStage
@@ -348,15 +387,17 @@ inline EvaluationResult Evaluate(const StateSnapshot& snap)
 	if (snap.barracksRepairActive)
 		mask |= OwnerBit(EmpiresActionOwner::BARRACKS_REPAIR);
 
-	// Guided RPG flight (m_flRpgGuideUntil) is a post-shot aim/trigger overlay applied in
-	// beforePlayerCommand() that rides cleanly on top of foot movement modes (commander_move,
-	// cover, skirmish) when no stationary special-weapon state machine is active.
-	const bool stationarySpecialWeapon = snap.mortarActionActive || snap.mortarProbeActive ||
+	// Guided RPG flight (m_flRpgGuideUntil) and Rifleman HE grenade lob (m_infantryGrenade)
+	// are 66-Hz aim/trigger overlays applied in beforePlayerCommand() that ride cleanly on
+	// top of foot movement modes (squad_spatial_move, commander_move, cover, skirmish,
+	// medic_seek_wait) when no stationary special-weapon state machine is active.
+	const bool stationarySpecialWeapon = snap.mortarActionActive ||
 		snap.turretRocketActive || snap.mineActionActive || snap.scoutBinocularActive;
-	const bool footMoveOverlayOk = snap.commanderMoveActive || snap.coverScheduleActive ||
-		snap.skirmishPhase != 0;
+	const bool footMoveOverlayOk = snap.squadSpatialMoveActive || snap.commanderMoveActive ||
+		snap.coverScheduleActive || snap.skirmishPhase != 0 ||
+		snap.healPatientWaiting || snap.seekMedicActive;
 	const bool specialWeaponActive = stationarySpecialWeapon ||
-		(snap.rpgGuideActive && !footMoveOverlayOk);
+		(HasFootCombatOverlay(snap) && !footMoveOverlayOk);
 	if (specialWeaponActive)
 		mask |= OwnerBit(EmpiresActionOwner::MORTAR_OR_GUIDED_RPG);
 
@@ -379,7 +420,7 @@ inline EvaluationResult Evaluate(const StateSnapshot& snap)
 
 	// Deployable placement: turret refinery intentionally uses requestEmpiresEngineerBuildOnce().
 	const bool standaloneBuildAction = snap.engineerBuildActionActive && !snap.turretRefineryActive;
-	if (snap.deployStage > 0 || snap.engineerBuildSelectionActive || standaloneBuildAction)
+	if (snap.deployStage > 0 || standaloneBuildAction)
 		mask |= OwnerBit(EmpiresActionOwner::DEPLOYABLE_PLACE);
 
 	if (snap.ammoCrateStage > 0 || snap.engineerResupplyActionActive)
@@ -394,6 +435,9 @@ inline EvaluationResult Evaluate(const StateSnapshot& snap)
 	if (snap.buildingActionMode != 0)
 		mask |= OwnerBit(EmpiresActionOwner::OBJECTIVE_ATTACK);
 
+	if (snap.squadSpatialMoveActive)
+		mask |= OwnerBit(EmpiresActionOwner::SQUAD_SPATIAL_MOVE);
+
 	if (snap.commanderMoveActive)
 		mask |= OwnerBit(EmpiresActionOwner::COMMANDER_MOVE);
 
@@ -402,6 +446,11 @@ inline EvaluationResult Evaluate(const StateSnapshot& snap)
 
 	if (snap.skirmishPhase != 0)
 		mask |= OwnerBit(EmpiresActionOwner::SKIRMISH_COMBAT);
+
+	// seekMedicActive intentionally stays open while healPatientWaiting holds the arrived
+	// patient until HP >= 85%; unify both sub-stages under MEDIC_SEEK_WAIT.
+	if (snap.healPatientWaiting || snap.seekMedicActive)
+		mask |= OwnerBit(EmpiresActionOwner::MEDIC_SEEK_WAIT);
 
 	res.activeMask = mask;
 
@@ -430,6 +479,7 @@ inline EvaluationResult Evaluate(const StateSnapshot& snap)
 	}
 
 	res.hasConflict = res.activeCount >= 2;
+	res.footCombatOverlayActive = HasFootCombatOverlay(snap) && !IsSeatedOrFrozen(res.owner, snap);
 	res.capabilities = EffectiveCapabilities(res.owner, snap);
 	return res;
 }
@@ -535,74 +585,85 @@ inline unsigned ApplyCapabilityButtons(unsigned buttons, const EmpiresActionCapa
 	return out;
 }
 
-// Pure model of central engineer preemption (mirrors CBotEmpires::releaseCompetingEmpiresEngineerModes):
-// whenever an exclusive owner takes control, all competing engineer submodes are deterministically cleared
-// so at most one owner remains active.
-inline void ClearCompetingEngineerModes(StateSnapshot& snap, EmpiresActionOwner newOwner,
-	bool preserveTurretHandoff = false)
+// Unified outgoing foot-sprint gate: releases IN_SPEED when disallowed by capabilities, during
+// combat/fire/reload/duck/non-forward motion, or during the 0.15 s stuck-sprint re-press window.
+inline unsigned ApplyFootSprintButton(unsigned buttons, const EmpiresActionCapabilities& caps,
+	bool inVehicle, bool sprinting, bool sprintReleaseHoldoff, bool combatEngaged, float forwardmove)
 {
-	if (newOwner != EmpiresActionOwner::DEPLOYABLE_PLACE)
-	{
-		snap.deployStage = 0;
-		snap.engineerBuildSelectionActive = false;
-		if (newOwner != EmpiresActionOwner::TURRET_REFINERY)
-			snap.engineerBuildActionActive = false;
-	}
-	if (newOwner != EmpiresActionOwner::TURRET_REFINERY && !preserveTurretHandoff)
-	{
-		snap.turretRefineryActive = false;
-		snap.turretRefineryPlacingOrUpgrading = false;
-	}
-	if (newOwner != EmpiresActionOwner::AMMO_CRATE_PLACE)
-	{
-		snap.ammoCrateStage = 0;
-		snap.engineerResupplyActionActive = false;
-	}
-	if (newOwner != EmpiresActionOwner::HEAL_REVIVE)
-	{
-		snap.reviveActive = false;
-		snap.healActive = false;
-		snap.healAttacking = false;
-	}
-	if (newOwner != EmpiresActionOwner::WRECK_DECONSTRUCT)
-	{
-		snap.wreckClearAttacking = false;
-		snap.deconstructAttacking = false;
-	}
-	if (newOwner == EmpiresActionOwner::VEHICLE ||
+	using namespace EmpiresActionButtons;
+	if (inVehicle)
+		return buttons;
+	if ((caps.allowedButtonsMask & kSpeed) == 0u)
+		return buttons & ~kSpeed;
+	const bool sprintConflict = combatEngaged || forwardmove <= 1.0f ||
+		(buttons & (kAttack | kAttack2 | kReload | kDuck)) != 0u;
+	if (sprintConflict || !sprinting || sprintReleaseHoldoff)
+		return buttons & ~kSpeed;
+	return buttons | kSpeed;
+}
+
+// Single source of truth for preemption decisions shared by ClearCompetingEngineerModes()
+// (unit-tested snapshot model) and CBotEmpires::releaseCompetingEmpiresEngineerModes().
+struct PreemptionPlan
+{
+	bool clearDeployStage = false;
+	bool clearEngineerBuildAction = false;
+	bool clearTurretRefinery = false;
+	bool clearAmmoCrate = false;
+	bool clearHealRevive = false;
+	bool clearWreckDeconstruct = false;
+	bool clearBuildAssignment = false;
+	bool clearEngineerRepairAction = false;
+	bool clearObjectiveAttack = false;
+	bool clearSquadSpatialMove = false;
+	bool clearCommanderMove = false;
+	bool clearMedicSeekWait = false;
+	bool clearFootCombatOverlays = false;
+	bool clearStationarySpecialWeapons = false;
+	bool clearSkirmish = false;
+	bool clearCover = false;
+	bool clearBarracksRepair = false;
+};
+
+inline PreemptionPlan ComputePreemptionPlan(EmpiresActionOwner newOwner,
+	bool vehicleRepairAssist, bool preserveTurretHandoff = false)
+{
+	PreemptionPlan p;
+	p.clearDeployStage = (newOwner != EmpiresActionOwner::DEPLOYABLE_PLACE);
+	p.clearEngineerBuildAction = p.clearDeployStage &&
+		(newOwner != EmpiresActionOwner::TURRET_REFINERY);
+	p.clearTurretRefinery = (newOwner != EmpiresActionOwner::TURRET_REFINERY) &&
+		!preserveTurretHandoff;
+	p.clearAmmoCrate = (newOwner != EmpiresActionOwner::AMMO_CRATE_PLACE);
+	p.clearHealRevive = (newOwner != EmpiresActionOwner::HEAL_REVIVE);
+	p.clearWreckDeconstruct = (newOwner != EmpiresActionOwner::WRECK_DECONSTRUCT);
+	p.clearBuildAssignment =
+		newOwner == EmpiresActionOwner::VEHICLE ||
 		newOwner == EmpiresActionOwner::COMMANDER_CV_ENTRY ||
 		newOwner == EmpiresActionOwner::LAWLIET_RUSH ||
-		newOwner == EmpiresActionOwner::BARRACKS_REPAIR)
-	{
-		snap.buildAssignStage = 0;
-	}
+		newOwner == EmpiresActionOwner::BARRACKS_REPAIR;
 	const bool keepsRepairPulse =
 		newOwner == EmpiresActionOwner::ENGINEER_REPAIR ||
 		newOwner == EmpiresActionOwner::BUILD_ASSIGNMENT ||
 		newOwner == EmpiresActionOwner::BARRACKS_REPAIR ||
 		newOwner == EmpiresActionOwner::TURRET_REFINERY ||
 		newOwner == EmpiresActionOwner::DEPLOYABLE_PLACE ||
-		(newOwner == EmpiresActionOwner::VEHICLE && snap.vehicleRepairAssist);
-	if (!keepsRepairPulse)
-		snap.engineerRepairActionActive = false;
-	if (newOwner != EmpiresActionOwner::OBJECTIVE_ATTACK)
-		snap.buildingActionMode = 0;
-	if (newOwner != EmpiresActionOwner::MORTAR_OR_GUIDED_RPG)
-	{
-		snap.rpgGuideActive = false;
-		if (newOwner == EmpiresActionOwner::VEHICLE ||
-			newOwner == EmpiresActionOwner::COMMANDER_CV_ENTRY ||
-			newOwner == EmpiresActionOwner::LAWLIET_RUSH ||
-			newOwner == EmpiresActionOwner::BARRACKS_REPAIR ||
-			newOwner == EmpiresActionOwner::COVER ||
-			newOwner == EmpiresActionOwner::NONE)
-		{
-			snap.mortarActionActive = false;
-			snap.turretRocketActive = false;
-			snap.scoutBinocularActive = false;
-		}
-	}
-	if (newOwner == EmpiresActionOwner::VEHICLE ||
+		(newOwner == EmpiresActionOwner::VEHICLE && vehicleRepairAssist);
+	p.clearEngineerRepairAction = !keepsRepairPulse;
+	p.clearObjectiveAttack = (newOwner != EmpiresActionOwner::OBJECTIVE_ATTACK);
+	p.clearSquadSpatialMove = (newOwner != EmpiresActionOwner::SQUAD_SPATIAL_MOVE);
+	p.clearCommanderMove = (newOwner == EmpiresActionOwner::SQUAD_SPATIAL_MOVE);
+	p.clearMedicSeekWait = (newOwner != EmpiresActionOwner::MEDIC_SEEK_WAIT);
+	p.clearFootCombatOverlays = (newOwner != EmpiresActionOwner::MORTAR_OR_GUIDED_RPG);
+	p.clearStationarySpecialWeapons = p.clearFootCombatOverlays &&
+		(newOwner == EmpiresActionOwner::VEHICLE ||
+		 newOwner == EmpiresActionOwner::COMMANDER_CV_ENTRY ||
+		 newOwner == EmpiresActionOwner::LAWLIET_RUSH ||
+		 newOwner == EmpiresActionOwner::BARRACKS_REPAIR ||
+		 newOwner == EmpiresActionOwner::COVER ||
+		 newOwner == EmpiresActionOwner::NONE);
+	p.clearSkirmish =
+		newOwner == EmpiresActionOwner::VEHICLE ||
 		newOwner == EmpiresActionOwner::COMMANDER_CV_ENTRY ||
 		newOwner == EmpiresActionOwner::LAWLIET_RUSH ||
 		newOwner == EmpiresActionOwner::BARRACKS_REPAIR ||
@@ -615,26 +676,112 @@ inline void ClearCompetingEngineerModes(StateSnapshot& snap, EmpiresActionOwner 
 		newOwner == EmpiresActionOwner::WRECK_DECONSTRUCT ||
 		newOwner == EmpiresActionOwner::TURRET_REFINERY ||
 		newOwner == EmpiresActionOwner::OBJECTIVE_ATTACK ||
+		newOwner == EmpiresActionOwner::SQUAD_SPATIAL_MOVE ||
 		newOwner == EmpiresActionOwner::COVER ||
-		newOwner == EmpiresActionOwner::NONE)
+		newOwner == EmpiresActionOwner::MEDIC_SEEK_WAIT ||
+		newOwner == EmpiresActionOwner::NONE;
+	p.clearCover = (newOwner != EmpiresActionOwner::COVER);
+	p.clearBarracksRepair = p.clearCover &&
+		(newOwner == EmpiresActionOwner::VEHICLE ||
+		 newOwner == EmpiresActionOwner::COMMANDER_CV_ENTRY ||
+		 newOwner == EmpiresActionOwner::LAWLIET_RUSH ||
+		 newOwner == EmpiresActionOwner::NONE);
+	return p;
+}
+
+// Pure model of central engineer preemption (shares ComputePreemptionPlan with
+// CBotEmpires::releaseCompetingEmpiresEngineerModes): whenever an exclusive owner takes
+// control, all competing submodes are deterministically cleared so at most one owner remains active.
+inline void ClearCompetingEngineerModes(StateSnapshot& snap, EmpiresActionOwner newOwner,
+	bool preserveTurretHandoff = false)
+{
+	const PreemptionPlan p = ComputePreemptionPlan(
+		newOwner, snap.vehicleRepairAssist, preserveTurretHandoff);
+	if (p.clearDeployStage)
+		snap.deployStage = 0;
+	if (p.clearEngineerBuildAction)
+		snap.engineerBuildActionActive = false;
+	if (p.clearTurretRefinery)
 	{
-		snap.skirmishPhase = 0;
+		snap.turretRefineryActive = false;
+		snap.turretRefineryPlacingOrUpgrading = false;
 	}
-	if (newOwner != EmpiresActionOwner::COVER)
+	if (p.clearAmmoCrate)
 	{
-		snap.coverScheduleActive = false;
-		if (newOwner == EmpiresActionOwner::VEHICLE ||
-			newOwner == EmpiresActionOwner::COMMANDER_CV_ENTRY ||
-			newOwner == EmpiresActionOwner::LAWLIET_RUSH ||
-			newOwner == EmpiresActionOwner::NONE)
-			snap.barracksRepairActive = false;
+		snap.ammoCrateStage = 0;
+		snap.engineerResupplyActionActive = false;
 	}
-	if ((newOwner == EmpiresActionOwner::VEHICLE && snap.vehicleRepairAssist) ||
-		newOwner == EmpiresActionOwner::COMMANDER_CV_ENTRY ||
-		newOwner == EmpiresActionOwner::LAWLIET_RUSH)
+	if (p.clearHealRevive)
 	{
+		snap.reviveActive = false;
+		snap.healActive = false;
+		snap.healAttacking = false;
+	}
+	if (p.clearWreckDeconstruct)
+	{
+		snap.wreckClearAttacking = false;
+		snap.deconstructAttacking = false;
+	}
+	if (p.clearBuildAssignment)
 		snap.buildAssignStage = 0;
+	if (p.clearEngineerRepairAction)
+		snap.engineerRepairActionActive = false;
+	if (p.clearObjectiveAttack)
+		snap.buildingActionMode = 0;
+	if (p.clearSquadSpatialMove)
+		snap.squadSpatialMoveActive = false;
+	if (p.clearCommanderMove)
+		snap.commanderMoveActive = false;
+	if (p.clearMedicSeekWait)
+	{
+		snap.healPatientWaiting = false;
+		snap.seekMedicActive = false;
+		snap.seekMedicArrived = false;
 	}
+	if (p.clearFootCombatOverlays)
+	{
+		snap.rpgGuideActive = false;
+		snap.infantryGrenadeActive = false;
+	}
+	if (p.clearStationarySpecialWeapons)
+	{
+		snap.mortarActionActive = false;
+		snap.turretRocketActive = false;
+		snap.scoutBinocularActive = false;
+	}
+	if (p.clearSkirmish)
+		snap.skirmishPhase = 0;
+	if (p.clearCover)
+		snap.coverScheduleActive = false;
+	if (p.clearBarracksRepair)
+		snap.barracksRepairActive = false;
+}
+
+// True when life state, enemy sight, a 66-Hz foot-combat overlay, or any higher-priority
+// exclusive owner forbids starting or continuing passive patient heal-waiting / seek-medic.
+inline bool BlocksMedicSeekWait(const StateSnapshot& snap)
+{
+	if (!snap.alive || snap.pregameFreeze || snap.inVehicle || snap.enemyVisible ||
+		HasFootCombatOverlay(snap))
+		return true;
+	StateSnapshot probe = snap;
+	probe.healPatientWaiting = false;
+	probe.seekMedicActive = false;
+	probe.seekMedicArrived = false;
+	return Evaluate(probe).owner != EmpiresActionOwner::NONE;
+}
+
+// True when life state, seated vehicle state, or an un-preemptable higher-priority duty
+// (VEHICLE, COMMANDER_CV_ENTRY, LAWLIET_RUSH, BARRACKS_REPAIR, stationary special weapon,
+// BUILD_ASSIGNMENT) blocks SQUAD_SPATIAL_MOVE from taking ownership of a squad member.
+inline bool BlocksSquadSpatialMove(const StateSnapshot& snap)
+{
+	if (!snap.alive || snap.pregameFreeze || snap.inVehicle)
+		return true;
+	StateSnapshot probe = snap;
+	probe.squadSpatialMoveActive = false;
+	ClearCompetingEngineerModes(probe, EmpiresActionOwner::SQUAD_SPATIAL_MOVE);
+	return Evaluate(probe).owner != EmpiresActionOwner::NONE;
 }
 
 // Compare outgoing CBotCmd before vs after alterOutgoingUserCmd() to detect unexpected button
@@ -644,7 +791,7 @@ inline CmdClobberResult EvaluateCmdClobber(const EvaluationResult& eval, const S
 {
 	using namespace EmpiresActionButtons;
 	CmdClobberResult res;
-	if (!snap.alive || snap.bootstrapOnly || snap.controlledTestOnly ||
+	if (!snap.alive ||
 		eval.owner == EmpiresActionOwner::PREGAME_FREEZE)
 		return res;
 
@@ -685,10 +832,12 @@ inline CmdClobberResult EvaluateCmdClobber(const EvaluationResult& eval, const S
 	// 1) Ladder protection: stripping ladder climb buttons on a ladder freezes the bot.
 	res.ladderStripped = snap.onLadder && ((stripped & kLadderMove) != 0u);
 
-	// 2) IN_ATTACK stripped while an enemy is visible/engaged or owner allows foot weapons.
+	// 2) IN_ATTACK stripped while an enemy is visible/engaged, owner allows foot weapons,
+	//    or a 66-Hz foot-combat overlay (guided RPG / HE grenade lob) owns primary fire.
 	const bool attackStripped = (stripped & kAttack) != 0u;
 	res.attackStrippedWithEnemy = attackStripped &&
-		(snap.enemyVisible || snap.combatEngaged || eval.capabilities.allowsFootWeapons);
+		(snap.enemyVisible || snap.combatEngaged || eval.capabilities.allowsFootWeapons ||
+		 eval.footCombatOverlayActive);
 
 	// 3) Unexpected stripping of allowed non-sprint action buttons.
 	// Routine sprint release (IN_SPEED dropped on combat/duck/slow move) and off-ladder WASD

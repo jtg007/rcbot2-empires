@@ -146,13 +146,13 @@ bool MarkedForDeletion(edict_t* e)
 	return raw == nullptr || (*reinterpret_cast<const int*>(raw + 0x118) & 0x1) != 0;
 }
 
-bool IsClass(edict_t* e, const char* prefix)
+bool IsClassPrefix(edict_t* e, const char* prefix)
 {
 	return e != nullptr && !e->IsFree() && e->GetClassName() != nullptr &&
 		std::strncmp(e->GetClassName(), prefix, std::strlen(prefix)) == 0;
 }
 
-// Exact class: IsClass matches a prefix, and emp_resource_point_prop (the model)
+// Exact class: IsClassPrefix matches a prefix, and emp_resource_point_prop (the model)
 // has no m_iResIndex at +0x4b0 (read 1065353216 = 1.0f, emp_build rejected).
 bool IsResourcePoint(edict_t* e)
 {
@@ -247,7 +247,7 @@ public:
 		IServerUnknown* unknown = static_cast<IServerUnknown*>(handle);
 		IServerNetworkable* networkable = unknown != nullptr ? unknown->GetNetworkable() : nullptr;
 		edict_t* entity = networkable != nullptr ? networkable->GetEdict() : nullptr;
-		if (!IsClass(entity, "emp_building_"))
+		if (!IsClassPrefix(entity, "emp_building_"))
 			return false;
 		const ICollideable* collide = entity->GetCollideable();
 		return collide != nullptr && collide->GetSolid() != SOLID_NONE &&
@@ -318,7 +318,8 @@ std::vector<Vector> TeammateSearchCenters(int team, const Vector& cv, const edic
 // coarse remote grid miss, and the first radar/barracks then covers it. Fine ground grid around the CV; the
 // native check is exact, so a single free point that is reachable and has an exit lane is enough.
 bool FindNearFactorySite(const EmpiresNativePlacement::ContextIdentity& context, const Vector& cv,
-	const std::vector<Vector>& excluded, Vector& site)
+	const std::vector<Vector>& excluded, Vector& site,
+	const EmpiresPlacementFallback::RejectedSpotCache* rejectedSpots = nullptr, float now = 0.0f)
 {
 	if (enginetrace == nullptr)
 		return false;
@@ -343,10 +344,10 @@ bool FindNearFactorySite(const EmpiresNativePlacement::ContextIdentity& context,
 			if (hit.startsolid || hit.fraction >= 1.0f)
 				continue;
 			const Vector at = hit.endpos + Vector(0, 0, 1.0f);
-			bool skip = false;
+			bool skip = rejectedSpots != nullptr && rejectedSpots->IsBlocked(5, at.x, at.y, at.z, now);
 			for (const Vector& bad : excluded)
 				skip = skip || (at - bad).Length2D() < 400.0f;
-			if (skip || EmpiresNativePlacement::CanPlaceNative(context, at, 5, nullptr, true) != EmpiresNativePlacement::Result::Valid)
+			if (skip || EmpiresPlacementFallback::CanPlaceWithFallback(context, at, 5, nullptr, true).result != EmpiresNativePlacement::Result::Valid)
 				continue;
 			++clear;
 			Vector mesh;
@@ -481,7 +482,7 @@ bool StepRemoteFactoryScan(RemoteFactoryScan& scan, long long budgetUs)
 			++scan.offMesh;
 			continue;
 		}
-		if (EmpiresNativePlacement::CanPlaceNative(scan.context, at, 5, nullptr, true) == EmpiresNativePlacement::Result::Valid)
+		if (EmpiresPlacementFallback::CanPlaceWithFallback(scan.context, at, 5, nullptr, true).result == EmpiresNativePlacement::Result::Valid)
 			scan.clear.push_back(at);
 	}
 	scan.us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - stepStart).count();
@@ -527,7 +528,7 @@ static RemoteFactoryScan s_remoteFactoryScan[4];
 // Valid spots around an asking player, nearest first, on rings 200 apart. The navmesh candidates of the base
 // search are too sparse for one place: no pad, radar or factory spot in 13-37 of them (20261204-185200).
 static EmpiresSpatial::SearchResult FindWishSpots(const EmpiresNativePlacement::ContextIdentity& context, const Vector& at,
-	const int type)
+	const int type, const EmpiresPlacementFallback::RejectedSpotCache* rejectedSpots = nullptr, float now = 0.0f)
 {
 	EmpiresSpatial::SearchResult result;
 	if (enginetrace == nullptr)
@@ -552,8 +553,24 @@ static EmpiresSpatial::SearchResult FindWishSpots(const EmpiresNativePlacement::
 			// Same level as the player, not the trench beside him (turret 335 below, 20261204-185622).
 			if (std::fabs(spot.z - at.z) > (std::max)(120.0f, radius * 0.35f))
 				continue;
+			if (rejectedSpots != nullptr && rejectedSpots->IsBlocked(type, spot.x, spot.y, spot.z, now))
+			{
+				++result.rejectedSkipped;
+				continue;
+			}
 			++result.nativeQueries;
-			if (EmpiresNativePlacement::CanPlaceNative(context, spot, type) != EmpiresNativePlacement::Result::Valid)
+			const auto placement = EmpiresPlacementFallback::CanPlaceWithFallback(context, spot, type);
+			if (placement.usedFallback)
+				result.usedGeometricFallback = true;
+			if (placement.result == EmpiresNativePlacement::Result::Unavailable)
+			{
+				++result.unavailable;
+				result.accepted.clear();
+				result.hasSelected = false;
+				result.status = EmpiresSpatial::Status::Unavailable;
+				return result;
+			}
+			if (placement.result != EmpiresNativePlacement::Result::Valid)
 			{
 				++result.invalid;
 				continue;
@@ -633,7 +650,7 @@ Vector EnemyCommanderOrigin(const Vector& at, int team)
 	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 	{
 		edict_t* e = engine->PEntityOfEntIndex(i);
-		if (IsClass(e, enemyClass))
+		if (IsClassPrefix(e, enemyClass))
 			return CBotGlobals::entityOrigin(e);
 	}
 	return at + Vector(1, 0, 0);
@@ -839,9 +856,21 @@ float RepairPadYaw(const Vector& at, int team, bool quiet = false, float* outTur
 // tank climbed onto it).
 struct Lane { Vector a, b; float halfWidth; };
 
-std::vector<Lane> ReservedLanes(const Vector& cv)
+std::vector<Lane> ReservedLanes(const Vector& cv, edict_t* ownCvVehicle = nullptr)
 {
 	std::vector<Lane> lanes;
+	if (ownCvVehicle != nullptr && !ownCvVehicle->IsFree() && ownCvVehicle->GetCollideable() != nullptr)
+	{
+		// AP 4: Reserve a clear forward/rear drive-out corridor along the own CV's heading
+		// so turrets/armory/radar never box the CV in at base (Palmbay BE 20261207-125129).
+		const ICollideable* cvCol = ownCvVehicle->GetCollideable();
+		const Vector cvPos = CBotGlobals::entityOrigin(ownCvVehicle);
+		const float r = cvCol->GetCollisionAngles().y * 3.14159265f / 180.0f;
+		const Vector fwd(std::cos(r), std::sin(r), 0.0f);
+		lanes.push_back({cvPos - fwd * EmpiresCommanderEconomy::kCvExitLaneHalfLength,
+			cvPos + fwd * EmpiresCommanderEconomy::kCvExitLaneHalfLength,
+			EmpiresCommanderEconomy::kCvExitLaneHalfWidth});
+	}
 	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 	{
 		edict_t* e = engine->PEntityOfEntIndex(i);
@@ -945,16 +974,19 @@ float BuildingGapMargin(int type, int team, const Vector& spot, float yaw, const
 	const std::vector<BuildingInfo>& buildings)
 {
 	const float factoryGap = rcbot_empires_factory_gap.GetFloat();
-	if (factoryGap <= 0.0f && type != Radar && type != Barracks && type != Armory && type != Repair)
+	const bool isTurret = type == MgTurret || type == MlTurret;
+	if (factoryGap <= 0.0f && !isTurret && type != Radar && type != Barracks && type != Armory && type != Repair)
 		return 1.0e9f;
 	Vector mins, maxs;
 	Footprint(type, team, mins, maxs);
 	const EmpiresCommanderEconomy::Box2D box{spot.x, spot.y, yaw, mins.x, mins.y, maxs.x, maxs.y};
 	float margin = 1.0e9f;
-	if (type != MgTurret && type != MlTurret)
 	{
+		// AP 4: Enforce CV clearance for BOTH turrets (280 HU gap) and buildings (320 HU gap)
+		// so the commander never drops an ML turret 256 HU in front of its own CV bumper.
 		const EmpiresCommanderEconomy::Box2D cvBox{cvOrigin.x, cvOrigin.y, 0.0f, -190.0f, -190.0f, 190.0f, 190.0f};
-		const float cvMargin = EmpiresCommanderEconomy::BoxGap(box, cvBox) - 180.0f;
+		const float cvMargin = EmpiresCommanderEconomy::BoxGap(box, cvBox) -
+			EmpiresCommanderEconomy::RequiredCvBoxGap(isTurret);
 		if (cvMargin < margin)
 			margin = cvMargin;
 	}
@@ -1137,7 +1169,9 @@ bool BlocksLane(const Vector& at, float yaw, const Vector& mins, const Vector& m
 	return false;
 }
 
-// CEmpTeam +0x3b4 -> ledger, +0x30 float (emp_give_resources, server_srv.so 0x647610).
+// Portable CEmpTeam resource balance: reads DT_Team::m_iTeamNum and DT_SDKTeam::resource_balance
+// (which CEmpTeam::Think 0x680c76 syncs every think from ledger +0x30), falling back to the
+// Linux ledger pointer (+0x3b4 -> +0x30) only if SendProps are unavailable.
 bool ReadTeamResources(int team, float& resources)
 {
 	// CEmpTeam is never a player slot; a client slot punted while the server hibernated keeps a
@@ -1150,21 +1184,29 @@ bool ReadTeamResources(int team, float& resources)
 		ServerClass* serverClass = e->GetNetworkable()->GetServerClass();
 		if (serverClass == nullptr || std::strcmp(serverClass->GetName(), "CEmpTeam") != 0)
 			continue;
-		const char* raw = RawEntity(e);
-		if (raw == nullptr || *reinterpret_cast<const int*>(raw + 0x3a8) != team)
+		const int* teamNum = static_cast<const int*>(EmpiresFindEntityPropPtr(e, "m_iTeamNum", 0x3a8u));
+		if (teamNum == nullptr || *teamNum != team)
 			continue;
+		const float* balance = static_cast<const float*>(EmpiresFindEntityPropPtr(e, "resource_balance", 0u));
+		if (balance != nullptr)
+		{
+			resources = *balance;
+			return std::isfinite(resources) && resources >= 0.0f && resources < 1.0e7f;
+		}
+		const char* raw = RawEntity(e);
+		if (raw == nullptr)
+			return false;
 		const char* ledger = *reinterpret_cast<const char* const*>(raw + 0x3b4);
 		if (ledger == nullptr)
 			return false;
 		resources = *reinterpret_cast<const float*>(ledger + 0x30);
-		return resources >= 0.0f && resources < 1.0e7f;
+		return std::isfinite(resources) && resources >= 0.0f && resources < 1.0e7f;
 	}
 	return false;
 }
 
-// Research state of a team (server_srv.so, ResearchStart 0x682280 / ResearchUpdate 0x682be0):
-// CEmpTeam +0x3d0 int active item (0 = none), +0x3d4 int time remaining, +0x3d8 byte research
-// building built, +0x3d9 byte paused, +0x3e4 + item index: byte researched.
+// Research state of a team (portable DT_SDKTeam SendProps: m_iResearchItem,
+// m_iResearchTimeRemaining, m_bResearchBuildingBuilt, m_bResearchPaused, m_bResearched[128]).
 struct TeamResearch
 {
 	int active = 0;
@@ -1186,15 +1228,22 @@ bool ReadTeamResearch(int team, TeamResearch& out)
 		ServerClass* serverClass = e->GetNetworkable()->GetServerClass();
 		if (serverClass == nullptr || std::strcmp(serverClass->GetName(), "CEmpTeam") != 0)
 			continue;
-		const char* raw = RawEntity(e);
-		if (raw == nullptr || *reinterpret_cast<const int*>(raw + 0x3a8) != team)
+		const int* teamNum = static_cast<const int*>(EmpiresFindEntityPropPtr(e, "m_iTeamNum", 0x3a8u));
+		if (teamNum == nullptr || *teamNum != team)
 			continue;
-		out.active = *reinterpret_cast<const int*>(raw + 0x3d0);
-		out.remaining = *reinterpret_cast<const int*>(raw + 0x3d4);
-		out.building = *reinterpret_cast<const unsigned char*>(raw + 0x3d8) != 0;
-		out.paused = *reinterpret_cast<const unsigned char*>(raw + 0x3d9) != 0;
+		const int* activePtr = static_cast<const int*>(EmpiresFindEntityPropPtr(e, "m_iResearchItem", 0x3d0u));
+		const int* remPtr = static_cast<const int*>(EmpiresFindEntityPropPtr(e, "m_iResearchTimeRemaining", 0x3d4u));
+		const unsigned char* builtPtr = static_cast<const unsigned char*>(EmpiresFindEntityPropPtr(e, "m_bResearchBuildingBuilt", 0x3d8u));
+		const unsigned char* pausedPtr = static_cast<const unsigned char*>(EmpiresFindEntityPropPtr(e, "m_bResearchPaused", 0x3d9u));
+		const unsigned char* researchedPtr = static_cast<const unsigned char*>(EmpiresFindEntityPropPtr(e, "m_bResearched", 0x3e4u));
+		if (activePtr == nullptr || remPtr == nullptr || builtPtr == nullptr || pausedPtr == nullptr || researchedPtr == nullptr)
+			return false;
+		out.active = *activePtr;
+		out.remaining = *remPtr;
+		out.building = *builtPtr != 0;
+		out.paused = *pausedPtr != 0;
 		for (int idx = 0; idx < EmpiresCommanderEconomy::kResearchItemCount; ++idx)
-			out.done[idx] = *reinterpret_cast<const unsigned char*>(raw + 0x3e4 + idx) != 0;
+			out.done[idx] = researchedPtr[idx] != 0;
 		return true;
 	}
 	return false;
@@ -1242,7 +1291,7 @@ CBotEmpires* CBotEmpires::commanderSeatCandidate(int team)
 		if (EmpiresIsEngibot(bot->getEdict()))
 			continue; // bought by the commander to stay at the base
 		CBotEmpires* candidate = static_cast<CBotEmpires*>(bot);
-		if (candidate->m_iCommanderEntryStage != 0 || candidate->m_iCommanderBuildStage != 0)
+		if (candidate->m_commanderEntry.stage != 0 || candidate->m_commanderBuild.stage != 0)
 			return nullptr;
 		if (chosen == nullptr && !candidate->isEmpiresEngineerClass())
 			chosen = candidate;
@@ -1262,11 +1311,11 @@ CBotEmpires* CBotEmpires::empiresBotCommander(int team)
 	for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
 	{
 		CBot* bot = CBots::getBot(slot);
-		if (bot == nullptr || !bot->inUse() || bot->getEdict() == nullptr || !bot->isAlive() || bot->isControlledTestOnly() ||
+		if (bot == nullptr || !bot->inUse() || bot->getEdict() == nullptr || !bot->isAlive() ||
 			CClassInterface::getTeam(bot->getEdict()) != team)
 			continue;
 		CBotEmpires* empires = static_cast<CBotEmpires*>(bot);
-		if (empires->m_iCommanderEntryStage != 0 || empires->m_iCommanderBuildStage != 0)
+		if (empires->m_commanderEntry.stage != 0 || empires->m_commanderBuild.stage != 0)
 			return empires;
 	}
 	return nullptr;
@@ -1276,10 +1325,9 @@ bool CBotEmpires::commanderDutyBlocksSideTasks()
 {
 	// Stage 5 is the commander's own turret trip: block all OTHER side tasks (revive/heal/squad/
 	// follow-last-enemy); handleEmpiresRefineryTurret explicitly allows stage 5 itself.
-	if (m_iCommanderEntryStage != 0 || m_iCommanderBuildStage != 0)
+	if (m_commanderEntry.stage != 0 || m_commanderBuild.stage != 0)
 		return true;
-	if (!rcbot_empires_auto_commander.GetBool() || gpGlobals == nullptr || engine == nullptr ||
-		isControlledTestOnly())
+	if (!rcbot_empires_auto_commander.GetBool() || gpGlobals == nullptr || engine == nullptr)
 		return false;
 	const int team = getTeam();
 	if ((team != 2 && team != 3) || engine->Time() < s_humanCommanderUntil[team] ||
@@ -1293,7 +1341,7 @@ void CBotEmpires::tickCommanderEconomy()
 {
 	EmpiresCpuProfile::Scope cpuScope(EmpiresCpuProfile::Subsystem::CommanderPlace);
 	if (!rcbot_empires_auto_commander.GetBool() || engine == nullptr || gpGlobals == nullptr ||
-		helpers == nullptr || !isAlive() || isControlledTestOnly() || !EmpiresIsMatchLive())
+		helpers == nullptr || !isAlive() || !EmpiresIsMatchLive())
 		return;
 	const float now = engine->Time();
 	CommanderEconomyState& state = m_commanderEconomy;
@@ -1359,7 +1407,7 @@ void CBotEmpires::tickCommanderEconomy()
 	else for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities && teamVehicle == nullptr; ++i)
 	{
 		edict_t* e = engine->PEntityOfEntIndex(i);
-		if (IsClass(e, team == 2 ? "emp_nf_commander" : "emp_imp_commander"))
+		if (IsClassPrefix(e, team == 2 ? "emp_nf_commander" : "emp_imp_commander"))
 			teamVehicle = e;
 	}
 	const char* humanReason = nullptr;
@@ -1390,11 +1438,11 @@ void CBotEmpires::tickCommanderEconomy()
 	}
 	if (humanReason != nullptr)
 		s_humanCommanderUntil[team] = now + kHumanSeatHoldSeconds;
-	if (now < s_humanCommanderUntil[team] && m_iCommanderEntryStage != 0)
+	if (now < s_humanCommanderUntil[team] && m_commanderEntry.stage != 0)
 	{
 		int seatVehicle = -1;
 		readEmpiresWeaponHandleProperty(m_pEdict, "m_hVehicle", seatVehicle);
-		if (m_iCommanderEntryStage == 4)
+		if (m_commanderEntry.stage == 4)
 		{
 			releaseCommanderOrders(team, "human-seat");
 			// Commander view: the player is outside the CV (m_hVehicle invalid). emp_comm_exit only puts him
@@ -1407,7 +1455,7 @@ void CBotEmpires::tickCommanderEconomy()
 		}
 		else
 		{
-			m_iCommanderEntryStage = 0;
+			m_commanderEntry.stage = 0;
 			cancelNavigationAttempt("commander-seat-yield");
 			m_pButtons->letGo(IN_USE);
 		}
@@ -1419,45 +1467,45 @@ void CBotEmpires::tickCommanderEconomy()
 		bool commanderFlag = false;
 		const int commanderProp = CEmpiresMod::readCommanderFlag(m_pEdict, commanderFlag) ? int(commanderFlag) : -1;
 		RCBOT_DIAG("[RCBOT2] commander-econ yield userid=%d team=%d stage=%d mode_read=%d commander=%d m_bCommander=%d vehicle=%d reason=%s\n",
-			engine->GetPlayerUserId(m_pEdict), team, m_iCommanderEntryStage, modeRead ? 1 : 0,
+			engine->GetPlayerUserId(m_pEdict), team, m_commanderEntry.stage, modeRead ? 1 : 0,
 			yieldCommander ? 1 : 0, commanderProp, seatVehicle,
 			humanReason != nullptr ? humanReason : "hold");
 		return;
 	}
 
 	// --- Commander Engineer out of the CV to build (user 2026-11-12). ---
-	if (m_iCommanderBuildStage == 1)
+	if (m_commanderBuild.stage == 1)
 	{
-		edict_t* target = m_hCommanderBuildTarget.get();
-		if (m_iCommanderEntryStage == 4)
+		edict_t* target = m_commanderBuild.target.get();
+		if (m_commanderEntry.stage == 4)
 		{
-			if (now > m_fCommanderBuildDeadline || target == nullptr)
+			if (now > m_commanderBuild.deadline || target == nullptr)
 			{
 				RCBOT_DIAG("[RCBOT2] commander-build result=ABORT reason=%s userid=%d\n",
 					target == nullptr ? "target-gone" : "exit-deadline", engine->GetPlayerUserId(m_pEdict));
-				m_iCommanderBuildStage = 0;
+				m_commanderBuild.stage = 0;
 				return;
 			}
 			// Same leave sequence as the yield above: comm_exit to the driver seat, then use.
 			int seatVehicle = -1;
 			readEmpiresWeaponHandleProperty(m_pEdict, "m_hVehicle", seatVehicle);
-			edict_t* cv = m_hCommanderEntryVehicle.get();
+			edict_t* cv = m_commanderEntry.vehicle.get();
 			if (cv != nullptr && seatVehicle == engine->IndexOfEdict(cv))
 				m_pButtons->tap(IN_USE);
 			else
 				helpers->ClientCommand(m_pEdict, "emp_comm_exit\n");
 			return;
 		}
-		if (m_iCommanderEntryStage != 0)
+		if (m_commanderEntry.stage != 0)
 			return;
-		if (m_bCommanderBuildTurret)
+		if (m_commanderBuild.buildTurret)
 		{
 			// The refinery-turret job (bot_empires_turret_build.cpp) runs once out of the seat.
 			RCBOT_DIAG("[RCBOT2] commander-build stage=turret userid=%d refinery=%d\n", engine->GetPlayerUserId(m_pEdict),
 				target != nullptr ? engine->IndexOfEdict(target) : -1);
-			m_iCommanderBuildStage = 5;
-			m_bCommanderTurretStarted = false;
-			m_fCommanderBuildDeadline = now + 15.0f;
+			m_commanderBuild.stage = 5;
+			m_commanderBuild.turretStarted = false;
+			m_commanderBuild.deadline = now + 15.0f;
 			state.nextEntryTry = 0.0f;
 			state.entryAttempts = 0;
 			return;
@@ -1465,91 +1513,91 @@ void CBotEmpires::tickCommanderEconomy()
 		const bool requested = target != nullptr && requestEmpiresBuildAssignment(target);
 		RCBOT_DIAG("[RCBOT2] commander-build stage=build userid=%d building=%d requested=%d\n",
 			engine->GetPlayerUserId(m_pEdict), target != nullptr ? engine->IndexOfEdict(target) : -1, requested ? 1 : 0);
-		m_iCommanderBuildStage = requested ? 2 : 0;
+		m_commanderBuild.stage = requested ? 2 : 0;
 		state.nextEntryTry = 0.0f;
 		state.entryAttempts = 0;
 		return;
 	}
-	if (m_iCommanderBuildStage == 3 || m_iCommanderBuildStage == 4)
+	if (m_commanderBuild.stage == 3 || m_commanderBuild.stage == 4)
 	{
 		state.nextTick = now + 0.1f; // seat change and drive end react at once
-		edict_t* target = m_hCommanderBuildTarget.get();
-		edict_t* cv = m_hCommanderEntryVehicle.get();
+		edict_t* target = m_commanderBuild.target.get();
+		edict_t* cv = m_commanderEntry.vehicle.get();
 		const int userId = engine->GetPlayerUserId(m_pEdict);
-		if (m_bCommanderHunt || m_bCommanderSiteDrive)
+		if (m_commanderBuild.hunt || m_commanderBuild.siteDrive)
 			target = cv; // no building; the CV stands in for the checks below
-		if (m_iCommanderEntryStage != 4 || cv == nullptr || target == nullptr)
+		if (m_commanderEntry.stage != 4 || cv == nullptr || target == nullptr)
 		{
-			m_bCommanderHunt = false;
-			m_bCommanderSiteDrive = false;
+			m_commanderBuild.hunt = false;
+			m_commanderBuild.siteDrive = false;
 			RCBOT_DIAG("[RCBOT2] commander-build result=ABORT reason=%s userid=%d\n",
 				target == nullptr ? "target-gone" : "seat-lost", userId);
 			if (m_vehicle.commanderCV)
 				resetEmpiresVehicle("commander-build-abort", 0.0f);
-			m_iCommanderBuildStage = 0;
+			m_commanderBuild.stage = 0;
 			return;
 		}
 		int seatVehicle = -1;
 		readEmpiresWeaponHandleProperty(m_pEdict, "m_hVehicle", seatVehicle);
 		const bool inDriverSeat = seatVehicle == engine->IndexOfEdict(cv);
-		if (m_iCommanderBuildStage == 3)
+		if (m_commanderBuild.stage == 3)
 		{
 			if (!inDriverSeat)
 			{
-				if (now > m_fCommanderBuildDeadline)
+				if (now > m_commanderBuild.deadline)
 				{
 					RCBOT_DIAG("[RCBOT2] commander-build result=ABORT reason=driver-seat-deadline userid=%d\n", userId);
-					m_bCommanderSiteDrive = false;
-					m_iCommanderBuildStage = 0;
+					m_commanderBuild.siteDrive = false;
+					m_commanderBuild.stage = 0;
 				}
 				else
 					helpers->ClientCommand(m_pEdict, "emp_comm_exit\n"); // to the driver seat, still commander
 				return;
 			}
-			if (startEmpiresCommanderDrive(cv, m_vCommanderBuildDriveGoal))
+			if (startEmpiresCommanderDrive(cv, m_commanderBuild.driveGoal))
 			{
-				m_iCommanderBuildStage = 4;
+				m_commanderBuild.stage = 4;
 				// Far targets (factory fallback) need more than the base-scale 90 s: 1 s per 200 units extra.
-				const float farExtra = m_bCommanderHunt || m_bCommanderSiteDrive ? 0.0f :
+				const float farExtra = m_commanderBuild.hunt || m_commanderBuild.siteDrive ? 0.0f :
 					(std::max)(0.0f, (CBotGlobals::entityOrigin(target) - CBotGlobals::entityOrigin(cv)).Length() - 4000.0f) / 200.0f;
 				// Site drive: the CV covers only ~50 units/s on Palmbay (measured 5300 in 105 s), so 60 s + 1 s per 40 units.
-				const float siteSeconds = 60.0f + (m_vCommanderBuildDriveGoal - CBotGlobals::entityOrigin(cv)).Length() / 40.0f;
-				m_fCommanderBuildDeadline = now + (m_bCommanderHunt ? kCommanderHuntSeconds :
-					(m_bCommanderSiteDrive ? siteSeconds : kCommanderDriveSeconds + farExtra));
-				if (m_bCommanderHunt)
+				const float siteSeconds = 60.0f + (m_commanderBuild.driveGoal - CBotGlobals::entityOrigin(cv)).Length() / 40.0f;
+				m_commanderBuild.deadline = now + (m_commanderBuild.hunt ? kCommanderHuntSeconds :
+					(m_commanderBuild.siteDrive ? siteSeconds : kCommanderDriveSeconds + farExtra));
+				if (m_commanderBuild.hunt)
 				{
 					m_vehicle.cvHunt = true;
 					m_vehicle.cvHome = s_cvHome[team];
-					m_vehicle.cvZone = m_fCommanderHuntZone;
+					m_vehicle.cvZone = m_commanderBuild.huntZone;
 				}
 			}
 			return;
 		}
 		const bool driving = m_vehicle.stage == EmpiresVehicleStage::DRIVING && m_vehicle.commanderCV;
-		if (driving && !m_vehicle.cvArrived && now <= m_fCommanderBuildDeadline)
+		if (driving && !m_vehicle.cvArrived && now <= m_commanderBuild.deadline)
 			return;
 		const float distance = (CBotGlobals::entityOrigin(target) - CBotGlobals::entityOrigin(cv)).Length();
-		const char* end = !driving ? "drive-lost" : now > m_fCommanderBuildDeadline ? "deadline" :
+		const char* end = !driving ? "drive-lost" : now > m_commanderBuild.deadline ? "deadline" :
 			m_vehicle.cvEnd != nullptr ? m_vehicle.cvEnd : "?";
-		if (m_bCommanderHunt)
+		if (m_commanderBuild.hunt)
 		{
 			RCBOT_DIAG("[RCBOT2] commander-hunt end userid=%d reason=%s targets=%d\n", userId, end, m_vehicle.cvKillsTried);
 			resetEmpiresVehicle("commander-hunt-end", 0.0f);
 			helpers->ClientCommand(m_pEdict, "emp_change_seat 1\n"); // back to the commander view
-			m_bCommanderHunt = false;
-			m_iCommanderBuildStage = 0;
+			m_commanderBuild.hunt = false;
+			m_commanderBuild.stage = 0;
 			state.nextHuntCheck = now + 5.0f;
 			return;
 		}
-		if (m_bCommanderSiteDrive)
+		if (m_commanderBuild.siteDrive)
 		{
 			// Placement needs the CV within 4000 of the spot (3800 with margin); the search is centred on the site.
 			const float toSite = (m_commanderEconomy.site - CBotGlobals::entityOrigin(cv)).Length2D();
 			RCBOT_DIAG("[RCBOT2] commander-site-drive end userid=%d reason=%s site_distance=%.0f\n", userId, end, toSite);
 			resetEmpiresVehicle("commander-site-drive-end", 0.0f);
 			helpers->ClientCommand(m_pEdict, "emp_change_seat 1\n"); // back to the commander view
-			m_bCommanderSiteDrive = false;
-			m_iCommanderBuildStage = 0;
+			m_commanderBuild.siteDrive = false;
+			m_commanderBuild.stage = 0;
 			if (toSite > 3800.0f) // drive failed: this site is out
 			{
 				m_commanderEconomy.siteExcluded.push_back(m_commanderEconomy.site);
@@ -1565,32 +1613,32 @@ void CBotEmpires::tickCommanderEconomy()
 		{
 			RCBOT_DIAG("[RCBOT2] commander-build stage=exit-after-drive userid=%d end=%s building_distance=%.0f\n",
 				userId, end, distance);
-			m_iCommanderBuildStage = 1;
-			m_fCommanderBuildDeadline = now + 10.0f;
+			m_commanderBuild.stage = 1;
+			m_commanderBuild.deadline = now + 10.0f;
 		}
 		else
 		{
 			RCBOT_DIAG("[RCBOT2] commander-build result=ABORT reason=drive-%s userid=%d building_distance=%.0f\n",
 				end, userId, distance);
 			helpers->ClientCommand(m_pEdict, "emp_change_seat 1\n"); // back to the commander view
-			m_iCommanderBuildStage = 0;
+			m_commanderBuild.stage = 0;
 		}
 		return;
 	}
-	if (m_iCommanderBuildStage == 5)
+	if (m_commanderBuild.stage == 5)
 	{
-		if (m_iTurretRefinery != 0)
-			m_bCommanderTurretStarted = true;
-		const bool noStart = !m_bCommanderTurretStarted && now > m_fCommanderBuildDeadline;
-		if (m_iTurretRefinery != 0 || m_iBuildAssignStage != 0 || (!m_bCommanderTurretStarted && !noStart))
+		if (m_turretBuild.refinery != 0)
+			m_commanderBuild.turretStarted = true;
+		const bool noStart = !m_commanderBuild.turretStarted && now > m_commanderBuild.deadline;
+		if (m_turretBuild.refinery != 0 || m_buildAssign.stage != 0 || (!m_commanderBuild.turretStarted && !noStart))
 			return;
 		RCBOT_DIAG("[RCBOT2] commander-build result=%s userid=%d turret=1\n", noStart ? "NO_START" : "DONE",
 			engine->GetPlayerUserId(m_pEdict));
-		m_iCommanderBuildStage = 0;
+		m_commanderBuild.stage = 0;
 	}
-	if (m_iCommanderBuildStage == 2)
+	if (m_commanderBuild.stage == 2)
 	{
-		if (m_iBuildAssignStage != 0)
+		if (m_buildAssign.stage != 0)
 		{
 			if (!EmpiresBuildRequests(team).HasBuilding())
 				return;
@@ -1603,12 +1651,12 @@ void CBotEmpires::tickCommanderEconomy()
 			state.entryAttempts = 0;
 		}
 		RCBOT_DIAG("[RCBOT2] commander-build result=DONE userid=%d\n", engine->GetPlayerUserId(m_pEdict));
-		m_iCommanderBuildStage = 0;
+		m_commanderBuild.stage = 0;
 	}
 
 	// --- Seat: the team's first Engineer bot (Repair role, lowest userid) when
 	// rcbot_empires_commander_engineer is on, else the lowest-slot living non-Engineer. ---
-	if (m_iCommanderEntryStage == 0)
+	if (m_commanderEntry.stage == 0)
 	{
 		if (now < s_humanCommanderUntil[team])
 			return;
@@ -1617,7 +1665,7 @@ void CBotEmpires::tickCommanderEconomy()
 		if (commanderSeatCandidate(team) != this)
 			return;
 		// A started build, turret or revive finishes first.
-		if (m_iBuildAssignStage != 0 || m_iTurretRefinery != 0 || m_iReviveTarget != 0)
+		if (m_buildAssign.stage != 0 || m_turretBuild.refinery != 0 || m_revive.target != 0)
 			return;
 		state.nextEntryTry = now + 20.0f;
 		if (requestCommanderVehicleEntryOnce())
@@ -1628,11 +1676,11 @@ void CBotEmpires::tickCommanderEconomy()
 		}
 		return;
 	}
-	if (m_iCommanderEntryStage != 4)
+	if (m_commanderEntry.stage != 4)
 		return;
 	state.entryAttempts = 0;
 
-	edict_t* vehicle = m_hCommanderEntryVehicle.get();
+	edict_t* vehicle = m_commanderEntry.vehicle.get();
 	if (vehicle == nullptr)
 		return;
 	const Vector vehicleOrigin = CBotGlobals::entityOrigin(vehicle);
@@ -1643,7 +1691,7 @@ void CBotEmpires::tickCommanderEconomy()
 	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 	{
 		edict_t* e = engine->PEntityOfEntIndex(i);
-		if (!IsClass(e, "emp_building_") || MarkedForDeletion(e))
+		if (!IsClassPrefix(e, "emp_building_") || MarkedForDeletion(e))
 			continue;
 		allBuildings.push_back(i);
 		if (CClassInterface::getTeam(e) != team)
@@ -1686,7 +1734,12 @@ void CBotEmpires::tickCommanderEconomy()
 				state.wished.push_back({created, int(engine->PEntityOfEntIndex(created)->m_NetworkSerialNumber), now + kWishedSeconds});
 		}
 		else
+		{
+			if (state.verifyHasPos)
+				state.rejectedSpots.Record(state.verifyType, team, state.verifyPos.x, state.verifyPos.y, state.verifyPos.z, now);
 			EmpiresBuildRequestReply(m_pEdict, state.wish, "rejected", "can't build it here");
+		}
+		state.verifyHasPos = false;
 	}
 	if (state.wishWallVerifyAt > 0.0f && now >= state.wishWallVerifyAt)
 	{
@@ -1700,7 +1753,7 @@ void CBotEmpires::tickCommanderEconomy()
 			{
 				edict_t* w = engine->PEntityOfEntIndex(i);
 				int hp = 0, maxHp = 0;
-				if (IsClass(w, "emp_eng_walls") && !MarkedForDeletion(w) && CClassInterface::getTeam(w) == team &&
+				if (IsClassPrefix(w, "emp_eng_walls") && !MarkedForDeletion(w) && CClassInterface::getTeam(w) == team &&
 					(CBotGlobals::entityOrigin(w) - Vector(state.wish.at[0], state.wish.at[1], state.wish.at[2])).Length2D() < 600.0f &&
 					readEmpiresEntityIntProperty(w, "m_iHealth", hp) && readEmpiresEntityIntProperty(w, "m_iMaxHealth", maxHp) && hp < maxHp)
 					state.wished.push_back({i, int(w->m_NetworkSerialNumber), now + kWishedSeconds});
@@ -1731,7 +1784,7 @@ void CBotEmpires::tickCommanderEconomy()
 	{
 		ConVar* completeVar = g_pCVar != nullptr ? g_pCVar->FindVar("emp_sv_research_complete") : nullptr;
 		TeamResearch research;
-		if ((completeVar == nullptr || !completeVar->GetBool()) && EmpiresBinaryOffsetsTrusted() &&
+		if ((completeVar == nullptr || !completeVar->GetBool()) &&
 			ReadTeamResearch(team, research))
 		{
 			if (research.building)
@@ -1875,7 +1928,7 @@ void CBotEmpires::tickCommanderEconomy()
 		engineers.push_back(engineer);
 		// A turret job finishes first; so does a claimed vehicle repair call (run 122757: the
 		// econ assignment pulled engineer #8 off a 27/150 tank twice, the tank waited 160 s).
-		if (engineer->m_iBuildAssignStage == 0 && engineer->m_iTurretRefinery == 0 &&
+		if (engineer->m_buildAssign.stage == 0 && engineer->m_turretBuild.refinery == 0 &&
 			!engineer->hasActiveHumanCommanderOrder() && !engineer->hasActiveEmpiresMoveAnchor() &&
 			!engineer->empiresVehicleRepairClaimed())
 			freeEngineers.push_back(engineer);
@@ -1938,7 +1991,7 @@ void CBotEmpires::tickCommanderEconomy()
 		for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 		{
 			edict_t* e = engine->PEntityOfEntIndex(i);
-			if (!IsClass(e, "emp_vehicle") || e == vehicle)
+			if (!IsClassPrefix(e, "emp_vehicle") || e == vehicle)
 				continue;
 			int eTeam = -1;
 			if (!readEmpiresIntProperty(e, "m_iTeamNum", eTeam) || eTeam != enemyTeam ||
@@ -2149,13 +2202,13 @@ void CBotEmpires::tickCommanderEconomy()
 			}
 			if (haveRetreat)
 			{
-				m_bCommanderSiteDrive = true;
-				m_bCommanderHunt = false;
-				m_bCommanderBuildTurret = false;
-				m_hCommanderBuildTarget = nullptr;
-				m_vCommanderBuildDriveGoal = retreatGoal;
-				m_iCommanderBuildStage = 3;
-				m_fCommanderBuildDeadline = now + 10.0f;
+				m_commanderBuild.siteDrive = true;
+				m_commanderBuild.hunt = false;
+				m_commanderBuild.buildTurret = false;
+				m_commanderBuild.target = nullptr;
+				m_commanderBuild.driveGoal = retreatGoal;
+				m_commanderBuild.stage = 3;
+				m_commanderBuild.deadline = now + 10.0f;
 				state.nextRetreatCheck = now + (localRetreat ? 25.0f : 20.0f);
 				state.lastRetreatFrom = vehicleOrigin;
 				Vector retreatDir = retreatGoal - vehicleOrigin;
@@ -2206,13 +2259,13 @@ void CBotEmpires::tickCommanderEconomy()
 		}
 		if (prey > 0)
 		{
-			m_bCommanderHunt = true;
-			m_bCommanderBuildTurret = false;
-			m_hCommanderBuildTarget = nullptr;
-			m_fCommanderHuntZone = zone;
-			m_vCommanderBuildDriveGoal = vehicleOrigin; // come back to where the CV stood
-			m_iCommanderBuildStage = 3;
-			m_fCommanderBuildDeadline = now + 10.0f;
+			m_commanderBuild.hunt = true;
+			m_commanderBuild.buildTurret = false;
+			m_commanderBuild.target = nullptr;
+			m_commanderBuild.huntZone = zone;
+			m_commanderBuild.driveGoal = vehicleOrigin; // come back to where the CV stood
+			m_commanderBuild.stage = 3;
+			m_commanderBuild.deadline = now + 10.0f;
 			state.nextTick = now + 0.1f;
 			RCBOT_DIAG("[RCBOT2] commander-hunt start userid=%d prey=%d distance=%.0f zone=%.0f\n",
 				engine->GetPlayerUserId(m_pEdict), prey, preyDistance, zone);
@@ -2258,7 +2311,7 @@ void CBotEmpires::tickCommanderEconomy()
 		info.entity = w.entity;
 		info.type = -1; // a wall piece: no building type
 		info.underConstruction = true;
-		if (!listed && IsClass(e, "emp_eng_walls") && readEmpiresEntityIntProperty(e, "m_iHealth", info.health) &&
+		if (!listed && IsClassPrefix(e, "emp_eng_walls") && readEmpiresEntityIntProperty(e, "m_iHealth", info.health) &&
 			readEmpiresEntityIntProperty(e, "m_iMaxHealth", info.maxHealth) && info.health < info.maxHealth)
 		{
 			wishedWalls.push_back(info);
@@ -2298,8 +2351,8 @@ void CBotEmpires::tickCommanderEconomy()
 		{
 			CBot* bot = CBots::getBot(slot);
 			if (bot != nullptr && bot != this && bot->inUse() &&
-				static_cast<CBotEmpires*>(bot)->m_iBuildAssignStage != 0 &&
-				static_cast<CBotEmpires*>(bot)->m_hBuildAssignBuilding.get() == building)
+				static_cast<CBotEmpires*>(bot)->m_buildAssign.stage != 0 &&
+				static_cast<CBotEmpires*>(bot)->m_buildAssign.building.get() == building)
 				++builders;
 		}
 		if (builders >= maxBuilders)
@@ -2404,13 +2457,13 @@ void CBotEmpires::tickCommanderEconomy()
 				{
 					++tries->tries;
 					tries->next = now + 10.0f;
-					m_iCommanderBuildStage = drive ? 3 : 1;
-					m_hCommanderBuildTarget = building;
-					m_bCommanderBuildTurret = false;
-					m_bCommanderHunt = false;
-					m_fCommanderBuildDeadline = now + 10.0f;
+					m_commanderBuild.stage = drive ? 3 : 1;
+					m_commanderBuild.target = building;
+					m_commanderBuild.buildTurret = false;
+					m_commanderBuild.hunt = false;
+					m_commanderBuild.deadline = now + 10.0f;
 					if (drive)
-						m_vCommanderBuildDriveGoal = goal;
+						m_commanderBuild.driveGoal = goal;
 					RCBOT_DIAG("[RCBOT2] commander-build stage=%s userid=%d building=%d class=%s health=%d/%d cv_distance=%.0f "
 						"home_distance=%.0f zone=%.0f try=%d\n", drive ? "drive" : "exit",
 						engine->GetPlayerUserId(m_pEdict), info.entity, building->GetClassName(), info.health,
@@ -2563,13 +2616,13 @@ void CBotEmpires::tickCommanderEconomy()
 			}
 			++tries->tries;
 			tries->next = now + 30.0f;
-			m_iCommanderBuildStage = drive ? 3 : 1;
-			m_hCommanderBuildTarget = refinery;
-			m_bCommanderBuildTurret = true;
-			m_bCommanderHunt = false;
-			m_fCommanderBuildDeadline = now + 10.0f;
+			m_commanderBuild.stage = drive ? 3 : 1;
+			m_commanderBuild.target = refinery;
+			m_commanderBuild.buildTurret = true;
+			m_commanderBuild.hunt = false;
+			m_commanderBuild.deadline = now + 10.0f;
 			if (drive)
-				m_vCommanderBuildDriveGoal = goal;
+				m_commanderBuild.driveGoal = goal;
 			RCBOT_DIAG("[RCBOT2] commander-build stage=%s userid=%d refinery=%d turret=1 cv_distance=%.0f home_distance=%.0f "
 				"zone=%.0f try=%d\n", drive ? "drive" : "exit", engine->GetPlayerUserId(m_pEdict), info.entity,
 				cvDistance, (at - home).Length(), zone, tries->tries);
@@ -2598,6 +2651,7 @@ void CBotEmpires::tickCommanderEconomy()
 		if (created > 0)
 		{
 			state.failures[state.verifyType] = 0;
+			state.verifyHasPos = false;
 			edict_t* createdEdict = engine->PEntityOfEntIndex(created);
 			const Vector at = CBotGlobals::entityOrigin(createdEdict);
 			ICollideable* box = createdEdict != nullptr ? createdEdict->GetCollideable() : nullptr;
@@ -2613,8 +2667,19 @@ void CBotEmpires::tickCommanderEconomy()
 			state.blockedUntil[state.verifyType] = now + BackoffSeconds(failures);
 			if (state.verifyType == Refinery && state.verifyResIndex >= 0)
 				state.refineryPointBlocked.push_back({state.verifyResIndex, now + kPointBlockSeconds});
-			RCBOT_DIAG("[RCBOT2] commander-econ result=REJECTED type=%d res_index=%d failures=%d retry_in=%.0fs resources=%.0f->%.0f\n",
-				state.verifyType, state.verifyResIndex, failures, BackoffSeconds(failures), state.verifyResources, resources);
+			else if (state.verifyHasPos)
+			{
+				state.rejectedSpots.Record(state.verifyType, team, state.verifyPos.x, state.verifyPos.y, state.verifyPos.z, now);
+				if (state.verifyType == VehicleFactory && state.siteValid &&
+					(state.site - state.verifyPos).Length2D() < 400.0f)
+				{
+					state.siteExcluded.push_back(state.site);
+					state.siteValid = false;
+				}
+			}
+			state.verifyHasPos = false;
+			RCBOT_DIAG("[RCBOT2] commander-econ result=REJECTED type=%d res_index=%d failures=%d retry_in=%.0fs rejected_spots=%zu resources=%.0f->%.0f\n",
+				state.verifyType, state.verifyResIndex, failures, BackoffSeconds(failures), state.rejectedSpots.Size(), state.verifyResources, resources);
 		}
 		return;
 	}
@@ -2656,7 +2721,7 @@ void CBotEmpires::tickCommanderEconomy()
 				edict_t* e = engine->PEntityOfEntIndex(i);
 				int eTeam = -1;
 				Vector at;
-				if (IsClass(e, "emp_vehicle") && readEmpiresIntProperty(e, "m_iTeamNum", eTeam) && eTeam == (team == 2 ? 3 : 2) &&
+				if (IsClassPrefix(e, "emp_vehicle") && readEmpiresIntProperty(e, "m_iTeamNum", eTeam) && eTeam == (team == 2 ? 3 : 2) &&
 					EmpiresVehicleAlive(this, e) && EnemyKnownAt(team, e, at) && (at - wishAt).Length2D() < 4000.0f)
 					wishType = MlTurret;
 			}
@@ -2719,33 +2784,36 @@ void CBotEmpires::tickCommanderEconomy()
 	bool wishSiteBlocked = false;
 	std::vector<Vector> friends;
 	std::vector<Vector> engineersOnFoot;
+	int teamFieldEngineers = 0;
 	bool escortStillWalking = false;
 	for (int i = 1; i <= gpGlobals->maxClients; ++i)
 	{
 		edict_t* player = engine->PEntityOfEntIndex(i);
-		if (player == nullptr || player == m_pEdict || player->IsFree() || !CBotGlobals::entityIsAlive(player) ||
+		if (player == nullptr || player == m_pEdict || player->IsFree() ||
 			CClassInterface::getTeam(player) != team)
+			continue;
+		CBot* botPtr = CBots::getBotPointer(player);
+		CBotEmpires* empBot = botPtr != nullptr ? static_cast<CBotEmpires*>(botPtr) : nullptr;
+		int classId = -1;
+		bool classDes = false, classDesKnown = false;
+		const char* classProp = nullptr;
+		const bool isEng = empBot != nullptr ? empBot->isEmpiresEngineerClass() :
+			(readEmpiresClass(player, classId, classDes, classDesKnown, classProp) && classId == EMP_CLASS_ENGINEER);
+		if (isEng)
+			++teamFieldEngineers;
+		if (!CBotGlobals::entityIsAlive(player))
 			continue;
 		const Vector at = CBotGlobals::entityOrigin(player);
 		friends.push_back(at);
-		if (EmpiresVehiclePlayerVehicle(this, player) < 0)
+		if (EmpiresVehiclePlayerVehicle(this, player) < 0 && isEng)
 		{
-			CBot* botPtr = CBots::getBotPointer(player);
-			CBotEmpires* empBot = botPtr != nullptr ? static_cast<CBotEmpires*>(botPtr) : nullptr;
-			int classId = -1;
-			bool classDes = false, classDesKnown = false;
-			const char* classProp = nullptr;
-			const bool isEng = empBot != nullptr ? empBot->isEmpiresEngineerClass() :
-				(readEmpiresClass(player, classId, classDes, classDesKnown, classProp) && classId == EMP_CLASS_ENGINEER);
-			if (isEng)
-			{
-				engineersOnFoot.push_back(at);
-				if (state.escortEngineerUserId > 0 && engine->GetPlayerUserId(player) == state.escortEngineerUserId &&
-					(empBot == nullptr || (empBot->m_iBuildAssignStage == 0 && empBot->m_bEmpiresCommanderMoveTestActive)))
-					escortStillWalking = true;
-			}
+			engineersOnFoot.push_back(at);
+			if (state.escortEngineerUserId > 0 && engine->GetPlayerUserId(player) == state.escortEngineerUserId &&
+				(empBot == nullptr || (empBot->m_buildAssign.stage == 0 && empBot->m_commanderMove.testActive)))
+				escortStillWalking = true;
 		}
 	}
+	const bool expectFieldEngineers = teamFieldEngineers > 0 || rcbot_empires_engineer_quota.GetInt() != 0;
 	if (now < state.escortUntil && state.escortEngineerUserId > 0 && !escortStillWalking)
 	{
 		// Escort died or was pulled to another build assignment: free the cooldown early.
@@ -2757,10 +2825,15 @@ void CBotEmpires::tickCommanderEconomy()
 	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 	{
 		edict_t* e = engine->PEntityOfEntIndex(i);
-		const char* raw = RawEntity(e);
-		if (raw == nullptr || !IsResourcePoint(e) || *reinterpret_cast<const unsigned char*>(raw + 0x4a8) == 0)
+		if (!IsResourcePoint(e))
 			continue;
-		const int resIndex = *reinterpret_cast<const int*>(raw + 0x4b0);
+		// Portable DT_ResourcePoint SendProps: m_bEnabled (+0x4a8), m_flResSecond (+0x4ac), m_iResIndex (+0x4b0).
+		const unsigned char* enabledPtr = static_cast<const unsigned char*>(EmpiresFindEntityPropPtr(e, "m_bEnabled", 0x4a8u));
+		const int* resIndexPtr = static_cast<const int*>(EmpiresFindEntityPropPtr(e, "m_iResIndex", 0x4b0u));
+		const float* incomePtr = static_cast<const float*>(EmpiresFindEntityPropPtr(e, "m_flResSecond", 0x4acu));
+		if (enabledPtr == nullptr || *enabledPtr == 0 || resIndexPtr == nullptr || incomePtr == nullptr)
+			continue;
+		const int resIndex = *resIndexPtr;
 		bool blocked = false;
 		for (const auto& entry : state.refineryPointBlocked)
 			blocked = blocked || (entry.first == resIndex && entry.second > now);
@@ -2775,7 +2848,7 @@ void CBotEmpires::tickCommanderEconomy()
 		for (const Vector& engOrigin : engineersOnFoot)
 			nearestEngineer = (std::min)(nearestEngineer, (origin - engOrigin).Length());
 		// CRefinery::CalculateResourceOutput multiplies this point's ResourcesSecond.
-		const float income = *reinterpret_cast<const float*>(raw + 0x4ac);
+		const float income = *incomePtr;
 		if (!std::isfinite(income) || income <= 0.0f)
 			continue;
 		const bool enemySide = siteEnemyKnown && (origin - siteEnemyCv).Length2D() < vehicleDistance;
@@ -2787,7 +2860,8 @@ void CBotEmpires::tickCommanderEconomy()
 			wishSiteBlocked = nearestFriend < kHullClearance || vehicleDistance < kHullClearance;
 		}
 		const RefinerySiteStatus status = ClassifyRefinerySite(waitEngineer, vehicleDistance,
-			nearestFriend, nearestEngineer, livingEngineers, kNearVehicleRange, kHullClearance);
+			nearestFriend, nearestEngineer, livingEngineers, kNearVehicleRange, kHullClearance,
+			kRefineryEngineerReadyDist, expectFieldEngineers);
 		if (status == RefinerySiteStatus::OutOfReach || status == RefinerySiteStatus::NeedsEngineer)
 			escortSites.push_back(site);
 		else if (status == RefinerySiteStatus::Ready)
@@ -2848,7 +2922,7 @@ void CBotEmpires::tickCommanderEconomy()
 				return false;
 			CBot* botPtr = CBots::getBotPointer(player);
 			CBotEmpires* empBot = botPtr != nullptr ? static_cast<CBotEmpires*>(botPtr) : nullptr;
-			return empBot != nullptr && empBot->m_iBuildAssignStage == 0 && empBot->m_bEmpiresCommanderMoveTestActive;
+			return empBot != nullptr && empBot->m_buildAssign.stage == 0 && empBot->m_commanderMove.testActive;
 		}
 		return false;
 	};
@@ -3347,7 +3421,7 @@ void CBotEmpires::tickCommanderEconomy()
 		for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 		{
 			edict_t* e = engine->PEntityOfEntIndex(i);
-			if (!IsClass(e, "emp_vehicle") || e == vehicle)
+			if (!IsClassPrefix(e, "emp_vehicle") || e == vehicle)
 				continue;
 			int eTeam = -1;
 			if (!readEmpiresIntProperty(e, "m_iTeamNum", eTeam) || eTeam != enemyTeam ||
@@ -3462,6 +3536,8 @@ void CBotEmpires::tickCommanderEconomy()
 
 	char command[160];
 	state.verifyResIndex = -1;
+	state.verifyHasPos = false;
+	state.rejectedSpots.Prune(now);
 	if (type == Refinery)
 	{
 		const Site& site = refinerySites.front();
@@ -3489,7 +3565,7 @@ void CBotEmpires::tickCommanderEconomy()
 		// one, the nearest valid spot (the base must grow).
 		// Lanes and the pad's "behind" test around the search centre (a forward pad: the anchor, else the CV).
 		const Vector searchOrigin = wished ? wishAt : forwardPad ? forwardCenter : vehicleOrigin;
-		const std::vector<Lane> lanes = ReservedLanes(searchOrigin);
+		const std::vector<Lane> lanes = ReservedLanes(searchOrigin, wished ? nullptr : vehicle);
 		// Reserve the base factory spot before the first radar/barracks covers it (Palmbay BE: the radar at
 		// (-6694 -9388) took the only spot (-7444 -9281), so the CV drove 8500 away). The existing site
 		// placement below builds the factory there; until then other buildings keep kFactoryReserveClear off.
@@ -3497,7 +3573,7 @@ void CBotEmpires::tickCommanderEconomy()
 		{
 			state.nearSiteTried = true;
 			Vector reserved;
-			if (FindNearFactorySite(context, vehicleOrigin, state.siteExcluded, reserved))
+			if (FindNearFactorySite(context, vehicleOrigin, state.siteExcluded, reserved, &state.rejectedSpots, now))
 			{
 				state.site = reserved;
 				state.siteValid = true;
@@ -3613,7 +3689,14 @@ void CBotEmpires::tickCommanderEconomy()
 			request.radius = kSearchRadius;
 			request.buildingType = int(type);
 			request.invalidSkipRadius = kInvalidSkipRadius;
-			search = wished ? FindWishSpots(context, wishAt, int(type)) : EmpiresSpatial::SearchBarracksCandidates(context, request);
+			request.rejectedSpots = &state.rejectedSpots;
+			request.now = now;
+			search = wished ? FindWishSpots(context, wishAt, int(type), &state.rejectedSpots, now) :
+				EmpiresSpatial::SearchBarracksCandidates(context, request);
+			if (search.usedGeometricFallback)
+				RCBOT_DIAG("[RCBOT2] commander-econ placement-fallback team=%d type=%d ring=%d status=%s queries=%u valid=%u invalid=%u rejected_skipped=%u\n",
+					team, int(type), ring, EmpiresSpatial::Name(search.status), search.nativeQueries,
+					search.valid, search.invalid, search.rejectedSkipped);
 			if (type == VehicleFactory)
 				RCBOT_DIAG("[RCBOT2] commander-econ factory-search team=%d ring=%d cv=(%.1f %.1f %.1f) center=(%.1f %.1f %.1f) result=%s areas=%u generated=%u plausible=%u queries=%u invalid=%u can_build_pass=%u truncated=%d us=%lld\n",
 					team, ring, vehicleOrigin.x, vehicleOrigin.y, vehicleOrigin.z, center.x, center.y, center.z,
@@ -3777,7 +3860,8 @@ void CBotEmpires::tickCommanderEconomy()
 		}
 		if (!haveFirst && type == VehicleFactory && state.siteValid &&
 			(state.site - vehicleOrigin).Length2D() <= 3800.0f &&
-			EmpiresNativePlacement::CanPlaceNative(context, state.site, int(type)) == EmpiresNativePlacement::Result::Valid)
+			!state.rejectedSpots.IsBlocked(int(type), state.site.x, state.site.y, state.site.z, now) &&
+			EmpiresPlacementFallback::CanPlaceWithFallback(context, state.site, int(type)).result == EmpiresNativePlacement::Result::Valid)
 		{
 			// FindRemoteFactorySite already proved this exact ground point clear; nav-area
 			// candidate search (128 areas, truncated) can miss it on large maps like Palmbay.
@@ -3786,7 +3870,7 @@ void CBotEmpires::tickCommanderEconomy()
 			laneFree = true;
 			usedRing = 99;
 		}
-		if (!haveFirst && type == VehicleFactory && now >= state.siteRetryAt && m_iCommanderBuildStage == 0)
+		if (!haveFirst && type == VehicleFactory && now >= state.siteRetryAt && m_commanderBuild.stage == 0)
 		{
 			// Neither the base nor the teammates' surroundings have a free spot: drive the CV to a free
 			// remote site (user 2026-11-20), then the normal search around it places the factory.
@@ -3835,7 +3919,8 @@ void CBotEmpires::tickCommanderEconomy()
 				// right on the >45 deg ocean cliff lip and drowned at t=408). Fall back to state.site
 				// itself (already verified flat by native placement) if no standoff spot is cliff-free.
 				Vector goal = state.site;
-				float bestScore = -1.0e8f;
+				struct ScoredGoal { float score; Vector at; };
+				std::vector<ScoredGoal> goalCandidates;
 				static const float kStandoffDists[] = { 1600.0f, 1200.0f, 800.0f };
 				static const float kAngleCos[] = { 1.0f, 0.7071f, 0.7071f, 0.0f, 0.0f, -0.7071f, -0.7071f, -1.0f };
 				static const float kAngleSin[] = { 0.0f, 0.7071f, -0.7071f, 1.0f, -1.0f, 0.7071f, -0.7071f, 0.0f };
@@ -3907,20 +3992,72 @@ void CBotEmpires::tickCommanderEconomy()
 							}
 						}
 						const float score = EmpiresCommanderEconomy::ScoreSiteDriveGoalCandidate(info);
-						if (score > bestScore)
+						if (score > -1.0e7f)
+							goalCandidates.push_back({score, cand});
+					}
+				}
+				std::sort(goalCandidates.begin(), goalCandidates.end(),
+					[](const ScoredGoal& a, const ScoredGoal& b) { return a.score > b.score; });
+				// AP 4: Verify an actual CV vehicle route (not just infantry CanReachComponent) before
+				// leaving command view; if unreachable, exclude state.site instead of looping on no-path.
+				bool routeVerified = !RCBotNavMesh::IsLoaded();
+				if (RCBotNavMesh::IsLoaded())
+				{
+					float driveWidth = 284.0f;
+					if (vehicle != nullptr && vehicle->GetCollideable() != nullptr)
+					{
+						const Vector sz = vehicle->GetCollideable()->OBBMaxs() - vehicle->GetCollideable()->OBBMins();
+						if (sz.x > 60.0f && sz.x < 400.0f)
+							driveWidth = sz.x;
+					}
+					const float maxClimb = rcbot_empires_cv_max_climb.GetFloat();
+					int checkedRoutes = 0;
+					for (const ScoredGoal& gc : goalCandidates)
+					{
+						if (checkedRoutes >= 6)
+							break;
+						++checkedRoutes;
+						RCBotNavMesh::Path testPath;
+						if (RCBotNavMesh::BuildVehiclePath(vehicleOrigin, gc.at, testPath, driveWidth, true,
+							32.0f, vehicle, maxClimb) == RCBotNavMesh::PathResult::SUCCESS)
 						{
-							bestScore = score;
-							goal = cand;
+							goal = gc.at;
+							routeVerified = true;
+							break;
+						}
+					}
+					if (!routeVerified)
+					{
+						RCBotNavMesh::Path testPath;
+						if (RCBotNavMesh::BuildVehiclePath(vehicleOrigin, state.site, testPath, driveWidth, true,
+							32.0f, vehicle, maxClimb) == RCBotNavMesh::PathResult::SUCCESS)
+						{
+							goal = state.site;
+							routeVerified = true;
 						}
 					}
 				}
-				m_bCommanderSiteDrive = true;
-				m_bCommanderHunt = false;
-				m_bCommanderBuildTurret = false;
-				m_hCommanderBuildTarget = nullptr;
-				m_vCommanderBuildDriveGoal = goal;
-				m_iCommanderBuildStage = 3;
-				m_fCommanderBuildDeadline = now + 10.0f;
+				else if (!goalCandidates.empty())
+				{
+					goal = goalCandidates.front().at;
+				}
+				if (!routeVerified)
+				{
+					RCBOT_DIAG("[RCBOT2] commander-econ factory-site unreachable-cv userid=%d site=(%.0f %.0f %.0f) from=(%.0f %.0f %.0f) tried=%zu\n",
+						engine->GetPlayerUserId(m_pEdict), state.site.x, state.site.y, state.site.z,
+						vehicleOrigin.x, vehicleOrigin.y, vehicleOrigin.z, goalCandidates.size());
+					state.siteExcluded.push_back(state.site);
+					state.siteValid = false;
+					state.siteRetryAt = now + 15.0f;
+					return;
+				}
+				m_commanderBuild.siteDrive = true;
+				m_commanderBuild.hunt = false;
+				m_commanderBuild.buildTurret = false;
+				m_commanderBuild.target = nullptr;
+				m_commanderBuild.driveGoal = goal;
+				m_commanderBuild.stage = 3;
+				m_commanderBuild.deadline = now + 10.0f;
 				state.siteRetryAt = now + 20.0f; // a refused/aborted drive waits before the next try
 				state.nextTick = now + 0.1f;
 				RCBOT_DIAG("[RCBOT2] commander-econ factory-site drive userid=%d site=(%.0f %.0f %.0f) goal=(%.0f %.0f %.0f) cv_distance=%.0f\n",
@@ -4015,6 +4152,8 @@ void CBotEmpires::tickCommanderEconomy()
 				request.radius = 1200.0f;
 				request.buildingType = int(Barracks);
 				request.invalidSkipRadius = kInvalidSkipRadius;
+				request.rejectedSpots = &state.rejectedSpots;
+				request.now = now;
 				const EmpiresSpatial::SearchResult near = EmpiresSpatial::SearchBarracksCandidates(context, request);
 				candidates += near.accepted.size();
 				for (const auto& candidate : near.accepted)
@@ -4067,6 +4206,8 @@ void CBotEmpires::tickCommanderEconomy()
 		const float lift = !rcbot_empires_commander_build_lift.GetBool() ? 0.0f :
 			(type == MgTurret || type == MlTurret) ? 14.0f : 10.0f;
 		setCommanderCameraFocus(Vector(at.x, at.y, at.z), 12.0f);
+		state.verifyPos = Vector(at.x, at.y, at.z);
+		state.verifyHasPos = true;
 		snprintf(command, sizeof(command), "emp_build %d %.9g %.9g %.9g %.1f\n", int(type),
 			double(at.x), double(at.y), double(at.z + lift), double(yaw));
 	}
@@ -4119,7 +4260,7 @@ bool EmpiresReadResearchState(int team, int& active, bool& paused, bool& buildin
 		return true;
 	}
 	TeamResearch research;
-	if (!EmpiresBinaryOffsetsTrusted() || !ReadTeamResearch(team, research))
+	if (!ReadTeamResearch(team, research))
 		return false;
 	active = research.active;
 	paused = research.paused;

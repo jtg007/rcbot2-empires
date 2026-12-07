@@ -287,6 +287,45 @@ int main()
 		ride.distFromOwnCv = 4000.0f;
 		Check(std::strcmp(RideAlongDisembarkReason(ride), "parked-front") == 0,
 			"dismounts when parked >= 8 s at front away from base");
+
+		// TODO 3.11 / 3.11a: Squad ride-along & brief pickup wait.
+		SquadRideAlongInput sr;
+		sr.enabled = true;
+		sr.sameSquad = true;
+		sr.chassis = 1; // NF APC (8 seats)
+		sr.driverPresent = true;
+		sr.freeSeats = 3;
+		sr.dist2d = 400.0f;
+		sr.vehicleSpeed = 120.0f;
+		sr.hasGoal = true;
+		sr.goalDist = 3500.0f;
+		Check(ShouldBoardSquadVehicle(sr), "3.11 squadmate boards moving multi-seat APC with distant goal");
+		SquadRideAlongInput srClose = sr;
+		srClose.goalDist = 900.0f;
+		Check(!ShouldBoardSquadVehicle(srClose), "3.11 does not board when already close to own objective");
+		SquadRideAlongInput srSingle = sr;
+		srSingle.chassis = 4; // NF Artillery (1 seat)
+		Check(!ShouldBoardSquadVehicle(srSingle), "3.11 rejects single-seat artillery chassis");
+		SquadRideAlongInput srBusy = sr;
+		srBusy.botBusy = true;
+		Check(!ShouldBoardSquadVehicle(srBusy), "3.11 skips busy engineer/order bot");
+		SquadRideAlongInput srOther = sr;
+		srOther.sameSquad = false;
+		srOther.dist2d = 950.0f;
+		Check(!ShouldBoardSquadVehicle(srOther), "3.11 non-squad bot does not proactively board normal vehicle");
+		srOther.rainbowroadEarlyJeep = true;
+		srOther.chassis = 0; // NF Jeep
+		Check(ShouldBoardSquadVehicle(srOther), "3.11a Rainbowroad early jeep accepts teammate up to 1100 HU");
+
+		SquadPickupWaitState sp;
+		Check(sp.update(10.0f, true, true, true, 7, 450.0f) == BuddyWaitEvent::STARTED,
+			"3.11a driver pauses when squadmate is approaching to board");
+		Check(sp.update(13.0f, true, true, true, 7, 200.0f) == BuddyWaitEvent::NONE && sp.active,
+			"3.11a keeps waiting while squadmate approaches within 5 s");
+		Check(sp.update(15.5f, true, true, true, 7, 200.0f) == BuddyWaitEvent::ENDED_TIMEOUT && !sp.active,
+			"3.11a times out after 5 s and sets cooldown");
+		Check(sp.update(20.0f, true, true, true, 7, 200.0f) == BuddyWaitEvent::NONE && !sp.active,
+			"3.11a cooldown prevents immediate re-pause");
 	}
 
 	// TODO 14: Commander RTS camera position stepper.

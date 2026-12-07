@@ -1,4 +1,5 @@
 #include "bot_navmesh_provider.h"
+#include "bot_navmesh_perf_logic.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1797,12 +1798,28 @@ void Frame()
 			}
 			const bool lipAhead = !lowWallJump && toPoint.z > 4.0f && toPoint.z <= kStepHeight && toPoint.Length2D() < 96.0f &&
 				rcbot_empires_nav_lip_jump.GetBool() && LedgeAhead(bot, route.path.points[route.point]);
+			const bool ledgeCrouchJump = !lowWallJump && !ladderTarget &&
+				RCBotNavPerf::NeedsLedgeCrouchJump(toPoint.z, toPoint.Length2D());
 			if (!lowWallJump && !ladderTarget && (toPoint.z > kStepHeight || lipAhead) && toPoint.Length2D() < 96.0f &&
 				engine->Time() - route.lastJump > 0.6f && onGroundNow)
 			{
-				bot->jump();
-				route.lastJump = engine->Time();
-				++route.jumps;
+				if (ledgeCrouchJump && (CClassInterface::getPlayerFlags(bot->getEdict()) & FL_DUCKING) != 0)
+				{
+					bot->letGoOfButton(IN_DUCK);
+				}
+				else
+				{
+					bot->jump();
+					if (ledgeCrouchJump)
+					{
+						bot->duck(true);
+						route.crouchJumpUntil = engine->Time() + 0.7f;
+						RCBOT_DIAG("[RCBOT2] navmesh-ledge-crouch-jump userid=%d step_dz=%.1f dist2d=%.0f\n",
+							engine->GetPlayerUserId(bot->getEdict()), toPoint.z, toPoint.Length2D());
+					}
+					route.lastJump = engine->Time();
+					++route.jumps;
+				}
 			}
 		}
 

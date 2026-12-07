@@ -4,6 +4,8 @@
 #ifndef BOT_EMPIRES_SKIRMISH_LOGIC_H
 #define BOT_EMPIRES_SKIRMISH_LOGIC_H
 
+#include "bot_empires_action_owner.h"
+
 #include <algorithm>
 
 namespace EmpiresSkirmishLogic
@@ -480,6 +482,60 @@ inline bool ShouldTryInitialContactCover(bool enabled, int steps, int covers,
 inline bool ShouldEscalateSkirmishNoProgress(float elapsedSinceProgress)
 {
 	return elapsedSinceProgress >= kSkirmishNoProgressSeconds;
+}
+
+// TODO 26 (AP 6): Continuous skirmish sight grace so brief 1-2 s corner strafe flickers
+// do not prematurely end free skirmishes and trigger stop-and-go restarts.
+constexpr float kSkirmishBaseSightGrace = 1.0f;
+constexpr float kSkirmishContinuousSightGrace = 2.5f;
+
+inline float SkirmishSightGrace(bool continuity, bool pausedOrder)
+{
+	return (continuity || pausedOrder) ? kSkirmishContinuousSightGrace : kSkirmishBaseSightGrace;
+}
+
+// TODO 3.25 (AP 6): Rifleman HE/explosive grenades against clustered infantry or enemies
+// who just ducked behind cover during a skirmish (safe against friendly fire).
+constexpr float kInfantryGrenadeMinDist = 340.0f;
+constexpr float kInfantryGrenadeMaxDist = 880.0f;
+constexpr float kInfantryGrenadeClusterRadius = 260.0f;
+constexpr float kInfantryGrenadeAllySafeDist = 240.0f;
+constexpr float kInfantryGrenadeCooldown = 12.0f;
+constexpr float kInfantryGrenadeMinPitchDeg = -70.0f;
+constexpr float kInfantryGrenadeMaxPitchDeg = 45.0f;
+
+// Source VectorAngles returns upward pitches in (270, 360) deg; normalize to [-89, 89]
+// via EmpiresActionArbitration::NormalizePitchDeg() before applying the lob clamp.
+inline float ClampInfantryGrenadePitchDeg(float rawVectorAnglesPitch)
+{
+	const float pitch = EmpiresActionArbitration::NormalizePitchDeg(rawVectorAnglesPitch);
+	return (std::max)(kInfantryGrenadeMinPitchDeg, (std::min)(kInfantryGrenadeMaxPitchDeg, pitch));
+}
+
+struct InfantryGrenadeInput
+{
+	bool enabled = true;
+	bool hasHeGrenade = false;
+	int ammo = 0;
+	bool onCooldown = false;
+	float dist = 0.0f;
+	float healthFraction = 1.0f;
+	int clusteredEnemies = 0; // enemy infantry within kInfantryGrenadeClusterRadius of target
+	bool enemyDuckedInCover = false; // enemy seen recently (0.35..2.2 s) and now occluded
+	bool allyTooClose = false; // friendly player within kInfantryGrenadeAllySafeDist of target
+};
+
+inline bool ShouldThrowInfantryGrenade(const InfantryGrenadeInput& in)
+{
+	if (!in.enabled || !in.hasHeGrenade || in.ammo <= 0 || in.onCooldown || in.allyTooClose)
+		return false;
+	if (in.dist < kInfantryGrenadeMinDist || in.dist > kInfantryGrenadeMaxDist)
+		return false;
+	if (in.healthFraction < 0.35f)
+		return false;
+	if (in.clusteredEnemies >= 2)
+		return true;
+	return in.enemyDuckedInCover && in.dist <= 800.0f;
 }
 } // namespace EmpiresSkirmishLogic
 

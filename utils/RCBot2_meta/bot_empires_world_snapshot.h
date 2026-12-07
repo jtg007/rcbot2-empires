@@ -178,6 +178,5 @@ void EmpiresWorldSnapshotLevelReset();
 void EmpiresHeavyBudgetBeginTick();
 bool EmpiresHeavyBudgetCanStart(bool urgent = false, float straightDist = 1.0e9f);
 void EmpiresHeavyBudgetConsume(long long us);
-std::uint64_t EmpiresHeavyBudgetDeferredCount();
 
 #endif // __RCBOT_EMPIRES_WORLD_SNAPSHOT_H__

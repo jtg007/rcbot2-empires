@@ -155,15 +155,15 @@ bool CBotEmpires::handleEmpiresBarracksRepair()
 	if (gpGlobals == nullptr || engine == nullptr || servertools == nullptr || !isAlive())
 		return false;
 	const float now = gpGlobals->curtime;
-	edict_t* barracks = m_hEmpiresBarracksRepair.get();
+	edict_t* barracks = m_engRepairAction.barracks.get();
 	const auto finish = [&](const char* reason) {
 		RCBOT_DIAG("[RCBOT2] barracks-repair end userid=%d building=%d reason=%s time=%.2f\n",
 			engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(barracks), reason, now);
-		m_hEmpiresBarracksRepair = nullptr;
-		m_flEmpiresBarracksHoldUntil = 0.0f;
+		m_engRepairAction.barracks = nullptr;
+		m_engRepairAction.barracksHoldUntil = 0.0f;
 		return false;
 	};
-	if (barracks == nullptr && now < m_flEmpiresBarracksScanAt)
+	if (barracks == nullptr && now < m_engRepairAction.barracksScanAt)
 		return false;
 	if (!isEmpiresEngineerClass() || commanderDutyBlocksSideTasks() || empiresVehicleOwnsBot() ||
 		EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0)
@@ -181,10 +181,10 @@ bool CBotEmpires::handleEmpiresBarracksRepair()
 	};
 	if (barracks == nullptr)
 	{
-		m_flEmpiresBarracksScanAt = now + 0.35f;
+		m_engRepairAction.barracksScanAt = now + 0.35f;
 		const bool ownOrder = EmpiresCommanderOrderIsOurs(getTeam(), engine->IndexOfEdict(m_pEdict));
-		if ((isEmpiresCommanderMoveActive() && !ownOrder) || hasActiveHumanCommanderOrder() || m_bBootstrapOnly ||
-			m_iBuildAssignStage > 0 || m_iReviveTarget != 0 || m_iAmmoCrateStage != 0 || m_deploy.stage >= 2)
+		if ((isEmpiresCommanderMoveActive() && !ownOrder) || hasActiveHumanCommanderOrder() ||
+			m_buildAssign.stage > 0 || m_revive.target != 0 || m_ammoCrate.stage != 0 || m_deploy.stage >= 2)
 			return false;
 		if (rcbot_empires_world_snapshot_cache.GetBool())
 		{
@@ -216,17 +216,17 @@ bool CBotEmpires::handleEmpiresBarracksRepair()
 			return false;
 
 		releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::BARRACKS_REPAIR, "barracks-repair");
-		m_hEmpiresBarracksRepair = barracks;
-		m_flEmpiresBarracksHoldUntil = 0.0f;
+		m_engRepairAction.barracks = barracks;
+		m_engRepairAction.barracksHoldUntil = 0.0f;
 		endEmpiresSkirmish("barracks-repair");
 		takeEmpiresMovement("barracks-repair");
 		if (isEmpiresCommanderMoveActive())
 		{
 			clearNavigationAttemptCooldownForStartAnchorRetry();
-			m_bEmpiresCommanderMoveRouteIssued = false;
-			m_bEmpiresCommanderMoveRetrying = true;
+			m_commanderMove.routeIssued = false;
+			m_commanderMove.retrying = true;
 		}
-		if (isEmpiresEngineerRepairActionActive() && m_pEmpiresEngineerRepairActionBuilding != barracks)
+		if (isEmpiresEngineerRepairActionActive() && m_engRepairAction.building != barracks)
 			interruptEmpiresEngineerSupportForCombat("barracks-repair");
 		RCBOT_DIAG("[RCBOT2] barracks-repair start userid=%d building=%d health=%d/%d time=%.2f\n",
 			engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(barracks), health, maxHealth, now);
@@ -236,10 +236,10 @@ bool CBotEmpires::handleEmpiresBarracksRepair()
 		failEmpiresEngineerRepairAction("barracks-lost");
 		return finish("barracks-lost");
 	}
-	else if (m_eEmpiresEngineerRepairActionState == EmpiresEngineerRepairActionState::FAILED &&
-		health < maxHealth && m_flEmpiresBarracksHoldUntil == 0.0f)
+	else if (m_engRepairAction.state == EmpiresEngineerRepairActionState::FAILED &&
+		health < maxHealth && m_engRepairAction.barracksHoldUntil == 0.0f)
 	{
-		m_flEmpiresBarracksScanAt = now + 10.0f;
+		m_engRepairAction.barracksScanAt = now + 10.0f;
 		RCBOT_DIAG("[RCBOT2] stall-escalate who=barracks-repair stage=2 reason=no-progress userid=%d building=%d\n",
 			engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(barracks));
 		return finish("no-progress");
@@ -248,22 +248,22 @@ bool CBotEmpires::handleEmpiresBarracksRepair()
 	holdEmpiresHealPosition();
 	if (health < maxHealth)
 	{
-		m_flEmpiresBarracksHoldUntil = 0.0f;
+		m_engRepairAction.barracksHoldUntil = 0.0f;
 		if (!isEmpiresEngineerRepairActionActive() &&
 			!requestEmpiresEngineerRepairOnce(engine->IndexOfEdict(barracks), true))
 		{
-			m_flEmpiresBarracksScanAt = now + 10.0f;
+			m_engRepairAction.barracksScanAt = now + 10.0f;
 			return finish("repair-rejected");
 		}
 		return true;
 	}
-	if (m_flEmpiresBarracksHoldUntil == 0.0f)
+	if (m_engRepairAction.barracksHoldUntil == 0.0f)
 	{
-		m_flEmpiresBarracksHoldUntil = now + 1.0f;
+		m_engRepairAction.barracksHoldUntil = now + 1.0f;
 		RCBOT_DIAG("[RCBOT2] barracks-repair hold userid=%d building=%d health=%d/%d time=%.2f\n",
 			engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(barracks), health, maxHealth, now);
 	}
-	return now < m_flEmpiresBarracksHoldUntil ? true : finish("hold-complete");
+	return now < m_engRepairAction.barracksHoldUntil ? true : finish("hold-complete");
 }
 
 void CBotEmpires::noteEmpiresBlockedEnemyWall(edict_t* wall)
@@ -282,16 +282,16 @@ void CBotEmpires::noteEmpiresBlockedEnemyWall(edict_t* wall)
 	if (!RCBotNavStuckBlock::ShouldTriggerWallBreach(true, true, false, role))
 	{
 		// Riflemen and Scouts NEVER fire bullets at enemy walls.
-		if (now >= m_flWallBreachSkipLogAt)
+		if (now >= m_wallDeconstruct.skipLogAt)
 		{
-			m_flWallBreachSkipLogAt = now + 5.0f;
+			m_wallDeconstruct.skipLogAt = now + 5.0f;
 			RCBOT_DIAG("[RCBOT2] wall-breach skip userid=%d wall=%d class=%d reason=non-breach-role\n",
 				engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(wall), classId);
 		}
 		return;
 	}
-	m_hEmpiresBreachWall = wall;
-	m_flEmpiresBreachWallUntil = now + 15.0f;
+	m_wallDeconstruct.breachWall = wall;
+	m_wallDeconstruct.breachWallUntil = now + 15.0f;
 	int hp = -1, maxHp = -1;
 	readEmpiresEntityIntProperty(wall, "m_iHealth", hp);
 	readEmpiresEntityIntProperty(wall, "m_iMaxHealth", maxHp);
@@ -312,13 +312,13 @@ void EmpiresNotifyBlockedEnemyWall(CBot* bot, edict_t* wallEdict)
 // when Seismic grenades are unavailable or too close.
 bool CBotEmpires::handleEmpiresWallDeconstruct()
 {
-	m_bEmpiresDeconstructAttacking = false;
+	m_wallDeconstruct.attacking = false;
 	if (gpGlobals == nullptr || engine == nullptr || !isAlive() || !isEmpiresEngineerClass() ||
 		EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0 || commanderDutyBlocksSideTasks() ||
-		m_iBuildAssignStage > 0 || m_iReviveTarget != 0 || m_iAmmoCrateStage != 0 ||
-		m_deploy.stage >= 2 || m_iEmpiresBuildingActionMode != 0)
+		m_buildAssign.stage > 0 || m_revive.target != 0 || m_ammoCrate.stage != 0 ||
+		m_deploy.stage >= 2 || m_buildingAttack.mode != 0)
 	{
-		m_hEmpiresDeconstructTarget = nullptr;
+		m_wallDeconstruct.target = nullptr;
 		return false;
 	}
 
@@ -332,15 +332,15 @@ bool CBotEmpires::handleEmpiresWallDeconstruct()
 	const bool enemyVis = hasSomeConditions(CONDITION_SEE_CUR_ENEMY) && m_pEnemy.get() != nullptr &&
 		CBotGlobals::entityIsAlive(m_pEnemy.get());
 	const float enemyDist = enemyVis ? distanceFrom(m_pEnemy.get()) : 1.0e9f;
-	const bool recentlyHurt = m_flLastPolledHurtAt > 0.0f && now >= m_flLastPolledHurtAt &&
-		now - m_flLastPolledHurtAt < 3.0f;
+	const bool recentlyHurt = m_skirmish.lastPolledHurtAt > 0.0f && now >= m_skirmish.lastPolledHurtAt &&
+		now - m_skirmish.lastPolledHurtAt < 3.0f;
 	if (const char* combatAbort = EmpiresSkirmishLogic::WallDeconstructAbortReason(enemyVis, enemyDist, recentlyHurt, 0))
 	{
-		if (m_hEmpiresDeconstructTarget.get() != nullptr)
+		if (m_wallDeconstruct.target.get() != nullptr)
 		{
 			RCBOT_DIAG("[RCBOT2] wall-breach deconstruct-abort userid=%d reason=%s dist=%.0f\n",
 				userId, combatAbort, enemyVis ? enemyDist : -1.0f);
-			m_hEmpiresDeconstructTarget = nullptr;
+			m_wallDeconstruct.target = nullptr;
 		}
 		holsterEmpiresEngineerKitIfNeeded(combatAbort, false, true);
 		return false;
@@ -367,11 +367,11 @@ bool CBotEmpires::handleEmpiresWallDeconstruct()
 		return readEmpiresEntityIntProperty(e, "m_iHealth", outHp) && outHp > 0;
 	};
 
-	edict_t* target = m_hEmpiresDeconstructTarget.get();
+	edict_t* target = m_wallDeconstruct.target.get();
 	int hp = 0;
 	if (target == nullptr || !isValidEnemyStructure(target, hp))
 	{
-		m_hEmpiresDeconstructTarget = nullptr;
+		m_wallDeconstruct.target = nullptr;
 		// Priority 1: human Attack-Target (type 3) on an enemy structure/wall.
 		int hType = 0, hEnt = 0;
 		if (hasActiveHumanCommanderOrder(&hType, &hEnt) &&
@@ -382,9 +382,9 @@ bool CBotEmpires::handleEmpiresWallDeconstruct()
 				target = cand;
 		}
 		// Priority 2: walled-off enemy wall (Stufe 3).
-		if (target == nullptr && now < m_flEmpiresBreachWallUntil)
+		if (target == nullptr && now < m_wallDeconstruct.breachWallUntil)
 		{
-			edict_t* cand = m_hEmpiresBreachWall.get();
+			edict_t* cand = m_wallDeconstruct.breachWall.get();
 			if (isValidEnemyStructure(cand, hp) && (CBotGlobals::entityOrigin(cand) - getOrigin()).Length2D() <= 450.0f)
 				target = cand;
 		}
@@ -409,30 +409,30 @@ bool CBotEmpires::handleEmpiresWallDeconstruct()
 			return false;
 		}
 		releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::WRECK_DECONSTRUCT, "wall-deconstruct");
-		m_hEmpiresDeconstructTarget = target;
-		m_flEmpiresDeconstructStart = now;
-		m_flEmpiresDeconstructProgressAt = now;
-		m_iEmpiresDeconstructLastHealth = hp;
-		m_flEmpiresDeconstructNextNav = 0.0f;
+		m_wallDeconstruct.target = target;
+		m_wallDeconstruct.start = now;
+		m_wallDeconstruct.progressAt = now;
+		m_wallDeconstruct.lastHealth = hp;
+		m_wallDeconstruct.nextNav = 0.0f;
 		RCBOT_DIAG("[RCBOT2] wall-breach deconstruct-start userid=%d target=%d class=%s hp=%d\n",
 			userId, engine->IndexOfEdict(target), target->GetClassName(), hp);
 	}
 
-	if (hp < m_iEmpiresDeconstructLastHealth)
+	if (hp < m_wallDeconstruct.lastHealth)
 	{
-		m_iEmpiresDeconstructLastHealth = hp;
-		m_flEmpiresDeconstructProgressAt = now;
+		m_wallDeconstruct.lastHealth = hp;
+		m_wallDeconstruct.progressAt = now;
 	}
-	else if (now - m_flEmpiresDeconstructProgressAt > 12.0f || now - m_flEmpiresDeconstructStart > 35.0f)
+	else if (now - m_wallDeconstruct.progressAt > 12.0f || now - m_wallDeconstruct.start > 35.0f)
 	{
 		RCBOT_DIAG("[RCBOT2] stall-escalate who=wall-breach stage=2 reason=deconstruct-no-progress userid=%d target=%d hp=%d\n",
 			userId, engine->IndexOfEdict(target), hp);
-		if (m_hEmpiresBreachWall.get() == target)
+		if (m_wallDeconstruct.breachWall.get() == target)
 		{
-			m_hEmpiresBreachWall = nullptr;
-			m_flEmpiresBreachWallUntil = 0.0f;
+			m_wallDeconstruct.breachWall = nullptr;
+			m_wallDeconstruct.breachWallUntil = 0.0f;
 		}
-		m_hEmpiresDeconstructTarget = nullptr;
+		m_wallDeconstruct.target = nullptr;
 		return false;
 	}
 
@@ -441,9 +441,9 @@ bool CBotEmpires::handleEmpiresWallDeconstruct()
 	const float distToCenter = (aimCenter - eye).Length();
 	if (distToCenter > 105.0f)
 	{
-		if (now >= m_flEmpiresDeconstructNextNav)
+		if (now >= m_wallDeconstruct.nextNav)
 		{
-			m_flEmpiresDeconstructNextNav = now + 1.0f;
+			m_wallDeconstruct.nextNav = now + 1.0f;
 			Vector dir = getOrigin() - CBotGlobals::entityOrigin(target);
 			dir.z = 0.0f;
 			if (dir.Length2D() > 1.0f)
@@ -469,9 +469,9 @@ bool CBotEmpires::handleEmpiresWallDeconstruct()
 	}
 	int item = -1;
 	readEmpiresDebugIntProperty(m_pEdict, "m_iEngineerBuildItem", item);
-	if (item != 0 && helpers != nullptr && now >= m_flEmpiresDeconstructDeselectAt)
+	if (item != 0 && helpers != nullptr && now >= m_wallDeconstruct.deselectAt)
 	{
-		m_flEmpiresDeconstructDeselectAt = now + 0.5f;
+		m_wallDeconstruct.deselectAt = now + 0.5f;
 		helpers->ClientCommand(m_pEdict, "engSelect 0\n");
 		return true;
 	}
@@ -480,7 +480,7 @@ bool CBotEmpires::handleEmpiresWallDeconstruct()
 	stopMoving();
 	setLookVector(aimCenter);
 	setLookAtTask(LOOK_VECTOR, 0.3f);
-	m_bEmpiresDeconstructAttacking = true;
+	m_wallDeconstruct.attacking = true;
 	primaryAttack(true, 0.3f);
 	return true;
 }
@@ -491,8 +491,7 @@ bool CBotEmpires::findEmpiresEngineerNearbySupportTarget(
 	buildingIndex = -1;
 	if (servertools == nullptr || engine == nullptr || gpGlobals == nullptr ||
 		m_pEdict == nullptr || m_pEdict->IsFree() || m_pPlayerInfo == nullptr ||
-		m_pPlayerInfo->IsDead() || m_pPlayerInfo->GetHealth() <= 0 ||
-		m_bBootstrapOnly)
+		m_pPlayerInfo->IsDead() || m_pPlayerInfo->GetHealth() <= 0)
 	{
 		return false;
 	}
@@ -623,8 +622,7 @@ bool CBotEmpires::findEmpiresEngineerSupportTarget(
 
 	if (servertools == nullptr || engine == nullptr || gpGlobals == nullptr ||
 		m_pEdict == nullptr || m_pEdict->IsFree() || m_pPlayerInfo == nullptr ||
-		m_pPlayerInfo->IsDead() || m_pPlayerInfo->GetHealth() <= 0 ||
-		m_bBootstrapOnly)
+		m_pPlayerInfo->IsDead() || m_pPlayerInfo->GetHealth() <= 0)
 	{
 		return false;
 	}
@@ -643,9 +641,9 @@ bool CBotEmpires::findEmpiresEngineerSupportTarget(
 	if (team != EMP_TEAM_NF && team != EMP_TEAM_BE)
 		return false;
 	const bool rejectedRouteActive =
-		m_iEmpiresEngineerSupportRejectedBuildingIndex >= 0 &&
-		m_iEmpiresEngineerSupportRejectedWaypoint >= 0 &&
-		engine->Time() < m_flEmpiresEngineerSupportRejectedUntil;
+		m_engSupport.rejectedBuildingIndex >= 0 &&
+		m_engSupport.rejectedWaypoint >= 0 &&
+		engine->Time() < m_engSupport.rejectedUntil;
 
 	float bestScore = 1.0e30f;
 
@@ -678,8 +676,8 @@ bool CBotEmpires::findEmpiresEngineerSupportTarget(
 				if (pWaypoint == nullptr || !pWaypoint->isUsed() || !pWaypoint->forTeam(team))
 					continue;
 				if (rejectedRouteActive &&
-					b.entIndex == m_iEmpiresEngineerSupportRejectedBuildingIndex &&
-					candidateWaypoint == m_iEmpiresEngineerSupportRejectedWaypoint)
+					b.entIndex == m_engSupport.rejectedBuildingIndex &&
+					candidateWaypoint == m_engSupport.rejectedWaypoint)
 					continue;
 				const Vector eye = pWaypoint->getOrigin() + Vector(0.0f, 0.0f, 28.0f);
 				for (const Vector& targetPoint : targetPoints)
@@ -754,8 +752,8 @@ bool CBotEmpires::findEmpiresEngineerSupportTarget(
 				continue;
 			}
 			if (rejectedRouteActive &&
-				candidateBuildingIndex == m_iEmpiresEngineerSupportRejectedBuildingIndex &&
-				candidateWaypoint == m_iEmpiresEngineerSupportRejectedWaypoint)
+				candidateBuildingIndex == m_engSupport.rejectedBuildingIndex &&
+				candidateWaypoint == m_engSupport.rejectedWaypoint)
 			{
 				continue;
 			}
@@ -787,47 +785,37 @@ bool CBotEmpires::findEmpiresEngineerSupportTarget(
 
 bool CBotEmpires::isEmpiresEngineerRepairActionActive() const
 {
-	return m_eEmpiresEngineerRepairActionState !=
+	return m_engRepairAction.state !=
 		EmpiresEngineerRepairActionState::IDLE &&
-		m_eEmpiresEngineerRepairActionState !=
+		m_engRepairAction.state !=
 		EmpiresEngineerRepairActionState::COMPLETE &&
-		m_eEmpiresEngineerRepairActionState !=
+		m_engRepairAction.state !=
 		EmpiresEngineerRepairActionState::FAILED;
-}
-
-bool CBotEmpires::isEmpiresEngineerBuildSelectionActive() const
-{
-	return m_eEmpiresEngineerBuildSelectionState !=
-		EmpiresEngineerBuildSelectionState::IDLE &&
-		m_eEmpiresEngineerBuildSelectionState !=
-		EmpiresEngineerBuildSelectionState::COMPLETE &&
-		m_eEmpiresEngineerBuildSelectionState !=
-		EmpiresEngineerBuildSelectionState::FAILED;
 }
 
 bool CBotEmpires::isEmpiresEngineerBuildActionActive() const
 {
-	return m_eEmpiresEngineerBuildActionState !=
+	return m_engBuildAction.state !=
 		EmpiresEngineerBuildActionState::IDLE &&
-		m_eEmpiresEngineerBuildActionState !=
+		m_engBuildAction.state !=
 		EmpiresEngineerBuildActionState::COMPLETE &&
-		m_eEmpiresEngineerBuildActionState !=
+		m_engBuildAction.state !=
 		EmpiresEngineerBuildActionState::FAILED;
 }
 
 bool CBotEmpires::isEmpiresEngineerResupplyActionActive() const
 {
-	return m_eEmpiresEngineerResupplyActionState !=
+	return m_engResupplyAction.state !=
 		EmpiresEngineerResupplyActionState::IDLE &&
-		m_eEmpiresEngineerResupplyActionState !=
+		m_engResupplyAction.state !=
 		EmpiresEngineerResupplyActionState::COMPLETE &&
-		m_eEmpiresEngineerResupplyActionState !=
+		m_engResupplyAction.state !=
 		EmpiresEngineerResupplyActionState::FAILED;
 }
 
 bool CBotEmpires::isEmpiresEngineerResupplyNeeded() const
 {
-	if (m_bBootstrapOnly || m_pEdict == nullptr ||
+	if (m_pEdict == nullptr ||
 		m_pEdict->IsFree() || m_pPlayerInfo == nullptr ||
 		!m_pPlayerInfo->IsConnected() || m_pPlayerInfo->IsObserver() ||
 		m_pPlayerInfo->IsDead() || m_pPlayerInfo->GetHealth() <= 0 ||
@@ -928,8 +916,8 @@ bool CBotEmpires::findEmpiresEngineerAmmoSource(const int team,
 void CBotEmpires::interruptEmpiresEngineerSupportForCombat(
 	const char* reason)
 {
-	const bool supportActive = m_bEmpiresEngineerSupportTaskIssued ||
-		m_bEmpiresEngineerSupportNearby || isEmpiresEngineerRepairActionActive();
+	const bool supportActive = m_engSupport.taskIssued ||
+		m_engSupport.nearby || isEmpiresEngineerRepairActionActive();
 	if (!supportActive)
 		return;
 	const bool actionActive = isEmpiresEngineerRepairActionActive();
@@ -940,7 +928,7 @@ void CBotEmpires::interruptEmpiresEngineerSupportForCombat(
 
 	RCBOT_DIAG("[RCBOT2] engineer-support interrupted userid=%d reason=%s building=%d action=%d\n",
 		engine != nullptr && m_pEdict != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
-		reason != nullptr ? reason : "combat-interrupt", m_iEmpiresEngineerSupportBuildingIndex, actionActive ? 1 : 0);
+		reason != nullptr ? reason : "combat-interrupt", m_engSupport.buildingIndex, actionActive ? 1 : 0);
 
 	if (logger != nullptr)
 	{
@@ -949,25 +937,25 @@ void CBotEmpires::interruptEmpiresEngineerSupportForCombat(
 			engine != nullptr && m_pEdict != nullptr ? engine->IndexOfEdict(m_pEdict) : -1,
 			engine != nullptr && m_pEdict != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
 			reason != nullptr ? reason : "combat-interrupt",
-			m_iEmpiresEngineerSupportBuildingIndex,
-			m_bEmpiresEngineerSupportNearby ? 1 : 0,
+			m_engSupport.buildingIndex,
+			m_engSupport.nearby ? 1 : 0,
 			actionActive ? 1 : 0);
 	}
 
-	m_bEmpiresEngineerSupportTaskIssued = false;
-	m_bEmpiresEngineerSupportNearby = false;
-	m_iEmpiresEngineerSupportBuildingIndex = -1;
-	m_iEmpiresEngineerSupportWaypoint = -1;
-	m_vEmpiresEngineerSupportWaypointOrigin = vec3_origin;
-	m_flEmpiresNextEngineerSupportTime = engine != nullptr ?
+	m_engSupport.taskIssued = false;
+	m_engSupport.nearby = false;
+	m_engSupport.buildingIndex = -1;
+	m_engSupport.waypoint = -1;
+	m_engSupport.waypointOrigin = vec3_origin;
+	m_engSupport.nextTime = engine != nullptr ?
 		engine->Time() + 15.0f : 0.0f;
 
 	if (m_pSchedules != nullptr)
 		m_pSchedules->freeMemory();
 	if (m_pNavigator != nullptr)
 		m_pNavigator->clear();
-	m_flMeshCoverUntil = 0.0f;
-	m_bEmpiresCoverScheduleActive = false;
+	m_hurtCover.meshCoverUntil = 0.0f;
+	m_hurtCover.coverScheduleActive = false;
 	m_fForwardSpeed = 0.0f;
 	m_fSideSpeed = 0.0f;
 	m_fUpSpeed = 0.0f;
@@ -978,7 +966,7 @@ void CBotEmpires::interruptEmpiresEngineerSupportForCombat(
 void CBotEmpires::interruptEmpiresEngineerResupplyForCombat(
 	const char* reason)
 {
-	const bool resupplyActive = m_bEmpiresEngineerResupplyTaskIssued ||
+	const bool resupplyActive = m_engSupport.resupplyTaskIssued ||
 		isEmpiresEngineerResupplyActionActive();
 	if (!resupplyActive)
 		return;
@@ -997,21 +985,21 @@ void CBotEmpires::interruptEmpiresEngineerResupplyForCombat(
 			engine != nullptr && m_pEdict != nullptr ? engine->IndexOfEdict(m_pEdict) : -1,
 			engine != nullptr && m_pEdict != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
 			reason != nullptr ? reason : "combat-interrupt",
-			m_iEmpiresEngineerResupplyWaypoint, actionActive ? 1 : 0);
+			m_engSupport.resupplyWaypoint, actionActive ? 1 : 0);
 	}
 
-	m_bEmpiresEngineerResupplyTaskIssued = false;
-	m_iEmpiresEngineerResupplyWaypoint = -1;
-	m_vEmpiresEngineerResupplyWaypointOrigin = vec3_origin;
-	m_flEmpiresNextEngineerResupplyTime = engine != nullptr ?
+	m_engSupport.resupplyTaskIssued = false;
+	m_engSupport.resupplyWaypoint = -1;
+	m_engSupport.resupplyWaypointOrigin = vec3_origin;
+	m_engSupport.nextResupplyTime = engine != nullptr ?
 		engine->Time() + 15.0f : 0.0f;
 
 	if (m_pSchedules != nullptr)
 		m_pSchedules->freeMemory();
 	if (m_pNavigator != nullptr)
 		m_pNavigator->clear();
-	m_flMeshCoverUntil = 0.0f;
-	m_bEmpiresCoverScheduleActive = false;
+	m_hurtCover.meshCoverUntil = 0.0f;
+	m_hurtCover.coverScheduleActive = false;
 	m_fForwardSpeed = 0.0f;
 	m_fSideSpeed = 0.0f;
 	m_fUpSpeed = 0.0f;
@@ -1048,20 +1036,20 @@ void CBotEmpires::failEmpiresEngineerResupplyAction(const char* reason)
 			"Empires engineer resupply=result=FAIL index=%d userid=%d source_index=%d source_class=%s ammo_type=%d ammo_before=%d ammo_last=%d clip_before=%d clip_last=%d frames=%d use_submitted=%d reason=%s",
 			engine != nullptr && m_pEdict != nullptr ? engine->IndexOfEdict(m_pEdict) : -1,
 			engine != nullptr && m_pEdict != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
-			m_iEmpiresEngineerResupplyActionSourceIndex,
-			m_pEmpiresEngineerResupplyActionSource != nullptr &&
-				m_pEmpiresEngineerResupplyActionSource->GetClassName() != nullptr ?
-				m_pEmpiresEngineerResupplyActionSource->GetClassName() : "<unknown>",
-			m_iEmpiresEngineerResupplyActionAmmoType,
-			m_iEmpiresEngineerResupplyActionAmmoBefore,
-			m_iEmpiresEngineerResupplyActionAmmoLast,
-			m_iEmpiresEngineerResupplyActionClipBefore,
-			m_iEmpiresEngineerResupplyActionClipLast,
-			m_iEmpiresEngineerResupplyActionFrames,
-			m_bEmpiresEngineerResupplyActionUseSubmitted ? 1 : 0,
+			m_engResupplyAction.sourceIndex,
+			m_engResupplyAction.source != nullptr &&
+				m_engResupplyAction.source->GetClassName() != nullptr ?
+				m_engResupplyAction.source->GetClassName() : "<unknown>",
+			m_engResupplyAction.ammoType,
+			m_engResupplyAction.ammoBefore,
+			m_engResupplyAction.ammoLast,
+			m_engResupplyAction.clipBefore,
+			m_engResupplyAction.clipLast,
+			m_engResupplyAction.frames,
+			m_engResupplyAction.useSubmitted ? 1 : 0,
 			reason != nullptr ? reason : "unspecified");
 	}
-	m_eEmpiresEngineerResupplyActionState =
+	m_engResupplyAction.state =
 		EmpiresEngineerResupplyActionState::FAILED;
 }
 
@@ -1069,11 +1057,10 @@ bool CBotEmpires::requestEmpiresEngineerResupplyOnce(const bool fixtureMode,
 	const bool depletionOnly)
 {
 	if (isEmpiresEngineerRepairActionActive() ||
-		isEmpiresEngineerBuildSelectionActive() ||
 		isEmpiresEngineerBuildActionActive() ||
 		isEmpiresEngineerResupplyActionActive() ||
-		isEmpiresMortarProbeActive() || isEmpiresMortarActionActive() ||
-		m_bBootstrapOnly || m_pEdict == nullptr ||
+		isEmpiresMortarActionActive() ||
+		m_pEdict == nullptr ||
 		m_pEdict->IsFree() || m_pPlayerInfo == nullptr || m_pController == nullptr ||
 		m_pButtons == nullptr || engine == nullptr || gpGlobals == nullptr ||
 		servertools == nullptr || !m_pPlayerInfo->IsConnected() ||
@@ -1114,7 +1101,6 @@ bool CBotEmpires::requestEmpiresEngineerResupplyOnce(const bool fixtureMode,
 		m_pSchedules->freeMemory();
 	if (m_pNavigator != nullptr)
 		m_pNavigator->clear();
-	m_eNormalPathState = EmpiresNormalPathState::IDLE;
 	m_fForwardSpeed = 0.0f;
 	m_fSideSpeed = 0.0f;
 	m_fUpSpeed = 0.0f;
@@ -1181,38 +1167,38 @@ bool CBotEmpires::requestEmpiresEngineerResupplyOnce(const bool fixtureMode,
 		m_pController->SetAbsAngles(fixtureAngles);
 	}
 
-	m_iEmpiresEngineerResupplyActionTeam = team;
-	m_iEmpiresEngineerResupplyActionExpectedIndex = engine->IndexOfEdict(m_pEdict);
-	m_iEmpiresEngineerResupplyActionExpectedUserId = engine->GetPlayerUserId(m_pEdict);
-	m_pEmpiresEngineerResupplyActionExpectedEdict = m_pEdict;
-	m_pEmpiresEngineerResupplyActionSource = pSource;
-	m_iEmpiresEngineerResupplyActionSourceIndex = engine->IndexOfEdict(pSource);
-	m_vEmpiresEngineerResupplyActionSourceOrigin = sourceOrigin;
-	m_vEmpiresEngineerResupplyActionFixtureOrigin = fixtureOrigin;
-	m_bEmpiresEngineerResupplyActionFixtureMode = fixtureMode;
-	m_bEmpiresEngineerResupplyActionDepletionOnly = depletionOnly;
-	m_bEmpiresEngineerResupplyHandoffCheckLogged = false;
-	m_bEmpiresEngineerResupplyActionFixturePositionCorrected = false;
-	m_bEmpiresEngineerResupplyActionFixturePositionDriftLogged = false;
-	m_iEmpiresEngineerResupplyActionAmmoType = -1;
-	m_iEmpiresEngineerResupplyActionAmmoBefore = -1;
-	m_iEmpiresEngineerResupplyActionAmmoLast = -1;
-	m_iEmpiresEngineerResupplyActionClipBefore = -1;
-	m_iEmpiresEngineerResupplyActionClipLast = -1;
-	m_iEmpiresEngineerResupplyActionFrames = 0;
-	m_bEmpiresEngineerResupplyActionUseSubmitted = false;
-	m_bEmpiresEngineerResupplyActionUseInputLogged = false;
-	m_bEmpiresEngineerResupplyActionUsePreRunLogged = false;
-	m_bEmpiresEngineerResupplyActionUseProcessedLogged = false;
-	m_bEmpiresEngineerResupplyActionBaselineLogged = false;
-	m_bEmpiresEngineerResupplyActionDepletionAttackSubmitted = false;
-	m_bEmpiresEngineerResupplyActionDepletionReadinessLogged = false;
-	m_bEmpiresEngineerResupplyActionDepletionReloadSubmitted = false;
-	m_bEmpiresEngineerResupplyActionDepletionComplete =
+	m_engResupplyAction.team = team;
+	m_engResupplyAction.expectedIndex = engine->IndexOfEdict(m_pEdict);
+	m_engResupplyAction.expectedUserId = engine->GetPlayerUserId(m_pEdict);
+	m_engResupplyAction.expectedEdict = m_pEdict;
+	m_engResupplyAction.source = pSource;
+	m_engResupplyAction.sourceIndex = engine->IndexOfEdict(pSource);
+	m_engResupplyAction.sourceOrigin = sourceOrigin;
+	m_engResupplyAction.fixtureOrigin = fixtureOrigin;
+	m_engResupplyAction.fixtureMode = fixtureMode;
+	m_engResupplyAction.depletionOnly = depletionOnly;
+	m_engResupplyAction.handoffCheckLogged = false;
+	m_engResupplyAction.fixturePositionCorrected = false;
+	m_engResupplyAction.fixturePositionDriftLogged = false;
+	m_engResupplyAction.ammoType = -1;
+	m_engResupplyAction.ammoBefore = -1;
+	m_engResupplyAction.ammoLast = -1;
+	m_engResupplyAction.clipBefore = -1;
+	m_engResupplyAction.clipLast = -1;
+	m_engResupplyAction.frames = 0;
+	m_engResupplyAction.useSubmitted = false;
+	m_engResupplyAction.useInputLogged = false;
+	m_engResupplyAction.usePreRunLogged = false;
+	m_engResupplyAction.useProcessedLogged = false;
+	m_engResupplyAction.baselineLogged = false;
+	m_engResupplyAction.depletionAttackSubmitted = false;
+	m_engResupplyAction.depletionReadinessLogged = false;
+	m_engResupplyAction.depletionReloadSubmitted = false;
+	m_engResupplyAction.depletionComplete =
 		!fixtureMode && !depletionOnly;
-	m_flEmpiresEngineerResupplyActionDeadline = gpGlobals->curtime +
+	m_engResupplyAction.deadline = gpGlobals->curtime +
 		(depletionOnly ? 90.0f : 15.0f);
-	m_eEmpiresEngineerResupplyActionState =
+	m_engResupplyAction.state =
 		EmpiresEngineerResupplyActionState::WAITING_FOR_ACTIVE;
 
 	const char* pistolClassName = team == EMP_TEAM_NF ?
@@ -1237,17 +1223,17 @@ bool CBotEmpires::requestEmpiresEngineerResupplyOnce(const bool fixtureMode,
 	{
 		logger->Log(LogLevel::INFO,
 			"Empires engineer resupply=armed index=%d userid=%d team=%d class=%d class_property=%s source_index=%d source_class=%s source_origin=(%.1f %.1f %.1f) fixture_origin=(%.1f %.1f %.1f) applied_origin=(%.1f %.1f %.1f) ground_trace_fraction=%.3f ground_trace_end=(%.1f %.1f %.1f) mode=%s positioning=%s normal_input=IN_USE deadline=%.3f",
-			m_iEmpiresEngineerResupplyActionExpectedIndex,
-			m_iEmpiresEngineerResupplyActionExpectedUserId, team, classId,
+			m_engResupplyAction.expectedIndex,
+			m_engResupplyAction.expectedUserId, team, classId,
 			classPropertyName != nullptr ? classPropertyName : "<unknown>",
-			m_iEmpiresEngineerResupplyActionSourceIndex, pSource->GetClassName(),
+			m_engResupplyAction.sourceIndex, pSource->GetClassName(),
 			sourceOrigin.x, sourceOrigin.y, sourceOrigin.z,
 			fixtureOrigin.x, fixtureOrigin.y, fixtureOrigin.z,
 			appliedOrigin.x, appliedOrigin.y, appliedOrigin.z,
 			groundTraceFraction, groundTraceEnd.x, groundTraceEnd.y,
 			groundTraceEnd.z, fixtureMode ? "fixture" : "normal-goal",
 			fixtureMode ? "SetAbsOrigin/SetAbsAngles" : "existing-origin",
-			m_flEmpiresEngineerResupplyActionDeadline);
+			m_engResupplyAction.deadline);
 	}
 	return true;
 }
@@ -1259,35 +1245,35 @@ void CBotEmpires::handleEmpiresEngineerResupplyAction()
 
 	if (engine == nullptr || gpGlobals == nullptr || m_pEdict == nullptr ||
 		m_pEdict->IsFree() || m_pPlayerInfo == nullptr || m_pController == nullptr ||
-		m_pButtons == nullptr || m_pEmpiresEngineerResupplyActionSource == nullptr)
+		m_pButtons == nullptr || m_engResupplyAction.source == nullptr)
 	{
 		failEmpiresEngineerResupplyAction("runtime-prerequisite-invalid");
 		return;
 	}
 
-	++m_iEmpiresEngineerResupplyActionFrames;
+	++m_engResupplyAction.frames;
 	const float now = gpGlobals->curtime;
 	if (engine->IndexOfEdict(m_pEdict) !=
-		m_iEmpiresEngineerResupplyActionExpectedIndex ||
+		m_engResupplyAction.expectedIndex ||
 		engine->GetPlayerUserId(m_pEdict) !=
-		m_iEmpiresEngineerResupplyActionExpectedUserId ||
-		m_pEdict != m_pEmpiresEngineerResupplyActionExpectedEdict)
+		m_engResupplyAction.expectedUserId ||
+		m_pEdict != m_engResupplyAction.expectedEdict)
 	{
 		failEmpiresEngineerResupplyAction("client-identity-changed");
 		return;
 	}
 	if (m_pPlayerInfo->IsDead() || m_pPlayerInfo->GetHealth() <= 0 ||
-		m_pPlayerInfo->GetTeamIndex() != m_iEmpiresEngineerResupplyActionTeam)
+		m_pPlayerInfo->GetTeamIndex() != m_engResupplyAction.team)
 	{
 		failEmpiresEngineerResupplyAction("bot-no-longer-alive-or-team-changed");
 		return;
 	}
 
 	edict_t* pSource = const_cast<edict_t*>(
-		m_pEmpiresEngineerResupplyActionSource);
+		m_engResupplyAction.source);
 	if (pSource->IsFree() || pSource->GetClassName() == nullptr ||
 		engine->IndexOfEdict(pSource) !=
-		m_iEmpiresEngineerResupplyActionSourceIndex)
+		m_engResupplyAction.sourceIndex)
 	{
 		failEmpiresEngineerResupplyAction("source-invalid");
 		return;
@@ -1300,13 +1286,13 @@ void CBotEmpires::handleEmpiresEngineerResupplyAction()
 	// In fixture mode this corrects one stale movement boundary; normal goal
 	// mode does not reposition the actor. Neither mode writes ammo or building
 	// state.
-	if (m_bEmpiresEngineerResupplyActionFixtureMode &&
-		!m_bEmpiresEngineerResupplyActionFixturePositionCorrected)
+	if (m_engResupplyAction.fixtureMode &&
+		!m_engResupplyAction.fixturePositionCorrected)
 	{
 		if (CClient* pFixtureClient = CClients::get(m_pEdict); pFixtureClient != nullptr)
-			pFixtureClient->teleportTo(m_vEmpiresEngineerResupplyActionFixtureOrigin);
-		m_pController->SetAbsOrigin(m_vEmpiresEngineerResupplyActionFixtureOrigin);
-		m_bEmpiresEngineerResupplyActionFixturePositionCorrected = true;
+			pFixtureClient->teleportTo(m_engResupplyAction.fixtureOrigin);
+		m_pController->SetAbsOrigin(m_engResupplyAction.fixtureOrigin);
+		m_engResupplyAction.fixturePositionCorrected = true;
 		if (logger != nullptr)
 		{
 			const Vector controllerOrigin = m_pController->GetLocalOrigin();
@@ -1316,9 +1302,9 @@ void CBotEmpires::handleEmpiresEngineerResupplyAction()
 			logger->Log(LogLevel::INFO,
 				"Empires engineer resupply=fixture-position-corrected index=%d userid=%d origin=(%.1f %.1f %.1f) reason=flush-stale-movement-boundary",
 				engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict),
-				m_vEmpiresEngineerResupplyActionFixtureOrigin.x,
-				m_vEmpiresEngineerResupplyActionFixtureOrigin.y,
-				m_vEmpiresEngineerResupplyActionFixtureOrigin.z);
+				m_engResupplyAction.fixtureOrigin.x,
+				m_engResupplyAction.fixtureOrigin.y,
+				m_engResupplyAction.fixtureOrigin.z);
 			logger->Log(LogLevel::INFO,
 				"Empires engineer resupply=fixture-position-observed index=%d userid=%d controller=(%.1f %.1f %.1f) entity_collision=(%.1f %.1f %.1f) sendprop=(%.1f %.1f %.1f) eye=(%.1f %.1f %.1f)",
 				engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict),
@@ -1330,33 +1316,33 @@ void CBotEmpires::handleEmpiresEngineerResupplyAction()
 				eyeOrigin.x, eyeOrigin.y, eyeOrigin.z);
 		}
 	}
-	else if (m_bEmpiresEngineerResupplyActionFixtureMode &&
-		!m_bEmpiresEngineerResupplyActionUseSubmitted)
+	else if (m_engResupplyAction.fixtureMode &&
+		!m_engResupplyAction.useSubmitted)
 	{
 		// The normal player-physics step can restore the pre-fixture collision
 		// origin after RunPlayerMove.  Keep this debug-only actor fixture at the
 		// already validated interaction point until the normal IN_USE command is
 		// submitted; the crate trace and the game interaction remain untouched.
 		m_pController->SetAbsOrigin(
-			m_vEmpiresEngineerResupplyActionFixtureOrigin);
+			m_engResupplyAction.fixtureOrigin);
 	}
 
 	// The position comparison above is intentionally a one-frame snapshot.
 	// Detect a later engine-side drift without changing the fixture or writing
 	// any movement/entity state.  This distinguishes stale velocity/physics from
 	// an eye-position accessor that disagrees with the entity after RunPlayerMove.
-	if (m_bEmpiresEngineerResupplyActionFixtureMode &&
-		m_bEmpiresEngineerResupplyActionFixturePositionCorrected &&
-		!m_bEmpiresEngineerResupplyActionFixturePositionDriftLogged &&
+	if (m_engResupplyAction.fixtureMode &&
+		m_engResupplyAction.fixturePositionCorrected &&
+		!m_engResupplyAction.fixturePositionDriftLogged &&
 		logger != nullptr)
 	{
 		const Vector controllerOrigin = m_pController->GetLocalOrigin();
 		const Vector entityOrigin = CBotGlobals::entityOrigin(m_pEdict);
 		const Vector eyeOrigin = getEyePosition();
 		const float entityDistance =
-			(entityOrigin - m_vEmpiresEngineerResupplyActionFixtureOrigin).Length();
+			(entityOrigin - m_engResupplyAction.fixtureOrigin).Length();
 		const float eyeDistance = (eyeOrigin -
-			(m_vEmpiresEngineerResupplyActionFixtureOrigin + Vector(0.0f, 0.0f, 60.0f))).Length();
+			(m_engResupplyAction.fixtureOrigin + Vector(0.0f, 0.0f, 60.0f))).Length();
 		if (entityDistance > 16.0f || eyeDistance > 32.0f)
 		{
 			Vector velocity = vec3_origin;
@@ -1364,14 +1350,14 @@ void CBotEmpires::handleEmpiresEngineerResupplyAction()
 			logger->Log(LogLevel::WARN,
 				"Empires engineer resupply=fixture-position-drift index=%d userid=%d fixture=(%.1f %.1f %.1f) controller=(%.1f %.1f %.1f) entity_collision=(%.1f %.1f %.1f) eye=(%.1f %.1f %.1f) entity_distance=%.1f eye_distance=%.1f velocity_known=%d velocity=(%.1f %.1f %.1f)",
 				engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict),
-				m_vEmpiresEngineerResupplyActionFixtureOrigin.x,
-				m_vEmpiresEngineerResupplyActionFixtureOrigin.y,
-				m_vEmpiresEngineerResupplyActionFixtureOrigin.z,
+				m_engResupplyAction.fixtureOrigin.x,
+				m_engResupplyAction.fixtureOrigin.y,
+				m_engResupplyAction.fixtureOrigin.z,
 				controllerOrigin.x, controllerOrigin.y, controllerOrigin.z,
 				entityOrigin.x, entityOrigin.y, entityOrigin.z,
 				eyeOrigin.x, eyeOrigin.y, eyeOrigin.z, entityDistance, eyeDistance,
 				velocityKnown ? 1 : 0, velocity.x, velocity.y, velocity.z);
-			m_bEmpiresEngineerResupplyActionFixturePositionDriftLogged = true;
+			m_engResupplyAction.fixturePositionDriftLogged = true;
 		}
 	}
 
@@ -1384,13 +1370,13 @@ void CBotEmpires::handleEmpiresEngineerResupplyAction()
 	// reached while IN_USE remains held.  Keep that hold bounded by the action
 	// deadline and release it immediately on an observed effect/failure.
 	const bool preserveResupplyUse =
-		m_bEmpiresEngineerResupplyActionUseSubmitted &&
-		m_eEmpiresEngineerResupplyActionState ==
+		m_engResupplyAction.useSubmitted &&
+		m_engResupplyAction.state ==
 			EmpiresEngineerResupplyActionState::OBSERVING_RESULT;
 	const bool preserveDepletionAttack =
-		m_bEmpiresEngineerResupplyActionDepletionAttackSubmitted &&
-		!m_bEmpiresEngineerResupplyActionDepletionComplete &&
-		!m_bEmpiresEngineerResupplyActionDepletionReloadSubmitted;
+		m_engResupplyAction.depletionAttackSubmitted &&
+		!m_engResupplyAction.depletionComplete &&
+		!m_engResupplyAction.depletionReloadSubmitted;
 	if (!preserveDepletionAttack)
 		m_pButtons->letGo(IN_ATTACK);
 	m_pButtons->letGo(IN_ATTACK2);
@@ -1412,17 +1398,17 @@ void CBotEmpires::handleEmpiresEngineerResupplyAction()
 		m_iButtons &= ~IN_ATTACK;
 	if (preserveResupplyUse)
 		m_pButtons->holdButton(IN_USE, 0.0f, 0.25f, 0.0f);
-	setLookVector(m_vEmpiresEngineerResupplyActionSourceOrigin +
+	setLookVector(m_engResupplyAction.sourceOrigin +
 		Vector(0.0f, 0.0f, 24.0f));
 	setLookAtTask(LOOK_VECTOR);
 	doLook();
 
 	const char* pistolClassName =
-		m_iEmpiresEngineerResupplyActionTeam == EMP_TEAM_NF ?
+		m_engResupplyAction.team == EMP_TEAM_NF ?
 			"weapon_emp_nf_pistol" : "weapon_emp_imp_pistol1";
 	const edict_t* pWeapon = CClassInterface::getCurrentWeapon(m_pEdict);
 	const char* actionWeaponClassName = pistolClassName;
-	if (!m_bEmpiresEngineerResupplyActionFixtureMode &&
+	if (!m_engResupplyAction.fixtureMode &&
 		m_pPrimaryWeapon != nullptr && m_pPrimaryWeapon->getWeaponInfo() != nullptr &&
 		m_pPrimaryWeapon->getWeaponInfo()->getWeaponName() != nullptr)
 	{
@@ -1435,7 +1421,7 @@ void CBotEmpires::handleEmpiresEngineerResupplyAction()
 	if (!actionWeaponActive)
 	{
 		selectWeaponName(actionWeaponClassName);
-		if (now >= m_flEmpiresEngineerResupplyActionDeadline)
+		if (now >= m_engResupplyAction.deadline)
 			failEmpiresEngineerResupplyAction("action-weapon-did-not-become-active");
 		return;
 	}
@@ -1453,22 +1439,22 @@ void CBotEmpires::handleEmpiresEngineerResupplyAction()
 		return;
 	}
 	const int ammo = getAmmo(static_cast<std::size_t>(ammoType1));
-	m_iEmpiresEngineerResupplyActionAmmoType = ammoType1;
-	m_iEmpiresEngineerResupplyActionAmmoLast = ammo;
-	m_iEmpiresEngineerResupplyActionClipLast = clip1;
+	m_engResupplyAction.ammoType = ammoType1;
+	m_engResupplyAction.ammoLast = ammo;
+	m_engResupplyAction.clipLast = clip1;
 
-	if (!m_bEmpiresEngineerResupplyActionBaselineLogged)
+	if (!m_engResupplyAction.baselineLogged)
 	{
-		m_iEmpiresEngineerResupplyActionAmmoBefore = ammo;
-		m_iEmpiresEngineerResupplyActionClipBefore = clip1;
-		m_bEmpiresEngineerResupplyActionBaselineLogged = true;
+		m_engResupplyAction.ammoBefore = ammo;
+		m_engResupplyAction.clipBefore = clip1;
+		m_engResupplyAction.baselineLogged = true;
 		if (logger != nullptr)
 			logger->Log(LogLevel::INFO,
 				"Empires engineer resupply=baseline index=%d userid=%d source_index=%d source_class=%s distance=%.1f active_weapon=%s ammo_type=%d ammo=%d clip=%d input=IN_USE",
 				engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict),
-				m_iEmpiresEngineerResupplyActionSourceIndex, pSource->GetClassName(),
+				m_engResupplyAction.sourceIndex, pSource->GetClassName(),
 				distanceFrom(pSource), pWeapon->GetClassName(), ammoType1, ammo, clip1);
-		m_eEmpiresEngineerResupplyActionState =
+		m_engResupplyAction.state =
 			EmpiresEngineerResupplyActionState::USING_SOURCE;
 		return;
 	}
@@ -1477,9 +1463,9 @@ void CBotEmpires::handleEmpiresEngineerResupplyAction()
 	// normal crate interaction is correctly a no-op until the reserve is
 	// below that cap.  Deplete one round and reload through the ordinary bot
 	// input path; never write ammo, clip or weapon state here.
-	if (!m_bEmpiresEngineerResupplyActionDepletionComplete)
+	if (!m_engResupplyAction.depletionComplete)
 	{
-		if (m_bEmpiresEngineerResupplyActionDepletionOnly)
+		if (m_engResupplyAction.depletionOnly)
 		{
 			// This bounded harness action owns no game state. It holds the
 			// selected primary through normal RunPlayerMove input and taps the
@@ -1489,22 +1475,22 @@ void CBotEmpires::handleEmpiresEngineerResupplyAction()
 			{
 				m_pButtons->letGo(IN_ATTACK);
 				m_iButtons &= ~IN_ATTACK;
-				m_bEmpiresEngineerResupplyActionDepletionComplete = true;
-				m_iEmpiresEngineerResupplyActionAmmoLast = ammo;
-				m_iEmpiresEngineerResupplyActionClipLast = clip1;
+				m_engResupplyAction.depletionComplete = true;
+				m_engResupplyAction.ammoLast = ammo;
+				m_engResupplyAction.clipLast = clip1;
 				if (logger != nullptr)
 					logger->Log(LogLevel::INFO,
 						"Empires engineer resupply=depletion-complete index=%d userid=%d ammo_before=%d ammo_after=%d clip=%d method=normal-primary-and-reload out_of_ammo=1 handoff=normal-goal",
 						engine->IndexOfEdict(m_pEdict),
 						engine->GetPlayerUserId(m_pEdict),
-						m_iEmpiresEngineerResupplyActionAmmoBefore, ammo, clip1);
+						m_engResupplyAction.ammoBefore, ammo, clip1);
 				m_iButtons = 0;
 				m_fForwardSpeed = 0.0f;
 				m_fSideSpeed = 0.0f;
 				m_fUpSpeed = 0.0f;
 				m_pLookEdict = nullptr;
 				setLookAtTask(LOOK_NONE);
-				m_eEmpiresEngineerResupplyActionState =
+				m_engResupplyAction.state =
 					EmpiresEngineerResupplyActionState::COMPLETE;
 				return;
 			}
@@ -1514,23 +1500,23 @@ void CBotEmpires::handleEmpiresEngineerResupplyAction()
 				m_pButtons->letGo(IN_ATTACK);
 				m_iButtons &= ~IN_ATTACK;
 				if (ammo > 0 &&
-					!m_bEmpiresEngineerResupplyActionDepletionReloadSubmitted)
+					!m_engResupplyAction.depletionReloadSubmitted)
 				{
 					reload();
-					m_bEmpiresEngineerResupplyActionDepletionReloadSubmitted = true;
+					m_engResupplyAction.depletionReloadSubmitted = true;
 					if (logger != nullptr)
 						logger->Log(LogLevel::INFO,
 							"Empires engineer resupply=depletion-reload index=%d userid=%d ammo=%d clip=%d input=normal-reload",
 							engine->IndexOfEdict(m_pEdict),
 							engine->GetPlayerUserId(m_pEdict), ammo, clip1);
 				}
-				if (now >= m_flEmpiresEngineerResupplyActionDeadline)
+				if (now >= m_engResupplyAction.deadline)
 					failEmpiresEngineerResupplyAction("normal-ammo-depletion-timeout");
 				return;
 			}
 
-			if (m_bEmpiresEngineerResupplyActionDepletionReloadSubmitted)
-				m_bEmpiresEngineerResupplyActionDepletionReloadSubmitted = false;
+			if (m_engResupplyAction.depletionReloadSubmitted)
+				m_engResupplyAction.depletionReloadSubmitted = false;
 
 			float playerNextAttack = 0.0f;
 			const bool playerNextKnown = readEmpiresFloatProperty(m_pEdict,
@@ -1548,7 +1534,7 @@ void CBotEmpires::handleEmpiresEngineerResupplyAction()
 				return;
 
 			primaryAttack(true, 0.25f);
-			m_bEmpiresEngineerResupplyActionDepletionAttackSubmitted = true;
+			m_engResupplyAction.depletionAttackSubmitted = true;
 			return;
 		}
 
@@ -1567,7 +1553,7 @@ void CBotEmpires::handleEmpiresEngineerResupplyAction()
 
 		if (playerNextAttack > now || weaponNextPrimary > now)
 		{
-			if (!m_bEmpiresEngineerResupplyActionDepletionReadinessLogged &&
+			if (!m_engResupplyAction.depletionReadinessLogged &&
 				logger != nullptr)
 			{
 				logger->Log(LogLevel::INFO,
@@ -1575,15 +1561,15 @@ void CBotEmpires::handleEmpiresEngineerResupplyAction()
 					engine->IndexOfEdict(m_pEdict),
 					engine->GetPlayerUserId(m_pEdict), now, playerNextAttack,
 					weaponNextPrimary, ammo, clip1);
-				m_bEmpiresEngineerResupplyActionDepletionReadinessLogged = true;
+				m_engResupplyAction.depletionReadinessLogged = true;
 			}
 			return;
 		}
 
-		if (!m_bEmpiresEngineerResupplyActionDepletionAttackSubmitted)
+		if (!m_engResupplyAction.depletionAttackSubmitted)
 		{
 			primaryAttack();
-			m_bEmpiresEngineerResupplyActionDepletionAttackSubmitted = true;
+			m_engResupplyAction.depletionAttackSubmitted = true;
 			if (logger != nullptr)
 				logger->Log(LogLevel::INFO,
 					"Empires engineer resupply=depletion-attack index=%d userid=%d active_weapon=%s ammo=%d clip=%d input=normal-primary",
@@ -1592,29 +1578,29 @@ void CBotEmpires::handleEmpiresEngineerResupplyAction()
 			return;
 		}
 
-		if (ammo < m_iEmpiresEngineerResupplyActionAmmoBefore)
+		if (ammo < m_engResupplyAction.ammoBefore)
 		{
-			m_bEmpiresEngineerResupplyActionDepletionComplete = true;
+			m_engResupplyAction.depletionComplete = true;
 			if (logger != nullptr)
 				logger->Log(LogLevel::INFO,
 					"Empires engineer resupply=depletion-complete index=%d userid=%d ammo_before=%d ammo_after=%d clip=%d method=normal-primary-and-reload",
 					engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict),
-					m_iEmpiresEngineerResupplyActionAmmoBefore, ammo, clip1);
+					m_engResupplyAction.ammoBefore, ammo, clip1);
 			// The depletion phase intentionally changes the baseline.  The
 			// subsequent crate assertion must accept a refill back to the
 			// pre-depletion cap, not require ammo to exceed that cap.
-			m_iEmpiresEngineerResupplyActionAmmoBefore = ammo;
-			m_iEmpiresEngineerResupplyActionClipBefore = clip1;
+			m_engResupplyAction.ammoBefore = ammo;
+			m_engResupplyAction.clipBefore = clip1;
 			return;
 		}
 
-		if (clip1 < m_iEmpiresEngineerResupplyActionClipBefore &&
-			!m_bEmpiresEngineerResupplyActionDepletionReloadSubmitted)
+		if (clip1 < m_engResupplyAction.clipBefore &&
+			!m_engResupplyAction.depletionReloadSubmitted)
 		{
 			m_pButtons->letGo(IN_ATTACK);
 			m_iButtons &= ~IN_ATTACK;
 			reload();
-			m_bEmpiresEngineerResupplyActionDepletionReloadSubmitted = true;
+			m_engResupplyAction.depletionReloadSubmitted = true;
 			if (logger != nullptr)
 				logger->Log(LogLevel::INFO,
 					"Empires engineer resupply=depletion-reload index=%d userid=%d ammo=%d clip=%d input=normal-reload",
@@ -1623,14 +1609,14 @@ void CBotEmpires::handleEmpiresEngineerResupplyAction()
 			return;
 		}
 
-		if (now >= m_flEmpiresEngineerResupplyActionDeadline)
+		if (now >= m_engResupplyAction.deadline)
 			failEmpiresEngineerResupplyAction("normal-ammo-depletion-not-observed");
 		return;
 	}
 
-	if (m_eEmpiresEngineerResupplyActionState ==
+	if (m_engResupplyAction.state ==
 		EmpiresEngineerResupplyActionState::USING_SOURCE &&
-		!m_bEmpiresEngineerResupplyActionUseSubmitted)
+		!m_engResupplyAction.useSubmitted)
 	{
 		// The normal Empires E interaction uses the player's current view ray.
 		// Do not submit IN_USE until that ray actually reaches the selected crate;
@@ -1639,14 +1625,14 @@ void CBotEmpires::handleEmpiresEngineerResupplyAction()
 		if (enginetrace == nullptr || m_pEdict->GetIServerEntity() == nullptr ||
 			pSource->GetIServerEntity() == nullptr || servergameents == nullptr)
 		{
-			if (now >= m_flEmpiresEngineerResupplyActionDeadline)
+			if (now >= m_engResupplyAction.deadline)
 				failEmpiresEngineerResupplyAction("use-trace-unavailable");
 			return;
 		}
 
 		const Vector eye = getEyePosition();
 		QAngle desiredAngles;
-		VectorAngles((m_vEmpiresEngineerResupplyActionSourceOrigin +
+		VectorAngles((m_engResupplyAction.sourceOrigin +
 			Vector(0.0f, 0.0f, 24.0f)) - eye, desiredAngles);
 		Vector viewForward;
 		// The matching debug-only alterOutgoingUserCmd() supplies these exact
@@ -1670,11 +1656,11 @@ void CBotEmpires::handleEmpiresEngineerResupplyAction()
 		const bool traceHitsSource = traceHit == pSource;
 		if (!traceHitsSource)
 		{
-			if (!m_bEmpiresEngineerResupplyActionUseTraceBlockedLogged &&
+			if (!m_engResupplyAction.useTraceBlockedLogged &&
 				logger != nullptr)
 			{
 				QAngle desiredAngles;
-				VectorAngles((m_vEmpiresEngineerResupplyActionSourceOrigin +
+				VectorAngles((m_engResupplyAction.sourceOrigin +
 					Vector(0.0f, 0.0f, 24.0f)) - eye, desiredAngles);
 				logger->Log(LogLevel::INFO,
 					"Empires engineer resupply=use-trace-blocked index=%d userid=%d eye=(%.1f %.1f %.1f) view=(%.2f %.2f) desired=(%.2f %.2f) fraction=%.3f hit_index=%d hit_class=%s target_index=%d target_distance=%.1f",
@@ -1682,11 +1668,11 @@ void CBotEmpires::handleEmpiresEngineerResupplyAction()
 					engine->GetPlayerUserId(m_pEdict), eye.x, eye.y, eye.z,
 					m_vViewAngles.x, m_vViewAngles.y, desiredAngles.x,
 					desiredAngles.y, useTrace.fraction, traceHitIndex,
-					traceHitClass, m_iEmpiresEngineerResupplyActionSourceIndex,
+					traceHitClass, m_engResupplyAction.sourceIndex,
 					distanceFrom(pSource));
-				m_bEmpiresEngineerResupplyActionUseTraceBlockedLogged = true;
+				m_engResupplyAction.useTraceBlockedLogged = true;
 			}
-			if (now >= m_flEmpiresEngineerResupplyActionDeadline)
+			if (now >= m_engResupplyAction.deadline)
 				failEmpiresEngineerResupplyAction("use-trace-never-reached-source");
 			return;
 		}
@@ -1698,267 +1684,58 @@ void CBotEmpires::handleEmpiresEngineerResupplyAction()
 				engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict),
 				eye.x, eye.y, eye.z, m_vViewAngles.x, m_vViewAngles.y,
 				useTrace.fraction, traceHitIndex, traceHitClass,
-				m_iEmpiresEngineerResupplyActionSourceIndex, distanceFrom(pSource));
+				m_engResupplyAction.sourceIndex, distanceFrom(pSource));
 		}
 		// The initial edge opens the crate. Keep the same normal button path
 		// held so Empires can execute the crate's continuous-use ammo branch.
 		use();
 		m_pButtons->holdButton(IN_USE, 0.0f, 0.25f, 0.0f);
-		m_bEmpiresEngineerResupplyActionUseSubmitted = true;
-		m_eEmpiresEngineerResupplyActionState =
+		m_engResupplyAction.useSubmitted = true;
+		m_engResupplyAction.state =
 			EmpiresEngineerResupplyActionState::OBSERVING_RESULT;
 		if (logger != nullptr)
 			logger->Log(LogLevel::INFO,
 				"Empires engineer resupply=use-submitted index=%d userid=%d source_index=%d source_class=%s distance=%.1f active_weapon=%s ammo_before=%d clip_before=%d input=normal-IN_USE-initial-edge-plus-continuous-hold",
 				engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict),
-				m_iEmpiresEngineerResupplyActionSourceIndex, pSource->GetClassName(),
+				m_engResupplyAction.sourceIndex, pSource->GetClassName(),
 				distanceFrom(pSource), pWeapon->GetClassName(),
-				m_iEmpiresEngineerResupplyActionAmmoBefore,
-				m_iEmpiresEngineerResupplyActionClipBefore);
+				m_engResupplyAction.ammoBefore,
+				m_engResupplyAction.clipBefore);
 		return;
 	}
 
-	if (m_eEmpiresEngineerResupplyActionState ==
+	if (m_engResupplyAction.state ==
 		EmpiresEngineerResupplyActionState::OBSERVING_RESULT &&
-		(ammo > m_iEmpiresEngineerResupplyActionAmmoBefore ||
-			clip1 > m_iEmpiresEngineerResupplyActionClipBefore))
+		(ammo > m_engResupplyAction.ammoBefore ||
+			clip1 > m_engResupplyAction.clipBefore))
 	{
 		m_pButtons->letGo(IN_USE);
 		m_iButtons &= ~IN_USE;
-		m_iEmpiresEngineerResupplyActionAmmoLast = ammo;
-		m_iEmpiresEngineerResupplyActionClipLast = clip1;
+		m_engResupplyAction.ammoLast = ammo;
+		m_engResupplyAction.clipLast = clip1;
 		if (logger != nullptr)
 			logger->Log(LogLevel::INFO,
 				"Empires engineer resupply=result=PASS index=%d userid=%d source_index=%d source_class=%s source_team=%d distance=%.1f active_weapon=%s ammo_type=%d ammo_before=%d ammo_after=%d clip_before=%d clip_after=%d frames=%d input=normal-IN_USE effect=real-crate-ammo",
 				engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict),
-				m_iEmpiresEngineerResupplyActionSourceIndex, pSource->GetClassName(),
+				m_engResupplyAction.sourceIndex, pSource->GetClassName(),
 				CClassInterface::getTeam(pSource), distanceFrom(pSource),
 				pWeapon->GetClassName(), ammoType1,
-				m_iEmpiresEngineerResupplyActionAmmoBefore, ammo,
-				m_iEmpiresEngineerResupplyActionClipBefore, clip1,
-				m_iEmpiresEngineerResupplyActionFrames);
+				m_engResupplyAction.ammoBefore, ammo,
+				m_engResupplyAction.clipBefore, clip1,
+				m_engResupplyAction.frames);
 		m_iButtons = 0;
 		m_fForwardSpeed = 0.0f;
 		m_fSideSpeed = 0.0f;
 		m_fUpSpeed = 0.0f;
 		m_pLookEdict = nullptr;
 		setLookAtTask(LOOK_NONE);
-		m_eEmpiresEngineerResupplyActionState =
+		m_engResupplyAction.state =
 			EmpiresEngineerResupplyActionState::COMPLETE;
 		return;
 	}
 
-	if (now >= m_flEmpiresEngineerResupplyActionDeadline)
+	if (now >= m_engResupplyAction.deadline)
 		failEmpiresEngineerResupplyAction("resupply-effect-not-observed");
-}
-
-void CBotEmpires::failEmpiresEngineerBuildSelection(const char* reason)
-{
-	if (!isEmpiresEngineerBuildSelectionActive())
-		return;
-
-	if (m_pButtons != nullptr)
-	{
-		m_pButtons->letGo(IN_ATTACK);
-		m_pButtons->letGo(IN_ATTACK2);
-		m_pButtons->letGo(IN_FORWARD);
-		m_pButtons->letGo(IN_BACK);
-		m_pButtons->letGo(IN_MOVELEFT);
-		m_pButtons->letGo(IN_MOVERIGHT);
-		m_pButtons->letGo(IN_USE);
-		m_pButtons->letGo(IN_DUCK);
-	}
-	m_fForwardSpeed = 0.0f;
-	m_fSideSpeed = 0.0f;
-	m_fUpSpeed = 0.0f;
-	m_iButtons &= ~(IN_ATTACK | IN_ATTACK2 | IN_FORWARD | IN_BACK |
-		IN_MOVELEFT | IN_MOVERIGHT | IN_JUMP | IN_USE | IN_SPEED | IN_WALK |
-		IN_DUCK);
-
-	if (logger != nullptr)
-	{
-		logger->Log(LogLevel::WARN,
-			"Empires engineer build-select=result=FAIL index=%d userid=%d state=%d reason=%s frames=%d item_known=%d item_before=%d item_last=%d build_state_known=%d build_state_before=%d build_state_last=%d input_submitted=%d",
-			engine != nullptr && m_pEdict != nullptr ? engine->IndexOfEdict(m_pEdict) : -1,
-			engine != nullptr && m_pEdict != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
-			static_cast<int>(m_eEmpiresEngineerBuildSelectionState),
-			reason != nullptr ? reason : "unspecified",
-			m_iEmpiresEngineerBuildSelectionFrames,
-			m_bEmpiresEngineerBuildSelectionItemKnown ? 1 : 0,
-			m_iEmpiresEngineerBuildSelectionBaselineItem,
-			m_iEmpiresEngineerBuildSelectionLastItem,
-			m_bEmpiresEngineerBuildSelectionStateKnown ? 1 : 0,
-			m_iEmpiresEngineerBuildSelectionBaselineState,
-			m_iEmpiresEngineerBuildSelectionLastState,
-			m_bEmpiresEngineerBuildSelectionInputSubmitted ? 1 : 0);
-	}
-	m_eEmpiresEngineerBuildSelectionState =
-		EmpiresEngineerBuildSelectionState::FAILED;
-}
-
-void CBotEmpires::handleEmpiresEngineerBuildSelection()
-{
-	if (!isEmpiresEngineerBuildSelectionActive())
-		return;
-
-	if (engine == nullptr || gpGlobals == nullptr || m_pEdict == nullptr ||
-		m_pEdict->IsFree() || m_pPlayerInfo == nullptr || m_pController == nullptr ||
-		m_pButtons == nullptr)
-	{
-		failEmpiresEngineerBuildSelection("runtime-prerequisite-invalid");
-		return;
-	}
-
-	++m_iEmpiresEngineerBuildSelectionFrames;
-	const float now = gpGlobals->curtime;
-	if (engine->IndexOfEdict(m_pEdict) !=
-		m_iEmpiresEngineerBuildSelectionExpectedIndex ||
-		engine->GetPlayerUserId(m_pEdict) !=
-		m_iEmpiresEngineerBuildSelectionExpectedUserId ||
-		m_pEdict != m_pEmpiresEngineerBuildSelectionExpectedEdict)
-	{
-		failEmpiresEngineerBuildSelection("client-identity-changed");
-		return;
-	}
-
-	int classId = -1;
-	bool classDesired = false;
-	bool classDesiredKnown = false;
-	const char* classPropertyName = nullptr;
-	if (!readEmpiresClass(m_pEdict, classId, classDesired, classDesiredKnown,
-		classPropertyName) || classId != EMP_CLASS_ENGINEER ||
-		m_pPlayerInfo->IsDead() || m_pPlayerInfo->GetHealth() <= 0 ||
-		m_pPlayerInfo->GetTeamIndex() != m_iEmpiresEngineerBuildSelectionTeam)
-	{
-		failEmpiresEngineerBuildSelection("bot-no-longer-alive-engineer-or-team-changed");
-		return;
-	}
-
-	const char* kitClassName = m_iEmpiresEngineerBuildSelectionTeam == EMP_TEAM_NF ?
-		"weapon_emp_nf_engineer_kit" : "weapon_emp_imp_engineer_kit";
-	const edict_t* pCurrentWeapon = CClassInterface::getCurrentWeapon(m_pEdict);
-	const bool kitActive = pCurrentWeapon != nullptr && !pCurrentWeapon->IsFree() &&
-		pCurrentWeapon->GetClassName() != nullptr &&
-		std::strcmp(pCurrentWeapon->GetClassName(), kitClassName) == 0;
-	if (!kitActive)
-	{
-		selectWeaponName(kitClassName);
-		if (now >= m_flEmpiresEngineerBuildSelectionDeadline)
-			failEmpiresEngineerBuildSelection("engineer-kit-selection-timeout");
-		return;
-	}
-
-	int buildItem = -1;
-	int buildState = -1;
-	const bool itemKnown = readEmpiresDebugIntProperty(
-		m_pEdict, "m_iEngineerBuildItem", buildItem);
-	const bool stateKnown = readEmpiresDebugIntProperty(
-		m_pEdict, "m_iEngBuild", buildState);
-	if (!itemKnown && !stateKnown)
-	{
-		failEmpiresEngineerBuildSelection("build-selection-properties-unavailable");
-		return;
-	}
-
-	if (!m_bEmpiresEngineerBuildSelectionItemKnown && itemKnown)
-	{
-		m_bEmpiresEngineerBuildSelectionItemKnown = true;
-		m_iEmpiresEngineerBuildSelectionBaselineItem = buildItem;
-		m_iEmpiresEngineerBuildSelectionLastItem = buildItem;
-	}
-	if (!m_bEmpiresEngineerBuildSelectionStateKnown && stateKnown)
-	{
-		m_bEmpiresEngineerBuildSelectionStateKnown = true;
-		m_iEmpiresEngineerBuildSelectionBaselineState = buildState;
-		m_iEmpiresEngineerBuildSelectionLastState = buildState;
-	}
-
-	if (logger != nullptr && !m_bEmpiresEngineerBuildSelectionBaselineLogged)
-	{
-		logger->Log(LogLevel::INFO,
-			"Empires engineer build-select=baseline index=%d userid=%d team=%d class=%d class_property=%s weapon=%s item_known=%d item=%d build_state_known=%d build_state=%d deadline=%.3f",
-			engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict),
-			m_iEmpiresEngineerBuildSelectionTeam, classId,
-			classPropertyName != nullptr ? classPropertyName : "<unknown>",
-			kitClassName, itemKnown ? 1 : 0, buildItem, stateKnown ? 1 : 0,
-			buildState, m_flEmpiresEngineerBuildSelectionDeadline);
-		m_bEmpiresEngineerBuildSelectionBaselineLogged = true;
-	}
-
-	if (!m_bEmpiresEngineerBuildSelectionInputRequested)
-	{
-		m_fForwardSpeed = 0.0f;
-		m_fSideSpeed = 0.0f;
-		m_fUpSpeed = 0.0f;
-		m_iButtons &= ~(IN_ATTACK | IN_ATTACK2 | IN_FORWARD | IN_BACK |
-			IN_MOVELEFT | IN_MOVERIGHT | IN_JUMP | IN_USE | IN_SPEED | IN_WALK |
-			IN_DUCK);
-		m_pButtons->letGo(IN_ATTACK);
-		m_pButtons->letGo(IN_ATTACK2);
-		m_pButtons->letGo(IN_FORWARD);
-		m_pButtons->letGo(IN_BACK);
-		m_pButtons->letGo(IN_MOVELEFT);
-		m_pButtons->letGo(IN_MOVERIGHT);
-		m_pButtons->letGo(IN_USE);
-		m_pButtons->letGo(IN_DUCK);
-		// The installed Empires Engineer UI exposes the current player command
-		// `engSelect 1` for its first build-selection action.  Dispatch it through
-		// the public server-side ClientCommand path before retaining the original
-		// bounded secondary-input probe.  This is debug-only evidence collection;
-		// it does not write the selection properties or alter normal bot logic.
-		if (helpers == nullptr)
-		{
-			failEmpiresEngineerBuildSelection("client-command-helper-unavailable");
-			return;
-		}
-		helpers->ClientCommand(m_pEdict, "engSelect 1\n");
-		if (logger != nullptr)
-			logger->Log(LogLevel::INFO,
-				"Empires engineer build-select=command-requested index=%d userid=%d command=engSelect 1",
-				engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict));
-
-		// Retain the existing normal secondary-input hold as a paired diagnostic
-		// so the harness still records that the regular UserCmd path is intact.
-		secondaryAttack(true, 0.75f);
-		m_bEmpiresEngineerBuildSelectionInputRequested = true;
-		m_eEmpiresEngineerBuildSelectionState =
-			EmpiresEngineerBuildSelectionState::OBSERVING;
-		if (logger != nullptr)
-			logger->Log(LogLevel::INFO,
-				"Empires engineer build-select=secondary-requested index=%d userid=%d input=normal-secondary-attack-hold",
-				engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict));
-		return;
-	}
-
-	if (itemKnown && buildItem != m_iEmpiresEngineerBuildSelectionLastItem)
-	{
-		if (logger != nullptr)
-			logger->Log(LogLevel::INFO,
-				"Empires engineer build-select=item-transition index=%d userid=%d item_before=%d item_after=%d build_state=%d",
-				engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict),
-				m_iEmpiresEngineerBuildSelectionLastItem, buildItem, buildState);
-		m_iEmpiresEngineerBuildSelectionLastItem = buildItem;
-		m_bEmpiresEngineerBuildSelectionTransitionLogged = true;
-	}
-	if (stateKnown)
-		m_iEmpiresEngineerBuildSelectionLastState = buildState;
-
-	if (m_bEmpiresEngineerBuildSelectionTransitionLogged)
-	{
-		m_pButtons->letGo(IN_ATTACK2);
-		m_iButtons &= ~IN_ATTACK2;
-		if (logger != nullptr)
-			logger->Log(LogLevel::INFO,
-				"Empires engineer build-select=result=PASS index=%d userid=%d item=%d build_state=%d input=normal-secondary-attack-hold",
-				engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict),
-				buildItem, buildState);
-		m_eEmpiresEngineerBuildSelectionState =
-			EmpiresEngineerBuildSelectionState::COMPLETE;
-		return;
-	}
-
-	if (now >= m_flEmpiresEngineerBuildSelectionDeadline)
-		failEmpiresEngineerBuildSelection("selection-state-did-not-change");
 }
 
 void CBotEmpires::failEmpiresEngineerBuildAction(const char* reason)
@@ -1987,21 +1764,21 @@ void CBotEmpires::failEmpiresEngineerBuildAction(const char* reason)
 	if (logger != nullptr)
 	{
 		int highestIndex = -1;
-		const char* const turretClass = m_iEmpiresEngineerBuildActionItem == 2 ?
+		const char* const turretClass = m_engBuildAction.item == 2 ?
 			"emp_building_mlturret" : "emp_building_mgturret";
 		const int turretCount = countEmpiresEngineerTurrets(turretClass, &highestIndex);
 		logger->Log(LogLevel::WARN,
 			"Empires engineer build=result=FAIL index=%d userid=%d state=%d reason=%s frames=%d target_waypoint=%d baseline_turrets=%d current_turrets=%d baseline_max_index=%d current_max_index=%d attack_submitted=%d",
 			engine != nullptr && m_pEdict != nullptr ? engine->IndexOfEdict(m_pEdict) : -1,
 			engine != nullptr && m_pEdict != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
-			static_cast<int>(m_eEmpiresEngineerBuildActionState),
-			reason != nullptr ? reason : "unspecified", m_iEmpiresEngineerBuildActionFrames,
-			m_iEmpiresEngineerBuildActionTargetWaypoint,
-			m_iEmpiresEngineerBuildActionBaselineTurrets, turretCount,
-			m_iEmpiresEngineerBuildActionBaselineMaxIndex, highestIndex,
-			m_bEmpiresEngineerBuildActionAttackSubmitted ? 1 : 0);
+			static_cast<int>(m_engBuildAction.state),
+			reason != nullptr ? reason : "unspecified", m_engBuildAction.frames,
+			m_engBuildAction.targetWaypoint,
+			m_engBuildAction.baselineTurrets, turretCount,
+			m_engBuildAction.baselineMaxIndex, highestIndex,
+			m_engBuildAction.attackSubmitted ? 1 : 0);
 	}
-	m_eEmpiresEngineerBuildActionState =
+	m_engBuildAction.state =
 		EmpiresEngineerBuildActionState::FAILED;
 }
 
@@ -2012,17 +1789,16 @@ bool CBotEmpires::watchdogEmpiresEngineerBuildAction(const char* where)
 {
 	if (!isEmpiresEngineerBuildActionActive() || gpGlobals == nullptr || engine == nullptr || m_pEdict == nullptr)
 		return false;
-	const float over = gpGlobals->curtime - m_flEmpiresEngineerBuildActionDeadline;
+	const float over = gpGlobals->curtime - m_engBuildAction.deadline;
 	if (over < 10.0f)
 		return false;
 	RCBOT_DIAG("[RCBOT2] stall-escalate who=engineer-build stage=3 reason=deadline-missed userid=%d where=%s over=%.0f "
-		"state=%d frames=%d cmdmove=%d vehentry=%d vehaction=%d mortarprobe=%d mortar=%d binoc=%d mine=%d rocket=%d\n",
+		"state=%d frames=%d cmdmove=%d vehentry=%d mortar=%d binoc=%d mine=%d rocket=%d\n",
 		engine->GetPlayerUserId(m_pEdict), where != nullptr ? where : "-", over,
-		static_cast<int>(m_eEmpiresEngineerBuildActionState), m_iEmpiresEngineerBuildActionFrames,
+		static_cast<int>(m_engBuildAction.state), m_engBuildAction.frames,
 		isEmpiresCommanderMoveActive() ? 1 : 0, commanderVehicleEntryActive() ? 1 : 0,
-		isEmpiresVehicleActionActive() ? 1 : 0, isEmpiresMortarProbeActive() ? 1 : 0,
 		isEmpiresMortarActionActive() ? 1 : 0, isEmpiresScoutBinocularActionActive() ? 1 : 0,
-		isEmpiresMineActionActive() ? 1 : 0, m_flEmpiresTurretRocketUntil > 0.0f ? 1 : 0);
+		isEmpiresMineActionActive() ? 1 : 0, m_turretAttack.rocketUntil > 0.0f ? 1 : 0);
 	failEmpiresEngineerBuildAction("deadline-missed");
 	return true;
 }
@@ -2040,13 +1816,13 @@ void CBotEmpires::handleEmpiresEngineerBuildAction()
 		return;
 	}
 
-	++m_iEmpiresEngineerBuildActionFrames;
+	++m_engBuildAction.frames;
 	const float now = gpGlobals->curtime;
 	if (engine->IndexOfEdict(m_pEdict) !=
-		m_iEmpiresEngineerBuildActionExpectedIndex ||
+		m_engBuildAction.expectedIndex ||
 		engine->GetPlayerUserId(m_pEdict) !=
-		m_iEmpiresEngineerBuildActionExpectedUserId ||
-		m_pEdict != m_pEmpiresEngineerBuildActionExpectedEdict)
+		m_engBuildAction.expectedUserId ||
+		m_pEdict != m_engBuildAction.expectedEdict)
 	{
 		failEmpiresEngineerBuildAction("client-identity-changed");
 		return;
@@ -2059,13 +1835,13 @@ void CBotEmpires::handleEmpiresEngineerBuildAction()
 	if (!readEmpiresClass(m_pEdict, classId, classDesired, classDesiredKnown,
 		classPropertyName) || classId != EMP_CLASS_ENGINEER ||
 		m_pPlayerInfo->IsDead() || m_pPlayerInfo->GetHealth() <= 0 ||
-		m_pPlayerInfo->GetTeamIndex() != m_iEmpiresEngineerBuildActionTeam)
+		m_pPlayerInfo->GetTeamIndex() != m_engBuildAction.team)
 	{
 		failEmpiresEngineerBuildAction("bot-no-longer-alive-engineer-or-team-changed");
 		return;
 	}
 
-	const char* kitClassName = m_iEmpiresEngineerBuildActionTeam == EMP_TEAM_NF ?
+	const char* kitClassName = m_engBuildAction.team == EMP_TEAM_NF ?
 		"weapon_emp_nf_engineer_kit" : "weapon_emp_imp_engineer_kit";
 	const edict_t* pCurrentWeapon = CClassInterface::getCurrentWeapon(m_pEdict);
 	const bool kitActive = pCurrentWeapon != nullptr && !pCurrentWeapon->IsFree() &&
@@ -2074,7 +1850,7 @@ void CBotEmpires::handleEmpiresEngineerBuildAction()
 	if (!kitActive)
 	{
 		selectWeaponName(kitClassName);
-		if (now >= m_flEmpiresEngineerBuildActionDeadline)
+		if (now >= m_engBuildAction.deadline)
 			failEmpiresEngineerBuildAction("engineer-kit-selection-timeout");
 		return;
 	}
@@ -2091,33 +1867,33 @@ void CBotEmpires::handleEmpiresEngineerBuildAction()
 		return;
 	}
 
-	if (!m_bEmpiresEngineerBuildActionBaselineLogged)
+	if (!m_engBuildAction.baselineLogged)
 	{
 		logger->Log(LogLevel::INFO,
 			"Empires engineer build=baseline index=%d userid=%d team=%d class=%d class_property=%s weapon=%s item=%d build_state_known=%d build_state=%d target_waypoint=%d target=(%.1f %.1f %.1f) baseline_turrets=%d baseline_max_index=%d deadline=%.3f",
 			engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict),
-			m_iEmpiresEngineerBuildActionTeam, classId,
+			m_engBuildAction.team, classId,
 			classPropertyName != nullptr ? classPropertyName : "<unknown>",
 			kitClassName, buildItem, stateKnown ? 1 : 0, buildState,
-			m_iEmpiresEngineerBuildActionTargetWaypoint,
-			m_vEmpiresEngineerBuildActionTarget.x,
-			m_vEmpiresEngineerBuildActionTarget.y,
-			m_vEmpiresEngineerBuildActionTarget.z,
-			m_iEmpiresEngineerBuildActionBaselineTurrets,
-			m_iEmpiresEngineerBuildActionBaselineMaxIndex,
-			m_flEmpiresEngineerBuildActionDeadline);
-		m_bEmpiresEngineerBuildActionBaselineLogged = true;
+			m_engBuildAction.targetWaypoint,
+			m_engBuildAction.target.x,
+			m_engBuildAction.target.y,
+			m_engBuildAction.target.z,
+			m_engBuildAction.baselineTurrets,
+			m_engBuildAction.baselineMaxIndex,
+			m_engBuildAction.deadline);
+		m_engBuildAction.baselineLogged = true;
 	}
 
-	const int wantBuildItem = m_iEmpiresEngineerBuildActionItem == 2 ? 2 : 1;
+	const int wantBuildItem = m_engBuildAction.item == 2 ? 2 : 1;
 	const char* const wantTurretClass = wantBuildItem == 2 ?
 		"emp_building_mlturret" : "emp_building_mgturret";
-	if (m_eEmpiresEngineerBuildActionState ==
+	if (m_engBuildAction.state ==
 		EmpiresEngineerBuildActionState::WAITING_FOR_ACTIVE)
 	{
 		if (buildItem != wantBuildItem)
 		{
-			if (!m_bEmpiresEngineerBuildActionCommandRequested)
+			if (!m_engBuildAction.commandRequested)
 			{
 				if (helpers == nullptr)
 				{
@@ -2126,8 +1902,8 @@ void CBotEmpires::handleEmpiresEngineerBuildAction()
 				}
 				const char* const selectCmd = wantBuildItem == 2 ? "engSelect 2\n" : "engSelect 1\n";
 				helpers->ClientCommand(m_pEdict, selectCmd);
-				m_bEmpiresEngineerBuildActionCommandRequested = true;
-				m_eEmpiresEngineerBuildActionState =
+				m_engBuildAction.commandRequested = true;
+				m_engBuildAction.state =
 					EmpiresEngineerBuildActionState::WAITING_FOR_SELECTION;
 				if (logger != nullptr)
 					logger->Log(LogLevel::INFO,
@@ -2136,7 +1912,7 @@ void CBotEmpires::handleEmpiresEngineerBuildAction()
 			}
 			return;
 		}
-		m_eEmpiresEngineerBuildActionState =
+		m_engBuildAction.state =
 			EmpiresEngineerBuildActionState::WAITING_FOR_SELECTION;
 	}
 
@@ -2145,25 +1921,25 @@ void CBotEmpires::handleEmpiresEngineerBuildAction()
 	// turret is the authoritative success signal; do not turn that normal
 	// post-build state back into a selection failure.
 	if (buildItem != wantBuildItem &&
-		m_eEmpiresEngineerBuildActionState !=
+		m_engBuildAction.state !=
 			EmpiresEngineerBuildActionState::OBSERVING_RESULT)
 	{
-		if (now >= m_flEmpiresEngineerBuildActionDeadline)
+		if (now >= m_engBuildAction.deadline)
 			failEmpiresEngineerBuildAction("build-item-did-not-apply");
 		return;
 	}
 
-	if (!m_bEmpiresEngineerBuildActionSelectionLogged)
+	if (!m_engBuildAction.selectionLogged)
 	{
 		if (logger != nullptr)
 			logger->Log(LogLevel::INFO,
 				"Empires engineer build=selection-applied index=%d userid=%d item=%d build_state_known=%d build_state=%d",
 				engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict),
 				buildItem, stateKnown ? 1 : 0, buildState);
-		m_bEmpiresEngineerBuildActionSelectionLogged = true;
+		m_engBuildAction.selectionLogged = true;
 	}
 
-	if (m_eEmpiresEngineerBuildActionState ==
+	if (m_engBuildAction.state ==
 		EmpiresEngineerBuildActionState::WAITING_FOR_SELECTION)
 	{
 		// Aim at a current loaded waypoint. The Engineer kit's own trace and
@@ -2171,12 +1947,12 @@ void CBotEmpires::handleEmpiresEngineerBuildAction()
 		// angles or build state directly. The normal look code is smoothed, so
 		// wait for convergence before submitting Primary; firing in the same
 		// frame as the first look request can trace behind the bot.
-		setLookVector(m_vEmpiresEngineerBuildActionTarget);
+		setLookVector(m_engBuildAction.target);
 		setLookAtTask(LOOK_VECTOR);
 		doLook();
 		const Vector eye = getEyePosition();
 		QAngle desiredAngles;
-		VectorAngles(m_vEmpiresEngineerBuildActionTarget - eye, desiredAngles);
+		VectorAngles(m_engBuildAction.target - eye, desiredAngles);
 		CBotGlobals::fixFloatAngle(&desiredAngles.x);
 		CBotGlobals::fixFloatAngle(&desiredAngles.y);
 		auto angleDelta = [](float current, float desired) -> float
@@ -2199,7 +1975,7 @@ void CBotEmpires::handleEmpiresEngineerBuildAction()
 			if (m_pButtons != nullptr)
 				m_pButtons->letGo(IN_ATTACK);
 			m_iButtons &= ~IN_ATTACK;
-			if (now >= m_flEmpiresEngineerBuildActionDeadline)
+			if (now >= m_engBuildAction.deadline)
 				failEmpiresEngineerBuildAction("aim-convergence-timeout");
 			return;
 		}
@@ -2232,9 +2008,9 @@ void CBotEmpires::handleEmpiresEngineerBuildAction()
 				"Empires engineer build=trace index=%d userid=%d eye=(%.1f %.1f %.1f) view=(%.2f %.2f %.2f) target=(%.1f %.1f %.1f) fraction=%.3f end=(%.1f %.1f %.1f) hit_index=%d hit_class=%s startsolid=%d allsolid=%d",
 				engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict),
 				eye.x, eye.y, eye.z, m_vViewAngles.x, m_vViewAngles.y,
-				m_vViewAngles.z, m_vEmpiresEngineerBuildActionTarget.x,
-				m_vEmpiresEngineerBuildActionTarget.y,
-				m_vEmpiresEngineerBuildActionTarget.z,
+				m_vViewAngles.z, m_engBuildAction.target.x,
+				m_engBuildAction.target.y,
+				m_engBuildAction.target.z,
 				trace != nullptr ? trace->fraction : -1.0f,
 				trace != nullptr ? trace->endpos.x : 0.0f,
 				trace != nullptr ? trace->endpos.y : 0.0f,
@@ -2246,22 +2022,22 @@ void CBotEmpires::handleEmpiresEngineerBuildAction()
 				trace != nullptr && trace->allsolid ? 1 : 0);
 		}
 		primaryAttack(true, 0.35f);
-		m_eEmpiresEngineerBuildActionState =
+		m_engBuildAction.state =
 			EmpiresEngineerBuildActionState::OBSERVING_RESULT;
 		if (logger != nullptr)
 			logger->Log(LogLevel::INFO,
 				"Empires engineer build=attack-requested index=%d userid=%d target_waypoint=%d target=(%.1f %.1f %.1f) input=normal-primary-attack-hold",
 				engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict),
-				m_iEmpiresEngineerBuildActionTargetWaypoint,
-				m_vEmpiresEngineerBuildActionTarget.x,
-				m_vEmpiresEngineerBuildActionTarget.y,
-				m_vEmpiresEngineerBuildActionTarget.z);
+				m_engBuildAction.targetWaypoint,
+				m_engBuildAction.target.x,
+				m_engBuildAction.target.y,
+				m_engBuildAction.target.z);
 		return;
 	}
 
 	int highestIndex = -1;
 	const int turretCount = countEmpiresEngineerTurrets(wantTurretClass, &highestIndex);
-	if (turretCount > m_iEmpiresEngineerBuildActionBaselineTurrets)
+	if (turretCount > m_engBuildAction.baselineTurrets)
 	{
 		int resultIndex = -1;
 		const char* resultClassName = "<unknown>";
@@ -2284,7 +2060,7 @@ void CBotEmpires::handleEmpiresEngineerBuildAction()
 				std::strcmp(className, wantTurretClass) != 0)
 				continue;
 			const int index = engine->IndexOfEdict(pBuilding);
-			if (index > m_iEmpiresEngineerBuildActionBaselineMaxIndex)
+			if (index > m_engBuildAction.baselineMaxIndex)
 			{
 				resultBuilding = pBuilding;
 				resultIndex = index;
@@ -2296,7 +2072,7 @@ void CBotEmpires::handleEmpiresEngineerBuildAction()
 			}
 		}
 
-		m_iEmpiresEngineerBuildActionResultIndex = resultIndex;
+		m_engBuildAction.resultIndex = resultIndex;
 		if (resultBuilding != nullptr && logger != nullptr && engine != nullptr &&
 			gpGlobals != nullptr)
 		{
@@ -2433,17 +2209,17 @@ void CBotEmpires::handleEmpiresEngineerBuildAction()
 				traceHitFullyBuiltKnown ? (traceHitFullyBuilt ? 1 : 0) :
 				buildingFullyBuiltKnown ? buildingFullyBuilt : -1;
 			const bool traceStateChanged =
-				m_iEmpiresEngineerBuildActionLastTraceIndex != traceHitIndex ||
-				m_iEmpiresEngineerBuildActionLastTraceOwner != ownerHandle ||
-				m_iEmpiresEngineerBuildActionLastTraceMoveParent != moveParent ||
-				m_iEmpiresEngineerBuildActionLastTraceParent != parent ||
-				m_iEmpiresEngineerBuildActionLastTraceInfoOwner != infoOwner ||
-				m_iEmpiresEngineerBuildActionLastTraceInfoParent != infoParent ||
-				m_iEmpiresEngineerBuildActionLastTraceInfoMoveParent != infoMoveParent ||
-				m_iEmpiresEngineerBuildActionLastTraceInfoRootMoveParent != infoRootMoveParent ||
-				m_iEmpiresEngineerBuildActionLastTraceHealth != effectiveHealth ||
-				m_iEmpiresEngineerBuildActionLastTraceMaxHealth != effectiveMaxHealth ||
-				m_iEmpiresEngineerBuildActionLastTraceFullyBuilt != effectiveFullyBuilt;
+				m_engBuildAction.lastTraceIndex != traceHitIndex ||
+				m_engBuildAction.lastTraceOwner != ownerHandle ||
+				m_engBuildAction.lastTraceMoveParent != moveParent ||
+				m_engBuildAction.lastTraceParent != parent ||
+				m_engBuildAction.lastTraceInfoOwner != infoOwner ||
+				m_engBuildAction.lastTraceInfoParent != infoParent ||
+				m_engBuildAction.lastTraceInfoMoveParent != infoMoveParent ||
+				m_engBuildAction.lastTraceInfoRootMoveParent != infoRootMoveParent ||
+				m_engBuildAction.lastTraceHealth != effectiveHealth ||
+				m_engBuildAction.lastTraceMaxHealth != effectiveMaxHealth ||
+				m_engBuildAction.lastTraceFullyBuilt != effectiveFullyBuilt;
 			if (traceStateChanged)
 			{
 				logger->Log(LogLevel::INFO,
@@ -2471,23 +2247,23 @@ void CBotEmpires::handleEmpiresEngineerBuildAction()
 					playerButtonsKnown ? 1 : 0, playerButtons,
 					playerButtonPressedKnown ? 1 : 0, playerButtonPressed, m_iButtons);
 			}
-			m_iEmpiresEngineerBuildActionLastTraceIndex = traceHitIndex;
-			m_iEmpiresEngineerBuildActionLastTraceOwner = ownerHandle;
-			m_iEmpiresEngineerBuildActionLastTraceMoveParent = moveParent;
-			m_iEmpiresEngineerBuildActionLastTraceParent = parent;
-			m_iEmpiresEngineerBuildActionLastTraceInfoOwner = infoOwner;
-			m_iEmpiresEngineerBuildActionLastTraceInfoParent = infoParent;
-			m_iEmpiresEngineerBuildActionLastTraceInfoMoveParent = infoMoveParent;
-			m_iEmpiresEngineerBuildActionLastTraceInfoRootMoveParent = infoRootMoveParent;
-			m_iEmpiresEngineerBuildActionLastTraceHealth = effectiveHealth;
-			m_iEmpiresEngineerBuildActionLastTraceMaxHealth = effectiveMaxHealth;
-			m_iEmpiresEngineerBuildActionLastTraceFullyBuilt = effectiveFullyBuilt;
+			m_engBuildAction.lastTraceIndex = traceHitIndex;
+			m_engBuildAction.lastTraceOwner = ownerHandle;
+			m_engBuildAction.lastTraceMoveParent = moveParent;
+			m_engBuildAction.lastTraceParent = parent;
+			m_engBuildAction.lastTraceInfoOwner = infoOwner;
+			m_engBuildAction.lastTraceInfoParent = infoParent;
+			m_engBuildAction.lastTraceInfoMoveParent = infoMoveParent;
+			m_engBuildAction.lastTraceInfoRootMoveParent = infoRootMoveParent;
+			m_engBuildAction.lastTraceHealth = effectiveHealth;
+			m_engBuildAction.lastTraceMaxHealth = effectiveMaxHealth;
+			m_engBuildAction.lastTraceFullyBuilt = effectiveFullyBuilt;
 		}
-		if (m_bEmpiresEngineerBuildActionRequireFullHealth)
+		if (m_engBuildAction.requireFullHealth)
 		{
 			if (resultIndex < 0)
 			{
-				if (now >= m_flEmpiresEngineerBuildActionDeadline)
+				if (now >= m_engBuildAction.deadline)
 					failEmpiresEngineerBuildAction(
 						"new-mg-turret-index-unavailable");
 				return;
@@ -2504,23 +2280,23 @@ void CBotEmpires::handleEmpiresEngineerBuildAction()
 						engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict),
 						resultIndex, resultClassName, resultTeam, resultOwner,
 						resultHealth, resultMaxHealth,
-						m_iEmpiresEngineerBuildActionTargetWaypoint,
-						m_iEmpiresEngineerBuildActionBaselineTurrets, turretCount,
-						m_iEmpiresEngineerBuildActionBaselineMaxIndex, highestIndex,
-						m_iEmpiresEngineerBuildActionFrames);
-				m_eEmpiresEngineerBuildActionState =
+						m_engBuildAction.targetWaypoint,
+						m_engBuildAction.baselineTurrets, turretCount,
+						m_engBuildAction.baselineMaxIndex, highestIndex,
+						m_engBuildAction.frames);
+				m_engBuildAction.state =
 					EmpiresEngineerBuildActionState::COMPLETE;
 				return;
 			}
 
-			if (now >= m_flEmpiresEngineerBuildActionDeadline)
+			if (now >= m_engBuildAction.deadline)
 			{
 				failEmpiresEngineerBuildAction(
 					"building-health-did-not-reach-max");
 				return;
 			}
 
-			if (!m_bEmpiresEngineerBuildActionResultObservedLogged &&
+			if (!m_engBuildAction.resultObservedLogged &&
 				logger != nullptr)
 			{
 				logger->Log(LogLevel::INFO,
@@ -2528,7 +2304,7 @@ void CBotEmpires::handleEmpiresEngineerBuildAction()
 					engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict),
 					resultIndex, resultClassName, resultTeam, resultOwner,
 					resultHealth, resultMaxHealth);
-				m_bEmpiresEngineerBuildActionResultObservedLogged = true;
+				m_engBuildAction.resultObservedLogged = true;
 			}
 
 			// Empires clears the selected build item after placement. Keep that
@@ -2544,7 +2320,7 @@ void CBotEmpires::handleEmpiresEngineerBuildAction()
 				return;
 			}
 
-			if (!m_bEmpiresEngineerBuildActionCompletionCommandRequested &&
+			if (!m_engBuildAction.completionCommandRequested &&
 				logger != nullptr)
 			{
 				logger->Log(LogLevel::INFO,
@@ -2552,8 +2328,8 @@ void CBotEmpires::handleEmpiresEngineerBuildAction()
 					engine->IndexOfEdict(m_pEdict),
 					engine->GetPlayerUserId(m_pEdict), buildItem);
 			}
-			m_bEmpiresEngineerBuildActionCompletionCommandRequested = true;
-			setLookVector(m_vEmpiresEngineerBuildActionTarget);
+			m_engBuildAction.completionCommandRequested = true;
+			setLookVector(m_engBuildAction.target);
 			setLookAtTask(LOOK_VECTOR);
 			doLook();
 			primaryAttack(true, 0.35f);
@@ -2566,16 +2342,16 @@ void CBotEmpires::handleEmpiresEngineerBuildAction()
 				"Empires engineer build=result=PASS index=%d userid=%d building_index=%d building_class=%s building_team=%d owner_index=%d health=%d max_health=%d target_waypoint=%d baseline_turrets=%d current_turrets=%d baseline_max_index=%d current_max_index=%d frames=%d input=normal-primary-attack",
 				engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict),
 				resultIndex, resultClassName, resultTeam, resultOwner, resultHealth,
-				resultMaxHealth, m_iEmpiresEngineerBuildActionTargetWaypoint,
-				m_iEmpiresEngineerBuildActionBaselineTurrets, turretCount,
-				m_iEmpiresEngineerBuildActionBaselineMaxIndex, highestIndex,
-				m_iEmpiresEngineerBuildActionFrames);
-		m_eEmpiresEngineerBuildActionState =
+				resultMaxHealth, m_engBuildAction.targetWaypoint,
+				m_engBuildAction.baselineTurrets, turretCount,
+				m_engBuildAction.baselineMaxIndex, highestIndex,
+				m_engBuildAction.frames);
+		m_engBuildAction.state =
 			EmpiresEngineerBuildActionState::COMPLETE;
 		return;
 	}
 
-	if (now >= m_flEmpiresEngineerBuildActionDeadline)
+	if (now >= m_engBuildAction.deadline)
 	{
 		int built = -1, allotted = -1, item = -1, commander = -1, clip = -1;
 		const bool builtKnown = readEmpiresDebugIntProperty(m_pEdict, "m_iEngineerTurretsBuilt", built);
@@ -2623,18 +2399,18 @@ void CBotEmpires::failEmpiresEngineerRepairAction(const char* reason)
 			"Empires engineer repair=result=FAIL index=%d userid=%d building_index=%d health_before=%d health_last=%d max_health=%d frames=%d distance=%.1f reason=%s",
 			engine != nullptr && m_pEdict != nullptr ? engine->IndexOfEdict(m_pEdict) : -1,
 			engine != nullptr && m_pEdict != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
-			m_iEmpiresEngineerRepairActionBuildingIndex,
-			m_iEmpiresEngineerRepairActionHealthBefore,
-			m_iEmpiresEngineerRepairActionHealthLast,
-			m_iEmpiresEngineerRepairActionMaxHealth,
-			m_iEmpiresEngineerRepairActionFrames,
-			m_pEmpiresEngineerRepairActionBuilding != nullptr ?
-				distanceFrom(const_cast<edict_t*>(m_pEmpiresEngineerRepairActionBuilding)) : -1.0f,
+			m_engRepairAction.buildingIndex,
+			m_engRepairAction.healthBefore,
+			m_engRepairAction.healthLast,
+			m_engRepairAction.maxHealth,
+			m_engRepairAction.frames,
+			m_engRepairAction.building != nullptr ?
+				distanceFrom(const_cast<edict_t*>(m_engRepairAction.building)) : -1.0f,
 			reason != nullptr ? reason : "unspecified");
 	}
-	m_eEmpiresEngineerRepairActionState =
+	m_engRepairAction.state =
 		EmpiresEngineerRepairActionState::FAILED;
-	m_bEmpiresEngineerRepairActionRequireFullHealth = false;
+	m_engRepairAction.requireFullHealth = false;
 }
 
 void CBotEmpires::handleEmpiresEngineerRepairAction()
@@ -2644,19 +2420,19 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 
 	if (engine == nullptr || gpGlobals == nullptr || m_pEdict == nullptr ||
 		m_pEdict->IsFree() || m_pPlayerInfo == nullptr || m_pController == nullptr ||
-		m_pButtons == nullptr || m_pEmpiresEngineerRepairActionBuilding == nullptr)
+		m_pButtons == nullptr || m_engRepairAction.building == nullptr)
 	{
 		failEmpiresEngineerRepairAction("runtime-prerequisite-invalid");
 		return;
 	}
 
-	++m_iEmpiresEngineerRepairActionFrames;
+	++m_engRepairAction.frames;
 	const float now = gpGlobals->curtime;
 	if (engine->IndexOfEdict(m_pEdict) !=
-		m_iEmpiresEngineerRepairActionExpectedIndex ||
+		m_engRepairAction.expectedIndex ||
 		engine->GetPlayerUserId(m_pEdict) !=
-		m_iEmpiresEngineerRepairActionExpectedUserId ||
-		m_pEdict != m_pEmpiresEngineerRepairActionExpectedEdict)
+		m_engRepairAction.expectedUserId ||
+		m_pEdict != m_engRepairAction.expectedEdict)
 	{
 		failEmpiresEngineerRepairAction("client-identity-changed");
 		return;
@@ -2673,16 +2449,16 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 	}();
 	if (classId != EMP_CLASS_ENGINEER || m_pPlayerInfo->IsDead() ||
 		m_pPlayerInfo->GetHealth() <= 0 ||
-		m_pPlayerInfo->GetTeamIndex() != m_iEmpiresEngineerRepairActionTeam)
+		m_pPlayerInfo->GetTeamIndex() != m_engRepairAction.team)
 	{
 		failEmpiresEngineerRepairAction("bot-no-longer-alive-engineer-or-team-changed");
 		return;
 	}
 
 	edict_t* pBuilding = const_cast<edict_t*>(
-		m_pEmpiresEngineerRepairActionBuilding);
+		m_engRepairAction.building);
 	if (pBuilding->IsFree() || pBuilding->GetClassName() == nullptr ||
-		CClassInterface::getTeam(pBuilding) != m_iEmpiresEngineerRepairActionTeam)
+		CClassInterface::getTeam(pBuilding) != m_engRepairAction.team)
 	{
 		failEmpiresEngineerRepairAction("building-invalid-or-team-changed");
 		return;
@@ -2740,13 +2516,13 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 		failEmpiresEngineerRepairAction("building-recycling");
 		return;
 	}
-	if (health >= maxHealth && !m_bEmpiresEngineerRepairActionRequireFullHealth)
+	if (health >= maxHealth && !m_engRepairAction.requireFullHealth)
 	{
 		failEmpiresEngineerRepairAction("building-already-full-health");
 		return;
 	}
 
-	const char* kitClassName = m_iEmpiresEngineerRepairActionTeam == EMP_TEAM_NF ?
+	const char* kitClassName = m_engRepairAction.team == EMP_TEAM_NF ?
 		"weapon_emp_nf_engineer_kit" : "weapon_emp_imp_engineer_kit";
 	const edict_t* pCurrentWeapon = CClassInterface::getCurrentWeapon(m_pEdict);
 	const bool kitActive = pCurrentWeapon != nullptr && !pCurrentWeapon->IsFree() &&
@@ -2877,12 +2653,12 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 	const bool topShotParentKnown = topShotHit != nullptr &&
 		readEmpiresWeaponHandleProperty(topShotHit, "m_hParent",
 			topShotParent);
-	const ICollideable* barracksCollision = pBuilding == m_hEmpiresBarracksRepair.get() ?
+	const ICollideable* barracksCollision = pBuilding == m_engRepairAction.barracks.get() ?
 		pBuilding->GetCollideable() : nullptr;
-	Vector kitAim = m_vEmpiresKitAim;
+	Vector kitAim = m_buildAssign.kitAim;
 	const bool kitAimFound = findEmpiresKitAim(pBuilding, eye, kitAim,
-		m_iEmpiresEngineerRepairActionFrames > 1, barracksCollision != nullptr);
-	m_vEmpiresKitAim = kitAim;
+		m_engRepairAction.frames > 1, barracksCollision != nullptr);
+	m_buildAssign.kitAim = kitAim;
 	if (kitAimFound)
 	{
 		setLookVector(kitAim);
@@ -2948,8 +2724,8 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 	// receives a normal attack command, but it is not yet known whether the
 	// command's view is actually aimed at the logical building. Sample this at
 	// low frequency without changing the command or action state.
-	if (logger != nullptr && (m_iEmpiresEngineerRepairActionFrames == 1 ||
-		m_iEmpiresEngineerRepairActionFrames % 30 == 0))
+	if (logger != nullptr && (m_engRepairAction.frames == 1 ||
+		m_engRepairAction.frames % 30 == 0))
 	{
 		QAngle desiredAngles;
 		VectorAngles(repairAim - eye, desiredAngles);
@@ -2986,7 +2762,7 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 			// is not known yet.  Index only the live datamap once for this bounded
 			// diagnostic; this is evidence collection, not a production property
 			// lookup and does not read or write by guessed offset.
-			if (m_iEmpiresEngineerRepairActionFrames == 1)
+			if (m_engRepairAction.frames == 1)
 			{
 				IServerUnknown* pPlayerUnknown = m_pEdict->GetUnknown();
 				CBaseEntity* pPlayerEntity = pPlayerUnknown != nullptr ?
@@ -3070,9 +2846,9 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 			pBuildingCollision->GetSolidFlags() : -1;
 		logger->Log(LogLevel::INFO,
 			"Empires engineer repair=aim-telemetry frame=%d index=%d userid=%d target_index=%d target_class=%s scheduled_view=(%.2f %.2f %.2f) lastcmd_view=(%.2f %.2f %.2f) desired_view=(%.2f %.2f %.2f) view_error=(%.2f %.2f) lastcmd_buttons=0x%x flags=0x%x on_ground=%d ducking=%d fakeclient_identity=%d teamnum_known=%d teamnum=%d viewray_fraction=%.3f viewray_index=%d viewray_class=%s building_collision_group=%d building_solid=%d building_solid_flags=0x%x shots_fired_known=%d shots_fired=%d amount_to_repair_known=%d amount_to_repair=%.3f engineer_build_item_known=%d engineer_build_item=%d engineer_build_state_known=%d engineer_build_state=%d kit_clip_known=%d kit_clip=%d",
-			m_iEmpiresEngineerRepairActionFrames, engine->IndexOfEdict(m_pEdict),
+			m_engRepairAction.frames, engine->IndexOfEdict(m_pEdict),
 			engine->GetPlayerUserId(m_pEdict),
-			m_iEmpiresEngineerRepairActionBuildingIndex,
+			m_engRepairAction.buildingIndex,
 			pBuilding->GetClassName() != nullptr ? pBuilding->GetClassName() : "<unknown>",
 			m_vViewAngles.x, m_vViewAngles.y, m_vViewAngles.z,
 			lastCommand.viewangles.x, lastCommand.viewangles.y,
@@ -3133,33 +2909,33 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 	{
 		m_fForwardSpeed = 250.0f;
 		// Keep the action alive while the distance shrinks.
-		if (m_flEmpiresEngineerRepairApproachLast <= 0.0f ||
-			viewHitDistance < m_flEmpiresEngineerRepairApproachLast - 1.0f)
-			m_flEmpiresEngineerRepairActionDeadline =
-				(std::max)(m_flEmpiresEngineerRepairActionDeadline, now + 3.0f);
-		m_flEmpiresEngineerRepairApproachLast = viewHitDistance;
+		if (m_engRepairAction.approachLast <= 0.0f ||
+			viewHitDistance < m_engRepairAction.approachLast - 1.0f)
+			m_engRepairAction.deadline =
+				(std::max)(m_engRepairAction.deadline, now + 3.0f);
+		m_engRepairAction.approachLast = viewHitDistance;
 	}
 	else
-		m_flEmpiresEngineerRepairApproachLast = 0.0f;
+		m_engRepairAction.approachLast = 0.0f;
 
 	if (!kitActive)
 	{
-		if (now >= m_flEmpiresEngineerRepairActionDeadline)
+		if (now >= m_engRepairAction.deadline)
 			failEmpiresEngineerRepairAction("engineer-kit-selection-timeout");
 		return;
 	}
 
-	if (m_eEmpiresEngineerRepairActionState ==
+	if (m_engRepairAction.state ==
 		EmpiresEngineerRepairActionState::WAITING_FOR_ACTIVE)
 	{
-		m_eEmpiresEngineerRepairActionState =
+		m_engRepairAction.state =
 			EmpiresEngineerRepairActionState::REPAIRING;
 		if (logger != nullptr)
 		{
 			logger->Log(LogLevel::INFO,
 				"Empires engineer repair=aim index=%d userid=%d building_index=%d eye=(%.1f,%.1f,%.1f) center=(%.1f,%.1f,%.1f) surface=(%.1f,%.1f,%.1f) top=(%.1f,%.1f,%.1f) view=(%.1f,%.1f,%.1f) center_visible=%d surface_visible=%d top_visible=%d selected=%s center_shot_fraction=%.3f center_shot_index=%d center_shot_class=%s surface_shot_fraction=%.3f surface_shot_index=%d surface_shot_class=%s top_shot_fraction=%.3f top_shot_index=%d top_shot_class=%s",
 				engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict),
-				m_iEmpiresEngineerRepairActionBuildingIndex,
+				m_engRepairAction.buildingIndex,
 				eye.x, eye.y, eye.z, centerAim.x, centerAim.y, centerAim.z,
 				surfaceAim.x, surfaceAim.y, surfaceAim.z,
 				topAim.x, topAim.y, topAim.z,
@@ -3205,7 +2981,7 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 			logger->Log(LogLevel::INFO,
 				"Empires engineer repair=started index=%d userid=%d building_index=%d building_class=%s distance=%.1f health=%d max_health=%d fully_built_known=%d fully_built=%d disabled_known=%d disabled=%d temp_disabled_known=%d temp_disabled=%d sabotaged_known=%d sabotaged=%d recycling_known=%d recycling=%d damaged_known=%d damaged=%d can_be_sabotaged_known=%d can_be_sabotaged=%d has_owner_known=%d has_owner=%d had_owner_known=%d had_owner=%d team_owner_known=%d team_owner=%d disabled_value_known=%d disabled_value=%d active_weapon=%s clip1_known=%d clip1=%d",
 				engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict),
-				m_iEmpiresEngineerRepairActionBuildingIndex,
+				m_engRepairAction.buildingIndex,
 				pBuilding->GetClassName(), distanceFrom(pBuilding), health, maxHealth,
 				fullyBuiltKnown ? 1 : 0, fullyBuilt ? 1 : 0,
 				disabledKnown ? 1 : 0, disabled ? 1 : 0,
@@ -3224,29 +3000,29 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 		return;
 	}
 
-	if (barracksCollision != nullptr && health < m_iEmpiresEngineerRepairActionHealthLast)
-		m_iEmpiresEngineerRepairActionHealthLast = health;
-	if (health > m_iEmpiresEngineerRepairActionHealthLast)
+	if (barracksCollision != nullptr && health < m_engRepairAction.healthLast)
+		m_engRepairAction.healthLast = health;
+	if (health > m_engRepairAction.healthLast)
 	{
 		if (logger != nullptr)
 			logger->Log(LogLevel::INFO,
 				"Empires engineer repair=progress index=%d userid=%d building_index=%d health=%d max_health=%d delta=%d",
 				engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict),
-				m_iEmpiresEngineerRepairActionBuildingIndex, health, maxHealth,
-				health - m_iEmpiresEngineerRepairActionHealthLast);
-		m_iEmpiresEngineerRepairActionHealthLast = health;
-		m_bEmpiresEngineerRepairActionProgressLogged = true;
+				m_engRepairAction.buildingIndex, health, maxHealth,
+				health - m_engRepairAction.healthLast);
+		m_engRepairAction.healthLast = health;
+		m_engRepairAction.progressLogged = true;
 		// Building to full health takes longer than one window; progress keeps it open.
-		if (m_bEmpiresEngineerRepairActionRequireFullHealth)
+		if (m_engRepairAction.requireFullHealth)
 		{
 			const float rate = EmpiresIsEngibot(m_pEdict) ? rcbot_empires_engibot_build_rate.GetFloat() : 1.0f;
 			const float scale = rate < 0.99f ? (1.0f / (std::max)(0.2f, rate)) : 1.0f;
-			m_flEmpiresEngineerRepairActionDeadline = now + 12.0f * scale;
+			m_engRepairAction.deadline = now + 12.0f * scale;
 		}
 	}
 
-	if (health > m_iEmpiresEngineerRepairActionHealthBefore &&
-		(!m_bEmpiresEngineerRepairActionRequireFullHealth || health >= maxHealth))
+	if (health > m_engRepairAction.healthBefore &&
+		(!m_engRepairAction.requireFullHealth || health >= maxHealth))
 	{
 		m_pButtons->letGo(IN_ATTACK);
 		m_iButtons &= ~IN_ATTACK;
@@ -3254,16 +3030,16 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 			logger->Log(LogLevel::INFO,
 				"Empires engineer repair=result=PASS index=%d userid=%d building_index=%d health_before=%d health_after=%d max_health=%d frames=%d input=normal-primary-attack",
 				engine->IndexOfEdict(m_pEdict), engine->GetPlayerUserId(m_pEdict),
-				m_iEmpiresEngineerRepairActionBuildingIndex,
-				m_iEmpiresEngineerRepairActionHealthBefore, health, maxHealth,
-				m_iEmpiresEngineerRepairActionFrames);
-		m_eEmpiresEngineerRepairActionState =
+				m_engRepairAction.buildingIndex,
+				m_engRepairAction.healthBefore, health, maxHealth,
+				m_engRepairAction.frames);
+		m_engRepairAction.state =
 			EmpiresEngineerRepairActionState::COMPLETE;
-		m_bEmpiresEngineerRepairActionRequireFullHealth = false;
+		m_engRepairAction.requireFullHealth = false;
 		return;
 	}
 
-	if (now >= m_flEmpiresEngineerRepairActionDeadline)
+	if (now >= m_engRepairAction.deadline)
 	{
 		failEmpiresEngineerRepairAction("repair-health-did-not-increase");
 		return;
@@ -3277,12 +3053,12 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 	{
 		m_pButtons->letGo(IN_ATTACK);
 		m_iButtons &= ~IN_ATTACK;
-		if (now >= m_flEmpiresEngineerRepairDeselectNext && helpers != nullptr)
+		if (now >= m_engRepairAction.deselectNext && helpers != nullptr)
 		{
-			m_flEmpiresEngineerRepairDeselectNext = now + 0.5f;
+			m_engRepairAction.deselectNext = now + 0.5f;
 			helpers->ClientCommand(m_pEdict, "engSelect 0\n");
 			RCBOT_DIAG("[RCBOT2] engineer-repair deselect userid=%d item=%d building=%d\n",
-				engine->GetPlayerUserId(m_pEdict), selectedItem, m_iEmpiresEngineerRepairActionBuildingIndex);
+				engine->GetPlayerUserId(m_pEdict), selectedItem, m_engRepairAction.buildingIndex);
 		}
 		return;
 	}

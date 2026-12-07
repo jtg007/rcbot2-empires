@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# A/B for rcbot_empires_threat_map: 10-bot matches at 1x under real economy rules (DEV_PRE from
-# dev_econ.sh: resources x1, research from 0, plus rcbot_empires_vehicle_vf_grace 0 for immediate
-# vehicle comparisons), alternating map off (A) / on (B), then the A/B table
+# A/B for rcbot_empires_threat_map: 10-bot matches at 1x under real economy rules (DEV_REAL_ECON=1
+# sets both DEV_SERVER_CFG for the real map-start pool and DEV_PRE, plus rcbot_empires_vehicle_vf_grace 0
+# for immediate vehicle comparisons), alternating map off (A) / on (B), then the A/B table
 # (scripts/threat_ab_summary.py: map cost, hurt cover, engineer stalls at enemy vehicles, kills,
 # STUCK, idle, MATCH_FLOW). Runs one after another on DEV_PORT (default 49925).
 # Usage: scripts/dev_threat_ab.sh [map] [minutes] [pairs]   (default emp_crossroads 18 1)
@@ -15,7 +15,6 @@ fi
 MAP="${1:-emp_crossroads}"
 MINUTES="${2:-18}"
 PAIRS="${3:-1}"
-ECON="rcbot_empires_vehicle_vf_grace 0;emp_sv_resource_multiplier_be 1;emp_sv_resource_multiplier_nf 1;emp_sv_refinery_multiplier 1;emp_sv_research_complete 0;emp_sv_research_multiplier 1;emp_sv_debug_build_vehicles 0;emp_sv_respawn_penalty 10;emp_sv_commander_freeze_time 60"
 runs=()
 built=0
 for ((p = 1; p <= PAIRS; ++p)); do
@@ -24,7 +23,8 @@ for ((p = 1; p <= PAIRS; ++p)); do
     # Build once, then the same .so for every run of the comparison.
     skip=$(( built ? 1 : ${DEV_SKIP_BUILD:-0} ))
     echo "== pair $p side $( ((side)) && echo B || echo A ) (rcbot_empires_threat_map $side)"
-    DEV_SKIP_BUILD="$skip" DEV_PRE="$ECON;rcbot_empires_threat_map $side${DEV_PRE:+;$DEV_PRE}" \
+    DEV_REAL_ECON=1 DEV_SKIP_BUILD="$skip" \
+      DEV_PRE="rcbot_empires_vehicle_vf_grace 0;rcbot_empires_threat_map $side${DEV_PRE:+;$DEV_PRE}" \
       "$ROOT/scripts/dev_team_match.sh" "$MAP" "$MINUTES" >"$OUT" 2>&1 || true
     built=1
     run="$(sed -nE 's/^== Team director \((.*)\)$/\1/p' "$OUT" | head -n 1)"

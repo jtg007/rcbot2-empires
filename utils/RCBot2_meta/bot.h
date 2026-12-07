@@ -490,13 +490,6 @@ public:
 	virtual bool allowStuckHop () const { return true; }
 	virtual void currentlyDead ();
 
-	// A narrowly scoped lifecycle escape hatch for bots that are deliberately
-	// attached to an engine fake client before game-specific initialization is
-	// implemented. Normal bots return false and retain the existing lifecycle.
-	virtual bool isBootstrapOnly () const { return false; }
-	// Any bot attached without normal setup (currently the Empires bootstrap
-	// client); normal bot loops skip these.
-	virtual bool isControlledTestOnly () const { return isBootstrapOnly(); }
 	virtual bool suppressBotThink () { return false; }
 
 	/*
@@ -1343,19 +1336,9 @@ public:
 
 	static bool createBot (const char *szClass, const char *szTeam, const char *szName, int *outSlot = nullptr);
 	static int createDefaultBot(const char* szName);
-	static bool createEmpiresBootstrapBot();
-	static bool removeEmpiresBootstrapBot();
 
 	static int numBots ();
-	static bool hasBootstrapOnlyBot ();
-	static CBot* getBootstrapOnlyBot ();
-	static bool hasControlledTestOnlyBot ();
 	static CBot* getFirstNormalBot ();
-	static void controlledTestLifecycleMayEnd ();
-	// Observe only the controlled bootstrap bot while the native server is
-	// hibernating. This never enters normal bot think or movement.
-	static void observeBootstrapOnly ();
-	static bool bootstrapLifecycleActive ();
 	static void setEmpiresBootstrapTestMode (const bool bEnabled);
 	static bool automaticBotsSuppressed ();
 
@@ -1396,7 +1379,6 @@ public:
 
 private:
 	static CBot **m_Bots;
-	static bool m_bBootstrapLifecycleActive;
 	static bool m_bEmpiresBootstrapTestMode;
 
 	//config

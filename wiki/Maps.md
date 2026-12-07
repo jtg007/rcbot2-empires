@@ -1,7 +1,7 @@
 # Maps
 
 Sources: [README.md](../README.md) (map coverage, known issues), [docs/OPEN_WORK.md](../docs/OPEN_WORK.md) (items 5.11, 5.12, 5.16, 5.17, 3.9, 3.9a, 3.15, 5.8c, 5.8e), `reverse-engineering/notes/maps.md`, `scripts/dev_navgen.sh`, `scripts/dev_maps.sh`, `tools/`.
-Snapshot 2026-11-24. Run IDs name test runs (folders under `dev-runs/` of the test server).
+Snapshot 2026-12-07. Run IDs name test runs (folders under `dev-runs/` of the test server).
 
 ## Coverage
 
@@ -9,25 +9,25 @@ All 22 multiplayer maps in the test inventory have a generated navmesh (`empires
 
 | Map | Navmesh / run state | Notes |
 |---|---|---|
-| `emp_crossroads` | yes; main benchmark | 10-bot 1x 15 min `20261123-122645`; 32-min 18-bot run + mapchange `20261122-131813`. Timed base-gate buttons skipped; built ramps (`emp_eng_map_brush`) detoured for vehicles/infantry (`20261124-180923`), unbuilt holograms ignored, APC gate transit verified (`20261124-181243`); pad entrance timeouts (3.12, parked); NF VF at `(-1500 -12900 -234)`; Lawliet tests run here. |
-| `emp_palmbay` | yes; benchmark | Displacement terrain. Boat flags (`cp_boat`) captured by swimming to a ladder and climbing (verified `20261122-124651`, spawn-APC fix `131210`). NF finds no VF spot near its CV and builds remotely; NF commander entry can stall at spawn; NF CV drive to the remote factory site no longer slides down the shore bank (slope-aware steering and CV climb limit; 12-min 10-bot 1x real-econ match `20261128-161127`: 0 `cv-lost`, 0 `point-lost`, 0 `vehicle-embedded`, 0.0 % stuck, `p99` 30 ms); palm cluster (2800-3300, 800-1550) stalls NF tanks (about one give-up per 14 min); a CV once wedged under a static structure beside the NF refinery; BE APC water losses at fords of depth 134-207 HU (before parking fixes); BE VF site reserved (5.8c, remaining CV cliff fall `111840`). Sporadic refinery rejection (5.8d). |
+| `emp_crossroads` | yes; main benchmark | **No flags.** 10-bot 1x real-econ benchmark; 32-min 18-bot run + mapchange `20261122-131813`. Timed base-gate buttons skipped; built ramps (`emp_eng_map_brush`) detoured for vehicles/infantry (`20261124-180923`), unbuilt holograms ignored, APC gate transit verified (`20261124-181243`); pad entrance timeouts (3.12, parked); NF VF at `(-1500 -12900 -234)`; Lawliet tests run here. |
+| `emp_palmbay` | yes; flag benchmark | Displacement terrain. Boat flags (`cp_boat`) captured by swimming to a ladder and climbing (verified `20261122-124651`, spawn-APC fix `131210`). NF finds no VF spot near its CV and builds remotely; NF/BE CV drives arrive cleanly with slope-aware steering, CV climb limit, CV clearance (`280/320 HU` + `±650×170 HU` drive-out corridor) and `expectFieldEngineers` refinery gating (`20261207-140828`: `FAIL=0`, `0× no-path`, `0/3 >3000 HU`, `cv_lost=0`, `give_ups=0`). Palm cluster (2800-3300, 800-1550) can still slow NF tanks; BE VF site reserved (5.8c). |
 | `emp_coast` | yes | `20261122-124709`: 0.5 % stuck, two bots pushed flag 168 together. Centre flag inside a bunker: vehicles need a reachable support spot outside; upper-floor/ladder area `(725 1798 824)` can still stall infantry occasionally. Refineries (`5.8e`) now build cleanly (`CBuildStandTraceFilter` ignores `emp_resource_point`; 10-bot 1x real-econ match `20261128-161116`: NF/BE Radar 8/9 s, refineries 44/88 s, 0 `no_ground`, both VFs placed). Mapchange target of the long run (14,334 areas). |
 | `emp_rainbowroad` (also `emp_rainbowroad_b4`, manual test map) | yes | Bill Nye jeep map (NF); some infantry routes fail, `start-area-not-found`/`goal-roam fail` leftovers (3.4); refinery turret placement intermittent (3.5); corner at (-7461, -911) parked (3.15); base expansion and jeep-start plans (5.8b, 3.11a, 3.11b); ramp detection not part of the planner. |
 | `emp_streetsoffire` | yes | **No flags.** MOVE test target `(888 3085 -142)` used by `dev_check`; navmesh trap near (-4245 -5424) open (5.3); first-map quota test (`max_bots 4`). |
 | `emp_cyclopean` | yes | Part of the default sweep list; fords not measured. |
-| `emp_dmz_b1` | yes (18,101 areas) | Gates open by player count (thresholds 16/20/28/32); closed-gate mesh has 44 components. Turret danger circle used to cut the only corridor (now very expensive instead of forbidden). Flag rock `northflag` has no upward link (needs a crouch-jump link of about 52-56 HU; 5.16). Under 20 players only one flag free. |
-| `emp_slaughtered` | yes | Flag 130 has no ground point; nearest nav area is 743 below the origin (skipped; access unclear, 5.17). CV stalled at the radar in `20261115-175843` (fixed detour). |
+| `emp_dmz_b1` | yes (18,101 areas) | Gates open by player count (thresholds 16/20/28/32); closed-gate mesh has 44 components. Runtime crouch-jump rescue links (`40..64 HU`) reconnect `northflag` (`+60.7 HU`) and team-gated flag suppression stops `midflag`/`southflag` loops while gates are shut (`20261207-151902`: `FAIL 3->0`, `goal_roam_loops 15->0`, `0× no-path` on `northflag`). |
+| `emp_slaughtered` | yes | Tower flags (`nf_side_tower`/`imp_side_tower`) sit 176 HU above buildable `emp_eng_map_brush` stairs; `CCaptureGroundTraceFilter` + 5-point XY ground probe accepts built stairs and ignores unbuilt holograms (`20261207-152513`: `0× no-path`, 0 crashes). |
 | `emp_mvalley` | yes (65,621 areas) | Completing either dam ramp sends a Disable input to its vehicle clip. Vehicle route scan `20261124-165211` rejected the clipped dam crossing and accepted a local route on the ramp platform. NF and BE infantry stalled below the ramps (`20261124-163007`, `20261124-163107`). Vehicle behavior in matches and routing after engineer construction remain open. |
 | `con_district402`, `con_glycencity` | yes | Conquest smoke runs passed with 0 crashes (`20261122-130618`, `20261122-130917`). District changed maps after NF ticket depletion (`20261124-160100`). Sudden death remains open. |
 | `con_eastborough`, `emp_arid`, `emp_bush`, `emp_canyon`, `emp_chain`, `emp_duststorm`, `emp_isle`, `emp_midbridge`, `emp_money` | generated 22.11. | Started cleanly without crash/plan flood; not otherwise evaluated. |
 | `as_escort` | yes | PASS `20261122-130632`; all three doors including the `func_movelinear` pillar tunnel verified (`20261124-181431`). |
-| Training maps (`emp_tutorial_*`, `emp_vehicletraining_*`, `mm_crossroads`) | open | Not generated/run yet. |
+| Training maps (`emp_tutorial_*`, `emp_vehicletraining_*`, `mm_crossroads`) | no `.nav` | Smoke-tested crash-free without a `.nav` file (`20261207-153157`/`153248`). |
 | `tg_*` generated test maps | - | Exported test maps (for example `tg_nfcv1_20261116`); NF CV entry failure was fixed in the map export by raising the vehicle origin. |
 
 ## Per-map issue checklist when starting a run
 
 1. Does a navmesh exist and do `tools/check_nav.py` components cover spawns, buildings and resource points?
-2. Does the map have flags (not `emp_streetsoffire`)? Is it Conquest or escort (different end-of-round rules)?
+2. Does the map have flags (not `emp_streetsoffire` or `emp_crossroads`)? Is it Conquest or escort (different end-of-round rules)?
 3. Is there a team refinery at start (needed by `dev_orders.sh`, `dev_turret.sh` default maps)?
 4. Are there gates/doors that depend on player count (`emp_dmz_b1`) or build-time barricades (`emp_eng_map_model`)?
 5. Water: depth along vehicle routes (Palmbay, Cyclopean); boats reachable only by ladder.

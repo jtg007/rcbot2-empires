@@ -2,6 +2,7 @@
 #define RCBOT_EMPIRES_SPATIAL_H
 
 #include "bot_empires_native_placement.h"
+#include "bot_empires_placement_fallback.h"
 #include <algorithm>
 #include <vector>
 
@@ -37,6 +38,10 @@ struct Request
 	// > 0: skip candidates closer than this to an already rejected one, so the query budget
 	// reaches beyond a cluster of blocked points (large hulls such as the vehicle factory).
 	float invalidSkipRadius = 0.0f;
+	// Optional cache of server-rejected build coordinates (e.g. invisible no-build zones) so
+	// repeated retries step past rejected spots instead of hammering the same coordinate.
+	const EmpiresPlacementFallback::RejectedSpotCache* rejectedSpots = nullptr;
+	float now = 0.0f;
 };
 struct Sample { Point origin; unsigned areaId = 0; };
 struct Source
@@ -60,6 +65,8 @@ struct SearchResult
 	unsigned cellsInspected = 0, entriesInspected = 0, areasInspected = 0;
 	unsigned generated = 0, plausible = 0, duplicates = 0;
 	unsigned nativeQueries = 0, valid = 0, invalid = 0, unavailable = 0;
+	unsigned rejectedSkipped = 0;
+	bool usedGeometricFallback = false;
 	unsigned canBuildAtCalls = 0, canBuildAtPassed = 0, obstructionCalls = 0;
 	EmpiresNativePlacement::UnavailableReason unavailableReason = EmpiresNativePlacement::UnavailableReason::None;
 	bool hasSelected = false;
@@ -90,8 +97,8 @@ inline bool Closer(const BarracksPlacementCandidate& a, const BarracksPlacementC
 	return a.origin.z < b.origin.z;
 }
 
-// Engine-free search seam; production supplies nav samples and the native wrapper.
-// UNAVAILABLE discards even earlier valid answers. No geometry can substitute for it.
+// Engine-free search seam; production supplies nav samples and the placement wrapper.
+// If the query still reports UNAVAILABLE (e.g. context/runtime unavailable), earlier answers are discarded.
 template<class NativeQuery>
 SearchResult Select(const Request& request, const Source& source, NativeQuery query)
 {
@@ -126,6 +133,13 @@ SearchResult Select(const Request& request, const Source& source, NativeQuery qu
 	std::vector<Point> rejected;
 	for (auto candidate : unique)
 	{
+		if (request.rejectedSpots != nullptr &&
+			request.rejectedSpots->IsBlocked(request.buildingType,
+				candidate.origin.x, candidate.origin.y, candidate.origin.z, request.now))
+		{
+			++result.rejectedSkipped;
+			continue;
+		}
 		if (request.invalidSkipRadius > 0.0f)
 		{
 			bool nearRejected = false;

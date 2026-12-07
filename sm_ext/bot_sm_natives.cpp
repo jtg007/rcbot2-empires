@@ -66,6 +66,7 @@ cell_t sm_RCBotSetProfileFloat(IPluginContext *pContext, const cell_t *params) {
 	const RCBotProfileVar profileVar = static_cast<RCBotProfileVar>(params[2]);
 	if (client < 1 || client > gpGlobals->maxClients) {
 		pContext->ThrowNativeError("Invalid client index %d", client);
+		return 0;
 	}
 
 	const CBot* bot = CBots::getBot(client - 1);

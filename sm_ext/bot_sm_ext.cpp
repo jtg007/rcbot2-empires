@@ -46,20 +46,6 @@ bool RCBotSourceModExt::IsMetamodExtension() {
 	return false;
 }
 
-/// @brief caxanga334: Trying to get the interface for other SM extensions on RCBotSourceModExt::OnExtensionsAllLoaded() seems to always fail.
-/// My guess is since RCBot2 is loaded from MM first, it loads before every other SM extension.
-/// So we call this function from RCBotPluginMeta::Hook_LevelInit
-void RCBotSourceModExt::LateLoadExtensions() {
-	//SM_FIND_IFACE(BINTOOLS, sm_bintools);
-	SM_FIND_IFACE(SDKTOOLS, sm_sdktools)
-	//SM_FIND_IFACE(SDKHOOKS, sm_sdkhooks);
-
-	if (sm_sdktools)
-	{
-		sm_main->LogMessage(myself, "Loaded extensions interface");
-	}
-}
-
 const char *RCBotSourceModExt::GetExtensionName() {
 	return g_RCBotPluginMeta.GetName();
 }
@@ -103,12 +89,19 @@ bool SM_LoadExtension(char *error, const std::size_t maxlength) {
 
 	/* This could be more dynamic */
 	char path[256];
-	g_SMAPI->PathFormat(path, sizeof(path),  "addons/rcbot2/bin/RCBot2Meta%s",
+	g_SMAPI->PathFormat(path, sizeof(path), "addons/rcbot2/bin/%srcbot.2.sdk2013%s",
+#if defined(_WIN64) || defined(__x86_64__) || defined(__amd64__)
+		"x64/",
+#else
+		"",
+#endif
 #ifdef __linux__
-		"_i486.so"
+		".so"
+#elif defined(__APPLE__)
+		".dylib"
 #else
 		".dll"
-#endif	
+#endif
 	);
 
 	if ((myself = smexts->LoadExternal(&g_RCBotSourceMod, path, "rcbot2.ext", error, maxlength))

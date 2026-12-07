@@ -50,6 +50,7 @@ enum class UnavailableReason
 	CanBuildAtUnresolved,
 	GetAllObstructionsUnresolved,
 	OriginInvalid,
+	FallbackForced,
 };
 
 inline const char* Name(UnavailableReason reason)
@@ -87,6 +88,7 @@ inline const char* Name(UnavailableReason reason)
 	case UnavailableReason::CanBuildAtUnresolved: return "CanBuildAtUnresolved";
 	case UnavailableReason::GetAllObstructionsUnresolved: return "GetAllObstructionsUnresolved";
 	case UnavailableReason::OriginInvalid: return "OriginInvalid";
+	case UnavailableReason::FallbackForced: return "FallbackForced";
 	}
 	return "Unknown";
 }

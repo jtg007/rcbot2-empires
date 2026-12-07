@@ -4,6 +4,7 @@
 #include <unordered_set>
 #include <map>
 #include "bot_navmesh_api.h"
+#include "bot_navmesh_perf_logic.h"
 #include "bot_navmesh_stuck_block.h"
 #include "bot_empires_vehicle_context_steer.h"
 
@@ -101,14 +102,20 @@ bool s_loadAttempted = false;
 bool s_componentsValid = false;
 unsigned s_componentAreaCount = 0;
 std::unordered_map<unsigned, int> s_areaComponent;
+std::unordered_map<unsigned, int> s_areaDenseIdx;
+RCBotNavPerf::DirectedMainReachability s_directedReach;
 std::set<std::pair<unsigned, unsigned>> s_loggedIslandSnaps;
+std::set<std::pair<unsigned, unsigned>> s_crouchJumpRescueEdges;
 
 void ResetNavComponents()
 {
 	s_componentsValid = false;
 	s_componentAreaCount = 0;
 	s_areaComponent.clear();
+	s_areaDenseIdx.clear();
+	s_directedReach = RCBotNavPerf::DirectedMainReachability{};
 	s_loggedIslandSnaps.clear();
+	s_crouchJumpRescueEdges.clear();
 }
 
 void AppendPoint(RCBotNavMesh::Path &path, const Vector &point)
@@ -170,12 +177,19 @@ std::set<std::pair<unsigned, unsigned>> s_infantryPermanentBlockedEdges;
 // Links a vehicle got stuck on (infantry may still use them).
 std::map<std::pair<unsigned, unsigned>, float> s_vehicleBlockedEdges;
 // Areas whose water reaches head height (a player there swims and can drown; palmbay
-// flag 131: bots drowned on a route over the sea floor). Filled on demand per map.
-std::unordered_map<unsigned, float> s_waterDepth;
+// flag 131: bots drowned on a route over the sea floor). Flat area-ID vector (-1 = unknown).
+std::vector<float> s_waterDepthVec;
+// Flat area-ID vector of AreaInclineTan (-1 = unknown), cached once per map.
+std::vector<float> s_areaInclineVec;
 // Areas where a vehicle of a given width bucket (20-HU steps) does not fit on the mesh around the
-// area centre (cached per map, per width bucket so APC/Tank/CV planning never thrashes the cache —
-// playtest 20261206-162152 had 25-58 ms nav_astar spikes from clearing a single global map).
-std::unordered_map<int, std::unordered_map<unsigned, bool>> s_vehicleNarrowByBucket;
+// area centre: flat area-ID byte vectors (-1 = unknown, 0 = wide, 1 = narrow) per width bucket.
+std::unordered_map<int, std::vector<signed char>> s_vehicleNarrowByBucket;
+// Generation-stamped flat arrays for BuildVehiclePath occupied & hot-zone lookups (O(1) per edge).
+std::vector<unsigned> s_vehOccupiedGen;
+unsigned s_vehOccupiedEpoch = 0;
+std::vector<unsigned> s_vehHotGen;
+std::vector<float> s_vehHotVal;
+unsigned s_vehHotEpoch = 0;
 constexpr float kWaterDepthStep = 8.0f;
 constexpr float kWaterDepthMax = 256.0f;
 
@@ -184,15 +198,17 @@ float AreaWaterDepth(CNavArea* area)
 {
 	if (area == nullptr || !area->IsUnderwater() || enginetrace == nullptr)
 		return 0.0f;
-	const auto it = s_waterDepth.find(area->GetID());
-	if (it != s_waterDepth.end())
-		return it->second;
+	const unsigned id = area->GetID();
+	if (static_cast<std::size_t>(id) < s_waterDepthVec.size() && s_waterDepthVec[id] >= 0.0f)
+		return s_waterDepthVec[id];
 	const Vector floor = area->GetCenter();
 	float depth = kWaterDepthStep;
 	while (depth < kWaterDepthMax &&
 		(enginetrace->GetPointContents(floor + Vector(0, 0, depth + kWaterDepthStep)) & MASK_WATER) != 0)
 		depth += kWaterDepthStep;
-	s_waterDepth[area->GetID()] = depth;
+	if (static_cast<std::size_t>(id) >= s_waterDepthVec.size())
+		s_waterDepthVec.resize(static_cast<std::size_t>(id) + 256u, -1.0f);
+	s_waterDepthVec[id] = depth;
 	return depth;
 }
 
@@ -823,6 +839,78 @@ HotZones s_teamHot[4];
 constexpr float kHotZoneEnter = 1500.0f;
 constexpr float kHotZoneFactor = 3.0f;
 
+struct VehicleDangerZones
+{
+	Vector center[kMaxTeamVehicleDangerZones];
+	float radius[kMaxTeamVehicleDangerZones] = {};
+	float weight[kMaxTeamVehicleDangerZones] = {};
+	int count = 0;
+};
+VehicleDangerZones s_teamVehicleDanger[4];
+bool s_teamVehicleDangerDirty[4] = {};
+std::vector<std::pair<unsigned, float>> s_teamVehicleDangerAreas[4];
+
+void SetTeamVehicleDangerZones(const int team, const Vector *centers, const float *radii, const float *weights, int count)
+{
+	if (team < 0 || team >= 4)
+		return;
+	if (count > kMaxTeamVehicleDangerZones)
+		count = kMaxTeamVehicleDangerZones;
+	if (count < 0)
+		count = 0;
+	VehicleDangerZones zones;
+	for (int i = 0; i < count; ++i)
+	{
+		zones.center[i] = centers[i];
+		zones.radius[i] = radii[i];
+		zones.weight[i] = weights[i];
+	}
+	zones.count = count;
+	s_teamVehicleDanger[team] = zones;
+	s_teamVehicleDangerDirty[team] = true;
+}
+
+const std::vector<std::pair<unsigned, float>>& TeamVehicleDangerAreas(int team)
+{
+	static const std::vector<std::pair<unsigned, float>> kEmpty;
+	if (team < 0 || team >= 4 || !IsLoaded())
+		return kEmpty;
+	if (s_teamVehicleDangerDirty[team])
+	{
+		s_teamVehicleDangerDirty[team] = false;
+		auto& out = s_teamVehicleDangerAreas[team];
+		out.clear();
+		const VehicleDangerZones& dz = s_teamVehicleDanger[team];
+		if (dz.count > 0)
+		{
+			for (int i = 0; i < TheNavAreas.Count(); ++i)
+			{
+				const CNavArea* area = TheNavAreas[i];
+				if (area == nullptr)
+					continue;
+				const Vector c = area->GetCenter();
+				float sumW = 0.0f;
+				for (int z = 0; z < dz.count; ++z)
+				{
+					const float r = dz.radius[z];
+					if (r <= 0.0f || dz.weight[z] <= 0.0f)
+						continue;
+					const float dx = c.x - dz.center[z].x;
+					const float dy = c.y - dz.center[z].y;
+					const float d2 = dx * dx + dy * dy;
+					if (d2 >= r * r)
+						continue;
+					const float frac = 1.0f - std::sqrt(d2) / r;
+					sumW += dz.weight[z] * (0.35f + 0.65f * frac);
+				}
+				if (sumW > 0.05f)
+					out.push_back({ area->GetID(), (std::min)(sumW, 4.0f) });
+			}
+		}
+	}
+	return s_teamVehicleDangerAreas[team];
+}
+
 void SetTeamHotZones(const int team, const Vector *centers, const float *radii, int count)
 {
 	if (team < 0 || team >= 4)
@@ -844,13 +932,25 @@ void ClearBlockedEdges()
 {
 	for (HotZones &zones : s_teamHot)
 		zones.count = 0;
+	for (int t = 0; t < 4; ++t)
+	{
+		s_teamVehicleDanger[t].count = 0;
+		s_teamVehicleDangerDirty[t] = false;
+		s_teamVehicleDangerAreas[t].clear();
+	}
 	s_blockedEdges.clear();
 	s_timedBlockedEdges.clear();
 	s_infantryBlockedEdges.clear();
 	s_infantryPermanentBlockedEdges.clear();
 	s_vehicleBlockedEdges.clear();
-	s_waterDepth.clear();
+	s_waterDepthVec.clear();
+	s_areaInclineVec.clear();
 	s_vehicleNarrowByBucket.clear();
+	s_vehOccupiedGen.clear();
+	s_vehOccupiedEpoch = 0;
+	s_vehHotGen.clear();
+	s_vehHotVal.clear();
+	s_vehHotEpoch = 0;
 	for (DangerCircle &circle : s_teamDanger)
 		circle.radius = 0.0f;
 }
@@ -1116,10 +1216,198 @@ constexpr float kMaxDropHeight = 200.0f;
 // Cost-functor calls of the current BuildPath search (nav-path-slow).
 long long s_learnedCostCalls = 0;
 
+// Binary-heap A* over CNavArea (AP 3): identical traversal, parent/how tracking,
+// Mark() semantics, and closestArea output as Valve's NavAreaBuildPath, but O(N log N)
+// with a contiguous vector heap instead of O(N^2) linked-list insertion on large maps.
+template<typename CostFunctor>
+bool NavAreaBuildPathHeap(CNavArea *startArea, CNavArea *goalArea, const Vector *goalPos,
+	const CostFunctor &costFunc, CNavArea **closestArea = nullptr, float maxPathLength = 0.0f,
+	int teamID = TEAM_ANY, bool ignoreNavBlockers = false)
+{
+	if (closestArea != nullptr)
+		*closestArea = startArea;
+	if (startArea == nullptr)
+		return false;
+
+	startArea->SetParent(nullptr);
+	if (goalArea != nullptr && goalArea->IsBlocked(teamID, ignoreNavBlockers))
+		goalArea = nullptr;
+	if (goalArea == nullptr && goalPos == nullptr)
+		return false;
+	if (startArea == goalArea)
+		return true;
+
+	const Vector actualGoalPos = goalPos != nullptr ? *goalPos : goalArea->GetCenter();
+	CNavArea::ClearSearchLists();
+
+	const float initCost = costFunc(startArea, nullptr, nullptr, nullptr, -1.0f);
+	if (initCost < 0.0f)
+		return false;
+	const float startH = (startArea->GetCenter() - actualGoalPos).Length();
+	startArea->SetCostSoFar(initCost);
+	startArea->SetTotalCost(initCost + startH);
+	startArea->SetPathLengthSoFar(0.0f);
+
+	struct HeapEntry
+	{
+		float totalCost;
+		CNavArea *area;
+	};
+	struct HeapGreater
+	{
+		bool operator()(const HeapEntry &a, const HeapEntry &b) const
+		{
+			return a.totalCost > b.totalCost;
+		}
+	};
+	static std::vector<HeapEntry> s_heap;
+	static std::vector<unsigned> s_seenGen;
+	static unsigned s_gen = 0;
+	++s_gen;
+	if (s_gen == 0)
+	{
+		std::fill(s_seenGen.begin(), s_seenGen.end(), 0u);
+		s_gen = 1;
+	}
+	const auto ensureSeenCap = [](unsigned id)
+	{
+		if (static_cast<std::size_t>(id) >= s_seenGen.size())
+			s_seenGen.resize(static_cast<std::size_t>(id) + 256u, 0u);
+	};
+
+	s_heap.clear();
+	ensureSeenCap(startArea->GetID());
+	s_seenGen[startArea->GetID()] = s_gen;
+	s_heap.push_back({startArea->GetTotalCost(), startArea});
+
+	float closestAreaDist = startH;
+	const bool bHaveMaxPathLength = (maxPathLength > 0.0f);
+
+	while (!s_heap.empty())
+	{
+		std::pop_heap(s_heap.begin(), s_heap.end(), HeapGreater{});
+		const HeapEntry top = s_heap.back();
+		s_heap.pop_back();
+		CNavArea *area = top.area;
+		if (area == nullptr || area->IsBlocked(teamID, ignoreNavBlockers))
+			continue;
+		if (top.totalCost > area->GetTotalCost() + 1e-3f)
+			continue;
+		if (area == goalArea || (goalArea == nullptr && goalPos != nullptr && area->Contains(*goalPos)))
+		{
+			area->Mark();
+			if (closestArea != nullptr)
+				*closestArea = area;
+			return true;
+		}
+		area->Mark();
+
+		const float areaCostSoFar = area->GetCostSoFar();
+		const float minNextCost = areaCostSoFar * 1.00001f + 0.00001f;
+		const auto considerNeighbor = [&](CNavArea *newArea, NavTraverseType how,
+			const CNavLadder *ladder, const CFuncElevator *elevator, float length)
+		{
+			if (newArea == nullptr || newArea == area->GetParent() || newArea == area ||
+				newArea->IsBlocked(teamID, ignoreNavBlockers))
+				return;
+
+			float newCostSoFar = costFunc(newArea, area, ladder, elevator, length);
+			if (std::isnan(newCostSoFar))
+				newCostSoFar = 1e30f;
+			if (newCostSoFar < 0.0f)
+				return;
+			if (newCostSoFar < minNextCost)
+				newCostSoFar = minNextCost;
+
+			if (bHaveMaxPathLength)
+			{
+				const float newLengthSoFar = area->GetPathLengthSoFar() +
+					(newArea->GetCenter() - area->GetCenter()).Length();
+				if (newLengthSoFar > maxPathLength)
+					return;
+				newArea->SetPathLengthSoFar(newLengthSoFar);
+			}
+
+			const unsigned nid = newArea->GetID();
+			ensureSeenCap(nid);
+			if (s_seenGen[nid] == s_gen && newArea->GetCostSoFar() <= newCostSoFar)
+				return;
+
+			const float distSq = (newArea->GetCenter() - actualGoalPos).LengthSqr();
+			const float newCostRemaining = distSq > 0.0f ? std::sqrt(distSq) : 0.0f;
+			if (closestArea != nullptr && newCostRemaining < closestAreaDist)
+			{
+				*closestArea = newArea;
+				closestAreaDist = newCostRemaining;
+			}
+
+			s_seenGen[nid] = s_gen;
+			newArea->SetCostSoFar(newCostSoFar);
+			newArea->SetTotalCost(newCostSoFar + newCostRemaining);
+			newArea->SetParent(area, how);
+			s_heap.push_back({newArea->GetTotalCost(), newArea});
+			std::push_heap(s_heap.begin(), s_heap.end(), HeapGreater{});
+		};
+
+		for (int dir = NORTH; dir < NUM_DIRECTIONS; ++dir)
+		{
+			const NavConnectVector *floorList = area->GetAdjacentAreas(static_cast<NavDirType>(dir));
+			const int count = floorList->Count();
+			for (int k = 0; k < count; ++k)
+			{
+				const NavConnect &fc = floorList->Element(k);
+				considerNeighbor(fc.area, static_cast<NavTraverseType>(dir), nullptr, nullptr, fc.length);
+			}
+		}
+
+		const NavLadderConnectVector *upList = area->GetLadders(CNavLadder::LADDER_UP);
+		for (int k = 0; k < upList->Count(); ++k)
+		{
+			const CNavLadder *ladder = upList->Element(k).ladder;
+			if (ladder == nullptr)
+				continue;
+			considerNeighbor(ladder->m_topForwardArea, GO_LADDER_UP, ladder, nullptr, -1.0f);
+			considerNeighbor(ladder->m_topLeftArea, GO_LADDER_UP, ladder, nullptr, -1.0f);
+			considerNeighbor(ladder->m_topRightArea, GO_LADDER_UP, ladder, nullptr, -1.0f);
+		}
+		const NavLadderConnectVector *downList = area->GetLadders(CNavLadder::LADDER_DOWN);
+		for (int k = 0; k < downList->Count(); ++k)
+		{
+			const CNavLadder *ladder = downList->Element(k).ladder;
+			if (ladder == nullptr)
+				continue;
+			considerNeighbor(ladder->m_bottomArea, GO_LADDER_DOWN, ladder, nullptr, -1.0f);
+		}
+
+		const CFuncElevator *elevator = area->GetElevator();
+		if (elevator != nullptr)
+		{
+			const NavConnectVector &elevAreas = area->GetElevatorAreas();
+			for (int k = 0; k < elevAreas.Count(); ++k)
+			{
+				CNavArea *newArea = elevAreas[k].area;
+				if (newArea == nullptr)
+					continue;
+				const NavTraverseType how = newArea->GetCenter().z > area->GetCenter().z ?
+					GO_ELEVATOR_UP : GO_ELEVATOR_DOWN;
+				considerNeighbor(newArea, how, nullptr, elevator, -1.0f);
+			}
+		}
+	}
+	return false;
+}
+
 class LearnedNavMeshCost
 {
 public:
-	LearnedNavMeshCost(CBot* observer) : m_observer(observer)
+	LearnedNavMeshCost(CBot* observer)
+		: m_observer(observer),
+		  m_now(gpGlobals != nullptr ? gpGlobals->curtime : 0.0f),
+		  m_learningEnabled(eta_nav_learning.GetBool()),
+		  m_hasBlocked(!s_blockedEdges.empty()),
+		  m_hasInfPerm(!s_infantryPermanentBlockedEdges.empty()),
+		  m_hasTimed(!s_timedBlockedEdges.empty()),
+		  m_hasInfBlocked(!s_infantryBlockedEdges.empty())
 	{
 		const int team = observer != nullptr ? ObserverTeam(observer) : -1;
 		if (team >= 0 && team < 4 && s_teamDanger[team].radius > 0.0f)
@@ -1131,6 +1419,8 @@ public:
 			m_hot = s_teamHot[team];
 	}
 
+	bool HitTimedBlock() const { return m_hitTimedBlock; }
+
 	float operator()(CNavArea* area, CNavArea* fromArea,
 		const CNavLadder* ladder, const CFuncElevator* elevator,
 		const float length) const
@@ -1141,17 +1431,27 @@ public:
 			return baseCost;
 		// Generated meshes also link ledges that can only be dropped down from.
 		const std::pair<unsigned, unsigned> edgeKey{fromArea->GetID(), area->GetID()};
-		if (s_blockedEdges.count(edgeKey) != 0 || s_infantryPermanentBlockedEdges.count(edgeKey) != 0)
+		if ((m_hasBlocked && s_blockedEdges.count(edgeKey) != 0) ||
+			(m_hasInfPerm && s_infantryPermanentBlockedEdges.count(edgeKey) != 0))
 			return -1.0f;
-		const auto timed = s_timedBlockedEdges.find({fromArea->GetID(), area->GetID()});
-		if (timed != s_timedBlockedEdges.end() && gpGlobals != nullptr && gpGlobals->curtime < timed->second)
-			return -1.0f;
+		if (m_hasTimed)
+		{
+			const auto timed = s_timedBlockedEdges.find(edgeKey);
+			if (timed != s_timedBlockedEdges.end() && m_now < timed->second)
+			{
+				m_hitTimedBlock = true;
+				return -1.0f;
+			}
+		}
 		// Transient vehicle block: high soft cost for infantry so detours are taken
 		// without trapping bots in no-path or affecting vehicle routing.
 		float vehiclePenalty = 0.0f;
-		const auto infBlock = s_infantryBlockedEdges.find({fromArea->GetID(), area->GetID()});
-		if (infBlock != s_infantryBlockedEdges.end() && gpGlobals != nullptr && gpGlobals->curtime < infBlock->second)
-			vehiclePenalty = 2500.0f;
+		if (m_hasInfBlocked)
+		{
+			const auto infBlock = s_infantryBlockedEdges.find(edgeKey);
+			if (infBlock != s_infantryBlockedEdges.end() && m_now < infBlock->second)
+				vehiclePenalty = 2500.0f;
+		}
 		// Entering an enemy turret's circle: very expensive instead of forbidden. A detour is still
 		// taken whenever one exists; with none (emp_dmz_b1 gates shut: the only east-west way runs
 		// through a lvl3 turret's 4000 circle) the route goes through instead of no-path everywhere
@@ -1172,24 +1472,23 @@ public:
 			if ((fromArea->GetCenter() - m_hot.center[i]).Length2D() >= m_hot.radius[i])
 				hotPenalty += kHotZoneEnter;
 		}
+		float crouchJumpPenalty = 0.0f;
 		if (ladder == nullptr && elevator == nullptr)
 		{
 			const float heightChange = fromArea->ComputeAdjacentConnectionHeightChange(area);
 			// Deep drops hurt or kill, and on generated meshes they often run
 			// through walls (emp_streetsoffire (2243 4584): 320 down behind a wall).
-			if (heightChange > kMaxClimbHeight || heightChange < -kMaxDropHeight)
+			if (heightChange < -kMaxDropHeight)
 				return -1.0f;
+			if (heightChange > kMaxClimbHeight)
+			{
+				if (heightChange <= RCBotNavPerf::kMaxCrouchJumpClimbHeight &&
+					s_crouchJumpRescueEdges.count({ fromArea->GetID(), area->GetID() }) != 0)
+					crouchJumpPenalty = 180.0f;
+				else
+					return -1.0f;
+			}
 		}
-		// The existing Transition Experience records NavMesh floor crossings
-		// with UNKNOWN traversal. Keep that identity stable; no guessing from
-		// geometry is allowed to create a different learned key.
-		const std::int64_t fromNode =
-			static_cast<std::int64_t>(fromArea->GetID());
-		const std::int64_t toNode = static_cast<std::int64_t>(area->GetID());
-		const auto traversal = RCBotNavigationExperience::Traversal::UNKNOWN;
-		const auto learned = EmpiresAnalysis::EvaluateLearnedNavigationCost(
-			RCBotNavigationExperience::Provider::NAVMESH, fromNode, toNode,
-			traversal);
 		// Water: wading costs a little, swimming (head under) a lot, so bots only swim when no
 		// sensible way over land exists.
 		float waterPenalty = 0.0f;
@@ -1198,18 +1497,38 @@ public:
 			const float dist = length > 0.0f ? length : (area->GetCenter() - fromArea->GetCenter()).Length();
 			waterPenalty = dist * (AreaDeepWater(area) ? 9.0f : 0.5f);
 		}
-		const float effectiveCost = baseCost + waterPenalty + dangerPenalty + hotPenalty + vehiclePenalty +
-			static_cast<float>(learned.penalty);
-		if (learned.penalty > 0.0 && m_observer != nullptr)
-			EmpiresAnalysis::RecordLearnedNavigationEdgeConsidered(m_observer,
-				RCBotNavigationExperience::Provider::NAVMESH, fromNode, toNode,
-				traversal, baseCost, effectiveCost, learned);
-		return effectiveCost;
+		float learnedPenalty = 0.0f;
+		if (m_learningEnabled)
+		{
+			// The existing Transition Experience records NavMesh floor crossings
+			// with UNKNOWN traversal. Keep that identity stable; no guessing from
+			// geometry is allowed to create a different learned key.
+			const std::int64_t fromNode = static_cast<std::int64_t>(fromArea->GetID());
+			const std::int64_t toNode = static_cast<std::int64_t>(area->GetID());
+			const auto traversal = RCBotNavigationExperience::Traversal::UNKNOWN;
+			const auto learned = EmpiresAnalysis::EvaluateLearnedNavigationCost(
+				RCBotNavigationExperience::Provider::NAVMESH, fromNode, toNode, traversal);
+			learnedPenalty = static_cast<float>(learned.penalty);
+			if (learned.penalty > 0.0 && m_observer != nullptr)
+				EmpiresAnalysis::RecordLearnedNavigationEdgeConsidered(m_observer,
+					RCBotNavigationExperience::Provider::NAVMESH, fromNode, toNode,
+					traversal, baseCost,
+					baseCost + waterPenalty + dangerPenalty + hotPenalty + vehiclePenalty + learnedPenalty,
+					learned);
+		}
+		return baseCost + crouchJumpPenalty + waterPenalty + dangerPenalty + hotPenalty + vehiclePenalty + learnedPenalty;
 	}
 
 private:
 	ShortestPathCost m_base;
 	CBot* m_observer = nullptr;
+	float m_now = 0.0f;
+	bool m_learningEnabled = false;
+	bool m_hasBlocked = false;
+	bool m_hasInfPerm = false;
+	bool m_hasTimed = false;
+	bool m_hasInfBlocked = false;
+	mutable bool m_hitTimedBlock = false;
 	Vector m_dangerCenter;
 	float m_dangerRadius = 0.0f;
 	HotZones m_hot;
@@ -1982,7 +2301,7 @@ namespace
 {
 struct DetourGridCache
 {
-	int bx0, by0, bx1, by1, planeZ, half, sig, ceiling;
+	int bx0, by0, bx1, by1, planeZ, half, sig, ceiling, cellSizeInt;
 	float until;
 	int width, height;
 	float originX, originY;
@@ -1994,14 +2313,18 @@ std::vector<DetourGridCache> g_detourGridCache;
 
 bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 	const BuildingBox& box, const std::vector<BuildingBox>& allBoxes,
-	std::vector<Vector>& detour)
+	std::vector<Vector>& detour, const Vector* entryHint = nullptr)
 {
 	const bool walls = RCBotNavStuckBlock::IsEngineerWallClass(box.className);
+	const bool forVehicle = g_detourHalf >= 48.0f;
+	const float boxArea2D = (std::max)(0.0f, box.maxs.x - box.mins.x) * (std::max)(0.0f, box.maxs.y - box.mins.y);
+	const float cellSize = RCBotNavPerf::DetourCellSize(g_detourHalf, boxArea2D);
+	const float qPlaneZ = RCBotNavPerf::QuantizeDetourPlaneZ(planeZ);
 	const float margin = DetourMargin() + (box.parts.empty() ? 0.0f : 96.0f);
 	const float originX = box.mins.x - margin;
 	const float originY = box.mins.y - margin;
-	const int width = static_cast<int>((box.maxs.x - box.mins.x + 2.0f * margin) / kDetourCell) + 1;
-	const int height = static_cast<int>((box.maxs.y - box.mins.y + 2.0f * margin) / kDetourCell) + 1;
+	const int width = static_cast<int>((box.maxs.x - box.mins.x + 2.0f * margin) / cellSize) + 1;
+	const int height = static_cast<int>((box.maxs.y - box.mins.y + 2.0f * margin) / cellSize) + 1;
 	if (width <= 0 || height <= 0 || width * height > kDetourMaxCells)
 		return false;
 	const auto planStart = std::chrono::steady_clock::now();
@@ -2012,106 +2335,217 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 	{
 		const float pad = g_detourHalf + 32.0f;
 		const float gx0 = originX - pad, gy0 = originY - pad;
-		const float gx1 = originX + (width - 1) * kDetourCell + pad, gy1 = originY + (height - 1) * kDetourCell + pad;
+		const float gx1 = originX + (width - 1) * cellSize + pad, gy1 = originY + (height - 1) * cellSize + pad;
 		for (const BuildingBox& other : allBoxes)
 			if (other.maxs.x >= gx0 && other.mins.x <= gx1 && other.maxs.y >= gy0 && other.mins.y <= gy1)
 			{
 				boxes.push_back(other);
-				sig = sig * 31 + int(other.mins.x) + 7 * int(other.mins.y) + 13 * int(other.maxs.x) +
-					17 * int(other.maxs.y) + 19 * int(other.mins.z) + 23 * int(other.maxs.z);
+				sig = sig * 31 + other.entIndex * 3 + other.solidFlags * 5 +
+					RCBotNavPerf::QuantizeDetourSigCoord(other.mins.x) +
+					7 * RCBotNavPerf::QuantizeDetourSigCoord(other.mins.y) +
+					13 * RCBotNavPerf::QuantizeDetourSigCoord(other.maxs.x) +
+					17 * RCBotNavPerf::QuantizeDetourSigCoord(other.maxs.y) +
+					19 * RCBotNavPerf::QuantizeDetourSigCoord(other.mins.z) +
+					23 * RCBotNavPerf::QuantizeDetourSigCoord(other.maxs.z);
 			}
 	}
 
-	// A bot starting inside the padded box (spawn floor above the mesh) gets its own heights: not shared.
-	// Walls stand on open, uneven ground: rising ground beside them counted as a wall at the one planning height and
-	// left no way out (20-bot match 20261204-140137, refinery (4085 9984): 111 no-exit). On foot only.
-	const float groundRise = planeZ + (walls && g_detourHalf < 17.0f ? 64.0f : 0.0f);
-	// A start inside the box (bots spawning in a barracks) used to plan alone every time, 15-30 ms per plan
-	// (Palmbay 30 bots, run 20261205-153303). Its ceiling, rounded to 4 units, is part of the grid key, so
-	// bots spawning at the same height share one grid.
+	const bool fromInBox = InPaddedBox(from, box, 0.0f);
+	const float groundRise = qPlaneZ + (walls && !forVehicle ? 64.0f : 0.0f);
 	const bool shareInside = rcbot_empires_nav_detour_share_inside.GetBool();
-	const float startTop = (std::min)(planeZ + 128.0f, from.z + kDetourFloorClearance);
-	const float ceiling = InPaddedBox(from, box, 0.0f) ?
-		(std::max)(groundRise, shareInside ? std::floor(startTop / 4.0f + 0.5f) * 4.0f : startTop) : groundRise;
+	const float startTop = (std::min)(qPlaneZ + 128.0f, from.z + kDetourFloorClearance);
+	const float ceiling = fromInBox ?
+		(std::max)(groundRise, shareInside ? std::floor(startTop / 8.0f + 0.5f) * 8.0f : startTop) : groundRise;
 	const bool shareable = ceiling <= groundRise + 0.1f || shareInside;
 	DetourGridCache local;
 	DetourGridCache* grid = nullptr;
 	const float now = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
-	// 15 s: a building under construction can change its collision without changing its box (compare run
-	// 20261126-222139: 1 of 824 plans failed only with the shared grid, right after an armory appeared).
-	constexpr float kGridSeconds = 15.0f;
+	constexpr float kGridSeconds = 45.0f;
+	const int cellSizeInt = static_cast<int>(cellSize);
 	if (shareable)
 	{
-		const int key[8] = {int(box.mins.x), int(box.mins.y), int(box.maxs.x), int(box.maxs.y), int(std::floor(planeZ)),
-			int(g_detourHalf), sig, int(std::floor(ceiling))};
+		const int key[9] = {int(box.mins.x), int(box.mins.y), int(box.maxs.x), int(box.maxs.y), int(qPlaneZ),
+			int(g_detourHalf), sig, int(std::floor(ceiling)), cellSizeInt};
 		g_detourGridCache.erase(std::remove_if(g_detourGridCache.begin(), g_detourGridCache.end(),
 			[&](const DetourGridCache& c) { return now >= c.until || now < c.until - kGridSeconds; }), g_detourGridCache.end());
 		for (DetourGridCache& c : g_detourGridCache)
 			if (c.bx0 == key[0] && c.by0 == key[1] && c.bx1 == key[2] && c.by1 == key[3] && c.planeZ == key[4] &&
-				c.half == key[5] && c.sig == key[6] && c.ceiling == key[7] && c.width == width && c.height == height)
+				c.half == key[5] && c.sig == key[6] && c.ceiling == key[7] && c.cellSizeInt == key[8] &&
+				c.width == width && c.height == height)
 			{
 				grid = &c;
 				break;
 			}
 		if (grid == nullptr)
 		{
-			if (g_detourGridCache.size() >= 48)
+			if (g_detourGridCache.size() >= 96)
 				g_detourGridCache.erase(g_detourGridCache.begin());
-			g_detourGridCache.push_back({key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7], now + kGridSeconds,
-				width, height, originX, originY, std::vector<signed char>(width * height, -1),
-				std::vector<float>(width * height, planeZ)});
+			g_detourGridCache.push_back({key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7], key[8],
+				now + kGridSeconds, width, height, originX, originY,
+				std::vector<signed char>(width * height, -1), std::vector<float>(width * height, qPlaneZ)});
 			grid = &g_detourGridCache.back();
 		}
 	}
 	else
 	{
-		local = {0, 0, 0, 0, 0, 0, 0, 0, 0.0f, width, height, originX, originY,
-			std::vector<signed char>(width * height, -1), std::vector<float>(width * height, planeZ)};
+		local = {0, 0, 0, 0, 0, 0, 0, 0, cellSizeInt, 0.0f, width, height, originX, originY,
+			std::vector<signed char>(width * height, -1), std::vector<float>(width * height, qPlaneZ)};
 		grid = &local;
 	}
 	std::vector<signed char>& state = grid->state;
 	std::vector<float>& cellZ = grid->cellZ;
 	const auto cellPoint = [&](int x, int y)
 	{
-		return Vector(originX + x * kDetourCell, originY + y * kDetourCell, cellZ[y * width + x]);
+		return Vector(originX + x * cellSize, originY + y * cellSize, cellZ[y * width + x]);
 	};
-	// Same test as the old planner, for one cell.
+	const float buildingPad = 24.0f + g_detourHalf - 16.0f;
+	const float coarseStep = RCBotNavPerf::DetourCoarseStep();
+	const float fineStep = RCBotNavPerf::DetourFineStep();
 	const auto evalCell = [&](int x, int y)
 	{
 		const int idx = y * width + x;
 		if (state[idx] >= 0)
 			return state[idx] != 0;
 		++evaluated;
-		const auto solidAt = [&](float z) {
+		const float cx = originX + x * cellSize;
+		const float cy = originY + y * cellSize;
+		// Follow the navmesh ground elevation at (cx, cy) so forward barracks and other
+		// buildings on sloped terrain never mark rising/falling ground as solid walls.
+		float localFloorZ = qPlaneZ;
+		if (TheNavMesh != nullptr)
+		{
+			const CNavArea* meshArea = TheNavMesh->GetNavArea(Vector(cx, cy, qPlaneZ + 64.0f), 256.0f);
+			if (meshArea != nullptr)
+			{
+				const float mz = meshArea->GetZ(cx, cy) + kDetourFloorClearance;
+				if (std::fabs(mz - qPlaneZ) <= 96.0f)
+					localFloorZ = mz;
+			}
+		}
+		const Vector probeXY(cx, cy, localFloorZ);
+		const bool cellInBox = InPaddedBox(probeXY, box, buildingPad);
+		const float localCeil = RCBotNavPerf::DetourLocalCeiling(
+			localFloorZ, ceiling, forVehicle, walls, fromInBox, cellInBox);
+		const auto testAt = [&](float z, bool& hitBuildingOut) -> bool {
+			hitBuildingOut = false;
 			cellZ[idx] = z;
-			const Vector point = cellPoint(x, y);
+			const Vector point(cx, cy, z);
 			++planTraces;
+			// Check the primary building first when inside its XY pad: skips HullHitsWorld on solid interior cells.
+			if (cellInBox && RCBotNavStuckBlock::HullSharesBoxHeight(z, box.mins.z, box.maxs.z) &&
+				!HullClearOfBuilding(point, point, box))
+			{
+				hitBuildingOut = true;
+				return true;
+			}
 			if (HullHitsWorld(point))
 				return true;
 			for (const BuildingBox& other : boxes)
-				if (InPaddedBox(point, other, 24.0f + g_detourHalf - 16.0f) && !HullClearOfBuilding(point, point, other))
+			{
+				if (other.handle == box.handle && box.parts.empty())
+					continue;
+				if (RCBotNavStuckBlock::HullSharesBoxHeight(z, other.mins.z, other.maxs.z) &&
+					InPaddedBox(point, other, buildingPad) && !HullClearOfBuilding(point, point, other))
+				{
+					hitBuildingOut = true;
 					return true;
+				}
+			}
 			return false;
 		};
 		float clearZ = -1.0e9f;
-		float coarse = planeZ;
-		for (; coarse <= ceiling + 0.1f; coarse += 16.0f)
-			if (!solidAt(coarse))
+		bool hitBld = false;
+		if (!testAt(localFloorZ, hitBld))
+		{
+			clearZ = localFloorZ;
+		}
+		else if (fromInBox && cellInBox && localCeil > localFloorZ + 0.1f)
+		{
+			// Spawning inside a barracks/VF: probe the spawn floor ceiling first (1 trace for
+			// open spawn-room cells), and if blocked (e.g. lowered doorway lintel), still probe
+			// intermediate 32-HU steps so doorway ramps stay open (fixes barracks no-exit).
+			bool ceilHitBld = false;
+			if (!testAt(localCeil, ceilHitBld))
 			{
-				clearZ = coarse;
-				break;
+				clearZ = localCeil;
+				for (float z = localCeil - 16.0f; z > localFloorZ + 0.1f; z -= 16.0f)
+				{
+					bool refineBld = false;
+					if (!testAt(z, refineBld))
+						clearZ = z;
+					else
+						break;
+				}
+				if (clearZ - fineStep > localFloorZ + 0.1f)
+				{
+					bool refineBld = false;
+					if (!testAt(clearZ - fineStep, refineBld))
+						clearZ -= fineStep;
+				}
 			}
-		if (clearZ < -1.0e8f && coarse - 16.0f < ceiling - 0.1f && !solidAt(ceiling))
-			clearZ = ceiling;
+			else
+			{
+				for (float coarse = localFloorZ + coarseStep; coarse < localCeil - 0.1f; coarse += coarseStep)
+				{
+					bool stepBld = false;
+					if (!testAt(coarse, stepBld))
+					{
+						clearZ = coarse;
+						break;
+					}
+				}
+				if (clearZ > -1.0e8f)
+				{
+					for (float z = clearZ - coarseStep + fineStep; z < clearZ; z += fineStep)
+					{
+						bool refineBld = false;
+						if (z >= localFloorZ && !testAt(z, refineBld))
+						{
+							clearZ = z;
+							break;
+						}
+					}
+				}
+			}
+		}
+		else if (!hitBld && localCeil > localFloorZ + 0.1f)
+		{
+			// Outside a building: only climb above localFloorZ when world ground (slope) blocked it,
+			// never scan upward into a solid building wall.
+			float coarse = localFloorZ + coarseStep;
+			for (; coarse <= localCeil + 0.1f; coarse += coarseStep)
+			{
+				bool stepBld = false;
+				if (!testAt(coarse, stepBld))
+				{
+					clearZ = coarse;
+					break;
+				}
+				if (stepBld)
+					break;
+			}
+			if (clearZ < -1.0e8f && coarse - coarseStep < localCeil - 0.1f)
+			{
+				bool ceilBld = false;
+				if (!testAt(localCeil, ceilBld))
+					clearZ = localCeil;
+			}
+			if (clearZ > -1.0e8f)
+			{
+				for (float z = clearZ - coarseStep + fineStep; z < clearZ; z += fineStep)
+				{
+					bool refineBld = false;
+					if (z >= localFloorZ && !testAt(z, refineBld))
+					{
+						clearZ = z;
+						break;
+					}
+				}
+			}
+		}
 		signed char solid = 1;
 		if (clearZ > -1.0e8f)
 		{
-			for (float z = clearZ - 12.0f; z < clearZ; z += 4.0f)
-				if (z >= planeZ && !solidAt(z))
-				{
-					clearZ = z;
-					break;
-				}
 			cellZ[idx] = clearZ;
 			solid = 0;
 		}
@@ -2119,55 +2553,77 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 		return solid != 0;
 	};
 
-	Vector entry(from.x, from.y, planeZ);
+	Vector entry(from.x, from.y, qPlaneZ);
 	float enter = 0.0f;
-	if (SegmentHitsBox(from, target, box, margin - kDetourCell, &enter) && enter > 0.0f)
+	if (SegmentHitsBox(from, target, box, margin - cellSize, &enter) && enter > 0.0f)
 	{
 		const Vector along = from + (target - from) * enter;
-		entry = Vector(along.x, along.y, planeZ);
+		entry = Vector(along.x, along.y, along.z + kDetourFloorClearance);
+	}
+	else if (SegmentHitsBox(from, target, box, margin, &enter) && enter > 0.0f)
+	{
+		const Vector along = from + (target - from) * enter;
+		entry = Vector(along.x, along.y, along.z + kDetourFloorClearance);
+	}
+	else if (entryHint != nullptr && !InPaddedBox(from, box, margin) &&
+		SegmentHitsBox(from, *entryHint, box, margin - cellSize, &enter) && enter > 0.0f)
+	{
+		// Advancing 'last' past the building can bend the chord (from -> target) away from
+		// the grid box even though (from -> b) entered it; use the original segment's entry.
+		const Vector along = from + (*entryHint - from) * enter;
+		entry = Vector(along.x, along.y, along.z + kDetourFloorClearance);
+	}
+	else
+	{
+		entry.z = (std::max)(qPlaneZ, from.z + kDetourFloorClearance);
 	}
 	Vector actualEntry(entry.x, entry.y, (std::max)(entry.z, from.z + kDetourFloorClearance));
 	const auto entrySolid = [&](const Vector& point)
 	{
 		for (const BuildingBox& other : boxes)
-			if (!HullClearOfBuilding(point, point, other))
+			if (RCBotNavStuckBlock::HullSharesBoxHeight(point.z, other.mins.z, other.maxs.z) &&
+				!HullClearOfBuilding(point, point, other))
 				return true;
 		return HullHitsWorld(point);
 	};
-	while (actualEntry.z - 4.0f >= entry.z && entrySolid(actualEntry))
+	const float entryFloor = (std::min)(entry.z, qPlaneZ);
+	while (actualEntry.z - 4.0f >= entryFloor && entrySolid(actualEntry))
 		actualEntry.z -= 4.0f;
 	std::vector<char> startOverlaps(boxes.size(), 0);
 	for (size_t i = 0; i < boxes.size(); ++i)
 		startOverlaps[i] = HullClearOfBuilding(actualEntry, actualEntry, boxes[i]) ? 0 : 1;
 
-	// Start cell: the old planner took the nearest reachable free cell and refused one farther than 4 cells.
+	// Start cell: check candidates in nearest-first 2D order and stop on the first reachable free cell.
 	int startCell = -1;
 	float startDistance = (std::numeric_limits<float>::max)();
 	{
-		const int ex = static_cast<int>(std::floor((entry.x - originX) / kDetourCell));
-		const int ey = static_cast<int>(std::floor((entry.y - originY) / kDetourCell));
-		std::vector<std::pair<float, int>> near;
-		for (int y = (std::max)(0, ey - 5); y <= (std::min)(height - 1, ey + 6); ++y)
-			for (int x = (std::max)(0, ex - 5); x <= (std::min)(width - 1, ex + 6); ++x)
-			{
-				if (evalCell(x, y))
-					continue;
-				const float distance = (cellPoint(x, y) - entry).Length();
-				if (distance <= kDetourCell * 4.0f)
-					near.push_back({distance, y * width + x});
-			}
-		std::sort(near.begin(), near.end());
-		for (const auto& candidate : near)
+		const float maxStartDist = (std::max)(128.0f, cellSize * 4.0f);
+		const float rawX = (entry.x - originX) / cellSize;
+		const float rawY = (entry.y - originY) / cellSize;
+		const int ex = static_cast<int>(std::floor(rawX));
+		const int ey = static_cast<int>(std::floor(rawY));
+		const auto offsets = RCBotNavPerf::BuildNearestStartOffsets(
+			rawX - static_cast<float>(ex), rawY - static_cast<float>(ey), cellSize, maxStartDist);
+		for (const RCBotNavPerf::GridCellOffset& off : offsets)
 		{
-			const Vector point = cellPoint(candidate.second % width, candidate.second / width);
+			const int x = ex + off.dx;
+			const int y = ey + off.dy;
+			if (x < 0 || y < 0 || x >= width || y >= height)
+				continue;
+			if (evalCell(x, y))
+				continue;
+			const Vector point = cellPoint(x, y);
+			const float distance = (point - entry).Length();
+			if (distance > maxStartDist)
+				continue;
 			bool reachable = true;
 			for (size_t i = 0; i < boxes.size() && reachable; ++i)
 				if (startOverlaps[i] ? LineCrossesWall(actualEntry, point, boxes[i]) : !HullClearOfBuilding(actualEntry, point, boxes[i]))
 					reachable = false;
 			if (reachable)
 			{
-				startCell = candidate.second;
-				startDistance = candidate.first;
+				startCell = y * width + x;
+				startDistance = distance;
 				break;
 			}
 		}
@@ -2180,14 +2636,13 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 	}
 	const auto gridDone = std::chrono::steady_clock::now();
 
-	const Vector targetAtPlane(target.x, target.y, planeZ);
+	const Vector targetAtPlane(target.x, target.y, target.z + kDetourFloorClearance);
 	const bool targetInBox = InPaddedBox(target, box, 48.0f);
+	const bool targetSolid = targetInBox && !HullClearOfBuilding(targetAtPlane, targetAtPlane, box);
 	const auto heuristic = [&](int cell)
 	{
-		if (targetInBox)
-			return 0.0f;
-		const float dx = originX + (cell % width) * kDetourCell - target.x;
-		const float dy = originY + (cell / width) * kDetourCell - target.y;
+		const float dx = originX + (cell % width) * cellSize - target.x;
+		const float dy = originY + (cell / width) * cellSize - target.y;
 		return std::sqrt(dx * dx + dy * dy);
 	};
 	std::vector<float> cost(width * height, (std::numeric_limits<float>::max)());
@@ -2198,6 +2653,10 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 	open.push({heuristic(startCell), startCell});
 	int exitCell = -1;
 	int exitChecks = 0;
+	int bestTargetCell = -1;
+	float bestTargetDist = (std::numeric_limits<float>::max)();
+	int expansionsSinceBest = 0;
+	constexpr int kMaxDetourEvals = 900;
 	while (!open.empty())
 	{
 		const QueueEntry current = open.top();
@@ -2207,19 +2666,42 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 			continue;
 		const int cx = cur % width;
 		const int cy = cur / width;
-		if (!targetInBox)
+		const Vector point = cellPoint(cx, cy);
+		if (targetInBox)
 		{
-			const Vector point = cellPoint(cx, cy);
-			if (!InPaddedBox(point, box, 48.0f))
+			const float d = (point - targetAtPlane).Length2D();
+			if (d + 0.25f * cellSize < bestTargetDist)
 			{
-				++exitChecks;
-				if (HullClearOfBuilding(point, targetAtPlane, box))
+				bestTargetDist = d;
+				bestTargetCell = cur;
+				expansionsSinceBest = 0;
+			}
+			else
+			{
+				if (d < bestTargetDist)
 				{
-					exitCell = cur;
-					break;
+					bestTargetDist = d;
+					bestTargetCell = cur;
 				}
+				++expansionsSinceBest;
+			}
+			if (RCBotNavPerf::ShouldStopTargetInBoxSearch(targetSolid, bestTargetDist, cellSize, expansionsSinceBest))
+			{
+				exitCell = bestTargetCell;
+				break;
 			}
 		}
+		else if (!InPaddedBox(point, box, 48.0f))
+		{
+			++exitChecks;
+			if (HullClearOfBuilding(point, targetAtPlane, box))
+			{
+				exitCell = cur;
+				break;
+			}
+		}
+		if (evaluated >= kMaxDetourEvals)
+			break;
 		for (int dy = -1; dy <= 1; ++dy)
 			for (int dx = -1; dx <= 1; ++dx)
 			{
@@ -2235,7 +2717,7 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 				if (rise > 40.0f || rise < -200.0f)
 					continue;
 				const float step = (dx != 0 && dy != 0) ? 1.4142f : 1.0f;
-				const float nextCost = cost[cur] + step * kDetourCell;
+				const float nextCost = cost[cur] + step * cellSize;
 				const int next = ny * width + nx;
 				if (nextCost < cost[next])
 				{
@@ -2245,27 +2727,16 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 				}
 			}
 	}
-	if (targetInBox)
+	if (targetInBox && exitCell < 0 && bestTargetCell >= 0)
 	{
-		// Same as the old planner: the free reachable cell nearest to the target.
-		const bool targetSolid = !HullClearOfBuilding(targetAtPlane, targetAtPlane, box);
-		float nearest = targetSolid ? (std::numeric_limits<float>::max)() : kDetourCell * 2.0f;
-		for (int cell = 0; cell < width * height; ++cell)
-		{
-			if (cost[cell] == (std::numeric_limits<float>::max)())
-				continue;
-			const float distance = (cellPoint(cell % width, cell / width) - targetAtPlane).Length();
-			if (distance < nearest)
-			{
-				nearest = distance;
-				exitCell = cell;
-			}
-		}
+		const float maxAccept = targetSolid ? (std::numeric_limits<float>::max)() : cellSize * 2.5f;
+		if (bestTargetDist <= maxAccept)
+			exitCell = bestTargetCell;
 	}
 	if (exitCell < 0)
 	{
 		RCBOT_DIAG("[RCBOT2] nav-detour-fail reason=no-exit exits=%d z=%.0f target=(%.0f %.0f %.0f) box=(%.0f %.0f)-(%.0f %.0f) plan_us=%lld\n",
-			exitChecks, planeZ, target.x, target.y, target.z, box.mins.x, box.mins.y, box.maxs.x, box.maxs.y,
+			exitChecks, qPlaneZ, target.x, target.y, target.z, box.mins.x, box.mins.y, box.maxs.x, box.maxs.y,
 			static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
 				std::chrono::steady_clock::now() - planStart).count()));
 		return false;
@@ -2285,13 +2756,12 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 	{
 		const Vector start = cellPoint(fromCell % width, fromCell / width);
 		const Vector end = cellPoint(toCell % width, toCell / width);
-		// Grid samples first (cheap, and on demand), traces only for lines the grid allows.
-		const int steps = (std::max)(1, static_cast<int>((end - start).Length() / 8.0f));
+		const int steps = (std::max)(1, static_cast<int>((end - start).Length() / (cellSize * 0.25f)));
 		for (int i = 0; i <= steps; ++i)
 		{
 			const Vector sample = start + (end - start) * (static_cast<float>(i) / steps);
-			const int x = static_cast<int>((sample.x - originX) / kDetourCell + 0.5f);
-			const int y = static_cast<int>((sample.y - originY) / kDetourCell + 0.5f);
+			const int x = static_cast<int>((sample.x - originX) / cellSize + 0.5f);
+			const int y = static_cast<int>((sample.y - originY) / cellSize + 0.5f);
 			if (x < 0 || y < 0 || x >= width || y >= height || evalCell(x, y))
 				return false;
 		}
@@ -2334,16 +2804,16 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 
 bool PlanDetour(const Vector& from, const Vector& target, float planeZ,
 	const BuildingBox& box, const std::vector<BuildingBox>& allBoxes,
-	std::vector<Vector>& detour)
+	std::vector<Vector>& detour, const Vector* entryHint = nullptr)
 {
 	const int mode = rcbot_empires_nav_detour_fast.GetInt();
 	if (mode != 2)
-		return mode != 0 ? PlanDetourFast(from, target, planeZ, box, allBoxes, detour) :
+		return mode != 0 ? PlanDetourFast(from, target, planeZ, box, allBoxes, detour, entryHint) :
 			PlanDetourLegacy(from, target, planeZ, box, allBoxes, detour);
 	// 2 = check: plan both ways, use the fast result, log how far the old corners are from the new ones.
 	std::vector<Vector> old;
 	const auto t0 = std::chrono::steady_clock::now();
-	const bool fastOk = PlanDetourFast(from, target, planeZ, box, allBoxes, detour);
+	const bool fastOk = PlanDetourFast(from, target, planeZ, box, allBoxes, detour, entryHint);
 	const auto t1 = std::chrono::steady_clock::now();
 	const bool oldOk = PlanDetourLegacy(from, target, planeZ, box, allBoxes, old);
 	const auto t2 = std::chrono::steady_clock::now();
@@ -2432,17 +2902,19 @@ void ApplyBuildingDetours(Path& path, bool skipGoalBuilding = false, const edict
 			while (last + 1 < path.points.size() &&
 				(InPaddedBox(path.points[last], box, 48.0f) || insideAnyBuilding(path.points[last])))
 				++last;
+			const auto detourStarted = std::chrono::steady_clock::now();
 			// A failed plan costs up to 80 ms and the same route is asked again every few
 			// seconds (262 failures at one armory in a few minutes): remember failures 15 s.
-			struct Failed { int bx, by, ax, ay, tx, ty; float until; };
+			struct Failed { int bx, by, ax, ay, tx, ty, halfB; float until; };
 			static std::vector<Failed> failed;
 			const float now = gpGlobals->curtime;
+			const int halfB = static_cast<int>(g_detourHalf) / 16;
 			const Failed key{int(box.mins.x) / 64, int(box.mins.y) / 64, int(a.x) / 128, int(a.y) / 128,
-				int(path.points[last].x) / 128, int(path.points[last].y) / 128, now + 15.0f};
+				int(path.points[last].x) / 128, int(path.points[last].y) / 128, halfB, now + 15.0f};
 			bool knownBad = false;
 			for (const Failed& f : failed)
 				knownBad = knownBad || (now < f.until && now >= f.until - 15.0f && f.bx == key.bx && f.by == key.by &&
-					f.ax == key.ax && f.ay == key.ay && f.tx == key.tx && f.ty == key.ty);
+					f.ax == key.ax && f.ay == key.ay && f.tx == key.tx && f.ty == key.ty && f.halfB == key.halfB);
 			if (knownBad)
 				continue;
 			// A planned detour is asked again and again by the same and other bots (crossroads 22 bots,
@@ -2450,7 +2922,7 @@ void ApplyBuildingDetours(Path& path, bool skipGoalBuilding = false, const edict
 			// (mins and maxs, so a rebuilt or moved building misses), start and goal cell, as long as the first
 			// leg from this start is still clear of the building. curtime restarts on a new map: entries whose
 			// window does not contain now are dead.
-			struct Planned { int bx, by, bx2, by2, ax, ay, tx, ty; float until; std::vector<Vector> corners; };
+			struct Planned { int bx, by, bx2, by2, ax, ay, tx, ty, halfB; float until; std::vector<Vector> corners; };
 			static std::vector<Planned> plannedCache;
 			constexpr float kPlannedSeconds = 30.0f;
 			const int bx2 = int(box.maxs.x) / 64, by2 = int(box.maxs.y) / 64;
@@ -2459,15 +2931,15 @@ void ApplyBuildingDetours(Path& path, bool skipGoalBuilding = false, const edict
 			for (const Planned& p : plannedCache)
 				if (now < p.until && now >= p.until - kPlannedSeconds && p.bx == key.bx && p.by == key.by &&
 					p.bx2 == bx2 && p.by2 == by2 && p.ax == key.ax && p.ay == key.ay && p.tx == key.tx && p.ty == key.ty &&
-					!p.corners.empty() &&
+					p.halfB == halfB && !p.corners.empty() &&
 					HullClearOfBuilding(Vector(a.x, a.y, planeZ), Vector(p.corners[0].x, p.corners[0].y, planeZ), box))
 				{
 					detour = p.corners;
 					cached = true;
 					break;
 				}
-			const bool planned = cached || PlanDetour(a, path.points[last], planeZ, box, boxes, detour) ||
-				(!box.parts.empty() && PlanDetour(a, path.points[last], planeZ, *first, boxes, detour));
+			const bool planned = cached || PlanDetour(a, path.points[last], planeZ, box, boxes, detour, &b) ||
+				(!box.parts.empty() && PlanDetour(a, path.points[last], planeZ, *first, boxes, detour, &b));
 			if (!planned)
 			{
 				failed.erase(std::remove_if(failed.begin(), failed.end(),
@@ -2478,10 +2950,11 @@ void ApplyBuildingDetours(Path& path, bool skipGoalBuilding = false, const edict
 			{
 				plannedCache.erase(std::remove_if(plannedCache.begin(), plannedCache.end(),
 					[&](const Planned& p) { return now >= p.until || now < p.until - kPlannedSeconds; }), plannedCache.end());
-				plannedCache.push_back({key.bx, key.by, bx2, by2, key.ax, key.ay, key.tx, key.ty, now + kPlannedSeconds, detour});
+				plannedCache.push_back({key.bx, key.by, bx2, by2, key.ax, key.ay, key.tx, key.ty, halfB, now + kPlannedSeconds, detour});
 			}
 			const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(
-				std::chrono::steady_clock::now() - started).count();
+				std::chrono::steady_clock::now() - detourStarted).count();
+			(void)started;
 			RCBOT_DIAG("[RCBOT2] nav-detour building=%s joined=%zu planned=%d corners=%zu from=(%.0f %.0f) to=(%.0f %.0f) us=%lld cached=%d\n",
 				box.className, box.parts.size(), planned ? 1 : 0, detour.size(), a.x, a.y,
 				path.points[last].x, path.points[last].y, static_cast<long long>(micros), cached ? 1 : 0);
@@ -2593,14 +3066,154 @@ void EnsureNavComponents()
 	}
 	s_componentsValid = true;
 	s_componentAreaCount = count;
-	RCBOT_DIAG("[RCBOT2] navmesh-components areas=%d components=%d largest=%d islands_small=%d\n",
-		static_cast<int>(count), components, largest, small);
+
+	// AP 3: Compute directed main-SCC reachability (Tarjan SCC + forward/reverse BFS)
+	// so one-way high cliffs / ledges (e.g. Palmbay 127174) are caught in O(1) instead of
+	// running full-map 60-110 ms failed A* searches every 5 seconds.
+	std::vector<CNavArea*> denseAreas;
+	denseAreas.reserve(count);
+	FOR_EACH_VEC(TheNavAreas, i)
+	{
+		CNavArea* area = TheNavAreas[i];
+		if (area == nullptr)
+			continue;
+		const int idx = static_cast<int>(denseAreas.size());
+		s_areaDenseIdx[area->GetID()] = idx;
+		denseAreas.push_back(area);
+	}
+	std::vector<std::vector<int>> dirAdj(denseAreas.size());
+	const auto addDirEdge = [&](int fromIdx, CNavArea* toArea)
+	{
+		if (toArea == nullptr)
+			return;
+		const auto it = s_areaDenseIdx.find(toArea->GetID());
+		if (it != s_areaDenseIdx.end() && it->second != fromIdx)
+			dirAdj[fromIdx].push_back(it->second);
+	};
+	for (std::size_t idx = 0; idx < denseAreas.size(); ++idx)
+	{
+		CNavArea* area = denseAreas[idx];
+		for (int d = 0; d < NUM_DIRECTIONS; ++d)
+		{
+			const int n = area->GetAdjacentCount(static_cast<NavDirType>(d));
+			for (int k = 0; k < n; ++k)
+			{
+				CNavArea* other = area->GetAdjacentArea(static_cast<NavDirType>(d), k);
+				if (other == nullptr)
+					continue;
+				const float dh = area->ComputeAdjacentConnectionHeightChange(other);
+				if (dh <= kMaxClimbHeight && dh >= -kMaxDropHeight)
+					addDirEdge(static_cast<int>(idx), other);
+			}
+		}
+		const NavLadderConnectVector* upLadders = area->GetLadders(CNavLadder::LADDER_UP);
+		FOR_EACH_VEC((*upLadders), j)
+		{
+			const CNavLadder* ladder = (*upLadders)[j].ladder;
+			if (ladder == nullptr)
+				continue;
+			addDirEdge(static_cast<int>(idx), ladder->m_topForwardArea);
+			addDirEdge(static_cast<int>(idx), ladder->m_topLeftArea);
+			addDirEdge(static_cast<int>(idx), ladder->m_topRightArea);
+		}
+		const NavLadderConnectVector* downLadders = area->GetLadders(CNavLadder::LADDER_DOWN);
+		FOR_EACH_VEC((*downLadders), j)
+		{
+			const CNavLadder* ladder = (*downLadders)[j].ladder;
+			if (ladder == nullptr)
+				continue;
+			addDirEdge(static_cast<int>(idx), ladder->m_bottomArea);
+		}
+	}
+	s_directedReach = RCBotNavPerf::ComputeDirectedMainReachability(
+		static_cast<int>(denseAreas.size()), dirAdj);
+
+	// TODO 5.16 (AP 6): Rescue unreachable high pockets (such as emp_dmz_b1 northflag rock,
+	// 31717 -> 18257 drop 60.7 HU) that have an outgoing drop <= 64 HU into the main graph
+	// by linking a reverse crouch-jump climb edge (Empires max crouch-jump is 68 HU).
+	s_crouchJumpRescueEdges.clear();
+	std::size_t rescuedEdges = 0;
+	for (std::size_t idx = 0; idx < denseAreas.size(); ++idx)
+	{
+		if (idx < s_directedReach.reachableFromMain.size() && s_directedReach.reachableFromMain[idx])
+			continue;
+		CNavArea* highArea = denseAreas[idx];
+		for (int d = 0; d < NUM_DIRECTIONS; ++d)
+		{
+			const int n = highArea->GetAdjacentCount(static_cast<NavDirType>(d));
+			for (int k = 0; k < n; ++k)
+			{
+				CNavArea* lowArea = highArea->GetAdjacentArea(static_cast<NavDirType>(d), k);
+				if (lowArea == nullptr)
+					continue;
+				const auto lowIt = s_areaDenseIdx.find(lowArea->GetID());
+				if (lowIt == s_areaDenseIdx.end() ||
+					static_cast<std::size_t>(lowIt->second) >= s_directedReach.reachableFromMain.size() ||
+					!s_directedReach.reachableFromMain[lowIt->second])
+					continue;
+				const float riseFromLow = lowArea->ComputeAdjacentConnectionHeightChange(highArea);
+				if (!RCBotNavPerf::IsCrouchJumpRescueStep(riseFromLow))
+					continue;
+				const NavDirType oppDir = static_cast<NavDirType>((d + 2) & 3);
+				lowArea->ConnectTo(highArea, oppDir);
+				s_crouchJumpRescueEdges.insert({ lowArea->GetID(), highArea->GetID() });
+				dirAdj[lowIt->second].push_back(static_cast<int>(idx));
+				++rescuedEdges;
+			}
+		}
+	}
+	if (rescuedEdges > 0)
+	{
+		s_directedReach = RCBotNavPerf::ComputeDirectedMainReachability(
+			static_cast<int>(denseAreas.size()), dirAdj);
+		RCBOT_DIAG("[RCBOT2] navmesh-crouch-jump-rescue added=%zu main_scc=%d\n",
+			rescuedEdges, s_directedReach.mainSccSize);
+	}
+
+	RCBOT_DIAG("[RCBOT2] navmesh-components areas=%d components=%d largest=%d islands_small=%d main_scc=%d sccs=%d\n",
+		static_cast<int>(count), components, largest, small, s_directedReach.mainSccSize, s_directedReach.sccCount);
 }
 
 int ComponentOf(const CNavArea* area)
 {
 	const auto it = s_areaComponent.find(area->GetID());
 	return it != s_areaComponent.end() ? it->second : -1;
+}
+
+int DenseIndexOf(const CNavArea* area)
+{
+	if (area == nullptr)
+		return -1;
+	const auto it = s_areaDenseIdx.find(area->GetID());
+	return it != s_areaDenseIdx.end() ? it->second : -1;
+}
+
+CNavArea* NearestAreaInDirectedMask(const Vector& point, const std::vector<bool>& mask,
+	float maxDist2D, float maxDz, float& gapOut)
+{
+	CNavArea* best = nullptr;
+	float bestDist = 0.0f;
+	FOR_EACH_VEC(TheNavAreas, i)
+	{
+		CNavArea* area = TheNavAreas[i];
+		if (area == nullptr)
+			continue;
+		const int idx = DenseIndexOf(area);
+		if (idx < 0 || static_cast<std::size_t>(idx) >= mask.size() || !mask[idx])
+			continue;
+		Vector closest;
+		area->GetClosestPointOnArea(point, &closest);
+		if ((closest - point).Length2D() > maxDist2D || std::fabs(closest.z - point.z) > maxDz)
+			continue;
+		const float dist = (closest - point).Length();
+		if (best == nullptr || dist < bestDist)
+		{
+			best = area;
+			bestDist = dist;
+		}
+	}
+	gapOut = bestDist;
+	return best;
 }
 
 // Nearest area of the given component to point (2D and height limits).
@@ -2648,6 +3261,8 @@ struct UnreachableRegion
 {
 	std::vector<bool> reached;
 	float until = 0.0f;
+	unsigned blockGen = 0;
+	bool permanent = false;
 };
 std::vector<UnreachableRegion> s_unreachableRegions;
 std::string s_unreachableMap;
@@ -2672,27 +3287,38 @@ bool KnownUnreachable(const CNavArea* start, const CNavArea* goal)
 		return false;
 	}
 	const float now = gpGlobals->curtime;
+	const unsigned curGen = s_blockGeneration;
 	const std::size_t s = start->GetID(), g = goal->GetID();
 	for (const UnreachableRegion& region : s_unreachableRegions)
-		if (now < region.until && now >= region.until - UnreachableSeconds() - 0.01f &&
+	{
+		const float window = region.permanent ? 120.0f : UnreachableSeconds();
+		if (now < region.until && now >= region.until - window - 0.01f &&
+			(!region.permanent || region.blockGen == curGen) &&
 			s < region.reached.size() && region.reached[s] && (g >= region.reached.size() || !region.reached[g]))
 		{
 			++s_unreachableHits;
 			return true;
 		}
+	}
 	return false;
 }
 
-// Right after a failed NavAreaBuildPath: its search marks are still current.
-void RememberUnreachable(const CNavArea* start)
+// Right after a failed NavAreaBuildPathHeap: its search marks are still current.
+// Failures that never hit a timed block depend only on static mesh + permanent blocks,
+// so keep them cached for 120 s (invalidated on s_blockGeneration change) instead of 5 s.
+void RememberUnreachable(const CNavArea* start, const bool hitTimedBlock)
 {
 	if (UnreachableSeconds() <= 0.0f || gpGlobals == nullptr || start == nullptr || !start->IsMarked())
 		return;
 	const float now = gpGlobals->curtime;
+	const unsigned curGen = s_blockGeneration;
 	s_unreachableRegions.erase(std::remove_if(s_unreachableRegions.begin(), s_unreachableRegions.end(),
-		[&](const UnreachableRegion& r) { return now >= r.until || now < r.until - UnreachableSeconds() - 0.01f; }),
+		[&](const UnreachableRegion& r) {
+			const float window = r.permanent ? 120.0f : UnreachableSeconds();
+			return now >= r.until || now < r.until - window - 0.01f || (r.permanent && r.blockGen != curGen);
+		}),
 		s_unreachableRegions.end());
-	if (s_unreachableRegions.size() >= 8)
+	if (s_unreachableRegions.size() >= 16)
 		s_unreachableRegions.erase(s_unreachableRegions.begin());
 	UnreachableRegion region;
 	unsigned maxId = 0;
@@ -2706,10 +3332,12 @@ void RememberUnreachable(const CNavArea* start)
 		if (area != nullptr && area->IsMarked())
 			region.reached[area->GetID()] = true;
 	}
-	region.until = now + UnreachableSeconds();
-	RCBOT_DIAG("[RCBOT2] nav-unreachable remember start_area=%u reached=%zu regions=%zu hits=%llu\n", start->GetID(),
-		static_cast<std::size_t>(std::count(region.reached.begin(), region.reached.end(), true)),
-		s_unreachableRegions.size() + 1, static_cast<unsigned long long>(s_unreachableHits));
+	region.permanent = !hitTimedBlock;
+	region.blockGen = curGen;
+	region.until = now + (region.permanent ? 120.0f : UnreachableSeconds());
+	RCBOT_DIAG("[RCBOT2] nav-unreachable remember start_area=%u reached=%zu perm=%d regions=%zu hits=%llu\n",
+		start->GetID(), static_cast<std::size_t>(std::count(region.reached.begin(), region.reached.end(), true)),
+		region.permanent ? 1 : 0, s_unreachableRegions.size() + 1, static_cast<unsigned long long>(s_unreachableHits));
 	s_unreachableRegions.push_back(std::move(region));
 }
 }
@@ -2805,6 +3433,39 @@ PathResult BuildPath(const Vector &from, const Vector &to, Path &path,
 		else
 			return PathResult::NO_PATH;
 	}
+	// AP 3: Directed one-way reachability guard (catches high cliff ledges reachable only by dropping off).
+	{
+		const int startIdx = DenseIndexOf(startArea);
+		const int goalIdx = DenseIndexOf(goalArea);
+		if (s_directedReach.IsDefinitelyUnreachable(startIdx, goalIdx))
+		{
+			float gap = 0.0f;
+			if (startIdx >= 0 && s_directedReach.sccOf[startIdx] == s_directedReach.mainScc)
+			{
+				if (CNavArea* snapped = NearestAreaInDirectedMask(to, s_directedReach.reachableFromMain, 600.0f, 200.0f, gap))
+				{
+					LogIslandSnap("goal-directed", goalArea, snapped, gap, to);
+					goalArea = snapped;
+					path.goalAreaId = static_cast<int>(goalArea->GetID());
+				}
+				else
+					return PathResult::NO_PATH;
+			}
+			else if (goalIdx >= 0 && s_directedReach.canReachMain[goalIdx])
+			{
+				if (CNavArea* snappedStart = NearestAreaInDirectedMask(from, s_directedReach.canReachMain, 300.0f, 100.0f, gap))
+				{
+					LogIslandSnap("start-directed", startArea, snappedStart, gap, from);
+					startArea = snappedStart;
+					path.startAreaId = static_cast<int>(startArea->GetID());
+				}
+				else
+					return PathResult::NO_PATH;
+			}
+			else
+				return PathResult::NO_PATH;
+		}
+	}
 	path.goalAreaId = static_cast<int>(goalArea->GetID());
 
 	slowLog.nearestUs = slowLog.Since();
@@ -2814,14 +3475,15 @@ PathResult BuildPath(const Vector &from, const Vector &to, Path &path,
 		return PathResult::NO_PATH;
 	CNavArea *closestArea = nullptr;
 	s_learnedCostCalls = 0;
-	const bool astarFound = NavAreaBuildPath(startArea, goalArea, &to,
-		LearnedNavMeshCost(observer), &closestArea);
+	LearnedNavMeshCost learnedCost(observer);
+	const bool astarFound = NavAreaBuildPathHeap(startArea, goalArea, &to,
+		learnedCost, &closestArea);
 	slowLog.astarUs = slowLog.Since() - slowLog.nearestUs;
 	slowLog.calls = s_learnedCostCalls;
 	slowLog.astarOk = astarFound && closestArea == goalArea;
 	if (!astarFound)
 	{
-		RememberUnreachable(startArea);
+		RememberUnreachable(startArea, learnedCost.HitTimedBlock());
 		return PathResult::NO_PATH;
 	}
 	if (closestArea != goalArea)
@@ -3024,14 +3686,11 @@ static bool PropChokesVehicleArea(const CNavArea* area, float width)
 // True when a square of the vehicle's width around the area centre leaves the mesh or clips a solid
 // static prop (gap between walls, rocks or fences that only infantry fits through). Same idea as the
 // narrow mask of tools/nav_overview.py (emp_coast (2150 4550); Crossroads BE/NF cliff ramps TODO 45).
-bool AreaVehicleNarrow(const CNavArea* area, float width)
+bool AreaVehicleNarrowCached(const CNavArea* area, float bucketWidth, std::vector<signed char>& cache)
 {
-	const int bucket = static_cast<int>(std::lround((std::max)(80.0f, width) / 20.0f));
-	const float bucketWidth = static_cast<float>(bucket) * 20.0f;
-	std::unordered_map<unsigned, bool>& cache = s_vehicleNarrowByBucket[bucket];
-	const auto it = cache.find(area->GetID());
-	if (it != cache.end())
-		return it->second;
+	const unsigned id = area->GetID();
+	if (static_cast<std::size_t>(id) < cache.size() && cache[id] >= 0)
+		return cache[id] != 0;
 	const Vector centre = area->GetCenter();
 	const float h = bucketWidth * 0.5f;
 	static const float kDirs[][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {0.7f, 0.7f}, {0.7f, -0.7f}, {-0.7f, 0.7f}, {-0.7f, -0.7f}};
@@ -3048,8 +3707,17 @@ bool AreaVehicleNarrow(const CNavArea* area, float width)
 	}
 	if (!narrow && PropChokesVehicleArea(area, bucketWidth))
 		narrow = true;
-	cache[area->GetID()] = narrow;
+	if (static_cast<std::size_t>(id) >= cache.size())
+		cache.resize(static_cast<std::size_t>(id) + 256u, -1);
+	cache[id] = narrow ? 1 : 0;
 	return narrow;
+}
+
+bool AreaVehicleNarrow(const CNavArea* area, float width)
+{
+	const int bucket = static_cast<int>(std::lround((std::max)(80.0f, width) / 20.0f));
+	const float bucketWidth = static_cast<float>(bucket) * 20.0f;
+	return AreaVehicleNarrowCached(area, bucketWidth, s_vehicleNarrowByBucket[bucket]);
 }
 
 bool ActiveVehicleClip(edict_t* edict)
@@ -3139,17 +3807,26 @@ const std::unordered_map<unsigned, float>* s_vehicleHotCost = nullptr;
 
 float AreaInclineTan(const CNavArea* area)
 {
+	const unsigned id = area->GetID();
+	if (static_cast<std::size_t>(id) < s_areaInclineVec.size() && s_areaInclineVec[id] >= 0.0f)
+		return s_areaInclineVec[id];
 	const float sx = area->GetSizeX();
 	const float sy = area->GetSizeY();
-	if (sx < 1.0f || sy < 1.0f)
-		return 0.0f;
-	const float nw = area->GetCorner(NORTH_WEST).z;
-	const float ne = area->GetCorner(NORTH_EAST).z;
-	const float se = area->GetCorner(SOUTH_EAST).z;
-	const float sw = area->GetCorner(SOUTH_WEST).z;
-	const float gx = 0.5f * ((ne - nw) + (se - sw)) / sx;
-	const float gy = 0.5f * ((sw - nw) + (se - ne)) / sy;
-	return std::sqrt(gx * gx + gy * gy);
+	float tanVal = 0.0f;
+	if (sx >= 1.0f && sy >= 1.0f)
+	{
+		const float nw = area->GetCorner(NORTH_WEST).z;
+		const float ne = area->GetCorner(NORTH_EAST).z;
+		const float se = area->GetCorner(SOUTH_EAST).z;
+		const float sw = area->GetCorner(SOUTH_WEST).z;
+		const float gx = 0.5f * ((ne - nw) + (se - sw)) / sx;
+		const float gy = 0.5f * ((sw - nw) + (se - ne)) / sy;
+		tanVal = std::sqrt(gx * gx + gy * gy);
+	}
+	if (static_cast<std::size_t>(id) >= s_areaInclineVec.size())
+		s_areaInclineVec.resize(static_cast<std::size_t>(id) + 256u, -1.0f);
+	s_areaInclineVec[id] = tanVal;
+	return tanVal;
 }
 
 // Vehicles: no ladders, no jump steps, no crouch holes, no deep drops; narrow
@@ -3160,9 +3837,34 @@ public:
 	VehicleNavMeshCost(float width, float maxWaterDepth, const std::vector<BuildingBox>& clips,
 		const std::unordered_set<unsigned>* occupied,
 		const CNavArea* startArea = nullptr, const std::unordered_set<unsigned>* blockedStartExits = nullptr,
-		bool strictNarrow = false, const Vector& from = Vector(0, 0, 0), const Vector& to = Vector(0, 0, 0))
-		: m_width(width), m_maxWaterDepth(maxWaterDepth), m_clips(clips), m_occupied(occupied), m_startArea(startArea),
-		m_blockedStartExits(blockedStartExits), m_strictNarrow(strictNarrow), m_from(from), m_to(to) {}
+		bool strictNarrow = false, const Vector& from = Vector(0, 0, 0), const Vector& to = Vector(0, 0, 0),
+		bool useFlatOccupied = false, bool useFlatHot = false)
+		: m_width(width),
+		  m_maxWaterDepth(maxWaterDepth),
+		  m_clips(clips),
+		  m_occupied(occupied),
+		  m_startArea(startArea),
+		  m_blockedStartExits(blockedStartExits),
+		  m_strictNarrow(strictNarrow),
+		  m_useFlatOccupied(useFlatOccupied),
+		  m_useFlatHot(useFlatHot),
+		  m_from(from),
+		  m_to(to),
+		  m_now(gpGlobals != nullptr ? gpGlobals->curtime : 0.0f),
+		  m_slopeCost(rcbot_empires_vehicle_slope_cost.GetFloat()),
+		  m_narrowCost(rcbot_empires_vehicle_narrow_cost.GetFloat()),
+		  m_hasBlocked(!s_blockedEdges.empty()),
+		  m_hasTimed(!s_timedBlockedEdges.empty()),
+		  m_hasVehBlocked(!s_vehicleBlockedEdges.empty()),
+		  m_hasClips(!clips.empty())
+	{
+		const int bucket = static_cast<int>(std::lround((std::max)(80.0f, width) / 20.0f));
+		m_narrowBucketWidth = static_cast<float>(bucket) * 20.0f;
+		m_narrowCache = &s_vehicleNarrowByBucket[bucket];
+	}
+
+	bool SawStrictNarrowBlock() const { return m_sawStrictNarrowBlock; }
+
 	float operator()(CNavArea* area, CNavArea* fromArea, const CNavLadder* ladder,
 		const CFuncElevator* elevator, const float length) const
 	{
@@ -3172,27 +3874,43 @@ public:
 			return -1.0f;
 		if (area->GetAttributes() & (NAV_MESH_CROUCH | NAV_MESH_JUMP))
 			return -1.0f;
-		// The mesh predates the buildings: areas under a building are not drivable (Palmbay NF, 20.11.:
-		// a straight segment under the barracks left the CV standing at its route point).
-		if (m_occupied != nullptr && m_occupied->count(area->GetID()) != 0)
+		const unsigned areaId = area->GetID();
+		// The mesh predates the buildings: areas under a building are not drivable.
+		if (m_useFlatOccupied)
+		{
+			if (static_cast<std::size_t>(areaId) < s_vehOccupiedGen.size() &&
+				s_vehOccupiedGen[areaId] == s_vehOccupiedEpoch)
+				return -1.0f;
+		}
+		else if (m_occupied != nullptr && m_occupied->count(areaId) != 0)
+		{
 			return -1.0f;
-		if (fromArea == m_startArea && m_blockedStartExits != nullptr && m_blockedStartExits->count(area->GetID()) != 0)
+		}
+		if (fromArea == m_startArea && m_blockedStartExits != nullptr && m_blockedStartExits->count(areaId) != 0)
 			return -1.0f;
 		// Water: fords up to m_maxWaterDepth (measured per vehicle) are driven, deeper water stalls or wrecks the
 		// vehicle (user 15.11.). A vehicle already that deep may still drive on to get out.
-		const float waterDepth = AreaWaterDepth(area);
+		const float waterDepth = area->IsUnderwater() ? AreaWaterDepth(area) : 0.0f;
 		if (waterDepth > m_maxWaterDepth && AreaWaterDepth(fromArea) <= m_maxWaterDepth)
 			return -1.0f;
-		const std::pair<unsigned, unsigned> key{fromArea->GetID(), area->GetID()};
-		if (s_blockedEdges.count(key) != 0)
-			return -1.0f;
-		const float now = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
-		const auto timed = s_timedBlockedEdges.find(key);
-		if (timed != s_timedBlockedEdges.end() && now < timed->second)
-			return -1.0f;
-		const auto vehicle = s_vehicleBlockedEdges.find(key);
-		if (vehicle != s_vehicleBlockedEdges.end() && now < vehicle->second)
-			return -1.0f;
+		if (m_hasBlocked || m_hasTimed || m_hasVehBlocked)
+		{
+			const std::pair<unsigned, unsigned> key{fromArea->GetID(), areaId};
+			if (m_hasBlocked && s_blockedEdges.count(key) != 0)
+				return -1.0f;
+			if (m_hasTimed)
+			{
+				const auto timed = s_timedBlockedEdges.find(key);
+				if (timed != s_timedBlockedEdges.end() && m_now < timed->second)
+					return -1.0f;
+			}
+			if (m_hasVehBlocked)
+			{
+				const auto vehicle = s_vehicleBlockedEdges.find(key);
+				if (vehicle != s_vehicleBlockedEdges.end() && m_now < vehicle->second)
+					return -1.0f;
+			}
+		}
 		const float heightChange = fromArea->ComputeAdjacentConnectionHeightChange(area);
 		if (heightChange > kVehicleMaxStep || heightChange < -kVehicleMaxDrop)
 			return -1.0f;
@@ -3200,58 +3918,68 @@ public:
 		const float climbIncline = climbing ? AreaInclineTan(area) : 0.0f;
 		if (s_vehicleMaxClimbTan > 0.0f && climbing && climbIncline > s_vehicleMaxClimbTan)
 			return -1.0f;
-		const bool areaNarrow = AreaVehicleNarrow(area, m_width);
+		const bool areaNarrow = AreaVehicleNarrowCached(area, m_narrowBucketWidth, *m_narrowCache);
 		// TODO 45: Strict primary pass hard-blocks narrow infantry ramps / prop-choked gaps and
 		// steep > 33 deg walls; BuildVehiclePath() falls back to soft costs only if no wide route exists.
 		if (m_strictNarrow)
 		{
 			EmpiresContextSteer::VehicleNavStepCheck step;
 			step.areaNarrow = areaNarrow;
-			step.fromAreaNarrow = AreaVehicleNarrow(fromArea, m_width);
+			step.fromAreaNarrow = AreaVehicleNarrowCached(fromArea, m_narrowBucketWidth, *m_narrowCache);
 			step.distToStart2D = (area->GetCenter() - m_from).Length2D();
 			step.distToGoal2D = (area->GetCenter() - m_to).Length2D();
 			step.climbInclineTan = climbIncline;
 			if (EmpiresContextSteer::ShouldHardBlockVehicleStep(step))
+			{
+				m_sawStrictNarrowBlock = true;
 				return -1.0f;
+			}
 		}
 		const float dist = length > 0.0f ? length : (area->GetCenter() - fromArea->GetCenter()).Length();
 		float cost = dist + fromArea->GetCostSoFar();
-		// Cover craters (user 29.11.: on many maps, small and large): driving in is easy, the climb out over
-		// 22-43 deg walls is not (Canyon 15v15 20261129-194545: 5 of 6 NF vehicles stuck in the crater on the road
-		// south of the base, floor -89, rim 0..20). Climbing into a steep area costs extra, downhill stays free,
-		// nothing is closed, so a route only crosses a crater or a real steep slope when there is no way around.
-		const float slopeCost = rcbot_empires_vehicle_slope_cost.GetFloat();
-		if (slopeCost > 0.0f && climbing)
+		if (m_slopeCost > 0.0f && climbing)
 		{
 			if (climbIncline > 0.577f) // > 30 deg
-				cost += dist * 20.0f * slopeCost;
+				cost += dist * 20.0f * m_slopeCost;
 			else if (climbIncline > 0.364f) // > 20 deg
-				cost += dist * 6.0f * slopeCost;
+				cost += dist * 6.0f * m_slopeCost;
 		}
-		NavDirType dir;
-		if (FindDirectionTo(fromArea, area, dir))
+		// ComputePortal is needed for narrow-portal penalty or vehicle clips; skip FindDirectionTo
+		// when there are no clips and both areas are wide enough that the shared edge cannot be tight.
+		if (m_hasClips || (std::min)(fromArea->GetSizeX(), fromArea->GetSizeY()) < m_width ||
+			(std::min)(area->GetSizeX(), area->GetSizeY()) < m_width)
 		{
-			Vector center;
-			float halfWidth = 0.0f;
-			fromArea->ComputePortal(area, dir, &center, &halfWidth);
-			if (!m_clips.empty() &&
-				(ClipsBlockSegment(m_clips, fromArea->GetCenter(), center, m_width) ||
-				 ClipsBlockSegment(m_clips, center, area->GetCenter(), m_width)))
-				return -1.0f;
-			if (2.0f * halfWidth < m_width)
-				cost += dist * 4.0f;
+			NavDirType dir;
+			if (FindDirectionTo(fromArea, area, dir))
+			{
+				Vector center;
+				float halfWidth = 0.0f;
+				fromArea->ComputePortal(area, dir, &center, &halfWidth);
+				if (m_hasClips &&
+					(ClipsBlockSegment(m_clips, fromArea->GetCenter(), center, m_width) ||
+					 ClipsBlockSegment(m_clips, center, area->GetCenter(), m_width)))
+					return -1.0f;
+				if (2.0f * halfWidth < m_width)
+					cost += dist * 4.0f;
+			}
 		}
 		// Small areas mean clutter (generated meshes cut around props and walls).
 		if ((std::min)(area->GetSizeX(), area->GetSizeY()) < m_width * 0.6f)
 			cost += dist * 1.5f;
 		// No room for the vehicle: strongly prefer the way around (kept open, it may be the only one).
 		if (areaNarrow)
-			cost += dist * 8.0f + rcbot_empires_vehicle_narrow_cost.GetFloat();
+			cost += dist * 8.0f + m_narrowCost;
 		if (waterDepth > 0.0f)
 			cost += dist * (waterDepth > m_maxWaterDepth ? 4.0f : 0.5f);
-		if (s_vehicleHotCost != nullptr)
+		if (m_useFlatHot)
 		{
-			const auto hot = s_vehicleHotCost->find(area->GetID());
+			if (static_cast<std::size_t>(areaId) < s_vehHotGen.size() &&
+				s_vehHotGen[areaId] == s_vehHotEpoch)
+				cost += dist * s_vehHotVal[areaId];
+		}
+		else if (s_vehicleHotCost != nullptr)
+		{
+			const auto hot = s_vehicleHotCost->find(areaId);
 			if (hot != s_vehicleHotCost->end())
 				cost += dist * hot->second;
 		}
@@ -3268,8 +3996,20 @@ private:
 	const CNavArea* m_startArea;
 	const std::unordered_set<unsigned>* m_blockedStartExits;
 	bool m_strictNarrow;
+	bool m_useFlatOccupied = false;
+	bool m_useFlatHot = false;
 	Vector m_from;
 	Vector m_to;
+	float m_now = 0.0f;
+	float m_slopeCost = 0.0f;
+	float m_narrowCost = 0.0f;
+	bool m_hasBlocked = false;
+	bool m_hasTimed = false;
+	bool m_hasVehBlocked = false;
+	bool m_hasClips = false;
+	float m_narrowBucketWidth = 100.0f;
+	std::vector<signed char>* m_narrowCache = nullptr;
+	mutable bool m_sawStrictNarrowBlock = false;
 };
 
 // Areas the vehicle cannot use because of a building (real collision model, the box only filters):
@@ -3840,19 +4580,27 @@ const std::vector<StaticObstacle>& StaticPropObstacles()
 }
 
 // TODO 28 hot zones: static props (trees, rocks) around each nav area centre within the vehicle half width +
-// 100 units, counted once per map and vehicle width (grid buckets keep it to one pass over the props).
+// 100 units, cached per map and 10-HU half-width bucket so alternating chassis never thrash the map.
 const std::unordered_map<unsigned, int>& StaticClutterCounts(float vehicleHalf)
 {
-	static std::unordered_map<unsigned, int> counts;
+	static std::unordered_map<int, std::unordered_map<unsigned, int>> byBucket;
 	static std::string countedMap;
-	static int countedHalf = -1;
+	static int countedAreas = -1;
+	static const std::unordered_map<unsigned, int> kEmpty;
 	const char* map = gpGlobals != nullptr ? STRING(gpGlobals->mapname) : nullptr;
-	const int half = static_cast<int>(vehicleHalf);
-	if (map == nullptr || (countedMap == map && countedHalf == half && !counts.empty()))
-		return counts;
-	countedMap = map;
-	countedHalf = half;
-	counts.clear();
+	if (map == nullptr)
+		return kEmpty;
+	if (countedMap != map || countedAreas != TheNavAreas.Count())
+	{
+		byBucket.clear();
+		countedMap = map;
+		countedAreas = TheNavAreas.Count();
+	}
+	const int bucket = RCBotNavPerf::StaticClutterHalfBucket(vehicleHalf);
+	auto existing = byBucket.find(bucket);
+	if (existing != byBucket.end())
+		return existing->second;
+	std::unordered_map<unsigned, int>& counts = byBucket[bucket];
 	const std::vector<StaticObstacle>& props = StaticPropObstacles();
 	if (props.empty())
 		return counts;
@@ -3861,7 +4609,8 @@ const std::unordered_map<unsigned, int>& StaticClutterCounts(float vehicleHalf)
 	auto cellKey = [](int cx, int cy) { return (static_cast<long long>(cx) << 32) ^ static_cast<unsigned>(cy); };
 	for (const StaticObstacle& prop : props)
 		grid[cellKey(static_cast<int>(std::floor(prop.pos.x / kCell)), static_cast<int>(std::floor(prop.pos.y / kCell)))].push_back(&prop);
-	const float reach = vehicleHalf + 100.0f;
+	const float bucketHalf = static_cast<float>(bucket) * 10.0f;
+	const float reach = bucketHalf + 100.0f;
 	FOR_EACH_VEC(TheNavAreas, a)
 	{
 		CNavArea* area = TheNavAreas[a];
@@ -3883,7 +4632,8 @@ const std::unordered_map<unsigned, int>& StaticClutterCounts(float vehicleHalf)
 		if (n > 0)
 			counts.emplace(area->GetID(), n);
 	}
-	RCBOT_DIAG("[RCBOT2] vehicle-nav clutter-map map=%s half=%d areas=%zu props=%zu\n", map, half, counts.size(), props.size());
+	RCBOT_DIAG("[RCBOT2] vehicle-nav clutter-map map=%s half=%.0f areas=%zu props=%zu buckets=%zu\n",
+		map, bucketHalf, counts.size(), props.size(), byBucket.size());
 	return counts;
 }
 
@@ -4044,6 +4794,17 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 		for (const auto& entry : StaticClutterCounts(width * 0.5f))
 			if (entry.second >= 2)
 				hotCost[entry.first] += clutterCost * static_cast<float>((std::min)(entry.second - 1, 3));
+	// TODO 28c: Vehicle danger zones (destroyed friendly vehicles + known enemy turrets) as soft cost.
+	const float dangerCost = drivenVehicle != nullptr ? rcbot_empires_vehicle_danger_cost.GetFloat() : 0.0f;
+	if (dangerCost > 0.0f)
+	{
+		const int vehTeam = CClassInterface::getTeam(const_cast<edict_t*>(drivenVehicle));
+		if (vehTeam == 2 || vehTeam == 3)
+		{
+			for (const auto& entry : TeamVehicleDangerAreas(vehTeam))
+				hotCost[entry.first] += entry.second * dangerCost;
+		}
+	}
 	struct HotScope
 	{
 		explicit HotScope(const std::unordered_map<unsigned, float>* map) { s_vehicleHotCost = map; }
@@ -4055,39 +4816,223 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 		RCBOT_DIAG("[RCBOT2] vehicle-nav occupied-areas=%zu us=%lld\n", occupied.size(), static_cast<long long>(occupiedMicros));
 	const std::unordered_set<unsigned> blockedStartExits = drivenVehicle != nullptr ?
 		StartExitsThroughBuildings(drivenVehicle, from, startArea, width) : std::unordered_set<unsigned>();
+	// AP 3: AreasUnderBuildings exempts goalId itself, so a target inside a building (e.g.
+	// kind=push at barracks center, or a blocked pad entrance) can be an isolated island whose
+	// every incoming neighbor is in 'occupied'. Detect that before running up to 4 full-map A*
+	// passes (25-55 ms spikes in Crossroads 24b 20261206-202500).
+	bool snappedOutOfOccupied = false;
+	Vector astarTarget = to;
+	if (startArea != goalArea && !occupied.empty())
+	{
+		const auto areaCanEnterGoal = [&](const CNavArea* pred, const CNavArea* dest)
+		{
+			if (pred == nullptr || dest == nullptr || occupied.count(pred->GetID()) != 0)
+				return false;
+			if ((pred->GetAttributes() & (NAV_MESH_CROUCH | NAV_MESH_JUMP)) != 0)
+				return false;
+			const float dh = pred->ComputeAdjacentConnectionHeightChange(dest);
+			return dh <= 30.0f && dh >= -160.0f;
+		};
+		bool hasIncomingFree = false;
+		for (int d = 0; d < NUM_DIRECTIONS && !hasIncomingFree; ++d)
+		{
+			const NavConnectVector* adj = goalArea->GetAdjacentAreas(static_cast<NavDirType>(d));
+			for (int k = 0; k < adj->Count(); ++k)
+				if (areaCanEnterGoal(adj->Element(k).area, goalArea))
+				{
+					hasIncomingFree = true;
+					break;
+				}
+			if (hasIncomingFree)
+				break;
+			const NavConnectVector* inc = goalArea->GetIncomingConnections(static_cast<NavDirType>(d));
+			for (int k = 0; k < inc->Count(); ++k)
+				if (areaCanEnterGoal(inc->Element(k).area, goalArea))
+				{
+					hasIncomingFree = true;
+					break;
+				}
+		}
+		if (!hasIncomingFree)
+		{
+			if (!allowPartial)
+				return PathResult::NO_PATH;
+			// BFS outward up to 4 hops through occupied areas (within 650 HU) to find the closest
+			// free perimeter area so A* terminates cleanly in 1 fast pass instead of 4 map floods.
+			std::vector<std::pair<CNavArea*, int>> q;
+			std::unordered_set<unsigned> visited;
+			q.push_back({goalArea, 0});
+			visited.insert(goalArea->GetID());
+			CNavArea* bestPerimeter = nullptr;
+			float bestScore = (std::numeric_limits<float>::max)();
+			for (std::size_t qi = 0; qi < q.size(); ++qi)
+			{
+				CNavArea* cur = q[qi].first;
+				const int depth = q[qi].second;
+				if (depth >= 4)
+					continue;
+				for (int d = 0; d < NUM_DIRECTIONS; ++d)
+				{
+					const NavConnectVector* adj = cur->GetAdjacentAreas(static_cast<NavDirType>(d));
+					for (int k = 0; k < adj->Count(); ++k)
+					{
+						CNavArea* nb = adj->Element(k).area;
+						if (nb == nullptr || !visited.insert(nb->GetID()).second)
+							continue;
+						if ((nb->GetCenter() - to).Length2D() > 650.0f)
+							continue;
+						if (occupied.count(nb->GetID()) == 0)
+						{
+							if ((nb->GetAttributes() & (NAV_MESH_CROUCH | NAV_MESH_JUMP)) == 0)
+							{
+								Vector nearPt;
+								nb->GetClosestPointOnArea(to, &nearPt);
+								const float score = (nearPt - to).Length2D() + 0.15f * (nearPt - from).Length2D();
+								if (score < bestScore)
+								{
+									bestScore = score;
+									bestPerimeter = nb;
+								}
+							}
+						}
+						else
+						{
+							q.push_back({nb, depth + 1});
+						}
+					}
+				}
+			}
+			if (bestPerimeter != nullptr)
+			{
+				Vector nearPt;
+				bestPerimeter->GetClosestPointOnArea(to, &nearPt);
+				if ((nearPt - to).Length2D() > (from - to).Length2D() - 800.0f)
+					return PathResult::NO_PATH;
+				goalArea = bestPerimeter;
+				astarTarget = nearPt;
+				path.goalAreaId = static_cast<int>(goalArea->GetID());
+				snappedOutOfOccupied = true;
+			}
+		}
+	}
+
+	const auto anyBlockedStartExitUnvisited = [&]() -> bool
+	{
+		if (blockedStartExits.empty())
+			return false;
+		for (int d = 0; d < NUM_DIRECTIONS; ++d)
+		{
+			const NavConnectVector* adj = startArea->GetAdjacentAreas(static_cast<NavDirType>(d));
+			for (int k = 0; k < adj->Count(); ++k)
+			{
+				CNavArea* nb = adj->Element(k).area;
+				if (nb != nullptr && blockedStartExits.count(nb->GetID()) != 0 && !nb->IsMarked())
+					return true;
+			}
+		}
+		return false;
+	};
+
+	// Stamp flat generation arrays once per BuildVehiclePath so VehicleNavMeshCost does
+	// O(1) L1-cache array loads instead of unordered_set/unordered_map hashing on every edge.
+	const bool useFlatOccupied = !occupied.empty();
+	if (useFlatOccupied)
+	{
+		if (++s_vehOccupiedEpoch == 0)
+		{
+			std::fill(s_vehOccupiedGen.begin(), s_vehOccupiedGen.end(), 0u);
+			s_vehOccupiedEpoch = 1;
+		}
+		for (unsigned id : occupied)
+		{
+			if (static_cast<std::size_t>(id) >= s_vehOccupiedGen.size())
+				s_vehOccupiedGen.resize(static_cast<std::size_t>(id) + 256u, 0u);
+			s_vehOccupiedGen[id] = s_vehOccupiedEpoch;
+		}
+	}
+	const bool useFlatHot = !hotCost.empty();
+	if (useFlatHot)
+	{
+		if (++s_vehHotEpoch == 0)
+		{
+			std::fill(s_vehHotGen.begin(), s_vehHotGen.end(), 0u);
+			s_vehHotEpoch = 1;
+		}
+		for (const auto& entry : hotCost)
+		{
+			if (static_cast<std::size_t>(entry.first) >= s_vehHotGen.size())
+			{
+				const std::size_t newCap = static_cast<std::size_t>(entry.first) + 256u;
+				s_vehHotGen.resize(newCap, 0u);
+				s_vehHotVal.resize(newCap, 0.0f);
+			}
+			s_vehHotGen[entry.first] = s_vehHotEpoch;
+			s_vehHotVal[entry.first] = entry.second;
+		}
+	}
+
 	bool full = false;
+	bool sawStrictNarrowBlock = false;
+	int passesRun = 0;
 	// TODO 45: Pass 1 (strictNarrow = true) hard-blocks narrow infantry ramps / prop-choked gaps so
-	// vehicles take real vehicle gates even on long detours. Only if Pass 1 fails completely do we
-	// fall back to Pass 2 (soft narrow penalties) so vehicles are never stranded in tight pockets.
+	// vehicles take real vehicle gates even on long detours. Only if Pass 1 fails completely AND
+	// actually encountered a strict-narrow block do we fall back to Pass 2 (soft narrow penalties).
 	if (!blockedStartExits.empty())
 	{
-		full = NavAreaBuildPath(startArea, goalArea, &to, VehicleNavMeshCost(width, maxWaterDepth, clips, &occupied,
-			startArea, &blockedStartExits, true, from, to), &closestArea) && closestArea == goalArea;
+		VehicleNavMeshCost cost1(width, maxWaterDepth, clips, &occupied,
+			startArea, &blockedStartExits, true, from, astarTarget, useFlatOccupied, useFlatHot);
+		++passesRun;
+		full = NavAreaBuildPathHeap(startArea, goalArea, &astarTarget, cost1, &closestArea) && closestArea == goalArea;
+		sawStrictNarrowBlock = sawStrictNarrowBlock || cost1.SawStrictNarrowBlock();
 		RCBOT_DIAG("[RCBOT2] vehicle-nav start-exits-blocked=%zu full=%d strict=1\n", blockedStartExits.size(), full ? 1 : 0);
 	}
-	if (!full)
-		full = NavAreaBuildPath(startArea, goalArea, &to, VehicleNavMeshCost(width, maxWaterDepth, clips, &occupied,
-			startArea, nullptr, true, from, to), &closestArea) && closestArea == goalArea;
+	if (!full && (blockedStartExits.empty() ||
+		RCBotNavPerf::ShouldRetryWithoutStartBlocks(true, anyBlockedStartExitUnvisited())))
+	{
+		VehicleNavMeshCost cost2(width, maxWaterDepth, clips, &occupied,
+			startArea, nullptr, true, from, astarTarget, useFlatOccupied, useFlatHot);
+		++passesRun;
+		full = NavAreaBuildPathHeap(startArea, goalArea, &astarTarget, cost2, &closestArea) && closestArea == goalArea;
+		sawStrictNarrowBlock = sawStrictNarrowBlock || cost2.SawStrictNarrowBlock();
+	}
 	// Emergency fallback when no wide vehicle path exists on the map between start and goal.
 	bool usedNarrowFallback = false;
-	if (!full && !blockedStartExits.empty())
+	if (!full && RCBotNavPerf::ShouldRetryRelaxedNarrow(sawStrictNarrowBlock))
 	{
-		full = NavAreaBuildPath(startArea, goalArea, &to, VehicleNavMeshCost(width, maxWaterDepth, clips, &occupied,
-			startArea, &blockedStartExits, false, from, to), &closestArea) && closestArea == goalArea;
-		if (full)
-			usedNarrowFallback = true;
-	}
-	if (!full)
-	{
-		full = NavAreaBuildPath(startArea, goalArea, &to, VehicleNavMeshCost(width, maxWaterDepth, clips, &occupied,
-			startArea, nullptr, false, from, to), &closestArea) && closestArea == goalArea;
-		if (full)
-			usedNarrowFallback = true;
+		if (!blockedStartExits.empty())
+		{
+			VehicleNavMeshCost cost3(width, maxWaterDepth, clips, &occupied,
+				startArea, &blockedStartExits, false, from, astarTarget, useFlatOccupied, useFlatHot);
+			++passesRun;
+			full = NavAreaBuildPathHeap(startArea, goalArea, &astarTarget, cost3, &closestArea) && closestArea == goalArea;
+			if (full)
+				usedNarrowFallback = true;
+		}
+		if (!full && (blockedStartExits.empty() ||
+			RCBotNavPerf::ShouldRetryWithoutStartBlocks(true, anyBlockedStartExitUnvisited())))
+		{
+			VehicleNavMeshCost cost4(width, maxWaterDepth, clips, &occupied,
+				startArea, nullptr, false, from, astarTarget, useFlatOccupied, useFlatHot);
+			++passesRun;
+			full = NavAreaBuildPathHeap(startArea, goalArea, &astarTarget, cost4, &closestArea) && closestArea == goalArea;
+			if (full)
+				usedNarrowFallback = true;
+		}
 	}
 	if (usedNarrowFallback && drivenVehicle != nullptr)
 		RCBOT_DIAG("[RCBOT2] vehicle-nav narrow-fallback width=%.0f from=(%.0f %.0f) to=(%.0f %.0f)\n",
 			width, from.x, from.y, to.x, to.y);
-	Vector goal = to;
+	{
+		const long long astarDoneUs = std::chrono::duration_cast<std::chrono::microseconds>(
+			std::chrono::steady_clock::now() - heavyStart).count();
+		if (astarDoneUs >= 20000)
+			RCBOT_DIAG("[RCBOT2] nav-vehicle-slow us=%lld passes=%d full=%d snapped=%d strict_hit=%d allow_partial=%d from=(%.0f %.0f) to=(%.0f %.0f)\n",
+				astarDoneUs, passesRun, full ? 1 : 0, snappedOutOfOccupied ? 1 : 0,
+				sawStrictNarrowBlock ? 1 : 0, allowPartial ? 1 : 0, from.x, from.y, to.x, to.y);
+	}
+	Vector goal = snappedOutOfOccupied ? astarTarget : to;
+	if (full && snappedOutOfOccupied)
+		path.partial = true;
 	if (!full)
 	{
 		// Rainbowroad: base to enemy CV had no full vehicle path, the vehicles drove
@@ -4451,6 +5396,8 @@ bool VehicleFieldLeg(int slot, const Vector& goal, const Vector& from, float lea
 
 void ResetWave5NavCaches()
 {
+	g_detourGridCache.clear();
+	s_unreachableRegions.clear();
 	s_occupiedCache.clear();
 	s_incrementalObstacleCache.Clear();
 	s_occupiedCacheMap.clear();

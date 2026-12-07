@@ -3,8 +3,48 @@
 // Stateless only: each TU gets its own copy.
 // Include after the other bot_empires.cpp includes.
 
+#include <cstring>
+
+int EmpiresVehicleReadInt(const CBotEmpires* bot, const edict_t* e, const char* prop, int fallback);
+
 namespace
 {
+	inline float Dist2D(const Vector& a, const Vector& b)
+	{
+		return (a - b).Length2D();
+	}
+
+	inline bool IsClass(const edict_t* e, const char* name)
+	{
+		return e != nullptr && !e->IsFree() && e->GetClassName() != nullptr &&
+			std::strcmp(e->GetClassName(), name) == 0;
+	}
+
+	inline bool IsApcChassis(const int chassis)
+	{
+		return chassis == 1 || chassis == 9;
+	}
+
+	inline bool IsCommanderChassis(const int chassis)
+	{
+		return chassis >= 14 && chassis <= 16;
+	}
+
+	inline int Serial(const edict_t* e)
+	{
+		return static_cast<int>(e->m_NetworkSerialNumber);
+	}
+
+	inline bool BuildingTeam(const CBotEmpires* reader, edict_t* e, const char* cls, int& team)
+	{
+		team = EmpiresVehicleReadInt(reader, e, "m_iTeamNum", -1);
+		if (team == EMP_TEAM_NF || team == EMP_TEAM_BE)
+			return true;
+		team = std::strncmp(cls, "emp_building_nf_", 16) == 0 ? EMP_TEAM_NF :
+			(std::strncmp(cls, "emp_building_imp_", 17) == 0 ? EMP_TEAM_BE : -1);
+		return team > 0;
+	}
+
 	const char* lifeStateName(const int state)
 	{
 		switch (state)
@@ -67,11 +107,4 @@ constexpr float kNormalSpawnReadinessTimeout = 20.0f;
 // edge confirms the spawn; keep that server-side settling interval.
 constexpr float kNormalSpawnConfirmDelaySeconds = 3.0f;
 constexpr float kNormalSpawnResultTimeout = 4.0f;
-constexpr int kNormalPathMaximumFrames = 1536;
-constexpr float kNormalPathMaximumSeconds = 45.0f;
-constexpr int kNormalPathSearchMaximumFrames = 64;
-constexpr int kNormalPathNoProgressFrames = 180;
-constexpr float kNormalPathNoProgressEpsilon = 2.0f;
-constexpr int kNormalPathStartWaypoint = 145;
-constexpr int kNormalPathDestinationWaypoint = 155;
 }

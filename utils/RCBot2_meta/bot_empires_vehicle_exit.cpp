@@ -366,6 +366,10 @@ bool CBotEmpires::tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& c
 			forward = 0.0f;
 		}
 	}
+	else if (ctx.gateQueueYielding)
+	{
+		v.slowSince = 0.0f;
+	}
 	else if (!lawlietHold && !retreatReversing && (padStalled || backTurnStalled || routeStalled || pivotStalled || (speed < 40.0f &&
 		(applyManeuver || ((forward > 0.0f || haltedByEdge) && !facing && !(v.billNye && v.ramming))))))
 	{

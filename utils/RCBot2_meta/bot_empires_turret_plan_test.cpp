@@ -78,6 +78,34 @@ void TestLabelsAndClasses()
 	Expect(std::strcmp(EmpiresTurretPlan::TurretLabelForItem(1), "mg") == 0, "item 1 label mg");
 	Expect(std::strcmp(EmpiresTurretPlan::TurretLabelForItem(2), "ml") == 0, "item 2 label ml");
 }
+
+void TestElevationAndWallReposition()
+{
+	// TODO 3: z=64 engineer over z=8 turret spot must be rejected; gentle slopes <= 32 HU accepted.
+	Expect(EmpiresTurretPlan::IsTurretElevationValid(8.0f, 8.0f), "same height valid");
+	Expect(EmpiresTurretPlan::IsTurretElevationValid(8.0f, 38.0f), "30 HU slope valid");
+	Expect(!EmpiresTurretPlan::IsTurretElevationValid(64.0f, 8.0f), "56 HU ledge above turret rejected");
+	Expect(!EmpiresTurretPlan::IsTurretElevationValid(8.0f, 64.0f), "56 HU drop below turret rejected");
+
+	Expect(EmpiresTurretPlan::StandSpotElevationPenaltySq(10.0f, 8.0f) == 0.0f, "same-level stand has 0 penalty");
+	Expect(EmpiresTurretPlan::StandSpotElevationPenaltySq(64.0f, 8.0f) >= 800.0f * 800.0f,
+		"ledge stand above turret gets heavy penalty");
+
+	// Wall build-up occlusion cycle visits all 6 unique (sideFlip, tangentStep) poses before wrapping.
+	auto cur = EmpiresTurretPlan::WallBuildReposition{false, 0};
+	cur = EmpiresTurretPlan::NextWallBuildReposition(cur.sideFlip, cur.tangentStep);
+	Expect(cur.sideFlip && cur.tangentStep == 0, "step 1 flips side first");
+	cur = EmpiresTurretPlan::NextWallBuildReposition(cur.sideFlip, cur.tangentStep);
+	Expect(cur.sideFlip && cur.tangentStep == 1, "step 2 shifts to q1 on flipped side");
+	cur = EmpiresTurretPlan::NextWallBuildReposition(cur.sideFlip, cur.tangentStep);
+	Expect(cur.sideFlip && cur.tangentStep == 2, "step 3 shifts to q3 on flipped side");
+	cur = EmpiresTurretPlan::NextWallBuildReposition(cur.sideFlip, cur.tangentStep);
+	Expect(!cur.sideFlip && cur.tangentStep == 1, "step 4 shifts to q1 on original side");
+	cur = EmpiresTurretPlan::NextWallBuildReposition(cur.sideFlip, cur.tangentStep);
+	Expect(!cur.sideFlip && cur.tangentStep == 2, "step 5 shifts to q3 on original side");
+	cur = EmpiresTurretPlan::NextWallBuildReposition(cur.sideFlip, cur.tangentStep);
+	Expect(!cur.sideFlip && cur.tangentStep == 0, "step 6 wraps back to start");
+}
 } // namespace
 
 int main()
@@ -85,6 +113,7 @@ int main()
 	TestStandardMapPlan();
 	TestRainbowroadLinePlan();
 	TestLabelsAndClasses();
+	TestElevationAndWallReposition();
 	if (g_failures > 0)
 	{
 		std::fprintf(stderr, "bot_empires_turret_plan_test: %d failure(s)\n", g_failures);

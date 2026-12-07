@@ -1,7 +1,7 @@
 # Console commands
 
 Sources: `utils/RCBot2_meta/bot_commands.cpp` (all `CBotCommandInline` registrations and their `usage` strings, grep
-`CBotCommandInline`), `utils/RCBot2_meta/bot_navmesh_poc*.cpp` (`rcbot_navmesh_*`), [AGENTS.md](../AGENTS.md), [README.md](../README.md),
+`CBotCommandInline`), [AGENTS.md](../AGENTS.md), [README.md](../README.md),
 `reverse-engineering/notes/*.md` (game commands). Test/fixture commands change over time; `rcbotd printcommands` lists the live set.
 
 Use the **dedicated server console**. Commands marked "console only" (`CMD_ACCESS_CONSOLE_ONLY`) are server-console-only; add `rcbotd` in front
@@ -68,7 +68,6 @@ Bot quota: `rcbot_bot_quota_interval`, `config/bot_quota.ini`, `min_bots`/`max_b
 | `empires_vehicle_setammo` | `<magazine> <reserve>` | Set all vehicles' ammo (ammo scenarios). |
 | `empires_vehicle_crate` | `<distance>` | Put a team supply crate beside the first vehicle. |
 | `empires_vehicle_scalehp` | `[factor] [front rear left right]` | Scale vehicle health/armor (default 0.3). |
-| `empires_vehicle_vf_drive_once` | - | Bounded tutorial completion, VF purchase, enter, drive, exit. |
 | `empires_commander_entry_once`, `empires_commander_place_barracks` | - | Commander seat entry / one barracks `emp_build`. |
 
 ## Fixtures and probes (development only)
@@ -77,15 +76,12 @@ Each ends at one observable result and is used by `scripts/dev_*.sh` or historic
 
 | Group | Commands |
 |---|---|
-| Engineer | `empires_engineer_repair_once [building_index] [full]`, `empires_engineer_repair_fixture_prepare`, `..._fixture_damage [class] [damage]`, `empires_engineer_repair_visibility_scan [building_index]`, `..._scan_all`, `empires_engineer_resupply_once`, `empires_engineer_resupply_goal_once`, `empires_engineer_build_select_once`, `empires_engineer_build_once [target_waypoint] [full]`, `empires_engineer_build_at <x> <y> <z> [full]` |
-| Grenadier | `empires_mortar_smoke_once`, `empires_mortar_fire_once`, `empires_mortar_aim_once [target_waypoint]`, `empires_mine_fire_once`, `empires_mine_trigger_once <target_userid> [hold_s]` (mortar tests need timescale 1) |
-| Scout | `empires_scout_binocular_once <scout> <target>`, `empires_scout_binocular_building_once <scout> <building>`, `empires_scout_skill_observation <scout>`, `empires_scout_priority_once ...`, `empires_scout_priority_cleanup`, `empires_scout_building_visibility_scan <building_index>` |
-| Combat/LOS | `empires_enemy_los_once <observer> <opponent> [expire]`, `empires_enemy_los_cleanup`, `empires_enemy_combat_once <observer> <opponent>`, `empires_enemy_approach_once <observer> <opponent>` |
+| Engineer | `empires_engineer_repair_once [building_index] [full]`, `empires_engineer_repair_fixture_prepare`, `..._fixture_damage [class] [damage]`, `empires_engineer_repair_visibility_scan [building_index]`, `..._scan_all`, `empires_engineer_resupply_once`, `empires_engineer_resupply_goal_once`, `empires_engineer_build_once [target_waypoint] [full]`, `empires_engineer_build_at <x> <y> <z> [full]` |
+| Grenadier | `empires_mortar_fire_once`, `empires_mortar_aim_once [target_waypoint]`, `empires_mine_fire_once`, `empires_mine_trigger_once <target_userid> [hold_s]` (mortar tests need timescale 1) |
+| Scout | `empires_scout_binocular_once <scout> <target>`, `empires_scout_binocular_building_once <scout> <building>`, `empires_scout_skill_observation <scout>`, `empires_scout_building_visibility_scan <building_index>` |
 | Recovery | `empires_recovery_acceptance_capture <prepare\|progress\|select> [userid]`, `empires_recovery_acceptance_squad [userid]` |
 | Respawn | `empires_normal_respawn_probe_kill` |
-| Bootstrap client (dev bot used to bring up a map) | `empires_bootstrap_create`, `_remove`, `_countcheck`, `_jointeam <nf\|be>`, `_joinclass <class>`, `_spawn`, `_spawnconfirm` |
-| Navigation providers (test-only) | `empires_navmesh_provider_once <x> <y> <z> [userid]`, `..._status`, `..._cancel`; `empires_navigation_request <x> <y> <z> [AUTO\|WAYPOINT_ONLY\|NAVMESH_ONLY] [userid]`, `empires_navigation_intent_once/_status/_cancel`, `..._navmesh_fixture_once`, `..._barracks_once`, `..._intent_writer_probe`, `..._stale_writer_probe`; `empires_local_explorer_request/_barracks_once/_budget_once/_unreachable/_status/_cancel`; `empires_normal_path_once [start dest]`, `empires_anchor_resolver_probe ...` |
-| Navmesh spike (`bot_navmesh_poc*.cpp`) | `rcbot_navmesh_poc x1 y1 z1 x2 y2 z2`, `rcbot_navmesh_barracks_bot`, `rcbot_navmesh_building_bot`, `rcbot_nav_record_start/_stop`, `rcbot_navmesh_entity_sweep`, `rcbot_navmesh_building_collision_probe/_mapper/_3d_topology/_obstacle_poc/_detour_poc` |
+| Navigation providers (test-only) | `empires_navmesh_provider_once <x> <y> <z> [userid]`, `..._status`, `..._cancel`; `empires_navigation_request <x> <y> <z> [AUTO\|WAYPOINT_ONLY\|NAVMESH_ONLY] [userid]`, `empires_navigation_intent_once/_status/_cancel`, `..._navmesh_fixture_once`, `..._barracks_once`, `..._intent_writer_probe`, `..._stale_writer_probe`; `empires_local_explorer_request/_barracks_once/_budget_once/_unreachable/_status/_cancel`; `empires_anchor_resolver_probe ...` |
 
 ## Game commands the bots use (for orientation)
 

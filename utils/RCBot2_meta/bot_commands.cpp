@@ -137,8 +137,7 @@ namespace
 			return nullptr;
 
 		edict_t* pEdict = CBotGlobals::playerByUserId(userId);
-		CBot* pBot = pEdict != nullptr ? CBots::getBotPointer(pEdict) : nullptr;
-		return pBot != nullptr && !pBot->isControlledTestOnly() ? pBot : nullptr;
+		return pEdict != nullptr ? CBots::getBotPointer(pEdict) : nullptr;
 	}
 
 	CBot* findActiveNavigationTestBot()
@@ -146,8 +145,7 @@ namespace
 		for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
 		{
 			CBot* pBot = CBots::getBot(slot);
-			if (pBot != nullptr && !pBot->isControlledTestOnly() &&
-				pBot->hasActiveNavigationIntent())
+			if (pBot != nullptr && pBot->hasActiveNavigationIntent())
 				return pBot;
 		}
 		return nullptr;
@@ -223,7 +221,7 @@ namespace
 				}
 			}
 		}
-		return bot != nullptr && !bot->isControlledTestOnly() ? bot : nullptr;
+		return bot;
 	}
 
 	int normalEmpiresBotUserId(const CBot* pBot)
@@ -567,87 +565,6 @@ CBotCommandInline KickBotCommand("kickbot", CMD_ACCESS_BOT | CMD_ACCESS_DEDICATE
 
 	return COMMAND_ACCESSED;
 }, R"(usage "kickbot" or "kickbot <team>" : kicks random bot or bot on team: <team>)");
-
-CBotCommandInline EmpiresBootstrapCreateCommand("empires_bootstrap_create", CMD_ACCESS_BOT | CMD_ACCESS_DEDICATED,
-	[](const CClient* pClient, const BotCommandArgs& args)
-	{
-		(void)args;
-		edict_t* pEntity = pClient != nullptr ? pClient->getPlayer() : nullptr;
-		if (CBots::createEmpiresBootstrapBot())
-			CBotGlobals::botMessage(pEntity, 0, "Empires bootstrap fake client created and attached");
-		else
-			CBotGlobals::botMessage(pEntity, 0, "error: Empires bootstrap fake client was not created");
-
-		return COMMAND_ACCESSED;
-	}, R"(usage "empires_bootstrap_create" : creates one non-gameplay Empires bootstrap fake client)");
-
-CBotCommandInline EmpiresBootstrapRemoveCommand("empires_bootstrap_remove", CMD_ACCESS_BOT | CMD_ACCESS_DEDICATED,
-	[](const CClient* pClient, const BotCommandArgs& args)
-	{
-		(void)args;
-		edict_t* pEntity = pClient != nullptr ? pClient->getPlayer() : nullptr;
-		if (CBots::removeEmpiresBootstrapBot())
-			CBotGlobals::botMessage(pEntity, 0, "Empires bootstrap fake client removal requested");
-		else
-			CBotGlobals::botMessage(pEntity, 0, "error: no removable Empires bootstrap fake client");
-
-		return COMMAND_ACCESSED;
-	}, R"(usage "empires_bootstrap_remove" : disconnects the controlled Empires bootstrap fake client)");
-
-CBotCommandInline EmpiresNormalPathOnceCommand("empires_normal_path_once", CMD_ACCESS_CONSOLE_ONLY,
-	[](const CClient* pClient, const BotCommandArgs& args)
-	{
-		edict_t* pEntity = pClient != nullptr ? pClient->getPlayer() : nullptr;
-		CBotMod* pMod = CBotGlobals::getCurrentMod();
-		if (pMod == nullptr || pMod->getBotType() != BOTTYPE_EMPIRES)
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"error: empires_normal_path_once requires the Empires mod");
-			return COMMAND_ACCESSED;
-		}
-
-		const bool noArguments = args[0] == nullptr || *args[0] == '\0';
-		const bool trailingParserSentinel = args.size() == 3 &&
-			(args[2] == nullptr || *args[2] == '\0');
-		const bool validArgumentCount = noArguments ?
-			(args.size() == 0 || args.size() == 1 || (args.size() == 2 &&
-				(args[1] == nullptr || *args[1] == '\0'))) :
-			(args.size() == 2 || trailingParserSentinel);
-		int startWaypoint = -1;
-		int destinationWaypoint = -1;
-		if (!validArgumentCount || (!noArguments &&
-			(!parseEmpiresPathWaypointArgument(args[0], startWaypoint) ||
-			 !parseEmpiresPathWaypointArgument(args[1], destinationWaypoint))))
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"usage: rcbotd empires_normal_path_once [start_waypoint destination_waypoint]");
-			return COMMAND_ACCESSED;
-		}
-
-		CBot* pBaseBot = CBots::getFirstNormalBot();
-		if (pBaseBot == nullptr)
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"error: empires_normal_path_once requires one normal RCBot2 bot; controlled probes are ignored");
-			return COMMAND_ACCESSED;
-		}
-
-		CBotEmpires* pBot = static_cast<CBotEmpires*>(pBaseBot);
-		if (pBot->requestNormalPathOnce(startWaypoint, destinationWaypoint, true))
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"Empires normal path_once armed: normal CBot::think/RunPlayerMove route %s to %d; no generic roam after stop",
-				startWaypoint >= 0 ? args[0] : "nearest current waypoint",
-				destinationWaypoint >= 0 ? destinationWaypoint : 155);
-		}
-		else
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"error: empires_normal_path_once was rejected; the normal bot must be alive after Empires spawn");
-		}
-
-		return COMMAND_ACCESSED;
-	}, R"(usage "empires_normal_path_once [start_waypoint destination_waypoint]" : arms one normal Empires bot for a bounded existing A* route using regular CBot::think and RunPlayerMove; no arguments use the nearest current waypoint to 155)");
 
 	CBotCommandInline EmpiresAnchorResolverProbeCommand(
 	"empires_anchor_resolver_probe", CMD_ACCESS_CONSOLE_ONLY,
@@ -1626,7 +1543,7 @@ CBotCommandInline EmpiresCommanderMoveTestCommand("empires_test_commander_move",
 			edict_t* pBotEdict = CBotGlobals::playerByUserId(userId);
 			CBot* pBaseBot = pBotEdict != nullptr ?
 				CBots::getBotPointer(pBotEdict) : nullptr;
-			if (pBaseBot == nullptr || pBaseBot->isControlledTestOnly() ||
+			if (pBaseBot == nullptr ||
 				!static_cast<CBotEmpires*>(pBaseBot)->requestEmpiresCommanderMoveTest(target))
 			{
 				CBotGlobals::botMessage(pEntity, 0,
@@ -1643,7 +1560,7 @@ CBotCommandInline EmpiresCommanderMoveTestCommand("empires_test_commander_move",
 			for (int slot = 0; slot < RCBOT_MAXPLAYERS && !issued; ++slot)
 			{
 				CBot* pBaseBot = CBots::getBot(slot);
-				if (pBaseBot == nullptr || pBaseBot->isControlledTestOnly())
+				if (pBaseBot == nullptr)
 					continue;
 				issued = static_cast<CBotEmpires*>(pBaseBot)->
 					requestEmpiresSquadMoveTestFixture(request.team,
@@ -1905,7 +1822,7 @@ CBotCommandInline EmpiresRecoveryCaptureAcceptanceCommand(
 		CBot* pBot = userId >= 0 ? findNormalEmpiresBotByUserId(userId) :
 			CBots::getFirstNormalBot();
 		if (pMod == nullptr || pMod->getBotType() != BOTTYPE_EMPIRES ||
-			pBot == nullptr || pBot->isControlledTestOnly())
+			pBot == nullptr)
 		{
 			CBotGlobals::botMessage(pEntity, 0,
 				"error: recovery capture acceptance requires one alive normal Empires bot");
@@ -1940,7 +1857,7 @@ CBotCommandInline EmpiresRecoverySquadAcceptanceCommand(
 		CBot* pBot = userId >= 0 ? findNormalEmpiresBotByUserId(userId) :
 			CBots::getFirstNormalBot();
 		if (pMod == nullptr || pMod->getBotType() != BOTTYPE_EMPIRES ||
-			pBot == nullptr || pBot->isControlledTestOnly())
+			pBot == nullptr)
 		{
 			CBotGlobals::botMessage(pEntity, 0,
 				"error: recovery squad acceptance requires one alive normal Empires bot");
@@ -2030,168 +1947,6 @@ CBotCommandInline EmpiresScoutBuildingVisibilityScanCommand(
 			buildingIndex, visibleCount, nearestVisibleWaypoint);
 		return COMMAND_ACCESSED;
 	}, R"(usage "empires_scout_building_visibility_scan <building_index>" : read-only trace from loaded waypoint eye-height positions to one live Empires building; does not move actors or write gameplay state)");
-
-CBotCommandInline EmpiresEnemyLosFixtureCommand("empires_enemy_los_once", CMD_ACCESS_CONSOLE_ONLY,
-	[](const CClient* pClient, const BotCommandArgs& args)
-	{
-		edict_t* pEntity = pClient != nullptr ? pClient->getPlayer() : nullptr;
-		const bool naturalExpiry =
-			(args[2] != nullptr && std::strcmp(args[2], "expire") == 0) ||
-			(args[3] != nullptr && std::strcmp(args[3], "expire") == 0);
-		const bool validArguments = args.size() == 2 || naturalExpiry ||
-			(args.size() == 3 && (args[2] == nullptr || *args[2] == '\0'));
-		int observerUserId = -1;
-		int opponentUserId = -1;
-		if (!validArguments ||
-			!parseEmpiresFixtureUserIdArgument(args[0], observerUserId) ||
-			!parseEmpiresFixtureUserIdArgument(args[1], opponentUserId))
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"usage: rcbotd empires_enemy_los_once <observer_userid> <opponent_userid> [expire]");
-			return COMMAND_ACCESSED;
-		}
-
-		if (CBotEmpires::requestEmpiresEnemyLosFixture(observerUserId,
-			opponentUserId, naturalExpiry))
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"Empires enemy LOS fixture armed observer_userid=%d opponent_userid=%d",
-				observerUserId, opponentUserId);
-		}
-		else
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"error: Empires enemy LOS fixture was rejected; use two alive opposing normal bot userids");
-		}
-		return COMMAND_ACCESSED;
-		}, R"(usage "empires_enemy_los_once <observer_userid> <opponent_userid> [expire]" : runs one bounded two-normal-bot LOS/last-known fixture; optional expire mode uses the same geometry fixture with opponent route 155 to 157 and requires natural search expiry without reacquisition)");
-
-CBotCommandInline EmpiresEnemyLosFixtureCleanupCommand("empires_enemy_los_cleanup", CMD_ACCESS_CONSOLE_ONLY,
-	[](const CClient* pClient, const BotCommandArgs& args)
-	{
-		(void)args;
-		edict_t* pEntity = pClient != nullptr ? pClient->getPlayer() : nullptr;
-		CBotEmpires::clearEmpiresEnemyLosFixture("operator-cleanup");
-		CBotGlobals::botMessage(pEntity, 0,
-			"Empires enemy LOS fixture cleanup result=idempotent");
-		return COMMAND_ACCESSED;
-	}, R"(usage "empires_enemy_los_cleanup" : releases any active debug LOS fixture without changing normal enemy memory)");
-
-CBotCommandInline EmpiresEnemyCombatFixtureCommand("empires_enemy_combat_once", CMD_ACCESS_CONSOLE_ONLY,
-	[](const CClient* pClient, const BotCommandArgs& args)
-	{
-		edict_t* pEntity = pClient != nullptr ? pClient->getPlayer() : nullptr;
-		int observerUserId = -1;
-		int opponentUserId = -1;
-		const bool trailingParserSentinel = args.size() == 3 &&
-			(args[2] == nullptr || *args[2] == '\0');
-		const bool validArguments = (args.size() == 2 || trailingParserSentinel) &&
-			parseEmpiresFixtureUserIdArgument(args[0], observerUserId) &&
-			parseEmpiresFixtureUserIdArgument(args[1], opponentUserId) &&
-			observerUserId != opponentUserId;
-		if (!validArguments)
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"usage: rcbotd empires_enemy_combat_once <observer_userid> <opponent_userid>");
-			return COMMAND_ACCESSED;
-		}
-
-		if (CBotEmpires::requestEmpiresEnemyLosFixture(observerUserId,
-			opponentUserId, false, true))
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"Empires enemy combat fixture armed observer_userid=%d opponent_userid=%d positioning=known-visible-waypoints attack_input=NORMAL",
-				observerUserId, opponentUserId);
-		}
-		else
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"error: Empires enemy combat fixture was rejected; use two alive opposing normal bot userids");
-		}
-		return COMMAND_ACCESSED;
-	}, R"(usage "empires_enemy_combat_once <observer_userid> <opponent_userid>" : positions two alive opposing normal bots at known visible waypoints, holds movement only, and leaves normal combat input active for one bounded telemetry run)");
-
-CBotCommandInline EmpiresScoutPriorityFixtureCommand("empires_scout_priority_once", CMD_ACCESS_CONSOLE_ONLY,
-	[](const CClient* pClient, const BotCommandArgs& args)
-	{
-		edict_t* pEntity = pClient != nullptr ? pClient->getPlayer() : nullptr;
-		int scoutUserId = -1;
-		int targetAUserId = -1;
-		int targetBUserId = -1;
-		int firingTargetUserId = -1;
-		const bool trailingParserSentinel = args.size() == 5 &&
-			(args[4] == nullptr || *args[4] == '\0');
-		const bool validArguments = (args.size() == 4 || trailingParserSentinel) &&
-			parseEmpiresFixtureUserIdArgument(args[0], scoutUserId) &&
-			parseEmpiresFixtureUserIdArgument(args[1], targetAUserId) &&
-			parseEmpiresFixtureUserIdArgument(args[2], targetBUserId) &&
-			parseEmpiresFixtureUserIdArgument(args[3], firingTargetUserId);
-		if (!validArguments)
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"usage: rcbotd empires_scout_priority_once <scout_userid> <target_a_userid> <target_b_userid> <firing_target_userid>");
-			return COMMAND_ACCESSED;
-		}
-
-		if (CBotEmpires::requestEmpiresScoutPriorityFixture(
-			scoutUserId, targetAUserId, targetBUserId, firingTargetUserId))
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"Empires Scout priority fixture armed scout_userid=%d target_a_userid=%d target_b_userid=%d firing_target_userid=%d",
-				scoutUserId, targetAUserId, targetBUserId, firingTargetUserId);
-		}
-		else
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"error: Empires Scout priority fixture was rejected; use one alive Scout and two alive opposing normal bots");
-		}
-		return COMMAND_ACCESSED;
-	}, R"(usage "empires_scout_priority_once <scout_userid> <target_a_userid> <target_b_userid> <firing_target_userid>" : positions one Scout and two opposing normal players at known visible waypoints, varies only the public last-command IN_ATTACK state and observes normal target selection)");
-
-CBotCommandInline EmpiresScoutPriorityFixtureCleanupCommand("empires_scout_priority_cleanup", CMD_ACCESS_CONSOLE_ONLY,
-	[](const CClient* pClient, const BotCommandArgs& args)
-	{
-		(void)args;
-		edict_t* pEntity = pClient != nullptr ? pClient->getPlayer() : nullptr;
-		CBotEmpires::clearEmpiresScoutPriorityFixture("operator-cleanup");
-		CBotGlobals::botMessage(pEntity, 0,
-			"Empires Scout priority fixture cleanup result=idempotent");
-		return COMMAND_ACCESSED;
-	}, R"(usage "empires_scout_priority_cleanup" : releases the bounded Scout target-priority fixture)");
-
-CBotCommandInline EmpiresEnemyApproachFixtureCommand("empires_enemy_approach_once", CMD_ACCESS_CONSOLE_ONLY,
-	[](const CClient* pClient, const BotCommandArgs& args)
-	{
-		edict_t* pEntity = pClient != nullptr ? pClient->getPlayer() : nullptr;
-		int observerUserId = -1;
-		int opponentUserId = -1;
-		const bool trailingParserSentinel = args.size() == 3 &&
-			(args[2] == nullptr || *args[2] == '\0');
-		const bool validArguments = (args.size() == 2 || trailingParserSentinel) &&
-			parseEmpiresFixtureUserIdArgument(args[0], observerUserId) &&
-			parseEmpiresFixtureUserIdArgument(args[1], opponentUserId) &&
-			observerUserId != opponentUserId;
-		if (!validArguments)
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"usage: rcbotd empires_enemy_approach_once <observer_userid> <opponent_userid>");
-			return COMMAND_ACCESSED;
-		}
-
-		if (CBotEmpires::requestEmpiresEnemyLosFixture(observerUserId,
-			opponentUserId, false, true, true))
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"Empires enemy approach fixture armed observer_userid=%d opponent_userid=%d positioning=known-visible-waypoints release_after_acquisition=TRUE attack_input=NORMAL",
-				observerUserId, opponentUserId);
-		}
-		else
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"error: Empires enemy approach fixture was rejected; use two alive opposing normal bot userids");
-		}
-		return COMMAND_ACCESSED;
-	}, R"(usage "empires_enemy_approach_once <observer_userid> <opponent_userid>" : positions two normal bots, releases the observer after acquisition and proves existing approach movement with the target held)");
 
 CBotCommandInline EmpiresScoutBinocularOnceCommand("empires_scout_binocular_once", CMD_ACCESS_CONSOLE_ONLY,
 	[](const CClient* pClient, const BotCommandArgs& args)
@@ -2364,30 +2119,6 @@ CBotCommandInline EmpiresSquadMakeLeadStatusCommand("empires_squad_make_lead_sta
 			RCBotEmpiresLeadActuation::LeadActuationStatusName(status));
 		return COMMAND_ACCESSED;
 	}, R"(usage "empires_squad_make_lead_status" : development-only readback of the pending native squad leader change from public squad state; reports NOT_REQUESTED/REQUESTED/CONFIRMED/FAILED/INVALIDATED)");
-
-CBotCommandInline EmpiresMortarSmokeCommand("empires_mortar_smoke_once", CMD_ACCESS_CONSOLE_ONLY,
-	[](const CClient* pClient, const BotCommandArgs& args)
-	{
-		(void)args;
-		edict_t* pEntity = pClient != nullptr ? pClient->getPlayer() : nullptr;
-		CBotMod* pMod = CBotGlobals::getCurrentMod();
-		CBot* pBaseBot = CBots::getFirstNormalBot();
-		if (pMod == nullptr || pMod->getBotType() != BOTTYPE_EMPIRES || pBaseBot == nullptr)
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"error: empires_mortar_smoke_once requires one alive normal Empires bot");
-			return COMMAND_ACCESSED;
-		}
-
-		CBotEmpires* pBot = static_cast<CBotEmpires*>(pBaseBot);
-		if (pBot->requestEmpiresMortarSmoke())
-			CBotGlobals::botMessage(pEntity, 0,
-				"Empires mortar smoke probe armed: NF Grenadier, owned mortar, one normal IN_ATTACK pulse");
-		else
-			CBotGlobals::botMessage(pEntity, 0,
-				"error: Empires mortar smoke probe was rejected");
-		return COMMAND_ACCESSED;
-	}, R"(usage "empires_mortar_smoke_once" : bounded NF mortar projectile proof using normal bot input; no target required)");
 
 CBotCommandInline EmpiresMortarFireOnceCommand("empires_mortar_fire_once", CMD_ACCESS_CONSOLE_ONLY,
 	[](const CClient* pClient, const BotCommandArgs& args)
@@ -2776,38 +2507,6 @@ CBotCommandInline EmpiresEngineerResupplyGoalOnceCommand("empires_engineer_resup
 		return COMMAND_ACCESSED;
 	}, R"(usage "empires_engineer_resupply_goal_once" : development-only drains the current Engineer primary through normal input, then returns to normal out-of-ammo resupply goal selection; no ammo or player-state writes)");
 
-CBotCommandInline EmpiresEngineerBuildSelectionOnceCommand("empires_engineer_build_select_once", CMD_ACCESS_CONSOLE_ONLY,
-	[](const CClient* pClient, const BotCommandArgs& args)
-	{
-		edict_t* pEntity = pClient != nullptr ? pClient->getPlayer() : nullptr;
-		if ((args[0] != nullptr && *args[0] != '\0') ||
-			(args.size() > 1 && args[1] != nullptr && *args[1] != '\0'))
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"usage: rcbotd empires_engineer_build_select_once");
-			return COMMAND_ACCESSED;
-		}
-
-		CBotMod* pMod = CBotGlobals::getCurrentMod();
-		CBot* pBaseBot = CBots::getFirstNormalBot();
-		if (pMod == nullptr || pMod->getBotType() != BOTTYPE_EMPIRES ||
-			pBaseBot == nullptr)
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"error: empires_engineer_build_select_once requires one alive normal Empires Engineer bot");
-			return COMMAND_ACCESSED;
-		}
-
-		CBotEmpires* pBot = static_cast<CBotEmpires*>(pBaseBot);
-		if (pBot->requestEmpiresEngineerBuildSelectionOnce())
-			CBotGlobals::botMessage(pEntity, 0,
-				"Empires Engineer build selection armed: one normal secondary-input pulse, no building placement");
-		else
-			CBotGlobals::botMessage(pEntity, 0,
-				"error: Empires Engineer build selection rejected; use an alive Engineer with a resolvable build state");
-		return COMMAND_ACCESSED;
-	}, R"(usage "empires_engineer_build_select_once" : development-only one-shot Engineer-kit secondary input; observes build-item state without placing a building)");
-
 CBotCommandInline EmpiresEngineerBuildOnceCommand("empires_engineer_build_once", CMD_ACCESS_CONSOLE_ONLY,
 	[](const CClient* pClient, const BotCommandArgs& args)
 	{
@@ -2992,10 +2691,10 @@ CBotCommandInline EmpiresCommanderPlaceBarracksCommand("empires_commander_place_
 			CBotGlobals::getCurrentMod()->getBotType() != BOTTYPE_EMPIRES)
 			return COMMAND_ERROR;
 		CBotEmpires* bot = static_cast<CBotEmpires*>(base);
-		edict_t* vehicle = bot->m_hCommanderEntryVehicle.get();
-		if (bot->m_iCommanderEntryStage != 4 || vehicle == nullptr)
+		edict_t* vehicle = bot->m_commanderEntry.vehicle.get();
+		if (bot->m_commanderEntry.stage != 4 || vehicle == nullptr)
 		{
-			CBotGlobals::botMessage(output, 0, "commander_place result=NOT_COMMANDER stage=%d", bot->m_iCommanderEntryStage);
+			CBotGlobals::botMessage(output, 0, "commander_place result=NOT_COMMANDER stage=%d", bot->m_commanderEntry.stage);
 			return COMMAND_ACCESSED;
 		}
 
@@ -3137,8 +2836,8 @@ CBotCommandInline EmpiresCommanderBuildProbeCommand("empires_commander_build", C
 			return COMMAND_ACCESSED;
 		}
 		CBotEmpires* bot = static_cast<CBotEmpires*>(base);
-		edict_t* vehicle = bot->m_hCommanderEntryVehicle.get();
-		if (bot->m_iCommanderEntryStage != 4 || vehicle == nullptr)
+		edict_t* vehicle = bot->m_commanderEntry.vehicle.get();
+		if (bot->m_commanderEntry.stage != 4 || vehicle == nullptr)
 		{
 			CBotGlobals::botMessage(output, 0, "commander_build result=NOT_COMMANDER");
 			return COMMAND_ACCESSED;
@@ -3348,38 +3047,6 @@ CBotCommandInline EmpiresCommanderBuildProbeCommand("empires_commander_build", C
 		return COMMAND_ACCESSED;
 }, R"(usage "empires_commander_build <type> [x y z [auto] | spot] | list" : seated Commander bot submits emp_build (probe); type 5 with auto uses the automatic factory yaw, and list shows buildings and resource points)");
 
-CBotCommandInline EmpiresVehicleFactoryDriveOnceCommand("empires_vehicle_vf_drive_once", CMD_ACCESS_CONSOLE_ONLY,
-	[](const CClient* pClient, const BotCommandArgs& args)
-	{
-		edict_t* pEntity = pClient != nullptr ? pClient->getPlayer() : nullptr;
-		if ((args[0] != nullptr && *args[0] != '\0') ||
-			(args.size() > 1 && args[1] != nullptr && *args[1] != '\0'))
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"usage: rcbotd empires_vehicle_vf_drive_once");
-			return COMMAND_ACCESSED;
-		}
-
-		CBotMod* pMod = CBotGlobals::getCurrentMod();
-		CBot* pBaseBot = CBots::getFirstNormalBot();
-		if (pMod == nullptr || pMod->getBotType() != BOTTYPE_EMPIRES ||
-			pBaseBot == nullptr)
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"error: empires_vehicle_vf_drive_once requires one alive normal Empires bot");
-			return COMMAND_ACCESSED;
-		}
-
-		CBotEmpires* pBot = static_cast<CBotEmpires*>(pBaseBot);
-		if (pBot->requestEmpiresVehicleFactoryDriveOnce())
-			CBotGlobals::botMessage(pEntity, 0,
-				"Empires vehicle VF action armed: complete tutorial normally, enter constructed team VF, purchase through normal commands, then RunPlayerMove drive/stop/exit");
-		else
-			CBotGlobals::botMessage(pEntity, 0,
-				"error: Empires vehicle VF action rejected; use an alive normal bot and a constructed team VF");
-		return COMMAND_ACCESSED;
-	}, R"(usage "empires_vehicle_vf_drive_once" : development-only bounded bot tutorial completion, VF purchase, vehicle entry, normal UserCmd drive/stop/exit; no vehicle state writes)");
-
 CBotCommandInline EmpiresNormalRespawnProbeKillCommand("empires_normal_respawn_probe_kill", CMD_ACCESS_CONSOLE_ONLY,
 	[](const CClient* pClient, const BotCommandArgs& args)
 	{
@@ -3400,274 +3067,6 @@ CBotCommandInline EmpiresNormalRespawnProbeKillCommand("empires_normal_respawn_p
 			"Empires normal respawn probe kill issued through the bot client command path");
 		return COMMAND_ACCESSED;
 	}, R"(usage "empires_normal_respawn_probe_kill" : development-only kill of the first normal Empires bot to test one bounded respawn cycle)");
-
-CBotCommandInline EmpiresBootstrapCountCheckCommand("empires_bootstrap_countcheck", CMD_ACCESS_CONSOLE_ONLY,
-	[](const CClient* pClient, const BotCommandArgs& args)
-	{
-		(void)args;
-		edict_t* pEntity = pClient != nullptr ? pClient->getPlayer() : nullptr;
-		CBotMod* pMod = CBotGlobals::getCurrentMod();
-
-		if (pMod == nullptr || pMod->getBotType() != BOTTYPE_EMPIRES || !CBots::hasBootstrapOnlyBot())
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"error: Empires countcheck requires an active Empires bootstrap fake client");
-			return COMMAND_ACCESSED;
-		}
-
-		/* This is a one-shot developer diagnostic; it does not reconcile quota
-		 * and it does not create, remove, or otherwise alter a client. */
-		CBotGlobals::setCountCheckDiagnostics(true);
-		const int iClients = CBotGlobals::numClients();
-		const int iPlayersPlaying = CBotGlobals::numPlayersPlaying();
-		CBotGlobals::setCountCheckDiagnostics(false);
-
-		const bool bAssertionsPassed = iClients >= 0 &&
-			iClients <= CBotGlobals::maxClients() &&
-			iPlayersPlaying >= 0 &&
-			iPlayersPlaying <= iClients;
-
-		logger->Log(LogLevel::INFO,
-			"Empires countcheck result: numClients=%d numPlayersPlaying=%d assertions=%s",
-			iClients, iPlayersPlaying, bAssertionsPassed ? "PASS" : "FAIL");
-		CBotGlobals::botMessage(pEntity, bAssertionsPassed ? 0 : 1,
-			"Empires countcheck: numClients=%d numPlayersPlaying=%d assertions=%s",
-			iClients, iPlayersPlaying, bAssertionsPassed ? "PASS" : "FAIL");
-
-		return COMMAND_ACCESSED;
-		}, R"(usage "empires_bootstrap_countcheck" : developer-only client-count safety diagnostic; requires the bootstrap fake)");
-
-CBotCommandInline EmpiresBootstrapJoinTeamCommand("empires_bootstrap_jointeam", CMD_ACCESS_BOT | CMD_ACCESS_DEDICATED,
-	[](const CClient* pClient, const BotCommandArgs& args)
-	{
-		edict_t* pEntity = pClient != nullptr ? pClient->getPlayer() : nullptr;
-		const bool hasOnlyParserSentinel = args.size() == 2 &&
-			(args[1] == nullptr || *args[1] == '\0');
-		if ((args.size() != 1 && !hasOnlyParserSentinel) ||
-			args[0] == nullptr || *args[0] == '\0')
-		{
-			CBotGlobals::botMessage(pEntity, 0, "usage: rcbotd empires_bootstrap_jointeam <nf|be>");
-			return COMMAND_ACCESSED;
-		}
-
-		const char* requestedName = args[0];
-		auto equalsIgnoreCase = [](const char* value, const char* expected)
-		{
-			while (*value != '\0' && *expected != '\0')
-			{
-				if (std::tolower(static_cast<unsigned char>(*value)) !=
-					std::tolower(static_cast<unsigned char>(*expected)))
-				{
-					return false;
-				}
-				++value;
-				++expected;
-			}
-			return *value == '\0' && *expected == '\0';
-		};
-
-		int requestedTeam = -1;
-		if (equalsIgnoreCase(requestedName, "nf"))
-		{
-			requestedTeam = EMP_TEAM_NF;
-		}
-		else if (equalsIgnoreCase(requestedName, "be"))
-		{
-			requestedTeam = EMP_TEAM_BE;
-		}
-
-		if (requestedTeam < 0)
-		{
-			CBotGlobals::botMessage(pEntity, 0, "error: team must be exactly nf or be");
-			return COMMAND_ACCESSED;
-		}
-
-		CBotMod* pMod = CBotGlobals::getCurrentMod();
-		CBot* pBaseBot = CBots::getBootstrapOnlyBot();
-		if (pMod == nullptr || pMod->getBotType() != BOTTYPE_EMPIRES || pBaseBot == nullptr)
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"error: empires_bootstrap_jointeam requires exactly one active Empires bootstrap fake client");
-			return COMMAND_ACCESSED;
-		}
-
-		CBotEmpires* pBot = static_cast<CBotEmpires*>(pBaseBot);
-		EmpiresBootstrapPlayerState before;
-		if (!pBot->readBootstrapPlayerState(before))
-		{
-			CBotGlobals::botMessage(pEntity, 0, "error: bootstrap client state is unavailable");
-			return COMMAND_ACCESSED;
-		}
-
-		if (before.team == requestedTeam)
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"error: bootstrap client is already on requested team %d", requestedTeam);
-			return COMMAND_ACCESSED;
-		}
-
-		if (!pBot->requestBootstrapTeam(requestedTeam))
-		{
-			CBotGlobals::botMessage(pEntity, 0, "error: Empires team request was rejected");
-			return COMMAND_ACCESSED;
-		}
-
-		CBotGlobals::botMessage(pEntity, 0,
-			"Empires bootstrap jointeam %s issued for team %d; observing callbacks/frames",
-			requestedName, requestedTeam);
-		return COMMAND_ACCESSED;
-	}, R"(usage "empires_bootstrap_jointeam <nf|be>" : assigns the controlled bootstrap client to NF or BE without class/spawn commands)");
-
-CBotCommandInline EmpiresBootstrapJoinClassCommand("empires_bootstrap_joinclass", CMD_ACCESS_BOT | CMD_ACCESS_DEDICATED,
-	[](const CClient* pClient, const BotCommandArgs& args)
-	{
-		const bool hasOnlyParserSentinel = args.size() == 2 &&
-			(args[1] == nullptr || *args[1] == '\0');
-		const edict_t* pEntity = pClient != nullptr ? pClient->getPlayer() : nullptr;
-		if ((args.size() != 1 && !hasOnlyParserSentinel) ||
-			args[0] == nullptr || *args[0] == '\0')
-		{
-			CBotGlobals::botMessage(const_cast<edict_t*>(pEntity), 0,
-				"usage: rcbotd empires_bootstrap_joinclass <scout|rifleman|grenadier|engineer|0..3>");
-			return COMMAND_ACCESSED;
-		}
-
-		int requestedClass = -1;
-		const char* canonicalName = nullptr;
-		if (!parseEmpiresBootstrapClass(args[0], requestedClass, canonicalName))
-		{
-			CBotGlobals::botMessage(const_cast<edict_t*>(pEntity), 0,
-				"error: class must be one of scout, rifleman, grenadier, engineer or numeric 0..3");
-			return COMMAND_ACCESSED;
-		}
-
-		CBotMod* pMod = CBotGlobals::getCurrentMod();
-		CBot* pBaseBot = CBots::getBootstrapOnlyBot();
-		if (pMod == nullptr || pMod->getBotType() != BOTTYPE_EMPIRES || pBaseBot == nullptr)
-		{
-			CBotGlobals::botMessage(const_cast<edict_t*>(pEntity), 0,
-				"error: empires_bootstrap_joinclass requires exactly one active Empires bootstrap fake client");
-			return COMMAND_ACCESSED;
-		}
-
-		CBotEmpires* pBot = static_cast<CBotEmpires*>(pBaseBot);
-		EmpiresBootstrapPlayerState before;
-		if (!pBot->readBootstrapPlayerState(before))
-		{
-			CBotGlobals::botMessage(const_cast<edict_t*>(pEntity), 0,
-				"error: bootstrap client state is unavailable");
-			return COMMAND_ACCESSED;
-		}
-
-		if (before.team != EMP_TEAM_NF && before.team != EMP_TEAM_BE)
-		{
-			CBotGlobals::botMessage(const_cast<edict_t*>(pEntity), 0,
-				"error: bootstrap client must already be on NF or BE");
-			return COMMAND_ACCESSED;
-		}
-
-		if (before.classKnown && before.classId == requestedClass)
-		{
-			CBotGlobals::botMessage(const_cast<edict_t*>(pEntity), 0,
-				"error: bootstrap client already has class %d (%s)", requestedClass, canonicalName);
-			return COMMAND_ACCESSED;
-		}
-
-		CBotGlobals::botMessage(const_cast<edict_t*>(pEntity), 0,
-			"Empires bootstrap class before team=%d class=%d class_readback=%d class_desired=%d class_desired_readback=%d alive=%d dead=%d",
-			before.team, before.classId, before.classKnown ? 1 : 0,
-			before.classDesired ? 1 : 0, before.classDesiredKnown ? 1 : 0,
-			before.alive ? 1 : 0, before.dead ? 1 : 0);
-
-		if (!pBot->requestBootstrapClass(requestedClass))
-		{
-			CBotGlobals::botMessage(const_cast<edict_t*>(pEntity), 0,
-				"error: Empires class request was rejected");
-			return COMMAND_ACCESSED;
-		}
-
-		CBotGlobals::botMessage(const_cast<edict_t*>(pEntity), 0,
-			"Empires bootstrap changeclass %s (%d) issued; observing class readback and spawn state",
-			canonicalName, requestedClass);
-		return COMMAND_ACCESSED;
-	}, R"(usage "empires_bootstrap_joinclass <scout|rifleman|grenadier|engineer|0..3>" : selects one verified infantry class without an explicit spawn command)");
-
-	CBotCommandInline EmpiresBootstrapSpawnCommand("empires_bootstrap_spawn", CMD_ACCESS_BOT | CMD_ACCESS_DEDICATED,
-	[](const CClient* pClient, const BotCommandArgs& args)
-	{
-		edict_t* pEntity = pClient != nullptr ? pClient->getPlayer() : nullptr;
-		bool hasNonEmptyArgument = false;
-		for (const char* argument : args)
-		{
-			if (argument != nullptr && *argument != '\0')
-			{
-				hasNonEmptyArgument = true;
-				break;
-			}
-		}
-		if (hasNonEmptyArgument)
-		{
-			CBotGlobals::botMessage(pEntity, 0, "usage: rcbotd empires_bootstrap_spawn");
-			return COMMAND_ACCESSED;
-		}
-
-		CBotMod* pMod = CBotGlobals::getCurrentMod();
-		CBot* pBaseBot = CBots::getBootstrapOnlyBot();
-		if (pMod == nullptr || pMod->getBotType() != BOTTYPE_EMPIRES || pBaseBot == nullptr ||
-			!pBaseBot->isBootstrapOnly())
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"error: empires_bootstrap_spawn requires exactly one active Empires bootstrap fake client");
-			return COMMAND_ACCESSED;
-		}
-
-		CBotEmpires* pBot = static_cast<CBotEmpires*>(pBaseBot);
-		if (!pBot->requestBootstrapSpawn())
-		{
-			CBotGlobals::botMessage(pEntity, 0, "error: Empires bootstrap spawn was rejected");
-			return COMMAND_ACCESSED;
-		}
-
-		CBotGlobals::botMessage(pEntity, 0,
-			"Empires bootstrap spawn issued through the public emp_spawn_select path; observing state transition");
-		return COMMAND_ACCESSED;
-	}, R"(usage "empires_bootstrap_spawn" : selects one live public Empires spawn point for the verified infantry bootstrap client)");
-
-CBotCommandInline EmpiresBootstrapSpawnConfirmCommand("empires_bootstrap_spawnconfirm", CMD_ACCESS_BOT | CMD_ACCESS_DEDICATED,
-	[](const CClient* pClient, const BotCommandArgs& args)
-	{
-		edict_t* pEntity = pClient != nullptr ? pClient->getPlayer() : nullptr;
-		for (const char* argument : args)
-		{
-			if (argument != nullptr && *argument != '\0')
-			{
-				CBotGlobals::botMessage(pEntity, 0, "usage: rcbotd empires_bootstrap_spawnconfirm");
-				return COMMAND_ACCESSED;
-			}
-		}
-
-		CBotMod* pMod = CBotGlobals::getCurrentMod();
-		CBot* pBaseBot = CBots::getBootstrapOnlyBot();
-		if (pMod == nullptr || pMod->getBotType() != BOTTYPE_EMPIRES || pBaseBot == nullptr ||
-			!pBaseBot->isBootstrapOnly())
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"error: empires_bootstrap_spawnconfirm requires exactly one active Empires bootstrap fake client");
-			return COMMAND_ACCESSED;
-		}
-
-		CBotEmpires* pBot = static_cast<CBotEmpires*>(pBaseBot);
-		if (!pBot->requestBootstrapSpawnConfirmation())
-		{
-			CBotGlobals::botMessage(pEntity, 0,
-				"error: Empires bootstrap spawn confirmation was rejected");
-			return COMMAND_ACCESSED;
-		}
-
-		CBotGlobals::botMessage(pEntity, 0,
-			"Empires bootstrap spawn confirmation armed; exactly one IN_ATTACK press and one neutral release will be submitted");
-		return COMMAND_ACCESSED;
-	}, R"(usage "empires_bootstrap_spawnconfirm" : submits exactly one controlled IN_ATTACK press followed by one neutral release)");
 
 bool CBotCommand::hasAccess(const CClient* pClient) const
 {
@@ -3820,9 +3219,6 @@ CBotSubcommands* CBotGlobals::m_pCommands = new CBotSubcommands("rcbot", CMD_ACC
 	&EmpiresAnalysisStopCommand,
 	&EmpiresAnalysisMarkCommand,
 	&EmpiresAnalysisStatusCommand,
-	&EmpiresBootstrapCreateCommand,
-	&EmpiresBootstrapRemoveCommand,
-	&EmpiresNormalPathOnceCommand,
 	&EmpiresAnchorResolverProbeCommand,
 	&EmpiresNavMeshProviderOnceCommand,
 	&EmpiresNavMeshProviderStatusCommand,
@@ -3861,19 +3257,12 @@ CBotSubcommands* CBotGlobals::m_pCommands = new CBotSubcommands("rcbot", CMD_ACC
 	&EmpiresRecoveryCaptureAcceptanceCommand,
 	&EmpiresRecoverySquadAcceptanceCommand,
 	&EmpiresScoutBuildingVisibilityScanCommand,
-	&EmpiresEnemyLosFixtureCommand,
-	&EmpiresEnemyLosFixtureCleanupCommand,
-	&EmpiresEnemyCombatFixtureCommand,
-	&EmpiresScoutPriorityFixtureCommand,
-	&EmpiresScoutPriorityFixtureCleanupCommand,
-	&EmpiresEnemyApproachFixtureCommand,
 	&EmpiresScoutBinocularOnceCommand,
 	&EmpiresScoutBinocularBuildingOnceCommand,
 	&EmpiresScoutSkillObservationCommand,
 	&EmpiresSquadObservationCommand,
 	&EmpiresSquadMakeLeadCommand,
 	&EmpiresSquadMakeLeadStatusCommand,
-	&EmpiresMortarSmokeCommand,
 	&EmpiresMortarFireOnceCommand,
 	&EmpiresMineFireOnceCommand,
 	&EmpiresMineTriggerOnceCommand,
@@ -3885,21 +3274,14 @@ CBotSubcommands* CBotGlobals::m_pCommands = new CBotSubcommands("rcbot", CMD_ACC
 	&EmpiresEngineerRepairOnceCommand,
 	&EmpiresEngineerResupplyOnceCommand,
 	&EmpiresEngineerResupplyGoalOnceCommand,
-	&EmpiresEngineerBuildSelectionOnceCommand,
 	&EmpiresEngineerBuildOnceCommand,
 	&EmpiresEngineerBuildAtCommand,
 	&EmpiresVehicleInventoryCommand,
-	&EmpiresVehicleFactoryDriveOnceCommand,
 	&EmpiresNavScanCommand,
 	&EmpiresCommanderEntryCommand,
 	&EmpiresCommanderPlaceBarracksCommand,
 	&EmpiresCommanderBuildProbeCommand,
 	&EmpiresNormalRespawnProbeKillCommand,
-	&EmpiresBootstrapCountCheckCommand,
-	&EmpiresBootstrapJoinTeamCommand,
-	&EmpiresBootstrapJoinClassCommand,
-	&EmpiresBootstrapSpawnCommand,
-	&EmpiresBootstrapSpawnConfirmCommand,
 	&UserSubcommands,
 	&UtilSubcommands
 });

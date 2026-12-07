@@ -25,26 +25,35 @@ if [[ "${GATE_VEHICLES:-2}" == 1 ]]; then
   cmds="wait 6;rcbotd empires_test_botcmd 3 1 setpos $a;wait 1;rcbot_empires_vehicles 1"
 fi
 port0="${DEV_PORT:-49925}"
-scripts/dev_build.sh >/dev/null
+if [[ "${DEV_SKIP_BUILD:-0}" != 1 ]]; then
+  scripts/dev_build.sh >/dev/null
+fi
 for ((i = 1; i <= runs; i++)); do
   pre="$base"
   [[ -n "$alt" && $((i % 2)) == 0 ]] && pre+=";$alt"
-  (DEV_PORT=$((port0 + i * 10)) DEV_SKIP_BUILD=1 DEV_TIMESCALE=4 QUICK_ROSTER="$roster" \
-    QUICK_PRE="$pre" QUICK_CMDS="$cmds" QUICK_SHOW='vehicle (bought|give-up )' \
-    scripts/dev_quick.sh emp_crossroads 3 > "$out/run$i.log" 2>&1 || true) &
+  (
+    status=0
+    DEV_PORT=$((port0 + i * 10)) DEV_SKIP_BUILD=1 DEV_TIMESCALE=4 QUICK_ROSTER="$roster" \
+      QUICK_PRE="$pre" QUICK_CMDS="$cmds" QUICK_SHOW='vehicle (bought|give-up )' \
+      scripts/dev_quick.sh emp_crossroads 3 > "$out/run$i.log" 2>&1 || status=$?
+    echo "$status" > "$out/run$i.status"
+  ) &
   sleep 3
 done
 wait
+failed=0
 for ((i = 1; i <= runs; i++)); do
-  run="$(sed -nE 's/^== Run: .*\((.*)\)$/\1/p' "$out/run$i.log")"
+  run="$(sed -nE 's/^== Run: .*\((.*)\)$/\1/p' "$out/run$i.log" | head -n 1)"
+  run_status="$(cat "$out/run$i.status" 2>/dev/null || echo 1)"
   label=A; [[ -n "$alt" && $((i % 2)) == 0 ]] && label=B
   if [[ -z "$run" || ! -f "$run/server.log" ]]; then
-    printf '%s run%d FAILED (no server.log)\n' "$label" "$i"
+    printf '%s run%d FAILED (no server.log, exit=%s)\n' "$label" "$i" "$run_status"
+    failed=1
     continue
   fi
   printf '%s %s ' "$label" "$(basename "$run")"
   # x0 x1 = gate corridor, south = passed below, north = started above
-  python3 -I - "$run/server.log" $box <<'EOF'
+  if ! python3 -I - "$run/server.log" $box <<'EOF'
 import re, sys
 path, x0, x1, south, north = sys.argv[1], *map(float, sys.argv[2:])
 drive = re.compile(r'vehicle drive userid=(\d+) veh=(\d+) .*?pos=\((-?\d+) (-?\d+) ')
@@ -65,6 +74,14 @@ for line in open(path, errors='replace'):
         crawl += 'crawl-stuck' in line
 print(f"north={len(above)} passed={len(passed)} reversals={rev} give-ups={gu} crawl={crawl}")
 EOF
-  grep -h "Crashes: YES" "$out/run$i.log" || true
+  then
+    failed=1
+  fi
+  if [[ "$run_status" != 0 ]] || grep -qE 'Crashes: YES|Run result: FAIL|RCBot2 not loaded|Server did not become ready' "$out/run$i.log"; then
+    grep -hE 'Crashes: YES|Run result: FAIL|RCBot2 not loaded|Server did not become ready' "$out/run$i.log" || true
+    printf '%s run%d FAILED (exit=%s)\n' "$label" "$i" "$run_status"
+    failed=1
+  fi
 done
 echo "Raw output: $out"
+exit "$failed"

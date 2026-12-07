@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 using namespace EmpiresActionArbitration;
 using namespace EmpiresActionButtons;
@@ -389,6 +390,23 @@ static void testEngineerPreemptionAndTurretHandoff()
 	assert(!rRespawn.hasConflict);
 	assert(rRespawn.owner == EmpiresActionOwner::BUILD_ASSIGNMENT);
 
+	// AP1 / stress24 (20261206-202500 userid=24): standalone ENGINEER_REPAIR competing with
+	// OBJECTIVE_ATTACK (armed seismic throw) is flagged as a conflict and resolved cleanly by
+	// ClearCompetingEngineerModes(ENGINEER_REPAIR).
+	StateSnapshot sRepObj;
+	sRepObj.engineerRepairActionActive = true;
+	sRepObj.buildingActionMode = 1;
+	const EvaluationResult rRepObjBefore = Evaluate(sRepObj);
+	assert(rRepObjBefore.hasConflict);
+	assert(rRepObjBefore.owner == EmpiresActionOwner::ENGINEER_REPAIR);
+	assert(rRepObjBefore.secondaryOwner == EmpiresActionOwner::OBJECTIVE_ATTACK);
+	ClearCompetingEngineerModes(sRepObj, EmpiresActionOwner::ENGINEER_REPAIR);
+	const EvaluationResult rRepObjAfter = Evaluate(sRepObj);
+	assert(!rRepObjAfter.hasConflict);
+	assert(rRepObjAfter.owner == EmpiresActionOwner::ENGINEER_REPAIR);
+	assert(sRepObj.buildingActionMode == 0);
+	assert(sRepObj.engineerRepairActionActive);
+
 	// Vehicle takeover cleanly preempts any running foot skirmish/cover state.
 	StateSnapshot sVehSkirm;
 	sVehSkirm.vehicleOwnsBot = true;
@@ -441,6 +459,35 @@ static void testEngineerPreemptionAndTurretHandoff()
 	const EvaluationResult rHealOrder = Evaluate(sHealOrder);
 	assert(!rHealOrder.hasConflict);
 	assert(rHealOrder.owner == EmpiresActionOwner::COMMANDER_MOVE);
+
+	// Etappe 3b: Strict human Move/Guard order competing with WRECK_DECONSTRUCT flags conflict until
+	// targeted wreck/wall deconstruct abort clears it, leaving COMMANDER_MOVE sole owner without
+	// clearing foot-combat overlays or requiring blanket releaseCompetingEmpiresEngineerModes() per tick.
+	StateSnapshot sHumanDecon;
+	sHumanDecon.commanderMoveActive = true;
+	sHumanDecon.wreckClearAttacking = true;
+	sHumanDecon.deconstructAttacking = true;
+	sHumanDecon.infantryGrenadeActive = true;
+	const EvaluationResult rDeconConflict = Evaluate(sHumanDecon);
+	assert(rDeconConflict.hasConflict);
+	assert(rDeconConflict.owner == EmpiresActionOwner::WRECK_DECONSTRUCT);
+	assert(rDeconConflict.secondaryOwner == EmpiresActionOwner::COMMANDER_MOVE);
+	// Targeted abortEmpiresWreckAndWallDeconstruct("human-order") clears only wreck/wall flags.
+	sHumanDecon.wreckClearAttacking = false;
+	sHumanDecon.deconstructAttacking = false;
+	const EvaluationResult rDeconClean = Evaluate(sHumanDecon);
+	assert(!rDeconClean.hasConflict);
+	assert(rDeconClean.activeCount == 1);
+	assert(rDeconClean.owner == EmpiresActionOwner::COMMANDER_MOVE);
+	assert(rDeconClean.footCombatOverlayActive);
+
+	// Human Attack-Target executing OBJECTIVE_ATTACK (handleEmpiresBuildingAttack) after march
+	// completes keeps OBJECTIVE_ATTACK intact when targeted side-task aborts run per tick.
+	StateSnapshot sHumanAttack;
+	sHumanAttack.buildingActionMode = 1;
+	const EvaluationResult rAttackOk = Evaluate(sHumanAttack);
+	assert(!rAttackOk.hasConflict);
+	assert(rAttackOk.owner == EmpiresActionOwner::OBJECTIVE_ATTACK);
 
 	// 28-bot audit (144503): rpgGuideActive riding on top of COMMANDER_MOVE / COVER / SKIRMISH
 	// is a weapon overlay, NOT a multi-owner conflict; stationary turretRocketActive still conflicts.
@@ -515,14 +562,31 @@ static void testEngineerPreemptionAndTurretHandoff()
 
 static void testAngleNormalizationStationaryHandoverAndButtonMask()
 {
-	// Source VectorAngles [0, 360) pitch/yaw normalization and NaN guard.
+	// Source VectorAngles [0, 360) pitch/yaw normalization, boundary clamps, and non-finite guards.
+	const float kNan = (std::numeric_limits<float>::quiet_NaN)();
+	const float kInf = (std::numeric_limits<float>::infinity)();
 	assert(std::fabs(NormalizePitchDeg(355.3f) - (-4.7f)) < 0.01f);
+	assert(std::fabs(NormalizePitchDeg(345.0f) - (-15.0f)) < 0.01f);
+	assert(std::fabs(NormalizePitchDeg(271.0f) - (-89.0f)) < 0.01f);
+	assert(std::fabs(NormalizePitchDeg(270.0f) - (-89.0f)) < 0.01f);
+	assert(std::fabs(NormalizePitchDeg(269.0f) - (-89.0f)) < 0.01f);
+	assert(std::fabs(NormalizePitchDeg(0.0f) - 0.0f) < 0.01f);
 	assert(std::fabs(NormalizePitchDeg(360.0f) - 0.0f) < 0.01f);
+	assert(std::fabs(NormalizePitchDeg(-360.0f) - 0.0f) < 0.01f);
+	assert(std::fabs(NormalizePitchDeg(720.0f) - 0.0f) < 0.01f);
+	assert(std::fabs(NormalizePitchDeg(89.0f) - 89.0f) < 0.01f);
+	assert(std::fabs(NormalizePitchDeg(90.0f) - 89.0f) < 0.01f);
+	assert(std::fabs(NormalizePitchDeg(-89.0f) - (-89.0f)) < 0.01f);
+	assert(std::fabs(NormalizePitchDeg(-90.0f) - (-89.0f)) < 0.01f);
 	assert(std::fabs(NormalizePitchDeg(105.0f) - 89.0f) < 0.01f);
 	assert(std::fabs(NormalizePitchDeg(250.0f) - (-89.0f)) < 0.01f);
-	assert(std::fabs(NormalizePitchDeg(0.0f / 0.0f)) < 0.01f);
+	assert(std::fabs(NormalizePitchDeg(kNan)) < 0.01f);
+	assert(std::fabs(NormalizePitchDeg(kInf)) < 0.01f);
+	assert(std::fabs(NormalizePitchDeg(-kInf)) < 0.01f);
 	assert(std::fabs(NormalizeAngleSignedDeg(251.6f) - (-108.4f)) < 0.01f);
 	assert(std::fabs(NormalizeAngleSignedDeg(185.2f) - (-174.8f)) < 0.01f);
+	assert(std::fabs(NormalizeAngleSignedDeg(kNan)) < 0.01f);
+	assert(std::fabs(NormalizeAngleSignedDeg(kInf)) < 0.01f);
 
 	// commander_cv_entry stage 2 (use): clean stationary handover produces 0 clobber, and
 	// ApplyCapabilityButtons strips leaked IN_SPEED/IN_ATTACK while keeping IN_USE|IN_DUCK.
@@ -600,6 +664,437 @@ static void testAngleNormalizationStationaryHandoverAndButtonMask()
 	assert(!EvaluateCmdClobber(rMine, mineSnap, mineBefore, mineAfter).detected);
 }
 
+static void testInfantryGrenadeAndRpgFootCombatOverlay()
+{
+	// Etappe 3b: Rifleman HE grenade lob (m_infantryGrenade) is a 66-Hz foot-combat overlay
+	// in beforePlayerCommand() exactly like guided RPG (rpgGuideActive). It rides cleanly on
+	// top of SKIRMISH_COMBAT, COVER, and COMMANDER_MOVE with 0 owner-conflicts, claims vertical
+	// pitch authority (requiresPrecisionPitch), yields generic 33-Hz foot combat (!allowsFootWeapons),
+	// and keeps IN_ATTACK legitimate through ApplyCapabilityButtons & EvaluateCmdClobber.
+	{
+		StateSnapshot sSkirm;
+		sSkirm.skirmishPhase = 1;
+		sSkirm.infantryGrenadeActive = true;
+		const EvaluationResult rSkirm = Evaluate(sSkirm);
+		assert(!rSkirm.hasConflict);
+		assert(rSkirm.activeCount == 1);
+		assert(rSkirm.owner == EmpiresActionOwner::SKIRMISH_COMBAT);
+		assert(rSkirm.footCombatOverlayActive);
+		assert(rSkirm.capabilities.ownsMovement);
+		assert(rSkirm.capabilities.requiresPrecisionPitch);
+		assert(!rSkirm.capabilities.allowsFootWeapons);
+		assert((rSkirm.capabilities.allowedButtonsMask & kAttack) != 0u);
+		assert((rSkirm.capabilities.blockedButtonsMask & kAttack) == 0u);
+
+		// Clean 66-Hz lob passing through alterOutgoingUserCmd (with routine IN_SPEED drop): 0 clobber.
+		CmdSnapshot before;
+		before.buttons = kAttack | kSpeed;
+		before.forwardmove = 240.0f;
+		before.pitch = NormalizePitchDeg(345.0f);
+		before.yaw = NormalizeAngleSignedDeg(210.0f);
+		CmdSnapshot after = before;
+		after.buttons = kAttack;
+		assert(!EvaluateCmdClobber(rSkirm, sSkirm, before, after).detected);
+
+		// Stripping IN_ATTACK during a cover-ducked HE throw (!enemyVisible) MUST surface as attack-stripped.
+		CmdSnapshot strippedAfter = before;
+		strippedAfter.buttons = 0u;
+		const CmdClobberResult cStrip = EvaluateCmdClobber(rSkirm, sSkirm, before, strippedAfter);
+		assert(cStrip.detected);
+		assert(cStrip.attackStrippedWithEnemy);
+		assert(std::strcmp(cStrip.reason, "attack-stripped") == 0);
+	}
+
+	{
+		StateSnapshot sCov;
+		sCov.coverScheduleActive = true;
+		sCov.infantryGrenadeActive = true;
+		const EvaluationResult rCov = Evaluate(sCov);
+		assert(!rCov.hasConflict);
+		assert(rCov.activeCount == 1);
+		assert(rCov.owner == EmpiresActionOwner::COVER);
+		assert(rCov.footCombatOverlayActive);
+		assert(rCov.capabilities.requiresPrecisionPitch);
+		assert(!rCov.capabilities.allowsFootWeapons);
+		assert((rCov.capabilities.allowedButtonsMask & kAttack) != 0u);
+
+		CmdSnapshot before;
+		before.buttons = kAttack | kDuck;
+		before.pitch = NormalizePitchDeg(330.0f);
+		CmdSnapshot after = before;
+		assert(!EvaluateCmdClobber(rCov, sCov, before, after).detected);
+	}
+
+	{
+		// Riding on COMMANDER_MOVE (both orderMoveFire ON and OFF, plus ladder safety).
+		StateSnapshot sMove;
+		sMove.commanderMoveActive = true;
+		sMove.orderMoveFireEnabled = true;
+		sMove.onLadder = true;
+		sMove.infantryGrenadeActive = true;
+		const EvaluationResult rMoveOn = Evaluate(sMove);
+		assert(!rMoveOn.hasConflict);
+		assert(rMoveOn.activeCount == 1);
+		assert(rMoveOn.owner == EmpiresActionOwner::COMMANDER_MOVE);
+		assert(rMoveOn.footCombatOverlayActive);
+		assert(rMoveOn.capabilities.requiresPrecisionPitch);
+		assert(!rMoveOn.capabilities.allowsFootWeapons);
+		assert((rMoveOn.capabilities.allowedButtonsMask & kAttack) != 0u);
+		const unsigned btnOn = ApplyCapabilityButtons(kAttack | kJump | kSpeed,
+			rMoveOn.capabilities, true, 320.0f, 0.0f);
+		assert((btnOn & (kAttack | kJump | kForward)) == (kAttack | kJump | kForward));
+
+		sMove.orderMoveFireEnabled = false;
+		const EvaluationResult rMoveOff = Evaluate(sMove);
+		assert(!rMoveOff.hasConflict);
+		assert(rMoveOff.owner == EmpiresActionOwner::COMMANDER_MOVE);
+		assert(rMoveOff.footCombatOverlayActive);
+		assert((rMoveOff.capabilities.allowedButtonsMask & kAttack) != 0u);
+		assert((rMoveOff.capabilities.blockedButtonsMask & kAttack) == 0u);
+		CmdSnapshot moveBefore;
+		moveBefore.buttons = kAttack | kForward | kSpeed;
+		moveBefore.forwardmove = 320.0f;
+		moveBefore.pitch = NormalizePitchDeg(340.0f);
+		CmdSnapshot moveAfter = moveBefore;
+		moveAfter.buttons = ApplyCapabilityButtons(moveBefore.buttons, rMoveOff.capabilities,
+			true, moveBefore.forwardmove, 0.0f) & ~kSpeed;
+		assert((moveAfter.buttons & (kAttack | kForward)) == (kAttack | kForward));
+		assert(!EvaluateCmdClobber(rMoveOff, sMove, moveBefore, moveAfter).detected);
+	}
+
+	{
+		// Standalone HE throw after skirmish ends mid-0.55s window: sole owner MORTAR_OR_GUIDED_RPG.
+		StateSnapshot sSolo;
+		sSolo.infantryGrenadeActive = true;
+		const EvaluationResult rSolo = Evaluate(sSolo);
+		assert(!rSolo.hasConflict);
+		assert(rSolo.activeCount == 1);
+		assert(rSolo.owner == EmpiresActionOwner::MORTAR_OR_GUIDED_RPG);
+		assert(rSolo.footCombatOverlayActive);
+		assert(rSolo.capabilities.requiresPrecisionPitch);
+		assert(!rSolo.capabilities.allowsFootWeapons);
+		assert((rSolo.capabilities.allowedButtonsMask & kAttack) != 0u);
+
+		// Competing exclusive mode without preemption MUST still flag a conflict and resolve cleanly.
+		StateSnapshot sVeh;
+		sVeh.vehicleOwnsBot = true;
+		sVeh.vehicleWalking = true;
+		sVeh.infantryGrenadeActive = true;
+		const EvaluationResult rVehConflict = Evaluate(sVeh);
+		assert(rVehConflict.hasConflict);
+		assert(rVehConflict.activeCount == 2);
+		assert(rVehConflict.owner == EmpiresActionOwner::VEHICLE);
+		assert(rVehConflict.secondaryOwner == EmpiresActionOwner::MORTAR_OR_GUIDED_RPG);
+		ClearCompetingEngineerModes(sVeh, EmpiresActionOwner::VEHICLE);
+		const EvaluationResult rVehClean = Evaluate(sVeh);
+		assert(!rVehClean.hasConflict);
+		assert(!sVeh.infantryGrenadeActive);
+		assert(!rVehClean.footCombatOverlayActive);
+		assert(rVehClean.owner == EmpiresActionOwner::VEHICLE);
+
+		// Pregame freeze suppresses overlay capabilities completely.
+		StateSnapshot sFreeze;
+		sFreeze.pregameFreeze = true;
+		sFreeze.infantryGrenadeActive = true;
+		const EvaluationResult rFreeze = Evaluate(sFreeze);
+		assert(rFreeze.owner == EmpiresActionOwner::PREGAME_FREEZE);
+		assert(!rFreeze.footCombatOverlayActive);
+		assert(rFreeze.capabilities.allowedButtonsMask == 0u);
+	}
+
+	{
+		// Parity check: rpgGuideActive receives the exact same overlay legitimacy on SKIRMISH / COVER / MOVE.
+		StateSnapshot sRpg;
+		sRpg.skirmishPhase = 2;
+		sRpg.rpgGuideActive = true;
+		const EvaluationResult rRpg = Evaluate(sRpg);
+		assert(!rRpg.hasConflict);
+		assert(rRpg.owner == EmpiresActionOwner::SKIRMISH_COMBAT);
+		assert(rRpg.footCombatOverlayActive);
+		assert(rRpg.capabilities.requiresPrecisionPitch);
+		assert(!rRpg.capabilities.allowsFootWeapons);
+		assert((rRpg.capabilities.allowedButtonsMask & kAttack) != 0u);
+	}
+}
+
+static void testMedicSeekWaitAndSquadSpatialMoveOwners()
+{
+	// 1) MEDIC_SEEK_WAIT walking sub-stage (seekMedicActive, !seekMedicArrived):
+	//    owns movement, keeps firearms ready for self-defense, allows sprint & ladder climbing.
+	{
+		StateSnapshot sSeekWalk;
+		sSeekWalk.seekMedicActive = true;
+		sSeekWalk.onLadder = true;
+		const EvaluationResult rWalk = Evaluate(sSeekWalk);
+		assert(!rWalk.hasConflict);
+		assert(rWalk.activeCount == 1);
+		assert(rWalk.owner == EmpiresActionOwner::MEDIC_SEEK_WAIT);
+		assert(std::strcmp(OwnerName(rWalk.owner), "medic_seek_wait") == 0);
+		assert(rWalk.capabilities.ownsMovement);
+		assert(rWalk.capabilities.allowsFootWeapons);
+		assert(!rWalk.capabilities.requiresPrecisionPitch);
+		assert((rWalk.capabilities.allowedButtonsMask & kAttack) != 0u);
+		assert((rWalk.capabilities.allowedButtonsMask & kSpeed) != 0u);
+		assert((rWalk.capabilities.allowedButtonsMask & kLadderMove) == kLadderMove);
+
+		// Stripping IN_ATTACK when an enemy pops out on the same frame MUST flag attack-stripped.
+		CmdSnapshot before;
+		before.buttons = kAttack | kForward;
+		before.forwardmove = 320.0f;
+		CmdSnapshot afterNoAttack = before;
+		afterNoAttack.buttons = kForward;
+		const CmdClobberResult cStrip = EvaluateCmdClobber(rWalk, sSeekWalk, before, afterNoAttack);
+		assert(cStrip.detected);
+		assert(cStrip.attackStrippedWithEnemy);
+		assert(std::strcmp(cStrip.reason, "attack-stripped") == 0);
+	}
+
+	// 2) MEDIC_SEEK_WAIT stationary sub-stage & seek->wait handoff unification:
+	//    seekMedicActive + healPatientWaiting intentionally coexist while an engineer heals an
+	//    arrived patient (< 85% HP) with 0 conflict, firearms remain enabled, sprint is blocked.
+	{
+		StateSnapshot sWait;
+		sWait.seekMedicActive = true;
+		sWait.seekMedicArrived = true;
+		sWait.healPatientWaiting = true;
+		const EvaluationResult rWait = Evaluate(sWait);
+		assert(!rWait.hasConflict);
+		assert(rWait.activeCount == 1);
+		assert(rWait.owner == EmpiresActionOwner::MEDIC_SEEK_WAIT);
+		assert(rWait.capabilities.ownsMovement);
+		assert(rWait.capabilities.allowsFootWeapons);
+		assert(!rWait.capabilities.requiresPrecisionPitch);
+		assert((rWait.capabilities.allowedButtonsMask & kAttack) != 0u);
+		assert((rWait.capabilities.allowedButtonsMask & kSpeed) == 0u);
+		assert((rWait.capabilities.blockedButtonsMask & kSpeed) != 0u);
+
+		// Stationary hold prepared in modThink passes alterOutgoingUserCmd with 0 clobber.
+		CmdSnapshot waitBefore;
+		waitBefore.buttons = 0u;
+		waitBefore.pitch = 5.0f;
+		waitBefore.yaw = 120.0f;
+		CmdSnapshot waitAfter = waitBefore;
+		assert(!EvaluateCmdClobber(rWait, sWait, waitBefore, waitAfter).detected);
+
+		// 66-Hz HE grenade / guided RPG overlay completing during MEDIC_SEEK_WAIT: 0 conflict.
+		StateSnapshot sWaitOverlay = sWait;
+		sWaitOverlay.infantryGrenadeActive = true;
+		const EvaluationResult rWaitOv = Evaluate(sWaitOverlay);
+		assert(!rWaitOv.hasConflict);
+		assert(rWaitOv.activeCount == 1);
+		assert(rWaitOv.owner == EmpiresActionOwner::MEDIC_SEEK_WAIT);
+		assert(rWaitOv.footCombatOverlayActive);
+		assert(rWaitOv.capabilities.requiresPrecisionPitch);
+		assert(!rWaitOv.capabilities.allowsFootWeapons);
+		assert((rWaitOv.capabilities.allowedButtonsMask & kAttack) != 0u);
+	}
+
+	// 3) BlocksMedicSeekWait & mutual exclusion against every higher-priority mode and enemy sight.
+	{
+		StateSnapshot idle;
+		assert(!BlocksMedicSeekWait(idle));
+
+		StateSnapshot alreadyMedic;
+		alreadyMedic.seekMedicActive = true;
+		alreadyMedic.healPatientWaiting = true;
+		assert(!BlocksMedicSeekWait(alreadyMedic));
+
+		StateSnapshot enemyVis;
+		enemyVis.enemyVisible = true;
+		assert(BlocksMedicSeekWait(enemyVis));
+
+		StateSnapshot skirmishGrace;
+		skirmishGrace.skirmishPhase = 1; // sight-grace with !enemyVisible still blocks medic wait!
+		assert(BlocksMedicSeekWait(skirmishGrace));
+
+		StateSnapshot coverSnap;
+		coverSnap.coverScheduleActive = true;
+		assert(BlocksMedicSeekWait(coverSnap));
+
+		StateSnapshot moveSnap;
+		moveSnap.commanderMoveActive = true;
+		assert(BlocksMedicSeekWait(moveSnap));
+
+		StateSnapshot squadSnap;
+		squadSnap.squadSpatialMoveActive = true;
+		assert(BlocksMedicSeekWait(squadSnap));
+
+		StateSnapshot healSelf;
+		healSelf.healActive = true;
+		assert(BlocksMedicSeekWait(healSelf));
+
+		StateSnapshot vehWalk;
+		vehWalk.vehicleOwnsBot = true;
+		vehWalk.vehicleWalking = true;
+		assert(BlocksMedicSeekWait(vehWalk));
+
+		StateSnapshot overlayInFlight;
+		overlayInFlight.rpgGuideActive = true;
+		assert(BlocksMedicSeekWait(overlayInFlight));
+
+		// Preemption: COVER, COMMANDER_MOVE, BUILD_ASSIGNMENT, SQUAD_SPATIAL_MOVE, and death (NONE)
+		// deterministically clear stale MEDIC_SEEK_WAIT without conflict.
+		const EmpiresActionOwner preempters[] = {
+			EmpiresActionOwner::COVER,
+			EmpiresActionOwner::COMMANDER_MOVE,
+			EmpiresActionOwner::SQUAD_SPATIAL_MOVE,
+			EmpiresActionOwner::OBJECTIVE_ATTACK,
+			EmpiresActionOwner::HEAL_REVIVE,
+			EmpiresActionOwner::BUILD_ASSIGNMENT,
+			EmpiresActionOwner::VEHICLE,
+			EmpiresActionOwner::NONE
+		};
+		for (const EmpiresActionOwner p : preempters)
+		{
+			StateSnapshot s;
+			s.healPatientWaiting = true;
+			s.seekMedicActive = true;
+			s.seekMedicArrived = true;
+			ClearCompetingEngineerModes(s, p);
+			assert(!s.healPatientWaiting);
+			assert(!s.seekMedicActive);
+			assert(!s.seekMedicArrived);
+			assert(!Evaluate(s).hasConflict);
+		}
+	}
+
+	// 4) SQUAD_SPATIAL_MOVE capabilities, 66-Hz overlays, BlocksSquadSpatialMove, and preemption.
+	{
+		StateSnapshot sSquad;
+		sSquad.squadSpatialMoveActive = true;
+		sSquad.enemyVisible = true;
+		sSquad.combatEngaged = true;
+		sSquad.onLadder = true;
+		const EvaluationResult rSquad = Evaluate(sSquad);
+		assert(!rSquad.hasConflict);
+		assert(rSquad.activeCount == 1);
+		assert(rSquad.owner == EmpiresActionOwner::SQUAD_SPATIAL_MOVE);
+		assert(std::strcmp(OwnerName(rSquad.owner), "squad_spatial_move") == 0);
+		assert(rSquad.capabilities.ownsMovement);
+		assert(rSquad.capabilities.allowsFootWeapons);
+		assert(!rSquad.capabilities.requiresPrecisionPitch);
+		assert((rSquad.capabilities.allowedButtonsMask & (kAttack | kSpeed | kLadderMove)) ==
+			(kAttack | kSpeed | kLadderMove));
+
+		// 66-Hz guided RPG & Rifleman HE grenade overlays ride cleanly on SQUAD_SPATIAL_MOVE.
+		for (int which = 0; which < 2; ++which)
+		{
+			StateSnapshot sOv;
+			sOv.squadSpatialMoveActive = true;
+			if (which == 0)
+				sOv.rpgGuideActive = true;
+			else
+				sOv.infantryGrenadeActive = true;
+			const EvaluationResult rOv = Evaluate(sOv);
+			assert(!rOv.hasConflict);
+			assert(rOv.activeCount == 1);
+			assert(rOv.owner == EmpiresActionOwner::SQUAD_SPATIAL_MOVE);
+			assert(rOv.footCombatOverlayActive);
+			assert(rOv.capabilities.requiresPrecisionPitch);
+			assert(!rOv.capabilities.allowsFootWeapons);
+			assert((rOv.capabilities.allowedButtonsMask & kAttack) != 0u);
+		}
+
+		// Preemptable foot/side modes do NOT block SQUAD_SPATIAL_MOVE and are cleared cleanly on entry.
+		StateSnapshot sFootBusy;
+		sFootBusy.commanderMoveActive = true;
+		sFootBusy.skirmishPhase = 2;
+		sFootBusy.coverScheduleActive = true;
+		sFootBusy.deployStage = 1;
+		sFootBusy.turretRefineryActive = true;
+		sFootBusy.healActive = true;
+		sFootBusy.healPatientWaiting = true;
+		sFootBusy.seekMedicActive = true;
+		sFootBusy.buildingActionMode = 1;
+		sFootBusy.infantryGrenadeActive = true;
+		assert(!BlocksSquadSpatialMove(sFootBusy));
+		ClearCompetingEngineerModes(sFootBusy, EmpiresActionOwner::SQUAD_SPATIAL_MOVE);
+		sFootBusy.squadSpatialMoveActive = true;
+		const EvaluationResult rSquadTaken = Evaluate(sFootBusy);
+		assert(!rSquadTaken.hasConflict);
+		assert(rSquadTaken.activeCount == 1);
+		assert(rSquadTaken.owner == EmpiresActionOwner::SQUAD_SPATIAL_MOVE);
+
+		// Un-preemptable higher-priority duties DO block SQUAD_SPATIAL_MOVE.
+		StateSnapshot sVeh;
+		sVeh.vehicleOwnsBot = true;
+		assert(BlocksSquadSpatialMove(sVeh));
+
+		StateSnapshot sCv;
+		sCv.commanderEntryStage = 1;
+		assert(BlocksSquadSpatialMove(sCv));
+
+		StateSnapshot sLawliet;
+		sLawliet.lawlietActive = true;
+		assert(BlocksSquadSpatialMove(sLawliet));
+
+		StateSnapshot sBarracks;
+		sBarracks.barracksRepairActive = true;
+		assert(BlocksSquadSpatialMove(sBarracks));
+
+		StateSnapshot sBuild;
+		sBuild.buildAssignStage = 2;
+		assert(BlocksSquadSpatialMove(sBuild));
+
+		StateSnapshot sMortar;
+		sMortar.mortarActionActive = true;
+		assert(BlocksSquadSpatialMove(sMortar));
+
+		// Interrupting modes (COVER, BUILD_ASSIGNMENT, VEHICLE, COMMANDER_MOVE, death NONE)
+		// cleanly clear squadSpatialMoveActive with 0 owner-conflicts.
+		StateSnapshot sInterrupt;
+		sInterrupt.squadSpatialMoveActive = true;
+		sInterrupt.coverScheduleActive = true;
+		const EvaluationResult rConflict = Evaluate(sInterrupt);
+		assert(rConflict.hasConflict);
+		assert(rConflict.owner == EmpiresActionOwner::SQUAD_SPATIAL_MOVE);
+		assert(rConflict.secondaryOwner == EmpiresActionOwner::COVER);
+		ClearCompetingEngineerModes(sInterrupt, EmpiresActionOwner::COVER);
+		sInterrupt.coverScheduleActive = true;
+		const EvaluationResult rCovered = Evaluate(sInterrupt);
+		assert(!rCovered.hasConflict);
+		assert(rCovered.activeCount == 1);
+		assert(rCovered.owner == EmpiresActionOwner::COVER);
+	}
+
+	// 5) Shared ComputePreemptionPlan & ApplyFootSprintButton consistency checks.
+	{
+		const PreemptionPlan pVehAssist = ComputePreemptionPlan(
+			EmpiresActionOwner::VEHICLE, true, false);
+		assert(pVehAssist.clearBuildAssignment);
+		assert(!pVehAssist.clearEngineerRepairAction);
+		assert(pVehAssist.clearSquadSpatialMove);
+		assert(pVehAssist.clearMedicSeekWait);
+
+		const PreemptionPlan pVehDrive = ComputePreemptionPlan(
+			EmpiresActionOwner::VEHICLE, false, false);
+		assert(pVehDrive.clearBuildAssignment);
+		assert(pVehDrive.clearEngineerRepairAction);
+
+		const PreemptionPlan pHandoff = ComputePreemptionPlan(
+			EmpiresActionOwner::BUILD_ASSIGNMENT, false, true);
+		assert(!pHandoff.clearTurretRefinery);
+		assert(!pHandoff.clearBuildAssignment);
+
+		StateSnapshot sMove;
+		sMove.commanderMoveActive = true;
+		const EmpiresActionCapabilities moveCaps = EffectiveCapabilities(
+			EmpiresActionOwner::COMMANDER_MOVE, sMove);
+		// Sprinting forward with no conflict asserts kSpeed; holdoff, fire, duck, or stationary strips it.
+		assert((ApplyFootSprintButton(0u, moveCaps, false, true, false, false, 320.0f) & kSpeed) != 0u);
+		assert((ApplyFootSprintButton(kSpeed, moveCaps, false, true, true, false, 320.0f) & kSpeed) == 0u);
+		assert((ApplyFootSprintButton(kSpeed | kAttack, moveCaps, false, true, false, false, 320.0f) & kSpeed) == 0u);
+		assert((ApplyFootSprintButton(kSpeed | kDuck, moveCaps, false, true, false, false, 320.0f) & kSpeed) == 0u);
+		assert((ApplyFootSprintButton(kSpeed, moveCaps, false, true, false, false, 0.0f) & kSpeed) == 0u);
+
+		StateSnapshot sWait;
+		sWait.healPatientWaiting = true;
+		const EmpiresActionCapabilities waitCaps = EffectiveCapabilities(
+			EmpiresActionOwner::MEDIC_SEEK_WAIT, sWait);
+		assert((ApplyFootSprintButton(kSpeed, waitCaps, false, true, false, false, 320.0f) & kSpeed) == 0u);
+	}
+}
+
 int main()
 {
 	testIdleAndBasicPriority();
@@ -610,6 +1105,8 @@ int main()
 	testCmdClobberDetectionAndRateLimiting();
 	testEngineerPreemptionAndTurretHandoff();
 	testAngleNormalizationStationaryHandoverAndButtonMask();
+	testInfantryGrenadeAndRpgFootCombatOverlay();
+	testMedicSeekWaitAndSquadSpatialMoveOwners();
 	std::puts("bot_empires_action_owner_test: PASS");
 	return 0;
 }

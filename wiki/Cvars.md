@@ -1,10 +1,8 @@
 # Cvars
 
-Sources: `utils/RCBot2_meta/bot_cvars.cpp` (authoritative: definitions, defaults, help text), `utils/RCBot2_meta/bot_empires_vehicle.cpp`
-(more cvars defined there), `bot_empires.cpp` and `bot_navmesh_api.cpp`, the readers found with `grep`, [README.md](../README.md) (Settings), [AGENTS.md](../AGENTS.md). Refresh: grep `ConVar rcbot_empires_`.
+Sources: `utils/RCBot2_meta/bot_cvars.cpp` (authoritative code definitions/defaults), `utils/RCBot2_meta/bot_empires_vehicle.cpp`, `bot_navmesh_api.cpp`, `bot_empires.cpp`, `scripting/rcbot2_empires.sp` (15 `sm_rcbot_*` cvars), and [README.md](../README.md#settings) (**Single Source of Truth** for player-facing and tuning cvar tables). Refresh check: `rg '^ConVar rcbot_empires_' utils/RCBot2_meta/`.
 
-218 `rcbot_empires_*` cvars exist: 188 in `bot_cvars.cpp`, 26 in `bot_empires_vehicle.cpp`, 3 in `bot_navmesh_api.cpp` and 1 in `bot_empires.cpp`. The README documents the player-facing ones;
-this page lists all of them, including test and development switches. Set them on the server console, in `server.cfg`, or with `DEV_PRE="cvar value;..."` in the dev harness.
+**Single Source of Truth:** For up-to-date server admin and tuning tables (including all 15 SourceMod `sm_rcbot_*` cvars and recently added `rcbot_empires_*` tuning cvars), see [README.md](../README.md#settings). In code, **228** `rcbot_empires_*` cvars currently exist (`196` in `bot_cvars.cpp`, `28` in `bot_empires_vehicle.cpp`, `3` in `bot_navmesh_api.cpp`, `1` in `bot_empires.cpp`). This wiki page focuses on mapping cvars to their reading source files plus test/development switches; if a default here ever differs from `README.md` or C++, the C++ source wins. Set cvars on the server console, in `server.cfg`, or with `DEV_PRE="cvar value;..."` in the dev harness.
 
 ## Bot names
 
@@ -75,7 +73,7 @@ this page lists all of them, including test and development switches. Set them o
 | `rcbot_empires_guard_drive_empty_tank` | 1 | Ordering a bot to Guard an empty friendly combat tank makes it reply vocally (`Roger that!`), enter as driver, and preserve the custom loadout. | `bot_empires_vehicle.cpp`, `bot_empires.cpp` |
 | `rcbot_empires_horn_boarding` | 1 | When a human driver honks (`emp_activate_vehichorn`), nearby bots on foot board free passenger seats (squad first, then team within `1400 HU`) and disembark at combat, hotspots, front stops, or low vehicle hull. | `bot_empires_vehicle.cpp`, `bot_empires_human_feel.h`, `bot_plugin_meta.cpp` |
 | `rcbot_empires_vehicle_human_handover` | 1 | Bot drivers leave their tank for a human passenger automatically after 5 s in unarmed 2nd-seat combat tanks, or immediately in any non-CV vehicle via chat (`drive`/`get out`/`swap`). | `bot_empires_vehicle.cpp`, `bot_empires.cpp`, `bot_empires_human_feel.h` |
-| `rcbot_empires_max_chassis_tier` | 3 | Highest vehicle chassis tier bots may purchase (`0`=Jeep/APC, `1`=Light/AFV, `2`=Medium, `3`=Heavy); respects native VF restrictions and falls back on chassis privilege blocks. | `bot_empires_vehicle.cpp`, `bot_empires_vehicle_loadout.h` |
+| `rcbot_empires_max_chassis_tier` | 3 | Highest vehicle chassis tier bots may purchase (`0`=Jeep only, `1`=APC/Light/AFV, `2`=Medium, `3`=Heavy); respects native VF restrictions and falls back on chassis privilege blocks. | `bot_empires_vehicle.cpp`, `bot_empires_vehicle_loadout.h` |
 | `rcbot_empires_rifle_crouch_fire` | 1 | Riflemen crouch to stabilize LMG (`>= 220 HU`) and stationary mid/long-range rifle bursts (`>= 420 HU`). | `bot_empires_skirmish.cpp`, `bot_empires_skirmish_logic.h` |
 | `rcbot_empires_nav_prop_avoid` | 1 | Enable local hull-sensor prop/tree avoidance (`72 HU` lookahead) in the navmesh path follower. | `bot_navmesh_follower.cpp` |
 | `rcbot_empires_vehicle_clutter_cost` | 2.5 | Vehicle nav-area cost multiplier around clustered static props/trees (raised from `1.0`). | `bot_navmesh_api.cpp` |
@@ -184,7 +182,7 @@ Added 2026-11-23 in `bot_empires_skirmish.cpp` (item 3.25). Measured in two pair
 | `rcbot_empires_humans_first` | 1 | Engineers heal hurt humans before bots (a bot patient is left for a hurt human in reach), serve human ammo calls first; a bot's repair call does not take over the request of a human-driven vehicle, and a damaged human-driven vehicle nearby replaces a bot call. | `bot_empires_heal.cpp`, `bot_empires_ammo_crate.cpp`, `bot_empires_vehicle.cpp` |
 | `rcbot_empires_test_human_userid` | 0 | Test only: the bot with this userid counts as a human for `rcbot_empires_humans_first` and `rcbot_empires_buddy_repair`. | `bot_empires_heal.cpp` |
 | `rcbot_empires_test_human_hold` | 0 | Test only: the marked test-human bot holds still in its vehicle and makes no calls, like a parked player. | `bot_empires_vehicle.cpp` |
-| `rcbot_empires_kill_spawn` | 1 | A defender on a base alert or a far vehicle buyer may respawn (via `kill`) at a spawn at least 3800 HU closer to its goal (no combat for 6 s, tickets > 20 and > 25 %, 90 s per bot). | `bot_empires_team_director.cpp` |
+| `rcbot_empires_kill_spawn` | 0 | Deprecated/disabled by default (Wave 1 fair-play: living bots never vanish via kill-spawn); when set to `1`, allows tactical respawn closer to goal (≥ 3800 HU closer, no combat for 6 s, tickets > 20 and > 25 %, 90 s per bot). | `bot_empires_team_director.cpp` |
 | `rcbot_empires_vehicle_mg_no_damage` | 1 | A vehicle MG without damage for 1.2 s aims at the body on the ground; after 3 s it takes another target for 10 s. | `bot_empires_vehicle.cpp` |
 | `rcbot_empires_vehicle_runover` | 1 | An armed vehicle runs a soldier over after 2 s of MG fire without damage (or below the gun) when the straight way is safe; at most 6 s. | `bot_empires_vehicle.cpp` |
 
@@ -193,7 +191,8 @@ Added 2026-11-23 in `bot_empires_skirmish.cpp` (item 3.25). Measured in two pair
 | Cvar | Default | Meaning | Read in |
 |---|---:|---|---|
 | `rcbot_empires_debug_log` | 0 | Print the bots' diagnostic `[RCBOT2]` lines to the server console. Off by default for readable logs; the dev harness turns it on. | `bot_empires_vehicle.cpp` (log helper) |
-| `rcbot_empires_force_offsets` | 0 | Use the fixed game-object offsets even when `server_srv.so` is not a known build. Never set on Windows. | `bot_empires_binary.cpp/.h` |
+| `rcbot_empires_force_offsets` | 0 | Use the fixed game-object offsets even when `server_srv.so` is not a known build (Linux only; guarded by `#ifdef __linux__` and safely ignored with a warning on Windows). | `bot_empires_binary.cpp/.h` |
+| `rcbot_empires_placement_force_fallback` | 0 | Test only: force the geometric building placement fallback instead of native Linux placement hooks (`0` = native on Linux / automatic fallback when unavailable, `1` = always exercise geometric fallback). | `bot_empires_native_placement.cpp`, `bot_empires_placement_fallback.cpp` |
 
 ## Test-only and experimental (vehicles)
 

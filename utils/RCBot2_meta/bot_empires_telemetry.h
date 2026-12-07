@@ -133,9 +133,6 @@ namespace EmpiresAnalysis
 		RCBotNavigationExperience::Provider provider, std::int64_t fromNode,
 		std::int64_t toNode, RCBotNavigationExperience::Traversal traversal,
 		double baseCost, double effectiveCost);
-	std::uint64_t LearnedNavigationBehaviorChanges();
-	std::uint64_t RecoveryEpisodeBehaviorChanges();
-	std::uint64_t LocalAvoidanceBehaviorChanges();
 	// Called only at the final movement-output edge after WAIT has actually
 	// changed forward/side input. Observation and unchanged decisions do not
 	// increment this counter.
@@ -171,6 +168,14 @@ namespace EmpiresAnalysis
 	int GetEventCount();
 	int GetBotCount();
 	double GetDurationSeconds();
+}
+
+namespace EmpiresLocalYielding
+{
+	// Runtime 4 Hz ally-conflict scan driven strictly by gpGlobals->curtime,
+	// independent of whether EmpiresAnalysis session recording is active.
+	void Tick();
+	void Reset();
 }
 
 namespace EmpiresCpuProfile

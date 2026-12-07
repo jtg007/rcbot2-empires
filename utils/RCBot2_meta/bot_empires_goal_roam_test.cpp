@@ -119,6 +119,30 @@ int main()
 			"already close and stalled 11 s: end hold");
 	}
 
+	// TODO 5.16 (AP 6): Gate-aware escalating no-path backoff & team gated-flag suppression.
+	{
+		Expect(NoPathBackoffSeconds(1) == 60.0f, "1st no-path avoid = 60 s");
+		Expect(NoPathBackoffSeconds(2) == 120.0f, "2nd no-path avoid = 120 s");
+		Expect(NoPathBackoffSeconds(3) == 240.0f, "3rd no-path avoid = 240 s");
+		Expect(NoPathBackoffSeconds(4) == 300.0f, "4th no-path avoid caps at 300 s");
+		Expect(NoPathAvoidStillActive(100.0f, 200.0f, true, 7u, 7u),
+			"no-path avoid stays active while blockGen unchanged");
+		Expect(!NoPathAvoidStillActive(100.0f, 200.0f, true, 7u, 8u),
+			"no-path avoid clears immediately when blockGen changes (DMZ gate opened)");
+		Expect(NoPathAvoidStillActive(100.0f, 200.0f, false, 7u, 8u),
+			"non-no-path avoid ignores blockGen change");
+
+		TeamGatedFlagMemory gf;
+		Expect(!gf.RecordNoPath(241, 5u, 10.0f) && !gf.IsBlocked(241, 5u, 10.0f),
+			"single no-path does not block flag team-wide yet");
+		Expect(gf.RecordNoPath(241, 5u, 12.0f) && gf.IsBlocked(241, 5u, 15.0f),
+			"2nd no-path at same blockGen marks flag gated team-wide");
+		Expect(!gf.IsBlocked(241, 6u, 15.0f),
+			"opening a gate (blockGen 5->6) unblocks team gated flag immediately");
+		Expect(!gf.IsBlocked(241, 5u, 260.0f),
+			"gated flag expires after 240 s");
+	}
+
 	if (g_failures == 0)
 		std::printf("goal roam tests: PASS\n");
 	return g_failures == 0 ? 0 : 1;

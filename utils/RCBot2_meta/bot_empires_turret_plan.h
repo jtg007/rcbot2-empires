@@ -142,6 +142,53 @@ inline const char* TurretLabelForItem(int buildItem)
 {
 	return buildItem == kItemMLTurret ? "ml" : "mg";
 }
+
+// AP 4 (TODO 3): Engineers standing on an elevated ledge above a ground turret spot
+// (e.g. z=64 over z=8) place the turret down below and then fail to build it because
+// the ledge blocks the 100-HU engineer-kit ray. Enforce tight same-level elevation.
+constexpr float kMaxTurretPlaceDz = 32.0f;
+constexpr float kMaxTurretArriveDz = 36.0f;
+
+inline bool IsTurretElevationValid(const float engineerZ, const float targetZ)
+{
+	return std::fabs(targetZ - engineerZ) <= kMaxTurretPlaceDz;
+}
+
+// Heavy cost penalty in findEmpiresBuildStandSpot when a candidate stand spot sits
+// significantly above or below the building's base (prefers ground beside a turret
+// over a 56-HU bunker ledge above it).
+inline float StandSpotElevationPenaltySq(const float spotZ, const float buildingZ)
+{
+	const float dz = std::fabs(spotZ - buildingZ);
+	if (dz <= kMaxTurretPlaceDz)
+		return 0.0f;
+	const float excess = dz - kMaxTurretPlaceDz;
+	return 800.0f * 800.0f + excess * excess * 400.0f;
+}
+
+// AP 4: Wall build-up occlusion recovery state machine: cycles side flip and lateral
+// tangent offset (-1, 0, +1) when a neighbor wall piece or resource point blocks the ray.
+struct WallBuildReposition
+{
+	bool sideFlip = false;
+	int tangentStep = 0; // 0 = midpoint, 1 = q1 (-28%), 2 = q3 (+28%)
+};
+
+inline WallBuildReposition NextWallBuildReposition(const bool curSideFlip, const int curTangentStep)
+{
+	// Order: (false,0) -> (true,0) -> (true,1) -> (true,2) -> (false,1) -> (false,2) -> (false,0)
+	if (!curSideFlip && curTangentStep == 0)
+		return {true, 0};
+	if (curSideFlip && curTangentStep == 0)
+		return {true, 1};
+	if (curSideFlip && curTangentStep == 1)
+		return {true, 2};
+	if (curSideFlip && curTangentStep == 2)
+		return {false, 1};
+	if (!curSideFlip && curTangentStep == 1)
+		return {false, 2};
+	return {false, 0};
+}
 } // namespace EmpiresTurretPlan
 
 #endif

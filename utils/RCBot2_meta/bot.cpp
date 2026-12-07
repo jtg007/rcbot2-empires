@@ -66,7 +66,6 @@
 #include "bot_task.h"
 #include "bot_buttons.h"
 #include "bot_navigator.h"
-//#include "bot_black_mesa.h"
 #include "bot_css_bot.h"
 #include "bot_coop.h"
 #include "bot_zombie.h"
@@ -311,7 +310,6 @@ namespace
 
 // instantiate bots -- make different for different mods
 CBot **CBots::m_Bots = nullptr;
-bool CBots::m_bBootstrapLifecycleActive = false;
 bool CBots::m_bEmpiresBootstrapTestMode = false;
 
 const float CBot :: m_fAttackLowestHoldTime = 0.1f;
@@ -479,8 +477,7 @@ void CBot::runPlayerMove()
 	// command boundary.  This is telemetry only; cmd is not modified.
 	const bool combatTelemetryEmpires =
 		CBotGlobals::getCurrentMod() != nullptr &&
-		CBotGlobals::getCurrentMod()->getBotType() == BOTTYPE_EMPIRES &&
-		!isControlledTestOnly();
+		CBotGlobals::getCurrentMod()->getBotType() == BOTTYPE_EMPIRES;
 	const bool combatTelemetryAttackActive = (cmd.buttons & IN_ATTACK) != 0;
 	if (combatTelemetryEmpires &&
 		combatTelemetryAttackActive != m_bCombatTelemetryAttackActive)
@@ -4558,12 +4555,6 @@ bool CBots::controlBot(edict_t* pEdict)
 
 bool CBots::controlBot(const char* szOldName, const char* szName, const char* szTeam, const char* szClass)
 {
-	if (hasControlledTestOnlyBot())
-	{
-		logger->Log(LogLevel::WARN, "Empires controlled test rejected normal controlBot while probe is active");
-		return false;
-	}
-
 	edict_t* pEdict;
 
 	const char* szOVName = "";
@@ -4805,12 +4796,6 @@ void ApplyDistinctBotName(edict_t* pEdict, const char* szName, int team, int bot
 
 bool CBots :: createBot (const char *szClass, const char *szTeam, const char *szName, int *outSlot)
 {
-	if (hasControlledTestOnlyBot())
-	{
-		logger->Log(LogLevel::WARN, "Empires controlled test rejected normal bot creation while probe is active");
-		return false;
-	}
-
 	const CBotMod *pMod = CBotGlobals::getCurrentMod(); // used below to parse the team argument [APG]RoboCop[CL]
 	const char *szOVName = ""; // `szOVName` Unused? [APG]RoboCop[CL]
 
@@ -4828,7 +4813,7 @@ bool CBots :: createBot (const char *szClass, const char *szTeam, const char *sz
 
 	if ( pBotProfile == nullptr)
 	{
-		logger->Log(LogLevel::WARN, "No bot profiles are free, creating a default bot...");
+		logger->Log(LogLevel::INFO, "No bot profiles are free, creating a default bot...");
 
 		pBotProfile = CBotProfiles::getDefaultProfile();
 
@@ -4891,12 +4876,6 @@ bool CBots :: createBot (const char *szClass, const char *szTeam, const char *sz
 }
 
 int CBots::createDefaultBot(const char* szName) {
-	if (hasControlledTestOnlyBot())
-	{
-		logger->Log(LogLevel::WARN, "Empires controlled test rejected default bot creation while probe is active");
-		return -1;
-	}
-
 	if ((CBotGlobals::getCurrentMod() != nullptr && CBotGlobals::getCurrentMod()->getBotType() == BOTTYPE_EMPIRES))
 		EmpiresForgetBotRoundStats();
 
@@ -4926,100 +4905,6 @@ int CBots::createDefaultBot(const char* szName) {
 	return slotInt; // Return the original int slot value
 }
 
-bool CBots::createEmpiresBootstrapBot()
-{
-	if (CBotGlobals::modFolder() == nullptr || std::strcmp(CBotGlobals::modFolder(), "empires") != 0)
-	{
-		logger->Log(LogLevel::ERROR, "Empires bootstrap rejected: current game is not empires");
-		return false;
-	}
-
-	for (short i = 0; i < RCBOT_MAXPLAYERS; ++i)
-	{
-		CBotEmpires* pBot = static_cast<CBotEmpires*>(m_Bots[i]);
-		if (pBot != nullptr && pBot->isControlledTestOnly())
-		{
-			logger->Log(LogLevel::WARN, "Empires bootstrap rejected: one controlled test client is already active");
-			return false;
-		}
-	}
-
-	edict_t* pEdict = engine->CreateFakeClient("RCBotEmpiresBootstrap");
-	if (pEdict == nullptr)
-	{
-		logger->Log(LogLevel::ERROR, "Empires bootstrap failed: engine CreateFakeClient returned null");
-		return false;
-	}
-
-	const int index = engine->IndexOfEdict(pEdict);
-	const int slot = index - 1;
-	if (index <= 0 || index > gpGlobals->maxClients || slot < 0 || slot >= RCBOT_MAXPLAYERS)
-	{
-		logger->Log(LogLevel::ERROR, "Empires bootstrap failed: invalid fake-client index=%d", index);
-		return false;
-	}
-
-	CBotEmpires* pBot = static_cast<CBotEmpires*>(m_Bots[slot]);
-	logger->Log(LogLevel::INFO, "Empires bootstrap lifecycle=engine-fake-client-created index=%d slot=%d edict=%p",
-		index, slot, static_cast<void*>(pEdict));
-
-	if (!pBot->attachBootstrapEdict(pEdict))
-	{
-		logger->Log(LogLevel::ERROR, "Empires bootstrap failed: fake client could not be attached");
-		const int userId = pEdict->IsFree() ? -1 : engine->GetPlayerUserId(pEdict);
-		if (userId <= 0)
-		{
-			logger->Log(LogLevel::WARN, "Empires bootstrap cleanup skipped: invalid userid for edict index=%d", index);
-			return false;
-		}
-
-		char command[64];
-		snprintf(command, sizeof(command), "kickid %d\n", userId);
-		engine->ServerCommand(command);
-		return false;
-	}
-
-	m_bBootstrapLifecycleActive = true;
-
-	return true;
-}
-
-bool CBots::removeEmpiresBootstrapBot()
-{
-	for (short i = 0; i < RCBOT_MAXPLAYERS; ++i)
-	{
-		CBotEmpires* pBot = static_cast<CBotEmpires*>(m_Bots[i]);
-		if (pBot == nullptr || !pBot->isBootstrapOnly())
-			continue;
-
-		if (!pBot->requestBootstrapRemoval())
-		{
-			logger->Log(LogLevel::WARN, "Empires bootstrap remove ignored: removal already requested");
-			return false;
-		}
-
-		edict_t* pEdict = pBot->getEdict();
-		const int index = pEdict != nullptr ? engine->IndexOfEdict(pEdict) : -1;
-		const int userId = pEdict != nullptr ? engine->GetPlayerUserId(pEdict) : -1;
-		if (index <= 0 || userId <= 0)
-		{
-			logger->Log(LogLevel::ERROR,
-				"Empires bootstrap remove failed: invalid edict index=%d userid=%d", index, userId);
-			return false;
-		}
-
-		char command[64];
-		// kickid expects the engine userid, not the edict index. The two values
-		// happened to differ in the controlled test (index 1, userid 2).
-		snprintf(command, sizeof(command), "kickid %d\n", userId);
-		engine->ServerCommand(command);
-		return true;
-	}
-
-	logger->Log(LogLevel::WARN, "Empires bootstrap remove ignored: no bootstrap bot is active");
-	return false;
-}
-
 void CBots :: botFunction ( IBotFunction *function )
 {
 #ifdef RCBOT_VPROF_ENABLED
@@ -5028,7 +4913,7 @@ void CBots :: botFunction ( IBotFunction *function )
 
 	for ( unsigned i = 0; i < RCBOT_MAXPLAYERS; i ++ )
 	{
-		if ( m_Bots[i]->inUse() && m_Bots[i]->getEdict() && !m_Bots[i]->isControlledTestOnly() )
+		if ( m_Bots[i]->inUse() && m_Bots[i]->getEdict() )
 			function->execute (m_Bots[i]);
 	}
 }
@@ -5081,9 +4966,6 @@ void CBots :: init ()
 		case BOTTYPE_EMPIRES:
 			m_Bots[i] = new CBotEmpires();
 			break;
-		//case BOTTYPE_BMS: //TODO: Add Black Mesa Support [APG]RoboCop[CL]
-		//	m_Bots[i] = new CBotBMS();
-		//	break;
 		//case BOTTYPE_NS2:
 		//	break;
 		//case BOTTYPE_MAX:
@@ -5111,11 +4993,6 @@ int CBots :: numBots ()
 	return iCount;
 }
 
-bool CBots :: bootstrapLifecycleActive ()
-{
-	return m_bBootstrapLifecycleActive;
-}
-
 void CBots :: setEmpiresBootstrapTestMode (const bool bEnabled)
 {
 	m_bEmpiresBootstrapTestMode = bEnabled;
@@ -5123,87 +5000,7 @@ void CBots :: setEmpiresBootstrapTestMode (const bool bEnabled)
 
 bool CBots :: automaticBotsSuppressed ()
 {
-	return m_bBootstrapLifecycleActive || m_bEmpiresBootstrapTestMode;
-}
-
-bool CBots :: hasBootstrapOnlyBot ()
-{
-	if (m_Bots == nullptr)
-		return false;
-
-	for (short i = 0; i < RCBOT_MAXPLAYERS; ++i)
-	{
-		CBot* pBot = m_Bots[i];
-		if (pBot != nullptr && pBot->inUse() && pBot->isBootstrapOnly())
-			return true;
-	}
-
-	return false;
-}
-
-bool CBots :: hasControlledTestOnlyBot ()
-{
-	if (m_Bots == nullptr)
-		return false;
-
-	for (short i = 0; i < RCBOT_MAXPLAYERS; ++i)
-	{
-		CBot* pBot = m_Bots[i];
-		if (pBot != nullptr && pBot->inUse() && pBot->isControlledTestOnly())
-			return true;
-	}
-
-	return false;
-}
-
-void CBots :: controlledTestLifecycleMayEnd ()
-{
-	if (m_Bots == nullptr)
-	{
-		m_bBootstrapLifecycleActive = false;
-		return;
-	}
-
-	for (short i = 0; i < RCBOT_MAXPLAYERS; ++i)
-	{
-		CBot* pBot = m_Bots[i];
-		if (pBot != nullptr && pBot->inUse() && pBot->isControlledTestOnly())
-			return;
-	}
-
-	m_bBootstrapLifecycleActive = false;
-}
-
-CBot* CBots :: getBootstrapOnlyBot ()
-{
-	if (m_Bots == nullptr)
-		return nullptr;
-
-	for (short i = 0; i < RCBOT_MAXPLAYERS; ++i)
-	{
-		CBot* pBot = m_Bots[i];
-		if (pBot != nullptr && pBot->inUse() && pBot->isBootstrapOnly())
-			return pBot;
-	}
-
-	return nullptr;
-}
-
-void CBots :: observeBootstrapOnly ()
-{
-	if (m_Bots == nullptr)
-		return;
-
-	for (short i = 0; i < RCBOT_MAXPLAYERS; ++i)
-	{
-		CBot* pBot = m_Bots[i];
-		if (pBot != nullptr && pBot->inUse() && pBot->isControlledTestOnly())
-		{
-			// Controlled Empires probes are handled by their explicit bounded
-			// state machine from suppressBotThink(); this never enters normal AI.
-			pBot->suppressBotThink();
-		}
-	}
+	return m_bEmpiresBootstrapTestMode;
 }
 
 CBot *CBots :: findBotByProfile (const CBotProfile *pProfile)
@@ -5233,7 +5030,7 @@ void CBots :: runPlayerMoveAll ()
 	{
 		pBot = m_Bots[i];
 
-		if ( pBot->inUse() && !pBot->isControlledTestOnly() )
+		if ( pBot->inUse() )
 		{
 			pBot->runPlayerMove();
 		}
@@ -5269,9 +5066,6 @@ void CBots :: botThink ()
 			continue;
 
 		++inUseCount;
-		if (m_Bots[i]->isControlledTestOnly())
-			continue;
-
 		++normalCount;
 	}
 	if (inUseCount != lastInUseCount || normalCount != lastNormalCount)
@@ -5310,6 +5104,7 @@ void CBots :: botThink ()
 	const bool frameProfile = rcbot_empires_frame_profile.GetBool();
 	if (frameProfile)
 		EmpiresCpuProfile::BeginFrame();
+	EmpiresLocalYielding::Tick();
 	using FrameClock = std::chrono::steady_clock;
 	long long frameThinkUs = 0, frameMoveUs = 0;
 	int frameBots = 0;
@@ -5516,7 +5311,7 @@ CBot* CBots::getFirstNormalBot()
 	for (short i = 0; i < RCBOT_MAXPLAYERS; ++i)
 	{
 		CBot* pBot = m_Bots[i];
-		if (pBot != nullptr && pBot->inUse() && !pBot->isControlledTestOnly())
+		if (pBot != nullptr && pBot->inUse())
 			return pBot;
 	}
 
@@ -5525,6 +5320,7 @@ CBot* CBots::getFirstNormalBot()
 
 void CBots :: freeMapMemory ()
 {
+	EmpiresLocalYielding::Reset();
 	if (m_Bots == nullptr)
 		return;
 
@@ -5540,10 +5336,7 @@ void CBots :: freeMapMemory ()
 void CBots :: freeAllMemory ()
 {
 	if (m_Bots == nullptr)
-	{
-		m_bBootstrapLifecycleActive = false;
 		return;
-	}
 
 	for ( short i = 0; i < RCBOT_MAXPLAYERS; i ++ )
 	{
@@ -5557,23 +5350,19 @@ void CBots :: freeAllMemory ()
 
 	delete[] m_Bots;
 	m_Bots = nullptr;
-	m_bBootstrapLifecycleActive = false;
 }
 
 void CBots :: roundStart ()
 {
 	for ( short i = 0; i < RCBOT_MAXPLAYERS; i ++ )
 	{
-		if ( m_Bots[i]->inUse() && !m_Bots[i]->isControlledTestOnly() )
+		if ( m_Bots[i]->inUse() )
 			m_Bots[i]->spawnInit();
 	}
 }
 
 void CBots :: mapInit ()
 {
-	// A new map starts a new controlled bootstrap lifecycle. This also
-	// prevents a test guard from leaking into a later map after disconnect.
-	m_bBootstrapLifecycleActive = false;
 	m_flAddKickBotTime = engine->Time() + 10.0f;
 }
 

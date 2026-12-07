@@ -30,8 +30,6 @@ public:
 	const char *GetExtensionVerString() override;
 	const char *GetExtensionDescription() override;
 	const char *GetExtensionDateString() override;
-
-	virtual void LateLoadExtensions();
 };
 
 bool SM_AcquireInterfaces(char *error, std::size_t maxlength);

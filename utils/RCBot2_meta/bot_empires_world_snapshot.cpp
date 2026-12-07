@@ -867,8 +867,3 @@ void EmpiresHeavyBudgetConsume(const long long us)
 {
 	g_heavyBudget.Consume(us);
 }
-
-std::uint64_t EmpiresHeavyBudgetDeferredCount()
-{
-	return g_heavyBudget.DeferredCount();
-}

@@ -158,6 +158,28 @@ void TestUpdateCost()
 	Expect(us < 5000.0, "worst-case update well under 5 ms");
 	Expect(map->sources == 44, "all worst-case sources stamped");
 }
+void TestVehicleDangerMemory()
+{
+	VehicleDangerMemory mem;
+	Expect(RecordVehicleLoss(mem, 1000.0f, 2000.0f, 0.0f, 501, 100.0f),
+		"28c-1 records first destroyed friendly vehicle");
+	Expect(!RecordVehicleLoss(mem, 1000.0f, 2000.0f, 0.0f, 501, 102.0f),
+		"28c-2 deduplicates repeated reports for same vehicle index within 10 s");
+	const float wFresh = VehicleDangerDecayWeight(mem.slots[0], 100.0f);
+	const float wMid = VehicleDangerDecayWeight(mem.slots[0], 190.0f);
+	const float wExpired = VehicleDangerDecayWeight(mem.slots[0], 290.0f);
+	Expect(wFresh > 1.49f && wMid > 0.7f && wMid < wFresh && wExpired == 0.0f,
+		"28c-3 vehicle loss danger decays smoothly over 180 s and expires");
+
+	// Second loss within merge radius stacks weight up to kVehicleLossMaxWeight and refreshes TTL.
+	Expect(RecordVehicleLoss(mem, 1200.0f, 2100.0f, 0.0f, 502, 130.0f),
+		"28c-4 nearby loss merges into existing slot");
+	Expect(mem.slots[0].weight > 2.4f && mem.slots[0].weight <= kVehicleLossMaxWeight && !mem.slots[1].active(130.0f),
+		"28c-5 merged slot stacks weight without duplicating slots");
+	Expect(RecordVehicleLoss(mem, 4000.0f, -1000.0f, 0.0f, 503, 135.0f),
+		"28c-6 distant loss opens a separate slot");
+	Expect(mem.slots[1].active(135.0f), "28c-7 distant loss occupies slot 1");
+}
 } // namespace
 
 int main()
@@ -168,6 +190,7 @@ int main()
 	TestCoverRanking();
 	TestBlocks();
 	TestUpdateCost();
+	TestVehicleDangerMemory();
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "%d threat map test(s) failed\n", g_failures);

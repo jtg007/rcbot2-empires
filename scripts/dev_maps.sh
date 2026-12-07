@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Map sweep: 10 bots per map, one after another, prints one summary block per map.
 # Usage: scripts/dev_maps.sh [out-file] ["map:minutes:timescale ..."]
-# Default list: baseline at normal speed, the rest at time lapse 2 (10 game minutes).
+# Default list: all maps at 1x (CEmpShell tank shells and mortars detonate at the muzzle at timescale != 1).
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 OUT="${1:-/tmp/dev_maps_$(date +%H%M%S).txt}"
-LIST="${2:-emp_streetsoffire:10:1 emp_crossroads:10:2 emp_cyclopean:10:2 emp_palmbay:10:2 emp_coast:10:2}"
+LIST="${2:-emp_streetsoffire:10:1 emp_crossroads:10:1 emp_cyclopean:10:1 emp_palmbay:10:1 emp_coast:10:1}"
 : >"$OUT"
 if [[ "${DEV_SKIP_BUILD:-0}" != 1 ]]; then
   if ! built="$(scripts/dev_build.sh 2>"$OUT.build")"; then

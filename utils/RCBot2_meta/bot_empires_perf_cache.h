@@ -289,7 +289,6 @@ public:
 	}
 
 	long long SpentUs() const { return m_spentUs; }
-	int OpsThisTick() const { return m_opsThisTick; }
 	std::uint64_t DeferredCount() const { return m_deferredCount; }
 
 	void Reset()

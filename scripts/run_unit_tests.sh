@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# Runs all offline unit tests (scripts/run_*_tests.sh and scripts/*_test.py) in
-# parallel. Needs only a C++17 compiler and python3, no SDK and no game server.
-# Prints one line per failing test and a summary; exit status 1 if any failed.
+# Runs all offline unit tests (scripts/run_*_tests.sh, scripts/*_test.py, and
+# tools/test_*.py) in parallel. Needs only a C++17 compiler and python3, no SDK
+# and no game server. Prints one line per failing test and a summary; exit
+# status 1 if any failed.
 # Usage: scripts/run_unit_tests.sh   (UNIT_JOBS=N limits parallel jobs, default nproc)
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
+if [[ -z "${EMPIRES_TEST_SERVER:-}" && -f scripts/dev.local ]]; then
+  # shellcheck disable=SC1091
+  source scripts/dev.local
+fi
 TMP="$(mktemp -d)" || exit 1  # kept on failure for the full logs
 
 tests=()
-for f in scripts/run_*_tests.sh scripts/*_test.py; do
+for f in scripts/run_*_tests.sh scripts/*_test.py tools/test_*.py; do
   [[ -f "$f" && "$f" != scripts/run_unit_tests.sh ]] && tests+=("$f")
 done
 

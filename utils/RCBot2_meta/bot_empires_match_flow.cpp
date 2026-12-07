@@ -231,12 +231,6 @@ bool EmpiresIsPreGameCountdown()
 	return s_flow.preGameCountdownCached;
 }
 
-float EmpiresMatchLiveStartTime()
-{
-	RefreshEmpiresMatchGate();
-	return s_flow.matchLiveSince;
-}
-
 void CBotEmpires::tickEmpiresMatchFlow()
 {
 	if (!rcbot_empires_debug_log.GetBool() || gpGlobals == nullptr || engine == nullptr)
@@ -274,8 +268,8 @@ void CBotEmpires::tickEmpiresMatchFlow()
 		if (bot == nullptr || !bot->inUse() || bot->getEdict() == nullptr)
 			continue;
 		CBotEmpires* other = static_cast<CBotEmpires*>(bot);
-		edict_t* target = other->m_iBuildAssignStage != 0 ? other->m_hBuildAssignBuilding.get() :
-			(other->m_iCommanderBuildStage != 0 ? other->m_hCommanderBuildTarget.get() : nullptr);
+		edict_t* target = other->m_buildAssign.stage != 0 ? other->m_buildAssign.building.get() :
+			(other->m_commanderBuild.stage != 0 ? other->m_commanderBuild.target.get() : nullptr);
 		if (target != nullptr && !target->IsFree())
 			assigned.push_back(engine->IndexOfEdict(target));
 	}
@@ -411,7 +405,7 @@ void CBotEmpires::tickEmpiresMatchFlow()
 				if (bot == nullptr || !bot->inUse() || bot->getEdict() == nullptr)
 					continue;
 				if (CClassInterface::getTeam(bot->getEdict()) == b.team)
-					static_cast<CBotEmpires*>(bot)->m_flDeadSpawnValidateNext = 0.0f;
+					static_cast<CBotEmpires*>(bot)->m_normalStart.deadSpawnValidateNext = 0.0f;
 			}
 		}
 		it = flow.buildings.erase(it);

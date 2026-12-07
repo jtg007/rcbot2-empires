@@ -322,8 +322,6 @@ int NonEngibotPlayersOnTeam(int team)
 		IPlayerInfo* info = playerinfomanager->GetPlayerInfo(e);
 		if (info == nullptr || !info->IsConnected() || info->IsHLTV())
 			continue;
-		if (CBot* bot = CBots::getBotPointer(e); bot != nullptr && bot->isControlledTestOnly())
-			continue;
 		if (EmpiresIsEngibot(e))
 			continue;
 		if (CClassInterface::getTeam(e) == team)
@@ -821,7 +819,7 @@ bool CBotEmpires::tickEngibotRecycleOrder(const int team, const int order, const
 		{
 			releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::WRECK_DECONSTRUCT, "engibot-wreck");
 			primaryAttack(true, 0.25f);
-			m_bWreckClearAttacking = true;
+			m_wreckClear.attacking = true;
 		}
 		return true;
 	}
@@ -894,12 +892,12 @@ bool CBotEmpires::tickEmpiresEngibot()
 		t.home[index] = getOrigin();
 		t.homeKnown[index] = true;
 	}
-	if (m_iBuildAssignStage != 0)
+	if (m_buildAssign.stage != 0)
 	{
 		t.claimUntil[index] = now + 3.0f;
 		return true; // the assignment drives the bot
 	}
-	if (m_iAmmoCrateStage != 0)
+	if (m_ammoCrate.stage != 0)
 		return true; // an ammo call at the base drives the bot (handleEmpiresAmmoRequest)
 	int order = 0;
 	if (!readEmpiresIntProperty(m_pEdict, "m_iCommandType", order))
@@ -923,7 +921,7 @@ bool CBotEmpires::tickEmpiresEngibot()
 	// - Attack-Location (2): turret order owns the EngiBot until placed/done; no CV auto-repair while en route.
 	if (tickEngibotTurretOrder(t.turret[index], team, order))
 		return true;
-	if (order == 2 && m_bEmpiresCommanderMoveRouteIssued && !m_bEmpiresCommanderMoveFinished)
+	if (order == 2 && m_commanderMove.routeIssued && !m_commanderMove.finished)
 		return true;
 	// - Attack-Target (3): recycle/deconstruct ordered enemy structure, wreck, or own deployable.
 	if (order == 3 || (strictOrder && hOrderType == EmpiresPriority::kOrderAttackTarget))
@@ -939,12 +937,12 @@ bool CBotEmpires::tickEmpiresEngibot()
 	edict_t* cv = TeamCommanderVehicle(team);
 	// Guard order (4) anchors at the guarded target/location (500 HU leash), Attack-Location (2)
 	// anchors at the ordered spot (450 HU leash); otherwise anchor at base CV / spawn.
-	const bool atAttackOrder = order == 2 && m_bEmpiresCommanderMoveRouteIssued;
-	const bool atGuardOrder = (order == 4 && m_bEmpiresCommanderMoveRouteIssued) ||
+	const bool atAttackOrder = order == 2 && m_commanderMove.routeIssued;
+	const bool atGuardOrder = (order == 4 && m_commanderMove.routeIssued) ||
 		(strictOrder && hOrderType == EmpiresPriority::kOrderGuard);
 	const Vector guardAnchor = (strictOrder && hOrderType == EmpiresPriority::kOrderGuard)
-		? hOrderPos : m_vEmpiresCommanderMoveTarget;
-	const Vector anchor = atAttackOrder ? m_vEmpiresCommanderMoveTarget
+		? hOrderPos : m_commanderMove.target;
+	const Vector anchor = atAttackOrder ? m_commanderMove.target
 		: (atGuardOrder ? guardAnchor : (cv != nullptr ? CBotGlobals::entityOrigin(cv) : t.home[index]));
 	const float guardLeash = atGuardOrder
 		? EmpiresPriority::LeashProfileForGuardTarget(classifyEmpiresGuardTarget(hOrderEnt)).combatLeashRadius
@@ -962,8 +960,8 @@ bool CBotEmpires::tickEmpiresEngibot()
 			if (CBot* bot = CBots::getBotPointer(other); bot != nullptr)
 			{
 				CBotEmpires* e = static_cast<CBotEmpires*>(bot);
-				if (e->m_iBuildAssignStage != 0 && e->m_hBuildAssignBuilding.get() != nullptr)
-					busy.push_back(e->m_hBuildAssignBuilding.get());
+				if (e->m_buildAssign.stage != 0 && e->m_buildAssign.building.get() != nullptr)
+					busy.push_back(e->m_buildAssign.building.get());
 			}
 	edict_t* best = nullptr;
 	float bestDist = 1.0e9f;
@@ -1050,7 +1048,7 @@ bool CBotEmpires::tickEmpiresEngibot()
 		Vector onMesh;
 		if (RCBotNavMesh::ClosestPointOnMesh(spot, 400.0f, onMesh))
 			spot = onMesh;
-		if (m_bEmpiresNavGoalActive)
+		if (m_navGoal.active)
 			endEmpiresNavmeshGoal("drop", "engibot-home", 0.0f);
 		if (!requestNavigation(spot, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
 			setMoveTo(spot);
@@ -1087,7 +1085,7 @@ bool CBotEmpires::tickEngibotTurretOrder(EngibotTurretJob& job, const int team, 
 {
 	const float now = gpGlobals->curtime;
 	const int userId = engine->GetPlayerUserId(m_pEdict);
-	if (order != 2 || m_iEmpiresCommanderOrderType != 2 || !m_bEmpiresCommanderMoveRouteIssued)
+	if (order != 2 || m_commanderMove.orderType != 2 || !m_commanderMove.routeIssued)
 	{
 		if (job.stage != 0 && job.stage != 4)
 			RCBOT_DIAG("[RCBOT2] engibot turret end userid=%d reason=order-changed order=%d stage=%d\n", userId, order, job.stage);
@@ -1095,7 +1093,7 @@ bool CBotEmpires::tickEngibotTurretOrder(EngibotTurretJob& job, const int team, 
 			job = EngibotTurretJob();
 		return job.stage == 2 && isEmpiresEngineerBuildActionActive();
 	}
-	const Vector target = m_vEmpiresCommanderMoveTarget;
+	const Vector target = m_commanderMove.target;
 	if (job.stage == 0 || (job.order - target).Length2D() > 200.0f)
 	{
 		job = EngibotTurretJob();
@@ -1122,7 +1120,7 @@ bool CBotEmpires::tickEngibotTurretOrder(EngibotTurretJob& job, const int team, 
 	};
 	if (job.stage == 1)
 	{
-		if (m_bEmpiresCommanderMoveFailed)
+		if (m_commanderMove.failed)
 		{
 			job.stage = 4;
 			RCBOT_DIAG("[RCBOT2] engibot turret failed userid=%d reason=unreachable\n", userId);
@@ -1130,7 +1128,7 @@ bool CBotEmpires::tickEngibotTurretOrder(EngibotTurretJob& job, const int team, 
 			notify(text);
 			return false;
 		}
-		if (!m_bEmpiresCommanderMoveFinished || (getOrigin() - target).Length2D() > 250.0f)
+		if (!m_commanderMove.finished || (getOrigin() - target).Length2D() > 250.0f)
 			return false; // the order consumer walks it there
 		if (now < job.next)
 			return true; // between tries: no base repair in between (expert review 15.11.)
@@ -1190,8 +1188,8 @@ bool CBotEmpires::tickEngibotTurretOrder(EngibotTurretJob& job, const int team, 
 		// The build action reports the new building; the distance search is only the fallback (an
 		// older damaged turret nearby would be taken first, expert review 15.11.).
 		edict_t* turret = nullptr;
-		if (m_iEmpiresEngineerBuildActionResultIndex > 0)
-			if (edict_t* e = engine->PEntityOfEntIndex(m_iEmpiresEngineerBuildActionResultIndex);
+		if (m_engBuildAction.resultIndex > 0)
+			if (edict_t* e = engine->PEntityOfEntIndex(m_engBuildAction.resultIndex);
 				e != nullptr && !e->IsFree() && e->GetClassName() != nullptr && std::strstr(e->GetClassName(), "turret") != nullptr)
 				turret = e;
 		for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities && turret == nullptr; ++i)
@@ -1369,7 +1367,7 @@ void EmpiresEngibotFrame()
 	for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
 	{
 		CBot* bot = CBots::getBot(slot);
-		if (CBotGlobals::IsMapRunning() && bot != nullptr && bot->inUse() && bot->getEdict() != nullptr && !bot->isControlledTestOnly() &&
+		if (CBotGlobals::IsMapRunning() && bot != nullptr && bot->inUse() && bot->getEdict() != nullptr &&
 			CBotGlobals::getCurrentMod() != nullptr && CBotGlobals::getCurrentMod()->getBotType() == BOTTYPE_EMPIRES)
 			static_cast<CBotEmpires*>(bot)->applyEmpiresTeamClassName();
 	}
@@ -1441,7 +1439,7 @@ void CBotEmpires::empiresHelpHumanCommander()
 		for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
 		{
 			CBot* bot = CBots::getBot(slot);
-			if (bot == nullptr || !bot->inUse() || bot->getEdict() == nullptr || bot->isControlledTestOnly() ||
+			if (bot == nullptr || !bot->inUse() || bot->getEdict() == nullptr ||
 				CClassInterface::getTeam(bot->getEdict()) != team)
 				continue;
 			CBotEmpires* e = static_cast<CBotEmpires*>(bot);
@@ -1481,10 +1479,10 @@ void CBotEmpires::empiresHelpHumanCommander()
 		{
 			int order = 0;
 			bool seated = false;
-			if (e->m_iBuildAssignStage != 0 || e->m_iTurretRefinery != 0)
+			if (e->m_buildAssign.stage != 0 || e->m_turretBuild.refinery != 0)
 				++busy;
 			else if ((CEmpiresMod::readCommanderFlag(e->getEdict(), seated) && seated) ||
-				e->empiresVehicleOwnsBot() || e->isEmpiresVehicleActionActive())
+				e->empiresVehicleOwnsBot())
 				continue; // the seated commander, drivers and passengers stay where they are
 			else if (!e->readEmpiresIntProperty(e->getEdict(), "m_iCommandType", order) || order == 0)
 				free.push_back(e); // a commander order of the human goes first
@@ -1511,7 +1509,7 @@ void CBotEmpires::empiresHelpHumanCommander()
 				continue;
 			bool taken = false;
 			for (CBotEmpires* e : engineers)
-				taken = taken || (e->m_iBuildAssignStage != 0 && e->m_hBuildAssignBuilding.get() == b);
+				taken = taken || (e->m_buildAssign.stage != 0 && e->m_buildAssign.building.get() == b);
 			if (taken || EmpiresThreatBuildingBlocked(team, b)) // TODO 9.8, rcbot_empires_threat_map
 				continue;
 			best = b;

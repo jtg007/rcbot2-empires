@@ -114,6 +114,19 @@ inline float EntryAim(float x, float y, float gateX, float gateY, float axisYaw,
 	return std::atan2(ty - y, tx - x) * 180.0f / 3.14159265f;
 }
 
+// TODO 3.16b: Unidirectional gate queue yield — only pause behind a friendly vehicle directly ahead
+// that is oriented the same way and actively moving through the passage, capped to avoid deadlocks.
+constexpr float kGateQueueYieldMaxSeconds = 6.0f;
+constexpr float kGateQueueYieldCooldown = 10.0f;
+
+inline bool ShouldYieldAtGateQueue(bool atPassage, float dist, float fwdDot, float headingAlignDot,
+	float leaderSpeed, float yieldedSeconds)
+{
+	if (!atPassage || yieldedSeconds >= kGateQueueYieldMaxSeconds)
+		return false;
+	return dist > 1.0f && dist < 440.0f && fwdDot > 0.85f && headingAlignDot > 0.35f && leaderSpeed > 35.0f;
+}
+
 // Lead the driver onto the passage axis over several steering updates. Fade back to the
 // route near the anchor so moving past it does not suddenly reverse the steering command.
 inline float BlendPassageAim(float routeYaw, float entryYaw, float distance)
@@ -716,14 +729,14 @@ inline bool ShouldHardBlockVehicleStep(const VehicleNavStepCheck& in)
 }
 
 // Hold handbrake when a vehicle stops or creeps forward downhill toward an unsafe edge/cliff
-// (!headingSafe) while not actively reversing in a back-turn, even if rearSafe is true
-// (e.g. during cvBackNext cooldown on a Palmbay cliff slope).
+// (!headingSafe) while not actively reversing (back-turn, stuck-reverse, or retreat-reverse),
+// even if rearSafe is true (e.g. during cvBackNext cooldown on a Palmbay cliff slope).
 inline bool ShouldHoldEdgeHandbrake(bool edgeHandbrakeEnabled, bool headingSafe, bool rearSafe,
-	bool found, bool billNye, bool reversingBackTurn, float forwardCmd, float forwardSpeed)
+	bool found, bool billNye, bool activeReverse, float forwardCmd, float forwardSpeed)
 {
 	if (forwardCmd == 0.0f && std::fabs(forwardSpeed) < 80.0f && !rearSafe && (!found || !headingSafe))
 		return true;
-	if (!edgeHandbrakeEnabled || billNye || reversingBackTurn)
+	if (!edgeHandbrakeEnabled || billNye || (activeReverse && rearSafe))
 		return false;
 	if (!headingSafe && forwardCmd <= 0.0f && forwardSpeed > -10.0f)
 		return true;

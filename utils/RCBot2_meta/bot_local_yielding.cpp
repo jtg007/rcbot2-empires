@@ -70,6 +70,26 @@ namespace RCBotLocalYielding
 		return "NONE";
 	}
 
+	bool ScanCadence::ShouldScan(const double gameNow)
+	{
+		if (!(gameNow >= 0.0))
+			return false;
+		if (m_lastScanTime >= 0.0 && gameNow >= m_lastScanTime &&
+			gameNow - m_lastScanTime < m_intervalSeconds)
+			return false;
+		m_lastScanTime = gameNow;
+		++m_generation;
+		if (m_generation == 0)
+			++m_generation;
+		return true;
+	}
+
+	void ScanCadence::Reset()
+	{
+		m_lastScanTime = -1.0;
+		m_generation = 0;
+	}
+
 	bool Controller::activeConflict(const ConflictType type)
 	{
 		// CROSSING, FOLLOW_BLOCK and UNKNOWN remain observation-only in v1.

@@ -285,11 +285,336 @@ namespace
 		RCBotNavigationExperience::Traversal activeTransitionTraversal =
 			RCBotNavigationExperience::Traversal::UNKNOWN;
 		bool activeTransitionStarted = false;
-		bool hasLastLocalConflictProgress = false;
-		float lastLocalConflictRemainingDistance = -1.0f;
 		std::uint64_t lastRecoveryProgressEpisodeId = 0;
 		double lastRecoveryProgressAt = -1.0;
 	};
+
+	struct LocalConflictBot
+	{
+		CBot* bot = nullptr;
+		BotState state;
+	};
+
+	bool validBot(CBot* bot)
+	{
+		return CBotGlobals::getCurrentMod() != nullptr &&
+			CBotGlobals::getCurrentMod()->getBotType() == BOTTYPE_EMPIRES &&
+			bot != nullptr && bot->inUse() &&
+			bot->getEdict() != nullptr &&
+			!bot->getEdict()->IsFree();
+	}
+
+	const char* roleName(const int classId)
+	{
+		return className(classId);
+	}
+
+	std::string roleState(const BotState& state)
+	{
+		const std::string combined = lowerCopy(state.schedule + " " + state.task +
+			" " + state.weapon);
+		if (state.classId == 3)
+		{
+			if (contains(combined, "resupply") || contains(combined, "ammo") ||
+				contains(combined, "crate"))
+				return "ENGINEER_RESUPPLY";
+			if (contains(combined, "repair") || contains(combined, "support"))
+				return "ENGINEER_REPAIR";
+			if (contains(combined, "build") || contains(combined, "construct"))
+				return "ENGINEER_BUILD";
+		}
+		if (state.classId == 2)
+		{
+			if (contains(combined, "mortar"))
+				return "GRENADIER_MORTAR";
+			if (contains(combined, "mine"))
+				return "GRENADIER_MINE";
+		}
+		if (state.classId == 0 && contains(combined, "binocular"))
+			return "SCOUT_RECON";
+		return "";
+	}
+
+	bool readState(CBot* bot, BotState& state)
+	{
+		if (!validBot(bot) || engine == nullptr || playerinfomanager == nullptr)
+			return false;
+		edict_t* edict = bot->getEdict();
+		IPlayerInfo* info = playerinfomanager->GetPlayerInfo(edict);
+		if (info == nullptr)
+			return false;
+		state.entityIndex = engine->IndexOfEdict(edict);
+		state.userId = engine->GetPlayerUserId(edict);
+		state.id = state.userId > 0 ? state.userId : 100000 + state.entityIndex;
+		state.name = info->GetName() != nullptr ? info->GetName() : "<unknown>";
+		state.team = info->GetTeamIndex();
+		state.classId = bot->getDesiredClass();
+		state.health = info->GetHealth();
+		state.alive = info->IsConnected() && !info->IsObserver() &&
+			!info->IsDead() && state.health > 0;
+		state.origin = info->GetAbsOrigin();
+		state.weapon = info->GetWeaponName() != nullptr ? info->GetWeaponName() : "";
+		state.speed = bot->getSpeed();
+		state.velocity = CBotGlobals::getVelocity(edict);
+		state.desiredForward = bot->getForwardMoveOutput();
+		state.desiredSide = bot->getSideMoveOutput();
+		state.desiredUp = bot->getUpMoveOutput();
+		state.attacking = bot->isHoldingPrimaryAttack();
+		state.inSquad = bot->inSquad();
+		state.squadLeader = state.inSquad && bot->isSquadLeader();
+		if (state.inSquad && bot->getSquad() != nullptr)
+		{
+			CBotSquad* squad = bot->getSquad();
+			state.formationSlot = squad->GetFormationPosition(edict);
+			if (squad->GetLeader() != nullptr && engine != nullptr)
+				state.squadId = engine->IndexOfEdict(squad->GetLeader());
+		}
+		state.hasGoal = bot->hasGoal();
+		if (state.hasGoal && bot->getGoalOrigin() != nullptr)
+			state.goal = *bot->getGoalOrigin();
+
+		IBotNavigator* navigator = bot->getNavigator();
+		if (navigator != nullptr)
+		{
+			state.goalWaypoint = navigator->getCurrentGoalID();
+			state.routeSize = navigator->getRouteSize();
+			if (navigator->hasNextPoint())
+			{
+				state.waypoint = navigator->getCurrentWaypointID();
+				state.destination = navigator->getNextPoint();
+				state.destinationKnown = state.destination.IsValid();
+			}
+		}
+		if (bot->moveToIsValid())
+		{
+			state.destination = bot->getMoveTo();
+			state.destinationKnown = state.destination.IsValid();
+		}
+
+		const RCBotNavigation::NavigationIntent& intent =
+			bot->getNavigationIntent();
+		const RCBotNavigation::NavigationAttempt& attempt =
+			bot->getNavigationAttempt();
+		state.navigationActive = bot->hasActiveNavigationIntent() ||
+			bot->hasActiveNavigationAttempt();
+		state.navigationIntentId = intent.id;
+		state.navigationAttemptId = attempt.GetAttemptId();
+		state.navigationProvider = navigationProviderName(intent.provider);
+		if (state.navigationProvider == "UNKNOWN" && attempt.IsActive())
+			state.navigationProvider = navigationProviderName(
+				attempt.GetKey().provider);
+		state.currentSegment = attempt.GetKey().segment.currentWaypoint;
+		state.nextSegment = attempt.GetKey().segment.nextWaypoint;
+		state.localYieldWaiting = bot->isLocalYieldWaiting();
+		state.wantsMovement = state.alive && state.destinationKnown &&
+			(state.destination - state.origin).Length2D() > 4.0f &&
+			(state.navigationActive || state.routeSize > 0 || state.hasGoal ||
+				!state.taskKey.empty() || bot->moveToIsValid());
+		if (state.wantsMovement)
+		{
+			const Vector delta = state.destination - state.origin;
+			const float length = delta.Length2D();
+			if (length > 0.01f)
+				state.desiredDirection = Vector(delta.x / length,
+					delta.y / length, delta.z / length);
+		}
+
+		const auto addPrecisionFlags = [&](const int waypointId)
+		{
+			if (waypointId < 0 || waypointId >= CWaypoints::numWaypoints())
+				return;
+			CWaypoint* waypoint = CWaypoints::getWaypoint(waypointId);
+			if (waypoint == nullptr || !waypoint->isUsed())
+				return;
+			const int flags = waypoint->getFlags();
+			if (flags & CWaypointTypes::W_FL_LADDER)
+				state.precisionFlags |= kPrecisionLadder;
+			if (flags & CWaypointTypes::W_FL_JUMP)
+				state.precisionFlags |= kPrecisionJump;
+			if (flags & CWaypointTypes::W_FL_DOOR)
+				state.precisionFlags |= kPrecisionDoor;
+			if (flags & CWaypointTypes::W_FL_LIFT)
+				state.precisionFlags |= kPrecisionLift;
+			if (flags & (CWaypointTypes::W_FL_TELE_ENTRANCE |
+				CWaypointTypes::W_FL_TELE_EXIT |
+				CWaypointTypes::W_FL_TELEPORT_CHEAT))
+				state.precisionFlags |= kPrecisionTeleport;
+		};
+		addPrecisionFlags(state.currentSegment);
+		addPrecisionFlags(state.nextSegment);
+		if (bot->onLadder() ||
+			(navigator != nullptr && navigator->nextPointIsOnLadder()))
+			state.precisionFlags |= kPrecisionLadder;
+		if (navigator != nullptr &&
+			(navigator->getCurrentFlags() & CWaypointTypes::W_FL_LIFT))
+			state.precisionFlags |= kPrecisionLift;
+		if (state.currentSegment >= 0 && state.nextSegment >= 0)
+		{
+			CWaypoint* from = CWaypoints::getWaypoint(state.currentSegment);
+			CWaypoint* to = CWaypoints::getWaypoint(state.nextSegment);
+			if (from != nullptr && to != nullptr &&
+				from->getOrigin().z - to->getOrigin().z >= 48.0f)
+				state.precisionFlags |= kPrecisionDrop;
+		}
+		if ((state.precisionFlags & (kPrecisionLadder | kPrecisionJump |
+			kPrecisionDrop | kPrecisionDoor | kPrecisionLift |
+			kPrecisionTeleport)) != 0 ||
+			(state.wantsMovement && std::fabs(state.destination.z -
+				state.origin.z) > 24.0f))
+		{
+			if (state.wantsMovement && std::fabs(state.destination.z -
+				state.origin.z) > 24.0f)
+				state.precisionFlags |= kPrecisionVertical;
+			state.precisionContext = true;
+		}
+
+		edict_t* enemy = bot->getEnemy();
+		if (enemy != nullptr && !enemy->IsFree())
+		{
+			state.hasEnemy = true;
+			state.enemyIndex = engine->IndexOfEdict(enemy);
+			state.enemyUserId = engine->GetPlayerUserId(enemy);
+		}
+		CBotSchedules* schedules = bot->getSchedule();
+		if (schedules != nullptr && !schedules->isEmpty())
+		{
+			CBotSchedule* schedule = schedules->getCurrentSchedule();
+			if (schedule != nullptr && schedule->getIDString() != nullptr)
+				state.schedule = schedule->getIDString();
+			CBotTask* task = schedules->getCurrentTask();
+			if (task != nullptr)
+			{
+				char taskText[256] = {};
+				task->debugString(taskText, sizeof(taskText));
+				state.task = taskText;
+				const std::size_t newline = state.task.find('\n');
+				state.taskKey = state.task.substr(0, newline);
+			}
+		}
+		state.roleState = roleState(state);
+		state.recoveryEpisode = bot->getRecoveryEpisodeIdentity();
+		state.valid = true;
+		return true;
+	}
+
+	RCBotLocalAvoidance::LocalBotConflictObservation makeLocalConflictObservation(
+		CBot* observerBot, const BotState& observer,
+		CBot* otherBot, const BotState& other, const double now)
+	{
+		using namespace RCBotLocalAvoidance;
+		LocalBotConflictObservation observation;
+		observation.observerBot = observer.id;
+		observation.otherBot = other.id;
+		observation.team = observer.team;
+		observation.otherTeam = other.team;
+		observation.timestamp = now;
+		observation.observerValid = observer.valid;
+		observation.otherValid = other.valid;
+		observation.observerAlive = observer.alive;
+		observation.otherAlive = other.alive;
+		observation.observerPosition = observer.origin;
+		observation.otherPosition = other.origin;
+		observation.observerDesiredDirection = observer.desiredDirection;
+		observation.otherDesiredDirection = other.desiredDirection;
+		observation.observerVelocity = observer.velocity;
+		observation.otherVelocity = other.velocity;
+		observation.observerDesiredForward = observer.desiredForward;
+		observation.observerDesiredSide = observer.desiredSide;
+		observation.observerDesiredUp = observer.desiredUp;
+		observation.observerWantsMovement = observer.wantsMovement;
+		observation.otherWantsMovement = other.wantsMovement;
+		observation.observerNavigationActive = observer.navigationActive;
+		observation.otherNavigationActive = other.navigationActive;
+		observation.observerIntentId = observer.navigationIntentId;
+		observation.otherIntentId = other.navigationIntentId;
+		observation.observerAttemptId = observer.navigationAttemptId;
+		observation.otherAttemptId = other.navigationAttemptId;
+		observation.observerProvider = observer.navigationProvider;
+		observation.otherProvider = other.navigationProvider;
+		observation.observerCurrentSegment = observer.currentSegment;
+		observation.observerNextSegment = observer.nextSegment;
+		observation.otherCurrentSegment = other.currentSegment;
+		observation.otherNextSegment = other.nextSegment;
+		observation.observerPrecisionContext = observer.precisionContext;
+		observation.otherPrecisionContext = other.precisionContext;
+		observation.observerPrecisionFlags = observer.precisionFlags;
+		observation.otherPrecisionFlags = other.precisionFlags;
+		observation.sameSquadKnown = observer.squadId >= 0 &&
+			other.squadId >= 0;
+		observation.sameSquad = observation.sameSquadKnown &&
+			observer.squadId == other.squadId;
+		observation.observerSquadId = observer.squadId;
+		observation.otherSquadId = other.squadId;
+		observation.observerFormationSlot = observer.formationSlot;
+		observation.otherFormationSlot = other.formationSlot;
+		observation.spatialMovementActive = observer.spatialMovementActive ||
+			other.spatialMovementActive;
+		observation.observerRemainingDistance = observer.destinationKnown ?
+			(observer.origin - observer.destination).Length() : -1.0f;
+		observation.otherRemainingDistance = other.destinationKnown ?
+			(other.origin - other.destination).Length() : -1.0f;
+
+		const Vector delta = other.origin - observer.origin;
+		observation.distance = delta.Length();
+		const float horizontalDistance = delta.Length2D();
+		if (horizontalDistance <= 0.01f)
+			return observation;
+
+		const Vector corridorDirection = observer.desiredDirection;
+		const float desiredLength = corridorDirection.Length2D();
+		const float observerRadius = horizontalHullRadius(observerBot);
+		const float otherRadius = horizontalHullRadius(otherBot);
+		observation.corridorRadius = observerRadius + otherRadius +
+			kLocalConflictHullPadding;
+		if (desiredLength > 0.01f)
+		{
+			const Vector direction(corridorDirection.x / desiredLength,
+				corridorDirection.y / desiredLength, 0.0f);
+			const float forwardDistance = dot2d(delta, direction);
+			observation.lateralCorridorDistance =
+				std::fabs(cross2d(delta, direction));
+			observation.otherIntersectsCorridor = forwardDistance >=
+				-(observerRadius + otherRadius) &&
+				forwardDistance <= kLocalConflictLookAhead + otherRadius &&
+				observation.lateralCorridorDistance <= observation.corridorRadius;
+			observation.allyThreat = observation.otherIntersectsCorridor;
+			const float relativeClosing = dot2d(observer.velocity -
+				other.velocity, direction);
+			observation.closingSpeed = (std::max)(0.0f, relativeClosing);
+			const float otherDesiredLength = other.desiredDirection.Length2D();
+			if (otherDesiredLength > 0.01f)
+			{
+				const Vector otherDirection(other.desiredDirection.x /
+					otherDesiredLength, other.desiredDirection.y /
+					otherDesiredLength, 0.0f);
+				observation.relativeHeading = dot2d(direction, otherDirection);
+				observation.sameOrOpposedMotionKnown = true;
+				observation.sameMotion = observation.relativeHeading >= 0.55f;
+				observation.opposedMotion = observation.relativeHeading <= -0.55f;
+			}
+			observation.hullOverlap = horizontalDistance <=
+				observerRadius + otherRadius;
+
+			if (observation.otherIntersectsCorridor &&
+				observerBot != nullptr && observerBot->getEdict() != nullptr &&
+				observerBot->getEdict()->GetCollideable() != nullptr &&
+				enginetrace != nullptr)
+			{
+				const Vector side(-direction.y, direction.x, 0.0f);
+				const float sideDistance = observation.corridorRadius + 8.0f;
+				const Vector leftEnd = observer.origin + side * sideDistance;
+				const Vector rightEnd = observer.origin - side * sideDistance;
+				observation.worldTraceKnown = true;
+				observation.worldClearLeft = worldHullClear(observerBot,
+					observer.origin, leftEnd);
+				observation.worldClearRight = worldHullClear(observerBot,
+					observer.origin, rightEnd);
+				observation.worldBlocking = !observation.worldClearLeft ||
+					!observation.worldClearRight;
+			}
+		}
+		return observation;
+	}
 
 	class CEmpiresAnalysisRecorder
 	{
@@ -373,11 +698,12 @@ namespace
 				return false;
 			}
 
+			const double gameNow = gpGlobals != nullptr ?
+				static_cast<double>(gpGlobals->curtime) : 0.0;
 			const auto ended = m_localConflictTracker.EndAll(
-				elapsed(), RCBotLocalAvoidance::Lifecycle::ENDED_BY_LIFECYCLE);
+				gameNow, RCBotLocalAvoidance::Lifecycle::ENDED_BY_LIFECYCLE);
 			for (const auto& update : ended)
-				handleLocalConflictUpdate(update);
-			RCBotLocalYielding::Reset();
+				writeLocalConflictUpdate(update);
 			m_duration = elapsed();
 			if (!flush())
 			{
@@ -855,13 +1181,13 @@ namespace
 		{
 			using namespace RCBotNavigationExperience;
 			LearnedNavigationCost result;
-			if (!m_active || provider == Provider::LOCAL_EXPLORER ||
+			if (!m_active || !eta_nav_learning.GetBool() || provider == Provider::LOCAL_EXPLORER ||
 				provider == Provider::UNKNOWN || fromNode < 0 || toNode < 0 ||
 				fromNode == toNode || traversal == Traversal::NONE)
 				return result;
 			TransitionKey key{m_map, provider, fromNode, toNode, traversal};
 			LearnedNavigationCostPolicy policy;
-			policy.enabled = eta_nav_learning.GetBool();
+			policy.enabled = true;
 			return m_navigationExperience.learnedCost(key, policy);
 		}
 
@@ -935,21 +1261,6 @@ namespace
 				detail.c_str(), -1, nullptr);
 		}
 
-		std::uint64_t learnedBehaviorChanges() const
-		{
-			return m_learnedNavigationBehaviorChanges;
-		}
-
-		std::uint64_t recoveryEpisodeBehaviorChanges() const
-		{
-			return m_recoveryEpisodeBehaviorChanges;
-		}
-
-		std::uint64_t localAvoidanceBehaviorChanges() const
-		{
-			return m_localAvoidanceBehaviorChanges;
-		}
-
 		void recordLocalYieldBehaviorChange(CBot* bot, const char* reason)
 		{
 			if (!m_active || !validBot(bot))
@@ -962,16 +1273,11 @@ namespace
 				reason != nullptr ? reason : "intentional-wait", -1, nullptr);
 		}
 
-		double maximumObservedPenalty() const { return m_maxObservedPenalty; }
 		double averageObservedPenalty() const
 		{
 			return m_nonzeroPenaltyObservations == 0 ? 0.0 :
 				m_totalObservedPenalty /
 				static_cast<double>(m_nonzeroPenaltyObservations);
-		}
-		std::uint64_t learnedEdgesWithPenalty() const
-		{
-			return m_learnedEdgesWithPenalty;
 		}
 
 		int recordCommanderEvent(CBot* bot, const char* event,
@@ -1282,20 +1588,20 @@ namespace
 
 		void observeBot(CBot* bot)
 		{
-			if (!validBot(bot))
+			if (!m_active || !validBot(bot))
 				return;
+			const double now = elapsed();
+			const int botId = bot->getLocalYieldBotId();
+			if (botId >= 0)
+			{
+				const auto existing = m_bots.find(botId);
+				if (existing != m_bots.end() && existing->second.lastPoll >= 0.0 &&
+					now - existing->second.lastPoll < kStatePollSeconds)
+					return;
+			}
 			BotState state;
 			if (!readState(bot, state))
 				return;
-			const double now = m_active ? elapsed() :
-				(gpGlobals != nullptr ? gpGlobals->curtime : 0.0);
-			// Local Yielding is runtime behavior, while the analysis recorder is
-			// optional. Keep the same passive detector alive for both modes.
-			if (!m_active)
-			{
-				scanLocalConflicts(now);
-				return;
-			}
 			BotRecord& record = m_bots[state.id];
 			if (record.lastPoll >= 0.0 && now - record.lastPoll < kStatePollSeconds)
 				return;
@@ -1324,7 +1630,6 @@ namespace
 				if (state.alive)
 					++record.life;
 				writeSnapshot(state, record, now);
-				scanLocalConflicts(now);
 				return;
 			}
 
@@ -1354,7 +1659,41 @@ namespace
 
 			record.last = state;
 			writeSnapshot(state, record, now);
-			scanLocalConflicts(now);
+		}
+
+		void recordRuntimeConflictCandidate(
+			const RCBotLocalAvoidance::LocalBotConflictObservation& observation,
+			const double gameNow, const std::uint64_t scanGeneration)
+		{
+			if (!m_active)
+				return;
+			const auto updates = m_localConflictTracker.Observe(observation,
+				gameNow, scanGeneration);
+			for (const auto& update : updates)
+				writeLocalConflictUpdate(update);
+		}
+
+		void finishRuntimeConflictScan(const std::uint64_t scanGeneration,
+			const double gameNow)
+		{
+			if (!m_active)
+				return;
+			const auto resolved = m_localConflictTracker.EndUnseen(
+				scanGeneration, gameNow);
+			for (const auto& update : resolved)
+				writeLocalConflictUpdate(update);
+		}
+
+		void recordRuntimeYieldEvaluation(
+			const RCBotLocalYielding::Evaluation& evaluation)
+		{
+			if (!m_active || evaluation.event == RCBotLocalYielding::Event::NONE)
+				return;
+			if (evaluation.event != RCBotLocalYielding::Event::DECISION &&
+				evaluation.event != RCBotLocalYielding::Event::END)
+				writeLocalYieldEvaluation(evaluation,
+					RCBotLocalYielding::Event::DECISION);
+			writeLocalYieldEvaluation(evaluation, evaluation.event);
 		}
 
 		const char* sessionId() const { return m_sessionId.c_str(); }
@@ -1365,130 +1704,6 @@ namespace
 		double duration() const { return m_active ? elapsed() : m_duration; }
 
 	private:
-		struct LocalConflictBot
-		{
-			CBot* bot = nullptr;
-			BotState state;
-		};
-
-		RCBotLocalAvoidance::LocalBotConflictObservation makeLocalConflictObservation(
-			CBot* observerBot, const BotState& observer,
-			CBot* otherBot, const BotState& other, const double now) const
-		{
-			using namespace RCBotLocalAvoidance;
-			LocalBotConflictObservation observation;
-			observation.observerBot = observer.id;
-			observation.otherBot = other.id;
-			observation.team = observer.team;
-			observation.otherTeam = other.team;
-			observation.timestamp = now;
-			observation.observerValid = observer.valid;
-			observation.otherValid = other.valid;
-			observation.observerAlive = observer.alive;
-			observation.otherAlive = other.alive;
-			observation.observerPosition = observer.origin;
-			observation.otherPosition = other.origin;
-			observation.observerDesiredDirection = observer.desiredDirection;
-			observation.otherDesiredDirection = other.desiredDirection;
-			observation.observerVelocity = observer.velocity;
-			observation.otherVelocity = other.velocity;
-			observation.observerDesiredForward = observer.desiredForward;
-			observation.observerDesiredSide = observer.desiredSide;
-			observation.observerDesiredUp = observer.desiredUp;
-			observation.observerWantsMovement = observer.wantsMovement;
-			observation.otherWantsMovement = other.wantsMovement;
-			observation.observerNavigationActive = observer.navigationActive;
-			observation.otherNavigationActive = other.navigationActive;
-			observation.observerIntentId = observer.navigationIntentId;
-			observation.otherIntentId = other.navigationIntentId;
-			observation.observerAttemptId = observer.navigationAttemptId;
-			observation.otherAttemptId = other.navigationAttemptId;
-			observation.observerProvider = observer.navigationProvider;
-			observation.otherProvider = other.navigationProvider;
-			observation.observerCurrentSegment = observer.currentSegment;
-			observation.observerNextSegment = observer.nextSegment;
-			observation.otherCurrentSegment = other.currentSegment;
-			observation.otherNextSegment = other.nextSegment;
-			observation.observerPrecisionContext = observer.precisionContext;
-			observation.otherPrecisionContext = other.precisionContext;
-			observation.observerPrecisionFlags = observer.precisionFlags;
-			observation.otherPrecisionFlags = other.precisionFlags;
-			observation.sameSquadKnown = observer.squadId >= 0 &&
-				other.squadId >= 0;
-			observation.sameSquad = observation.sameSquadKnown &&
-				observer.squadId == other.squadId;
-			observation.observerSquadId = observer.squadId;
-			observation.otherSquadId = other.squadId;
-			observation.observerFormationSlot = observer.formationSlot;
-			observation.otherFormationSlot = other.formationSlot;
-			observation.spatialMovementActive = observer.spatialMovementActive ||
-				other.spatialMovementActive;
-			observation.observerRemainingDistance = observer.destinationKnown ?
-				(observer.origin - observer.destination).Length() : -1.0f;
-			observation.otherRemainingDistance = other.destinationKnown ?
-				(other.origin - other.destination).Length() : -1.0f;
-
-			const Vector delta = other.origin - observer.origin;
-			observation.distance = delta.Length();
-			const float horizontalDistance = delta.Length2D();
-			if (horizontalDistance <= 0.01f)
-				return observation;
-
-			const Vector corridorDirection = observer.desiredDirection;
-			const float desiredLength = corridorDirection.Length2D();
-			const float observerRadius = horizontalHullRadius(observerBot);
-			const float otherRadius = horizontalHullRadius(otherBot);
-			observation.corridorRadius = observerRadius + otherRadius +
-				kLocalConflictHullPadding;
-			if (desiredLength > 0.01f)
-			{
-				const Vector direction(corridorDirection.x / desiredLength,
-					corridorDirection.y / desiredLength, 0.0f);
-				const float forwardDistance = dot2d(delta, direction);
-				observation.lateralCorridorDistance =
-					std::fabs(cross2d(delta, direction));
-				observation.otherIntersectsCorridor = forwardDistance >=
-					-(observerRadius + otherRadius) &&
-					forwardDistance <= kLocalConflictLookAhead + otherRadius &&
-					observation.lateralCorridorDistance <= observation.corridorRadius;
-				observation.allyThreat = observation.otherIntersectsCorridor;
-				const float relativeClosing = dot2d(observer.velocity -
-					other.velocity, direction);
-				observation.closingSpeed = (std::max)(0.0f, relativeClosing);
-				const float otherDesiredLength = other.desiredDirection.Length2D();
-				if (otherDesiredLength > 0.01f)
-				{
-					const Vector otherDirection(other.desiredDirection.x /
-						otherDesiredLength, other.desiredDirection.y /
-						otherDesiredLength, 0.0f);
-					observation.relativeHeading = dot2d(direction, otherDirection);
-					observation.sameOrOpposedMotionKnown = true;
-					observation.sameMotion = observation.relativeHeading >= 0.55f;
-					observation.opposedMotion = observation.relativeHeading <= -0.55f;
-				}
-				observation.hullOverlap = horizontalDistance <=
-					observerRadius + otherRadius;
-
-				if (observation.otherIntersectsCorridor &&
-					observerBot != nullptr && observerBot->getEdict() != nullptr &&
-					observerBot->getEdict()->GetCollideable() != nullptr &&
-					enginetrace != nullptr)
-				{
-					const Vector side(-direction.y, direction.x, 0.0f);
-					const float sideDistance = observation.corridorRadius + 8.0f;
-					const Vector leftEnd = observer.origin + side * sideDistance;
-					const Vector rightEnd = observer.origin - side * sideDistance;
-					observation.worldTraceKnown = true;
-					observation.worldClearLeft = worldHullClear(observerBot,
-						observer.origin, leftEnd);
-					observation.worldClearRight = worldHullClear(observerBot,
-						observer.origin, rightEnd);
-					observation.worldBlocking = !observation.worldClearLeft ||
-						!observation.worldClearRight;
-				}
-			}
-			return observation;
-		}
 
 		BotState stateFromLocalConflict(
 			const RCBotLocalAvoidance::LocalBotConflictObservation& observation) const
@@ -1575,122 +1790,16 @@ namespace
 				&evaluation.episode);
 		}
 
-		void handleLocalConflictUpdate(
-			const RCBotLocalAvoidance::EpisodeUpdate& update)
-		{
-			writeLocalConflictUpdate(update);
-			if (!eta_local_yielding.GetBool())
-				return;
-			RCBotLocalYielding::Evaluation evaluation;
-			if (update.lifecycle == RCBotLocalAvoidance::Lifecycle::RESOLVED ||
-				update.lifecycle == RCBotLocalAvoidance::Lifecycle::ENDED_BY_LIFECYCLE)
-				evaluation = RCBotLocalYielding::End(update.episode,
-					update.episode.endTime,
-					update.lifecycle == RCBotLocalAvoidance::Lifecycle::ENDED_BY_LIFECYCLE ?
-						RCBotLocalYielding::Reason::OTHER :
-						RCBotLocalYielding::Reason::WAIT_RESOLVED);
-			else
-				evaluation = RCBotLocalYielding::Observe(update.episode.lastObservation,
-					update.episode, update.episode.lastSampleTime);
-			if (evaluation.event == RCBotLocalYielding::Event::NONE)
-				return;
-			if (evaluation.event != RCBotLocalYielding::Event::DECISION &&
-				evaluation.event != RCBotLocalYielding::Event::END)
-				writeLocalYieldEvaluation(evaluation,
-					RCBotLocalYielding::Event::DECISION);
-			writeLocalYieldEvaluation(evaluation, evaluation.event);
-		}
-
-		void scanLocalConflicts(const double now)
-		{
-			if (m_localConflictLastScan >= 0.0 && now >= m_localConflictLastScan &&
-				now - m_localConflictLastScan < kLocalConflictPollSeconds)
-				return;
-			if (now < m_localConflictLastScan)
-				m_localConflictLastScan = -1.0;
-			m_localConflictLastScan = now;
-			++m_localConflictScanGeneration;
-			if (!eta_local_yielding.GetBool() &&
-				RCBotLocalYielding::StateCount() > 0)
-				RCBotLocalYielding::Reset();
-			std::vector<LocalConflictBot> bots;
-			const int maxClients = (std::min)(CBotGlobals::maxClients(),
-				static_cast<int>(RCBOT_MAXPLAYERS));
-			for (int slot = 1; slot <= maxClients; ++slot)
-			{
-				CBot* candidate = CBots::getBot(slot);
-				BotState state;
-				if (candidate == nullptr || !readState(candidate, state))
-					continue;
-				bots.push_back({candidate, state});
-			}
-			for (std::size_t i = 0; i < bots.size(); ++i)
-			{
-				for (std::size_t j = i + 1; j < bots.size(); ++j)
-				{
-					if (bots[i].state.team != bots[j].state.team)
-						continue;
-					const auto first = makeLocalConflictObservation(
-						bots[i].bot, bots[i].state, bots[j].bot, bots[j].state, now);
-					const auto second = makeLocalConflictObservation(
-						bots[j].bot, bots[j].state, bots[i].bot, bots[i].state, now);
-					const auto observerProgressStalled = [this](const BotState& state)
-					{
-						if (!state.destinationKnown)
-							return false;
-						auto record = m_bots.find(state.id);
-						if (record == m_bots.end() ||
-							!record->second.hasLastLocalConflictProgress)
-							return false;
-						const float remaining = (state.origin - state.destination).Length();
-						return record->second.lastLocalConflictRemainingDistance -
-							remaining < kLocalConflictProgressEpsilon;
-					};
-					RCBotLocalAvoidance::LocalBotConflictObservation firstWithProgress = first;
-					RCBotLocalAvoidance::LocalBotConflictObservation secondWithProgress = second;
-					firstWithProgress.observerProgressStalled =
-						observerProgressStalled(bots[i].state);
-					secondWithProgress.observerProgressStalled =
-						observerProgressStalled(bots[j].state);
-					const bool firstCandidate =
-						RCBotLocalAvoidance::Classify(firstWithProgress) !=
-						RCBotLocalAvoidance::ConflictType::UNKNOWN;
-					const bool secondCandidate =
-						RCBotLocalAvoidance::Classify(secondWithProgress) !=
-						RCBotLocalAvoidance::ConflictType::UNKNOWN;
-					if (!firstCandidate && !secondCandidate)
-						continue;
-					const auto& selected = firstCandidate ? firstWithProgress :
-						secondWithProgress;
-					const auto updates = m_localConflictTracker.Observe(selected, now,
-						m_localConflictScanGeneration);
-					for (const auto& update : updates)
-						handleLocalConflictUpdate(update);
-				}
-			}
-			for (const LocalConflictBot& bot : bots)
-			{
-				auto record = m_bots.find(bot.state.id);
-				if (record == m_bots.end() || !bot.state.destinationKnown)
-					continue;
-				record->second.hasLastLocalConflictProgress = true;
-				record->second.lastLocalConflictRemainingDistance =
-					(bot.state.origin - bot.state.destination).Length();
-			}
-			const auto resolved = m_localConflictTracker.EndUnseen(
-				m_localConflictScanGeneration, now);
-			for (const auto& update : resolved)
-				handleLocalConflictUpdate(update);
-		}
-
 		void correlateLocalConflicts(const BotState& state,
 			const std::uint64_t intentId, const std::uint64_t attemptId,
 			const RCBotLocalAvoidance::CorrelationSignal signal)
 		{
-			if (intentId == 0 && attemptId == 0)
+			if (!m_active || (intentId == 0 && attemptId == 0))
 				return;
+			const double gameNow = gpGlobals != nullptr ?
+				static_cast<double>(gpGlobals->curtime) : 0.0;
 			const auto updates = m_localConflictTracker.Correlate(state.id,
-				intentId, attemptId, elapsed(), signal);
+				intentId, attemptId, gameNow, signal);
 			for (const auto& update : updates)
 				writeLocalConflictUpdate(update);
 		}
@@ -1969,8 +2078,6 @@ namespace
 			m_totalObservedPenalty = 0.0;
 			m_nonzeroPenaltyObservations = 0;
 			m_localConflictTracker.Reset();
-			m_localConflictLastScan = -1.0;
-			m_localConflictScanGeneration = 0;
 			m_localAvoidanceBehaviorChanges = 0;
 		}
 
@@ -1998,208 +2105,6 @@ namespace
 		std::string gameTime() const
 		{
 			return gpGlobals != nullptr ? number(gpGlobals->curtime) : "null";
-		}
-
-		bool validBot(CBot* bot) const
-		{
-			return CBotGlobals::getCurrentMod() != nullptr &&
-				CBotGlobals::getCurrentMod()->getBotType() == BOTTYPE_EMPIRES &&
-				bot != nullptr && bot->inUse() &&
-				!bot->isControlledTestOnly() && bot->getEdict() != nullptr &&
-				!bot->getEdict()->IsFree();
-		}
-
-		bool readState(CBot* bot, BotState& state) const
-		{
-			if (!validBot(bot) || engine == nullptr || playerinfomanager == nullptr)
-				return false;
-			edict_t* edict = bot->getEdict();
-			IPlayerInfo* info = playerinfomanager->GetPlayerInfo(edict);
-			if (info == nullptr)
-				return false;
-			state.entityIndex = engine->IndexOfEdict(edict);
-			state.userId = engine->GetPlayerUserId(edict);
-			state.id = state.userId > 0 ? state.userId : 100000 + state.entityIndex;
-			state.name = info->GetName() != nullptr ? info->GetName() : "<unknown>";
-			state.team = info->GetTeamIndex();
-			state.classId = bot->getDesiredClass();
-			state.health = info->GetHealth();
-			state.alive = info->IsConnected() && !info->IsObserver() &&
-				!info->IsDead() && state.health > 0;
-			state.origin = info->GetAbsOrigin();
-			state.weapon = info->GetWeaponName() != nullptr ? info->GetWeaponName() : "";
-			state.speed = bot->getSpeed();
-			state.velocity = CBotGlobals::getVelocity(edict);
-			state.desiredForward = bot->getForwardMoveOutput();
-			state.desiredSide = bot->getSideMoveOutput();
-			state.desiredUp = bot->getUpMoveOutput();
-			state.attacking = bot->isHoldingPrimaryAttack();
-			state.inSquad = bot->inSquad();
-			state.squadLeader = state.inSquad && bot->isSquadLeader();
-			if (state.inSquad && bot->getSquad() != nullptr)
-			{
-				CBotSquad* squad = bot->getSquad();
-				state.formationSlot = squad->GetFormationPosition(edict);
-				if (squad->GetLeader() != nullptr && engine != nullptr)
-					state.squadId = engine->IndexOfEdict(squad->GetLeader());
-			}
-			state.hasGoal = bot->hasGoal();
-			if (state.hasGoal && bot->getGoalOrigin() != nullptr)
-				state.goal = *bot->getGoalOrigin();
-
-			IBotNavigator* navigator = bot->getNavigator();
-			if (navigator != nullptr)
-			{
-				state.goalWaypoint = navigator->getCurrentGoalID();
-				state.routeSize = navigator->getRouteSize();
-				if (navigator->hasNextPoint())
-				{
-					state.waypoint = navigator->getCurrentWaypointID();
-					state.destination = navigator->getNextPoint();
-					state.destinationKnown = state.destination.IsValid();
-				}
-			}
-			if (bot->moveToIsValid())
-			{
-				state.destination = bot->getMoveTo();
-				state.destinationKnown = state.destination.IsValid();
-			}
-
-			const RCBotNavigation::NavigationIntent& intent =
-				bot->getNavigationIntent();
-			const RCBotNavigation::NavigationAttempt& attempt =
-				bot->getNavigationAttempt();
-			state.navigationActive = bot->hasActiveNavigationIntent() ||
-				bot->hasActiveNavigationAttempt();
-			state.navigationIntentId = intent.id;
-			state.navigationAttemptId = attempt.GetAttemptId();
-			state.navigationProvider = navigationProviderName(intent.provider);
-			if (state.navigationProvider == "UNKNOWN" && attempt.IsActive())
-				state.navigationProvider = navigationProviderName(
-					attempt.GetKey().provider);
-			state.currentSegment = attempt.GetKey().segment.currentWaypoint;
-			state.nextSegment = attempt.GetKey().segment.nextWaypoint;
-			state.localYieldWaiting = bot->isLocalYieldWaiting();
-			state.wantsMovement = state.alive && state.destinationKnown &&
-				(state.destination - state.origin).Length2D() > 4.0f &&
-				(state.navigationActive || state.routeSize > 0 || state.hasGoal ||
-					!state.taskKey.empty() || bot->moveToIsValid());
-			if (state.wantsMovement)
-			{
-				const Vector delta = state.destination - state.origin;
-				const float length = delta.Length2D();
-				if (length > 0.01f)
-					state.desiredDirection = Vector(delta.x / length,
-						delta.y / length, delta.z / length);
-			}
-
-			const auto addPrecisionFlags = [&](const int waypointId)
-			{
-				if (waypointId < 0 || waypointId >= CWaypoints::numWaypoints())
-					return;
-				CWaypoint* waypoint = CWaypoints::getWaypoint(waypointId);
-				if (waypoint == nullptr || !waypoint->isUsed())
-					return;
-				const int flags = waypoint->getFlags();
-				if (flags & CWaypointTypes::W_FL_LADDER)
-					state.precisionFlags |= kPrecisionLadder;
-				if (flags & CWaypointTypes::W_FL_JUMP)
-					state.precisionFlags |= kPrecisionJump;
-				if (flags & CWaypointTypes::W_FL_DOOR)
-					state.precisionFlags |= kPrecisionDoor;
-				if (flags & CWaypointTypes::W_FL_LIFT)
-					state.precisionFlags |= kPrecisionLift;
-				if (flags & (CWaypointTypes::W_FL_TELE_ENTRANCE |
-					CWaypointTypes::W_FL_TELE_EXIT |
-					CWaypointTypes::W_FL_TELEPORT_CHEAT))
-					state.precisionFlags |= kPrecisionTeleport;
-			};
-			addPrecisionFlags(state.currentSegment);
-			addPrecisionFlags(state.nextSegment);
-			if (bot->onLadder() ||
-				(navigator != nullptr && navigator->nextPointIsOnLadder()))
-				state.precisionFlags |= kPrecisionLadder;
-			if (navigator != nullptr &&
-				(navigator->getCurrentFlags() & CWaypointTypes::W_FL_LIFT))
-				state.precisionFlags |= kPrecisionLift;
-			if (state.currentSegment >= 0 && state.nextSegment >= 0)
-			{
-				CWaypoint* from = CWaypoints::getWaypoint(state.currentSegment);
-				CWaypoint* to = CWaypoints::getWaypoint(state.nextSegment);
-				if (from != nullptr && to != nullptr &&
-					from->getOrigin().z - to->getOrigin().z >= 48.0f)
-					state.precisionFlags |= kPrecisionDrop;
-			}
-			if ((state.precisionFlags & (kPrecisionLadder | kPrecisionJump |
-				kPrecisionDrop | kPrecisionDoor | kPrecisionLift |
-				kPrecisionTeleport)) != 0 ||
-				(state.wantsMovement && std::fabs(state.destination.z -
-					state.origin.z) > 24.0f))
-			{
-				if (state.wantsMovement && std::fabs(state.destination.z -
-					state.origin.z) > 24.0f)
-					state.precisionFlags |= kPrecisionVertical;
-				state.precisionContext = true;
-			}
-
-			edict_t* enemy = bot->getEnemy();
-			if (enemy != nullptr && !enemy->IsFree())
-			{
-				state.hasEnemy = true;
-				state.enemyIndex = engine->IndexOfEdict(enemy);
-				state.enemyUserId = engine->GetPlayerUserId(enemy);
-			}
-			CBotSchedules* schedules = bot->getSchedule();
-			if (schedules != nullptr && !schedules->isEmpty())
-			{
-				CBotSchedule* schedule = schedules->getCurrentSchedule();
-				if (schedule != nullptr && schedule->getIDString() != nullptr)
-					state.schedule = schedule->getIDString();
-				CBotTask* task = schedules->getCurrentTask();
-				if (task != nullptr)
-				{
-					char taskText[256] = {};
-					task->debugString(taskText, sizeof(taskText));
-					state.task = taskText;
-					const std::size_t newline = state.task.find('\n');
-					state.taskKey = state.task.substr(0, newline);
-				}
-			}
-			state.roleState = roleState(state);
-			state.recoveryEpisode = bot->getRecoveryEpisodeIdentity();
-			state.valid = true;
-			return true;
-		}
-
-		const char* roleName(const int classId) const
-		{
-			return className(classId);
-		}
-
-		std::string roleState(const BotState& state) const
-		{
-			const std::string combined = lowerCopy(state.schedule + " " + state.task +
-				" " + state.weapon);
-			if (state.classId == 3)
-			{
-				if (contains(combined, "resupply") || contains(combined, "ammo") ||
-					contains(combined, "crate"))
-					return "ENGINEER_RESUPPLY";
-				if (contains(combined, "repair") || contains(combined, "support"))
-					return "ENGINEER_REPAIR";
-				if (contains(combined, "build") || contains(combined, "construct"))
-					return "ENGINEER_BUILD";
-			}
-			if (state.classId == 2)
-			{
-				if (contains(combined, "mortar"))
-					return "GRENADIER_MORTAR";
-				if (contains(combined, "mine"))
-					return "GRENADIER_MINE";
-			}
-			if (state.classId == 0 && contains(combined, "binocular"))
-				return "SCOUT_RECON";
-			return "";
 		}
 
 		const edict_t* stateEnemy(const BotState& state) const
@@ -2937,8 +2842,6 @@ namespace
 		double m_totalObservedPenalty = 0.0;
 		std::uint64_t m_nonzeroPenaltyObservations = 0;
 		RCBotLocalAvoidance::LocalConflictEpisodeTracker m_localConflictTracker;
-		double m_localConflictLastScan = -1.0;
-		std::uint64_t m_localConflictScanGeneration = 0;
 		std::uint64_t m_localAvoidanceBehaviorChanges = 0;
 		std::map<std::string, int> m_eventCounts;
 		std::map<int, std::string> m_capturePointStates;
@@ -2956,6 +2859,156 @@ namespace
 	};
 
 	CEmpiresAnalysisRecorder g_recorder;
+
+	class CLocalYieldRuntime
+	{
+	public:
+		void tick(CEmpiresAnalysisRecorder& recorder)
+		{
+			if (CBotGlobals::getCurrentMod() == nullptr ||
+				CBotGlobals::getCurrentMod()->getBotType() != BOTTYPE_EMPIRES ||
+				gpGlobals == nullptr)
+				return;
+
+			const double gameNow = static_cast<double>(gpGlobals->curtime);
+			if (m_cadence.LastScanTime() >= 0.0 &&
+				gameNow < m_cadence.LastScanTime())
+				reset();
+			if (!m_cadence.ShouldScan(gameNow))
+				return;
+
+			EmpiresCpuProfile::Scope scope(EmpiresCpuProfile::Subsystem::Telemetry);
+			const std::uint64_t scanGeneration = m_cadence.Generation();
+			if (!eta_local_yielding.GetBool() &&
+				RCBotLocalYielding::StateCount() > 0)
+				RCBotLocalYielding::Reset();
+
+			std::vector<LocalConflictBot> bots;
+			const int maxClients = (std::min)(CBotGlobals::maxClients(),
+				static_cast<int>(RCBOT_MAXPLAYERS));
+			for (int slot = 1; slot <= maxClients; ++slot)
+			{
+				CBot* candidate = CBots::getBot(slot);
+				BotState state;
+				if (candidate == nullptr || !readState(candidate, state))
+					continue;
+				bots.push_back({candidate, state});
+			}
+
+			const auto observerProgressStalled = [this](const BotState& state)
+			{
+				if (!state.destinationKnown)
+					return false;
+				const auto it = m_botProgress.find(state.id);
+				if (it == m_botProgress.end() || !it->second.hasDistance)
+					return false;
+				const float remaining = (state.origin - state.destination).Length();
+				return it->second.remainingDistance -
+					remaining < kLocalConflictProgressEpsilon;
+			};
+
+			for (std::size_t i = 0; i < bots.size(); ++i)
+			{
+				for (std::size_t j = i + 1; j < bots.size(); ++j)
+				{
+					if (bots[i].state.team != bots[j].state.team)
+						continue;
+					auto firstWithProgress = makeLocalConflictObservation(
+						bots[i].bot, bots[i].state, bots[j].bot, bots[j].state,
+						gameNow);
+					auto secondWithProgress = makeLocalConflictObservation(
+						bots[j].bot, bots[j].state, bots[i].bot, bots[i].state,
+						gameNow);
+					firstWithProgress.observerProgressStalled =
+						observerProgressStalled(bots[i].state);
+					secondWithProgress.observerProgressStalled =
+						observerProgressStalled(bots[j].state);
+					const bool firstCandidate =
+						RCBotLocalAvoidance::Classify(firstWithProgress) !=
+						RCBotLocalAvoidance::ConflictType::UNKNOWN;
+					const bool secondCandidate =
+						RCBotLocalAvoidance::Classify(secondWithProgress) !=
+						RCBotLocalAvoidance::ConflictType::UNKNOWN;
+					if (!firstCandidate && !secondCandidate)
+						continue;
+					const auto& selected = firstCandidate ? firstWithProgress :
+						secondWithProgress;
+					recorder.recordRuntimeConflictCandidate(selected, gameNow,
+						scanGeneration);
+					const auto updates = m_tracker.Observe(selected, gameNow,
+						scanGeneration);
+					for (const auto& update : updates)
+						applyRuntimeUpdate(update, recorder);
+				}
+			}
+
+			for (const LocalConflictBot& bot : bots)
+			{
+				BotProgress& progress = m_botProgress[bot.state.id];
+				progress.lastSeenGeneration = scanGeneration;
+				if (bot.state.destinationKnown)
+				{
+					progress.hasDistance = true;
+					progress.remainingDistance =
+						(bot.state.origin - bot.state.destination).Length();
+				}
+			}
+			for (auto it = m_botProgress.begin(); it != m_botProgress.end(); )
+			{
+				if (it->second.lastSeenGeneration != scanGeneration)
+					it = m_botProgress.erase(it);
+				else
+					++it;
+			}
+
+			recorder.finishRuntimeConflictScan(scanGeneration, gameNow);
+			const auto resolved = m_tracker.EndUnseen(scanGeneration, gameNow);
+			for (const auto& update : resolved)
+				applyRuntimeUpdate(update, recorder);
+		}
+
+		void reset()
+		{
+			m_cadence.Reset();
+			m_tracker.Reset();
+			m_botProgress.clear();
+			RCBotLocalYielding::Reset();
+		}
+
+	private:
+		struct BotProgress
+		{
+			bool hasDistance = false;
+			float remainingDistance = -1.0f;
+			std::uint64_t lastSeenGeneration = 0;
+		};
+
+		static void applyRuntimeUpdate(
+			const RCBotLocalAvoidance::EpisodeUpdate& update,
+			CEmpiresAnalysisRecorder& recorder)
+		{
+			if (!eta_local_yielding.GetBool())
+				return;
+			RCBotLocalYielding::Evaluation evaluation;
+			if (update.lifecycle == RCBotLocalAvoidance::Lifecycle::RESOLVED ||
+				update.lifecycle == RCBotLocalAvoidance::Lifecycle::ENDED_BY_LIFECYCLE)
+				evaluation = RCBotLocalYielding::End(update.episode,
+					update.episode.endTime,
+					update.lifecycle == RCBotLocalAvoidance::Lifecycle::ENDED_BY_LIFECYCLE ?
+						RCBotLocalYielding::Reason::OTHER :
+						RCBotLocalYielding::Reason::WAIT_RESOLVED);
+			else
+				evaluation = RCBotLocalYielding::Observe(update.episode.lastObservation,
+					update.episode, update.episode.lastSampleTime);
+			recorder.recordRuntimeYieldEvaluation(evaluation);
+		}
+
+		RCBotLocalYielding::ScanCadence m_cadence{kLocalConflictPollSeconds};
+		RCBotLocalAvoidance::LocalConflictEpisodeTracker m_tracker;
+		std::map<int, BotProgress> m_botProgress;
+	};
+
+	CLocalYieldRuntime g_localYieldRuntime;
 }
 
 namespace EmpiresAnalysis
@@ -3088,18 +3141,6 @@ namespace EmpiresAnalysis
 		g_recorder.recordLearnedBehaviorChange(bot, provider, fromNode, toNode,
 			traversal, baseCost, effectiveCost);
 	}
-	std::uint64_t LearnedNavigationBehaviorChanges()
-	{
-		return g_recorder.learnedBehaviorChanges();
-	}
-	std::uint64_t RecoveryEpisodeBehaviorChanges()
-	{
-		return g_recorder.recoveryEpisodeBehaviorChanges();
-	}
-	std::uint64_t LocalAvoidanceBehaviorChanges()
-	{
-		return g_recorder.localAvoidanceBehaviorChanges();
-	}
 	void RecordLocalYieldBehaviorChange(CBot* bot, const char* reason)
 	{
 		g_recorder.recordLocalYieldBehaviorChange(bot, reason);
@@ -3130,6 +3171,19 @@ namespace EmpiresAnalysis
 	int GetEventCount() { return g_recorder.eventCount(); }
 	int GetBotCount() { return g_recorder.botCount(); }
 	double GetDurationSeconds() { return g_recorder.duration(); }
+}
+
+namespace EmpiresLocalYielding
+{
+	void Tick()
+	{
+		g_localYieldRuntime.tick(g_recorder);
+	}
+
+	void Reset()
+	{
+		g_localYieldRuntime.reset();
+	}
 }
 
 namespace EmpiresCpuProfile

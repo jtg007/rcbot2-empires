@@ -41,17 +41,6 @@
 #include "bot_belief.h"
 #include "bot_waypoint_anchor_exclusion.h"
 
-// Legacy placeholder used only by the unfinished RCBot waypoint navigator.
-// The NavMesh spike vendors a real CNavMesh implementation in its own source
-// set, so keep this placeholder out of the global type name.
-class CRCBotLegacyNavMesh {
-public:
-	// other methods...
-	static void freeMemory()
-	{
-		// implementation of freeing memory
-	}
-};
 class CWaypointVisibilityTable;
 
 constexpr float MAX_BELIEF = 200.0f;
@@ -649,45 +638,6 @@ private:
 	// preference and that edge survives into the selected route.
 	bool m_bLearnedPreferenceChanged = false;
 	bool m_bSelectedRouteUsedLearnedCost = false;
-};
-
-class CNavMeshNavigator : public IBotNavigator
-{
-public:
-	//TODO: Add Nav Mesh support [APG]RoboCop[CL]
-	CRCBotLegacyNavMesh* m_theNavMesh = nullptr; // Add a member variable for the NavMesh instance
-
-	CNavMeshNavigator();
-	~CNavMeshNavigator() override;
-
-	void CalculateRoute(Vector startNodeID, Vector goalNodeID);
-
-	bool workRoute (const Vector& vFrom, const Vector& vTo, bool* bFail, bool bRestart = true, bool bNoInterruptions = false, int iGoalId =
-		                -1, int iConditions = 0, int iDangerId = -1) override;
-
-	Vector getNextPoint () override;
-
-	void updatePosition () override;
-
-	void freeMapMemory () override;
-
-	void freeAllMemory () override;
-
-	bool routeFound () override;
-
-	bool hasNextPoint () override;
-
-	void rollBackPosition () override {}
-
-	void init () override;
-
-	void belief (const Vector& origin, const Vector& facing, const float fBelief, const float fStrength, const BotBelief iType) override {} //bir3yk
-
-	//void rememberEnemyPosition ( Vector vOrigin );
-
-	//Vector getEnemyPositionPinchPoint ( Vector vOrigin );
-private:
-	CRCBotLegacyNavMesh * m_pNavMesh = nullptr;
 };
 
 #endif

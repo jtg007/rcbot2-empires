@@ -2479,11 +2479,10 @@ bool CBotEntProp::SetEntDataString(const int entity, const int offset, const cha
 	return true;
 }
 
-/* sm_sdktools (the SDKTools interface) is acquired late, in
-   RCBotSourceModExt::LateLoadExtensions, and is null until then (or forever if
-   the SDKTools extension isn't present). Return null instead of dereferencing
-   it so the gamerules accessors fall back to their existing "lookup failed"
-   path rather than crashing. [APG]RoboCop[CL] */
+/* sm_sdktools (the SDKTools interface) may be null if SDKTools is not bound or
+   not present. Return null instead of dereferencing it so the gamerules
+   accessors fall back to their existing "lookup failed" path rather than
+   crashing. [APG]RoboCop[CL] */
 static void *SafeGetGameRules()
 {
 	return sm_sdktools != nullptr ? sm_sdktools->GetGameRules() : nullptr;

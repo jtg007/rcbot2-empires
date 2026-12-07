@@ -125,6 +125,10 @@ void SetTeamDangerCircle(int team, const Vector &center, float radius);
 // kHotZoneFactor more, so routes detour or cross on the shortest way. count 0 clears. Cleared with the map.
 constexpr int kMaxTeamHotZones = 4;
 void SetTeamHotZones(int team, const Vector *centers, const float *radii, int count);
+// Team vehicle danger zones (TODO 28c): soft extra cost for BuildVehiclePath() near destroyed own vehicles
+// and known enemy turrets (fair intel). Never blocks edges. count 0 clears. Cleared with the map.
+constexpr int kMaxTeamVehicleDangerZones = 24;
+void SetTeamVehicleDangerZones(int team, const Vector *centers, const float *radii, const float *weights, int count);
 // A drop link ends under solid floor: forbid every link from areas on this floor
 // (within radius of floorPoint) down to areas under the same spot. Returns the count.
 int BlockDropsUnderFloor(const Vector &floorPoint, float radius);

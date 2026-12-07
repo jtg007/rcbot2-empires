@@ -308,7 +308,7 @@ bool CBotEmpires::tickEmpiresVehicleRepairAssist(EmpiresVehicleTickContext& ctx)
 			v.view.x = 0.0f;
 			// The walk-up navigation still owns movement and makes setMoveTo
 			// a no-op (m_navigationMovementOwned; runs 224451-225918).
-			if (m_bEmpiresNavGoalActive)
+			if (m_navGoal.active)
 				endEmpiresNavmeshGoal("drop", "vehicle-repair-assist", 0.0f);
 			cancelNavigationAttempt("vehicle-repair-assist");
 			if (m_pSchedules != nullptr && !m_pSchedules->isEmpty())
@@ -976,7 +976,50 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 			}
 		}
 
-		if (v.humanRepairHold.active || v.humanPickupWait.active)
+		// TODO 3.11a: Brief pickup pause when a squadmate is actively approaching to board a free seat.
+		bool squadBoarderNear = false;
+		int squadBoarderUid = -1;
+		float squadBoarderDist = 1.0e9f;
+		const bool canSquadPickup = canBuddyWait && hasFreeSeat && !v.humanRepairHold.active && !v.humanPickupWait.active &&
+			rcbot_empires_squad_ride_along.GetBool() && !v.retreating;
+		if (canSquadPickup)
+		{
+			for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
+			{
+				CBot* ob = CBots::getBot(slot);
+				if (ob == nullptr || ob == this || !ob->inUse() || !ob->isAlive() || ob->getEdict() == nullptr)
+					continue;
+				CBotEmpires* emp = static_cast<CBotEmpires*>(ob);
+				if (emp->getTeam() != team || !emp->m_vehicle.squadRideAlong ||
+					emp->m_vehicle.vehicleIndex != v.vehicleIndex ||
+					(emp->m_vehicle.stage != EmpiresVehicleStage::APPROACH &&
+					 emp->m_vehicle.stage != EmpiresVehicleStage::ENTERING))
+					continue;
+				const float d = Dist2D(origin, emp->getOrigin());
+				if (d < squadBoarderDist && d <= EmpiresHumanFeel::kSquadPickupMaxDist)
+				{
+					squadBoarderDist = d;
+					squadBoarderUid = engine->GetPlayerUserId(emp->getEdict());
+					squadBoarderNear = true;
+				}
+			}
+		}
+		const int prevSquadWaitUid = v.squadPickupWait.passengerUserId;
+		const EmpiresHumanFeel::BuddyWaitEvent spev = v.squadPickupWait.update(
+			now, rcbot_empires_squad_ride_along.GetBool(), canSquadPickup,
+			squadBoarderNear, squadBoarderUid, squadBoarderDist);
+		if (spev == EmpiresHumanFeel::BuddyWaitEvent::STARTED)
+		{
+			RCBOT_DIAG("[RCBOT2] vehicle squad-pickup-wait userid=%d veh=%d chassis=%d passenger=%d dist=%.0f\n",
+				userId, v.vehicleIndex, chassis, v.squadPickupWait.passengerUserId, squadBoarderDist);
+		}
+		else if (spev == EmpiresHumanFeel::BuddyWaitEvent::ENDED_TIMEOUT)
+		{
+			RCBOT_DIAG("[RCBOT2] stall-escalate who=squad-pickup stage=1 reason=timeout userid=%d veh=%d passenger=%d\n",
+				userId, v.vehicleIndex, prevSquadWaitUid);
+		}
+
+		if (v.humanRepairHold.active || v.humanPickupWait.active || v.squadPickupWait.active)
 		{
 			driveTo = origin;
 			arrive = 200.0f;
@@ -1594,14 +1637,14 @@ bool CBotEmpires::handleEmpiresVehicleRepairRequest()
 	const bool botCallStands = team >= 0 && team < 4 && RepairRequestVehicle(team) != nullptr &&
 		!s_repairRequest[team].human && rcbot_empires_humans_first.GetBool();
 	if ((RepairRequestVehicle(team) == nullptr || botCallStands) && !EmpiresIsEngibot(m_pEdict) &&
-		gpGlobals->curtime >= m_flBuddyRepairScan && team >= 0 && team < 4)
+		gpGlobals->curtime >= m_tankEscort.buddyRepairScan && team >= 0 && team < 4)
 	{
-		m_flBuddyRepairScan = gpGlobals->curtime + 2.0f;
+		m_tankEscort.buddyRepairScan = gpGlobals->curtime + 2.0f;
 		int side = -1, driverUid = -1;
 		bool armorDamaged = false;
 		edict_t* buddy = findEmpiresBuddyRepairVehicle(side, armorDamaged, driverUid);
 		const bool humanDriver = buddy != nullptr && EmpiresIsHumanUserId(driverUid);
-		if (buddy != nullptr && m_iBuildAssignStage > 0 && !humanDriver)
+		if (buddy != nullptr && m_buildAssign.stage > 0 && !humanDriver)
 			buddy = nullptr;
 		if (buddy != nullptr && botCallStands && (!humanDriver || engine->IndexOfEdict(buddy) == s_repairRequest[team].vehicle))
 			buddy = nullptr;
@@ -1628,7 +1671,7 @@ bool CBotEmpires::handleEmpiresVehicleRepairRequest()
 	edict_t* hurt = RepairRequestVehicle(team);
 	if (hurt == nullptr || !empiresRepairCallAllowed(hurt))
 		return false;
-	if (m_iBuildAssignStage > 0 && !s_repairRequest[team].human)
+	if (m_buildAssign.stage > 0 && !s_repairRequest[team].human)
 		return false;
 	const float now = gpGlobals->curtime;
 	const int userId = engine->GetPlayerUserId(m_pEdict);
@@ -1675,7 +1718,7 @@ bool CBotEmpires::handleEmpiresVehicleRepairRequest()
 		Vector onMesh;
 		if (RCBotNavMesh::ClosestPointOnMesh(spot, 200.0f, onMesh))
 			spot = onMesh;
-		if (m_bEmpiresNavGoalActive)
+		if (m_navGoal.active)
 			endEmpiresNavmeshGoal("drop", "vehicle-repair", 0.0f);
 		if (!requestNavigation(spot, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
 			return false;
@@ -1687,14 +1730,14 @@ bool CBotEmpires::handleEmpiresVehicleRepairRequest()
 
 void CBotEmpires::endEmpiresTankEscort(const char* reason)
 {
-	if (m_iEscortVehicle < 0)
+	if (m_tankEscort.vehicle < 0)
 		return;
 	const int team = getTeam();
 	const int userId = engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1;
 	if (team >= 0 && team < 4 && s_escortClaim[team].engineerUserId == userId)
 		s_escortClaim[team] = EscortClaim();
-	RCBOT_DIAG("[RCBOT2] tank-escort end userid=%d veh=%d reason=%s\n", userId, m_iEscortVehicle, reason);
-	m_iEscortVehicle = -1;
+	RCBOT_DIAG("[RCBOT2] tank-escort end userid=%d veh=%d reason=%s\n", userId, m_tankEscort.vehicle, reason);
+	m_tankEscort.vehicle = -1;
 }
 
 // TODO 8.4: one free engineer per team walks with an own driven tank (not the CV, not an APC) and stays
@@ -1704,15 +1747,15 @@ bool CBotEmpires::handleEmpiresTankEscort()
 {
 	if (!rcbot_empires_tank_escort.GetBool() || gpGlobals == nullptr || engine == nullptr || m_pEdict == nullptr ||
 		!isEmpiresEngineerClass() || EmpiresIsEngibot(m_pEdict) ||
-		commanderDutyBlocksSideTasks() || m_iBuildAssignStage > 0)
+		commanderDutyBlocksSideTasks() || m_buildAssign.stage > 0)
 	{
 		endEmpiresTankEscort(commanderDutyBlocksSideTasks() ? "commander" :
-			m_iBuildAssignStage > 0 ? "build-assign" : "off");
+			m_buildAssign.stage > 0 ? "build-assign" : "off");
 		return false;
 	}
 	const int team = getTeam();
-	if (team >= 2 && team <= 3 && m_iEscortVehicle > 0 && m_vehicle.stage == EmpiresVehicleStage::REPAIR_ASSIST &&
-		m_vehicle.assistVehicle.get() != nullptr && engine->IndexOfEdict(m_vehicle.assistVehicle.get()) == m_iEscortVehicle)
+	if (team >= 2 && team <= 3 && m_tankEscort.vehicle > 0 && m_vehicle.stage == EmpiresVehicleStage::REPAIR_ASSIST &&
+		m_vehicle.assistVehicle.get() != nullptr && engine->IndexOfEdict(m_vehicle.assistVehicle.get()) == m_tankEscort.vehicle)
 	{
 		s_escortClaim[team].until = gpGlobals->curtime + 10.0f; // repairing our tank: still its escort
 		return false;
@@ -1739,14 +1782,14 @@ bool CBotEmpires::handleEmpiresTankEscort()
 			return nullptr; // parked/empty: buddy repair (8.3) covers it
 		return Dist2D(origin, CBotGlobals::entityOrigin(e)) <= maxDist ? e : nullptr;
 	};
-	edict_t* tank = m_iEscortVehicle > 0 ? tankOk(m_iEscortVehicle, 9000.0f) : nullptr;
-	if (m_iEscortVehicle > 0 && tank == nullptr)
+	edict_t* tank = m_tankEscort.vehicle > 0 ? tankOk(m_tankEscort.vehicle, 9000.0f) : nullptr;
+	if (m_tankEscort.vehicle > 0 && tank == nullptr)
 		endEmpiresTankEscort("tank-gone");
 	if (tank == nullptr)
 	{
-		if (now < m_flEscortNextScan || now < m_flEscortCooldownUntil)
+		if (now < m_tankEscort.nextScan || now < m_tankEscort.cooldownUntil)
 			return false;
-		m_flEscortNextScan = now + 3.0f;
+		m_tankEscort.nextScan = now + 3.0f;
 		if (claim.engineerUserId >= 0 && claim.engineerUserId != userId && now < claim.until)
 			return false; // another engineer escorts already
 		float bestDist = 3000.0f;
@@ -1758,7 +1801,7 @@ bool CBotEmpires::handleEmpiresTankEscort()
 				if (!sv.alive || sv.team != team || sv.isCV || IsApcChassis(sv.chassis) ||
 					sv.driverClient <= 0 || sv.driverClient > gpGlobals->maxClients)
 					continue;
-				if (sv.entIndex == m_iEscortRejected && now < m_flEscortCooldownUntil + 60.0f)
+				if (sv.entIndex == m_tankEscort.rejected && now < m_tankEscort.cooldownUntil + 60.0f)
 					continue;
 				const float d = Dist2D(origin, sv.origin);
 				if (d > bestDist)
@@ -1769,7 +1812,7 @@ bool CBotEmpires::handleEmpiresTankEscort()
 		}
 		else for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 		{
-			if (i == m_iEscortRejected && now < m_flEscortCooldownUntil + 60.0f)
+			if (i == m_tankEscort.rejected && now < m_tankEscort.cooldownUntil + 60.0f)
 				continue;
 			edict_t* e = tankOk(i, bestDist);
 			if (e == nullptr)
@@ -1779,29 +1822,29 @@ bool CBotEmpires::handleEmpiresTankEscort()
 		}
 		if (tank == nullptr)
 			return false;
-		m_iEscortVehicle = engine->IndexOfEdict(tank);
-		m_vEscortTankLast = CBotGlobals::entityOrigin(tank);
-		m_vEscortBehind = origin - m_vEscortTankLast;
-		m_vEscortBehind.z = 0.0f;
-		m_flEscortNextNav = 0.0f;
-		m_flEscortProgressAt = now;
-		m_flEscortBestDist = 1.0e9f;
-		m_vEscortNavGoal = Vector(0, 0, 0);
-		RCBOT_DIAG("[RCBOT2] tank-escort start userid=%d veh=%d dist=%.0f\n", userId, m_iEscortVehicle, bestDist);
+		m_tankEscort.vehicle = engine->IndexOfEdict(tank);
+		m_tankEscort.tankLast = CBotGlobals::entityOrigin(tank);
+		m_tankEscort.behind = origin - m_tankEscort.tankLast;
+		m_tankEscort.behind.z = 0.0f;
+		m_tankEscort.nextNav = 0.0f;
+		m_tankEscort.progressAt = now;
+		m_tankEscort.bestDist = 1.0e9f;
+		m_tankEscort.navGoal = Vector(0, 0, 0);
+		RCBOT_DIAG("[RCBOT2] tank-escort start userid=%d veh=%d dist=%.0f\n", userId, m_tankEscort.vehicle, bestDist);
 	}
 	claim.engineerUserId = userId;
-	claim.vehicle = m_iEscortVehicle;
+	claim.vehicle = m_tankEscort.vehicle;
 	claim.until = now + 10.0f;
 
 	const Vector at = CBotGlobals::entityOrigin(tank);
-	Vector moved = m_vEscortTankLast - at;
+	Vector moved = m_tankEscort.tankLast - at;
 	moved.z = 0.0f;
 	if (moved.Length() > 150.0f)
 	{
-		m_vEscortBehind = moved; // opposite of the tank's travel
-		m_vEscortTankLast = at;
+		m_tankEscort.behind = moved; // opposite of the tank's travel
+		m_tankEscort.tankLast = at;
 	}
-	Vector behind = m_vEscortBehind;
+	Vector behind = m_tankEscort.behind;
 	if (behind.Length() < 1.0f)
 		behind = Vector(1, 0, 0);
 	behind = behind.Normalized();
@@ -1820,7 +1863,7 @@ bool CBotEmpires::handleEmpiresTankEscort()
 		{
 			RepairRequest& r = s_repairRequest[team];
 			r = RepairRequest();
-			r.vehicle = m_iEscortVehicle;
+			r.vehicle = m_tankEscort.vehicle;
 			r.origin = at;
 			r.until = now + 40.0f; // the tank first waits for us (up to 15 s), then holds for the repair
 			r.side = side;
@@ -1829,7 +1872,7 @@ bool CBotEmpires::handleEmpiresTankEscort()
 			r.engineerUserId = userId;
 			r.claimUntil = now + 10.0f;
 			RCBOT_DIAG("[RCBOT2] tank-escort repair userid=%d veh=%d dist=%.0f side=%d armor=%d\n", userId,
-				m_iEscortVehicle, toTank, side, armorDamaged ? 1 : 0);
+				m_tankEscort.vehicle, toTank, side, armorDamaged ? 1 : 0);
 			return false; // the repair handler (earlier in the chain) takes it from the next tick
 		}
 	}
@@ -1839,47 +1882,47 @@ bool CBotEmpires::handleEmpiresTankEscort()
 	if (RCBotNavMesh::ClosestPointOnMesh(spot, 250.0f, onMesh))
 		spot = onMesh;
 	const float left = Dist2D(origin, spot);
-	if (Dist2D(m_vEscortNavGoal, spot) > 300.0f)
+	if (Dist2D(m_tankEscort.navGoal, spot) > 300.0f)
 	{
-		m_flEscortBestDist = 1.0e9f; // the tank moved on: a new walk, not a stall
-		m_flEscortProgressAt = now;
+		m_tankEscort.bestDist = 1.0e9f; // the tank moved on: a new walk, not a stall
+		m_tankEscort.progressAt = now;
 	}
 	if (left < 200.0f || toTank < 500.0f)
 	{
-		m_flEscortProgressAt = now;
-		m_flEscortBestDist = left;
+		m_tankEscort.progressAt = now;
+		m_tankEscort.bestDist = left;
 		return true; // in place: hold (combat runs before this chain)
 	}
-	if (left + 100.0f < m_flEscortBestDist)
+	if (left + 100.0f < m_tankEscort.bestDist)
 	{
-		m_flEscortBestDist = left;
-		m_flEscortProgressAt = now;
+		m_tankEscort.bestDist = left;
+		m_tankEscort.progressAt = now;
 	}
-	if (now - m_flEscortProgressAt > 25.0f)
+	if (now - m_tankEscort.progressAt > 25.0f)
 	{
 		RCBOT_DIAG("[RCBOT2] stall-escalate who=tank-escort stage=1 reason=no-progress veh=%d left=%.0f\n",
-			m_iEscortVehicle, left);
-		m_iEscortRejected = m_iEscortVehicle;
-		m_flEscortCooldownUntil = now + 30.0f;
+			m_tankEscort.vehicle, left);
+		m_tankEscort.rejected = m_tankEscort.vehicle;
+		m_tankEscort.cooldownUntil = now + 30.0f;
 		endEmpiresTankEscort("no-progress");
 		return false;
 	}
 	const bool idle = m_pSchedules == nullptr || m_pSchedules->isEmpty();
-	if ((idle && now >= m_flEscortNextNav) || (Dist2D(m_vEscortNavGoal, spot) > 300.0f && now >= m_flEscortNextNav))
+	if ((idle && now >= m_tankEscort.nextNav) || (Dist2D(m_tankEscort.navGoal, spot) > 300.0f && now >= m_tankEscort.nextNav))
 	{
-		m_flEscortNextNav = now + 2.0f;
-		m_vEscortNavGoal = spot;
-		if (m_bEmpiresNavGoalActive)
+		m_tankEscort.nextNav = now + 2.0f;
+		m_tankEscort.navGoal = spot;
+		if (m_navGoal.active)
 			endEmpiresNavmeshGoal("drop", "tank-escort", 0.0f);
 		if (!requestNavigation(spot, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
 		{
-			m_iEscortRejected = m_iEscortVehicle;
-			m_flEscortCooldownUntil = now + 30.0f;
+			m_tankEscort.rejected = m_tankEscort.vehicle;
+			m_tankEscort.cooldownUntil = now + 30.0f;
 			endEmpiresTankEscort("no-path");
 			return false;
 		}
 		RCBOT_DIAG("[RCBOT2] tank-escort follow userid=%d veh=%d to=(%.0f %.0f %.0f) left=%.0f tank_dist=%.0f\n", userId,
-			m_iEscortVehicle, spot.x, spot.y, spot.z, left, toTank);
+			m_tankEscort.vehicle, spot.x, spot.y, spot.z, left, toTank);
 	}
 	return true;
 }

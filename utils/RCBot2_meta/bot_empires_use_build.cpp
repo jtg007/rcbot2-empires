@@ -4,6 +4,7 @@
 // reverse-engineering/notes/buildings.md. Coast 11v11 20261128-164103: BE squad A held its own refinery 475
 // unbuilt while the only builder walked 10,988 units from the base.
 #include "bot_empires.h"
+#include "bot_empires_internal.h"
 #include "bot_empires_binary.h"
 #include "bot_empires_lawliet.h"
 #include "bot_globals.h"
@@ -31,11 +32,6 @@ constexpr float kUseBuildApproachWindow = 10.0f;
 constexpr float kUseBuildNoProgress = 8.0f;
 constexpr float kUseBuildTimeout = 180.0f;
 constexpr float kUseBuildSkip = 30.0f;
-
-float Dist2D(const Vector& a, const Vector& b)
-{
-	return (a - b).Length2D();
-}
 
 class CUseBuildTraceFilter : public CTraceFilter
 {
@@ -95,22 +91,22 @@ bool UseBuildClass(const char* cls)
 
 void CBotEmpires::endEmpiresUseBuild(const char* reason, float skipFor)
 {
-	if (m_iUseBuildTarget == 0)
+	if (m_useBuild.target == 0)
 		return;
 	const float now = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
 	if (m_pButtons != nullptr)
 		m_pButtons->letGo(IN_USE);
 	if (engine != nullptr && m_pEdict != nullptr)
 		RCBOT_DIAG("[RCBOT2] use-build end userid=%d building=%d reason=%s hp=%d->%d secs=%.1f\n",
-			engine->GetPlayerUserId(m_pEdict), m_iUseBuildTarget, reason, m_iUseBuildStartHealth, m_iUseBuildLastHealth,
-			now - m_flUseBuildStarted);
+			engine->GetPlayerUserId(m_pEdict), m_useBuild.target, reason, m_useBuild.startHealth, m_useBuild.lastHealth,
+			now - m_useBuild.started);
 	if (skipFor > 0.0f)
 	{
-		m_iUseBuildSkip = m_iUseBuildTarget;
-		m_flUseBuildSkipUntil = now + skipFor;
+		m_useBuild.skip = m_useBuild.target;
+		m_useBuild.skipUntil = now + skipFor;
 	}
-	m_iUseBuildTarget = 0;
-	m_flUseBuildNextSearch = now + 2.0f;
+	m_useBuild.target = 0;
+	m_useBuild.nextSearch = now + 2.0f;
 }
 
 bool CBotEmpires::handleEmpiresUseBuild()
@@ -127,21 +123,21 @@ bool CBotEmpires::handleEmpiresUseBuild()
 		m_pPlayerInfo->IsDead() || isEmpiresEngineerClass() || EmpiresIsEngibot(m_pEdict) ? "class" :
 		empiresVehicleOwnsBot() || m_pPlayerInfo->IsInAVehicle() || EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0 ? "vehicle" :
 		enemy ? "enemy" :
-		m_iReviveTarget != 0 || m_iEmpiresBuildingActionMode != 0 ? "action" :
+		m_revive.target != 0 || m_buildingAttack.mode != 0 ? "action" :
 		commanderDutyBlocksSideTasks() || EmpiresLawlietBlocksSideTasks(team, client) ? "duty" : nullptr;
 	if (busy != nullptr)
 	{
-		if (m_iUseBuildTarget != 0)
+		if (m_useBuild.target != 0)
 			endEmpiresUseBuild(busy, 0.0f);
 		return false;
 	}
 
-	edict_t* building = m_iUseBuildTarget > 0 ? engine->PEntityOfEntIndex(m_iUseBuildTarget) : nullptr;
-	if (m_iUseBuildTarget == 0)
+	edict_t* building = m_useBuild.target > 0 ? engine->PEntityOfEntIndex(m_useBuild.target) : nullptr;
+	if (m_useBuild.target == 0)
 	{
-		if (now < m_flUseBuildNextSearch)
+		if (now < m_useBuild.nextSearch)
 			return false;
-		m_flUseBuildNextSearch = now + 1.5f;
+		m_useBuild.nextSearch = now + 1.5f;
 		const Vector origin = getOrigin();
 		// Own engineers (bots and humans) and the bots already on a building.
 		std::vector<Vector> engineers;
@@ -154,8 +150,8 @@ bool CBotEmpires::handleEmpiresUseBuild()
 				continue;
 			CBot* bot = CBots::getBotPointer(player);
 			CBotEmpires* emp = bot != nullptr ? static_cast<CBotEmpires*>(bot) : nullptr;
-			if (emp != nullptr && emp->m_iUseBuildTarget > 0 && emp->m_iUseBuildTarget < 2048)
-				++helpers[emp->m_iUseBuildTarget];
+			if (emp != nullptr && emp->m_useBuild.target > 0 && emp->m_useBuild.target < 2048)
+				++helpers[emp->m_useBuild.target];
 			int classId = -1;
 			bool desired = false, desiredKnown = false;
 			const char* classProperty = nullptr;
@@ -177,7 +173,7 @@ bool CBotEmpires::handleEmpiresUseBuild()
 				continue;
 			if (readEmpiresEntityIntProperty(e, "m_iMaxHealth", maxHealth) && maxHealth > 0 && health >= maxHealth)
 				continue;
-			if (index == m_iUseBuildSkip && now < m_flUseBuildSkipUntil)
+			if (index == m_useBuild.skip && now < m_useBuild.skipUntil)
 				continue;
 			if (helpers[index] >= kUseBuildMaxHelpers)
 				continue;
@@ -201,26 +197,26 @@ bool CBotEmpires::handleEmpiresUseBuild()
 		Vector spot;
 		if (!findEmpiresBuildStandSpot(building, spot, avoidSpots.empty() ? nullptr : &avoidSpots))
 		{
-			m_iUseBuildSkip = buildingEnt;
-			m_flUseBuildSkipUntil = now + kUseBuildSkip;
-			RCBOT_DIAG("[RCBOT2] use-build skip userid=%d building=%d reason=no-spot\n", userId, m_iUseBuildSkip);
+			m_useBuild.skip = buildingEnt;
+			m_useBuild.skipUntil = now + kUseBuildSkip;
+			RCBOT_DIAG("[RCBOT2] use-build skip userid=%d building=%d reason=no-spot\n", userId, m_useBuild.skip);
 			return false;
 		}
 		int health = 0;
 		readEmpiresEntityIntProperty(building, "m_iHealth", health);
-		m_iUseBuildTarget = engine->IndexOfEdict(building);
-		m_iUseBuildStage = 0;
-		m_iUseBuildStartHealth = m_iUseBuildLastHealth = health;
-		m_flUseBuildStarted = m_flUseBuildProgressAt = now;
-		m_flUseBuildBestDistance = Dist2D(origin, spot);
-		m_flUseBuildNextNav = 0.0f;
-		m_flUseBuildNextLog = now + 3.0f;
-		m_vUseBuildSpot = spot;
-		m_bUseBuildInReach = false;
-		m_bUseBuildNavIssued = false;
+		m_useBuild.target = engine->IndexOfEdict(building);
+		m_useBuild.stage = 0;
+		m_useBuild.startHealth = m_useBuild.lastHealth = health;
+		m_useBuild.started = m_useBuild.progressAt = now;
+		m_useBuild.bestDistance = Dist2D(origin, spot);
+		m_useBuild.nextNav = 0.0f;
+		m_useBuild.nextLog = now + 3.0f;
+		m_useBuild.spot = spot;
+		m_useBuild.inReach = false;
+		m_useBuild.navIssued = false;
 		RCBOT_DIAG("[RCBOT2] use-build start userid=%d building=%d class=%s hp=%d dist=%.0f spot=(%.0f %.0f %.0f) helpers=%d\n",
-			userId, m_iUseBuildTarget, building->GetClassName(), health, bestDist, spot.x, spot.y, spot.z,
-			helpers[m_iUseBuildTarget]);
+			userId, m_useBuild.target, building->GetClassName(), health, bestDist, spot.x, spot.y, spot.z,
+			helpers[m_useBuild.target]);
 	}
 
 	int buildingTeam = -1, health = 0;
@@ -234,28 +230,28 @@ bool CBotEmpires::handleEmpiresUseBuild()
 	}
 	if (readEmpiresEntityBoolProperty(building, "m_bFullyBuilt", built) && built)
 	{
-		m_iUseBuildLastHealth = health;
+		m_useBuild.lastHealth = health;
 		endEmpiresUseBuild("built", 0.0f);
 		return false;
 	}
-	if (health > m_iUseBuildLastHealth)
-		m_flUseBuildProgressAt = now;
-	m_iUseBuildLastHealth = health;
-	if (now - m_flUseBuildStarted > kUseBuildTimeout)
+	if (health > m_useBuild.lastHealth)
+		m_useBuild.progressAt = now;
+	m_useBuild.lastHealth = health;
+	if (now - m_useBuild.started > kUseBuildTimeout)
 	{
 		RCBOT_DIAG("[RCBOT2] stall-escalate who=use-build stage=3 reason=timeout userid=%d building=%d hp=%d\n", userId,
-			m_iUseBuildTarget, health);
+			m_useBuild.target, health);
 		endEmpiresUseBuild("timeout", kUseBuildSkip);
 		return false;
 	}
 
 	const Vector eye = getEyePosition();
-	Vector aim = m_vUseBuildAim;
-	const bool aimFound = findEmpiresKitAim(building, eye, aim, m_bUseBuildInReach);
+	Vector aim = m_useBuild.aim;
+	const bool aimFound = findEmpiresKitAim(building, eye, aim, m_useBuild.inReach);
 	const float aimDist = aimFound ? (aim - eye).Length() - 8.0f : 1.0e9f;
-	if (now >= m_flUseBuildNextLog)
+	if (now >= m_useBuild.nextLog)
 	{
-		m_flUseBuildNextLog = now + 3.0f;
+		m_useBuild.nextLog = now + 3.0f;
 		// CEmpBuilding::Use 0x61df70 inputs: building +0x498 must be 0, player +0x1148 >= 2, player +0x1d9c last use.
 		int blockFlag = -1;
 		float stamina = -1.0f, lastUse = -1.0f;
@@ -270,27 +266,27 @@ bool CBotEmpires::handleEmpiresUseBuild()
 		const int buttons = m_pPlayerInfo->GetLastUserCommand().buttons;
 		Vector forward;
 		AngleVectors(m_vViewAngles, &forward);
-		Vector toAim = m_vUseBuildAim - eye;
+		Vector toAim = m_useBuild.aim - eye;
 		const float aimDot = toAim.NormalizeInPlace() > 1.0f ? forward.Dot(toAim) : -2.0f;
 		RCBOT_DIAG("[RCBOT2] use-build tick userid=%d building=%d hp=%d stage=%d reach=%d aim_dist=%.0f spot_dist=%.0f "
 			"use_btn=%d aim_dot=%.2f flag498=%d stamina=%.1f last_use=%.1f now=%.1f\n",
-			userId, m_iUseBuildTarget, health, m_iUseBuildStage, m_bUseBuildInReach ? 1 : 0, aimFound ? aimDist : -1.0f,
-			Dist2D(getOrigin(), m_vUseBuildSpot), (buttons & IN_USE) != 0 ? 1 : 0, aimDot, blockFlag, stamina, lastUse, now);
+			userId, m_useBuild.target, health, m_useBuild.stage, m_useBuild.inReach ? 1 : 0, aimFound ? aimDist : -1.0f,
+			Dist2D(getOrigin(), m_useBuild.spot), (buttons & IN_USE) != 0 ? 1 : 0, aimDot, blockFlag, stamina, lastUse, now);
 	}
 
 	if (!aimFound || aimDist > kUseReach)
 	{
-		if (m_bUseBuildInReach)
+		if (m_useBuild.inReach)
 		{
 			m_pButtons->letGo(IN_USE);
-			m_bUseBuildInReach = false;
-			m_flUseBuildProgressAt = now;
+			m_useBuild.inReach = false;
+			m_useBuild.progressAt = now;
 		}
-		const float spotDist = Dist2D(getOrigin(), m_vUseBuildSpot);
-		if (spotDist < m_flUseBuildBestDistance - 48.0f)
+		const float spotDist = Dist2D(getOrigin(), m_useBuild.spot);
+		if (spotDist < m_useBuild.bestDistance - 48.0f)
 		{
-			m_flUseBuildBestDistance = spotDist;
-			m_flUseBuildProgressAt = now;
+			m_useBuild.bestDistance = spotDist;
+			m_useBuild.progressAt = now;
 		}
 		// Close to the building: face it and step forward (a nav goal stops short, like the heal close-in).
 		if (aimFound && aimDist < 200.0f)
@@ -302,55 +298,55 @@ bool CBotEmpires::handleEmpiresUseBuild()
 			}
 			holdEmpiresHealPosition();
 			lookEmpiresHealTarget(aim);
-			m_vUseBuildAim = aim;
+			m_useBuild.aim = aim;
 			m_fForwardSpeed = 160.0f;
-			if (now - m_flUseBuildProgressAt > kUseBuildApproachWindow)
+			if (now - m_useBuild.progressAt > kUseBuildApproachWindow)
 			{
 				RCBOT_DIAG("[RCBOT2] stall-escalate who=use-build stage=2 reason=no-reach userid=%d building=%d aim_dist=%.0f\n",
-					userId, m_iUseBuildTarget, aimDist);
+					userId, m_useBuild.target, aimDist);
 				endEmpiresUseBuild("no-reach", kUseBuildSkip);
 				return false;
 			}
 			return true;
 		}
-		if (now - m_flUseBuildProgressAt > kUseBuildApproachWindow)
+		if (now - m_useBuild.progressAt > kUseBuildApproachWindow)
 		{
 			// Stage 1: another stand spot once; stage 2: give the building up for a while.
 			std::vector<Vector> avoidSpots;
-			collectEmpiresBuildingHelperSpots(m_iUseBuildTarget, avoidSpots);
-			avoidSpots.push_back(m_vUseBuildSpot);
+			collectEmpiresBuildingHelperSpots(m_useBuild.target, avoidSpots);
+			avoidSpots.push_back(m_useBuild.spot);
 			Vector spot;
-			if (m_iUseBuildStage == 0 && findEmpiresBuildStandSpot(building, spot, &avoidSpots) && Dist2D(spot, m_vUseBuildSpot) > 64.0f)
+			if (m_useBuild.stage == 0 && findEmpiresBuildStandSpot(building, spot, &avoidSpots) && Dist2D(spot, m_useBuild.spot) > 64.0f)
 			{
 				RCBOT_DIAG("[RCBOT2] stall-escalate who=use-build stage=1 reason=no-approach userid=%d building=%d spot_dist=%.0f\n",
-					userId, m_iUseBuildTarget, spotDist);
-				m_iUseBuildStage = 1;
-				m_bUseBuildNavIssued = false;
-				m_vUseBuildSpot = spot;
-				m_flUseBuildBestDistance = Dist2D(getOrigin(), spot);
-				m_flUseBuildProgressAt = now;
-				m_flUseBuildNextNav = 0.0f;
+					userId, m_useBuild.target, spotDist);
+				m_useBuild.stage = 1;
+				m_useBuild.navIssued = false;
+				m_useBuild.spot = spot;
+				m_useBuild.bestDistance = Dist2D(getOrigin(), spot);
+				m_useBuild.progressAt = now;
+				m_useBuild.nextNav = 0.0f;
 			}
 			else
 			{
 				RCBOT_DIAG("[RCBOT2] stall-escalate who=use-build stage=2 reason=no-approach userid=%d building=%d spot_dist=%.0f\n",
-					userId, m_iUseBuildTarget, spotDist);
+					userId, m_useBuild.target, spotDist);
 				endEmpiresUseBuild("no-approach", kUseBuildSkip);
 				return false;
 			}
 		}
 		// First route always replaces the walk the bot was on (a goal-roam path kept it walking away while the
 		// building rose, 10-bot coast 20261128-172232); afterwards re-plan only when the route drained.
-		if (now >= m_flUseBuildNextNav && (!m_bUseBuildNavIssued || m_pSchedules->isEmpty() || !m_navigationIntent.active))
+		if (now >= m_useBuild.nextNav && (!m_useBuild.navIssued || m_pSchedules->isEmpty() || !m_navigationIntent.active))
 		{
-			m_bUseBuildNavIssued = true;
-			m_flUseBuildNextNav = now + 2.0f;
-			if (m_bEmpiresNavGoalActive)
+			m_useBuild.navIssued = true;
+			m_useBuild.nextNav = now + 2.0f;
+			if (m_navGoal.active)
 				endEmpiresNavmeshGoal("drop", "use-build", 0.0f);
 			cancelNavigationAttempt("use-build");
 			if (!m_pSchedules->isEmpty())
 				m_pSchedules->freeMemory();
-			if (!requestNavigation(m_vUseBuildSpot, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
+			if (!requestNavigation(m_useBuild.spot, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
 			{
 				endEmpiresUseBuild("no-route", kUseBuildSkip);
 				return false;
@@ -364,10 +360,10 @@ bool CBotEmpires::handleEmpiresUseBuild()
 	if (edict_t* blocker = UseLineBlocker(m_pEdict, building, eye, aim))
 	{
 		const bool player = engine->IndexOfEdict(blocker) > 0 && engine->IndexOfEdict(blocker) <= gpGlobals->maxClients;
-		if (now >= m_flUseBuildNextBlockLog)
+		if (now >= m_useBuild.nextBlockLog)
 		{
-			m_flUseBuildNextBlockLog = now + 3.0f;
-			RCBOT_DIAG("[RCBOT2] use-build blocked userid=%d building=%d by=%s player=%d\n", userId, m_iUseBuildTarget,
+			m_useBuild.nextBlockLog = now + 3.0f;
+			RCBOT_DIAG("[RCBOT2] use-build blocked userid=%d building=%d by=%s player=%d\n", userId, m_useBuild.target,
 				blocker->GetClassName() != nullptr ? blocker->GetClassName() : "-", player ? 1 : 0);
 		}
 		m_pButtons->letGo(IN_USE);
@@ -376,30 +372,30 @@ bool CBotEmpires::handleEmpiresUseBuild()
 			cancelNavigationAttempt("use-build-blocked");
 			m_pSchedules->freeMemory();
 		}
-		if (player && m_iUseBuildStage < 2 && (now - m_flUseBuildProgressAt) > 2.5f)
+		if (player && m_useBuild.stage < 2 && (now - m_useBuild.progressAt) > 2.5f)
 		{
 			std::vector<Vector> avoidSpots;
-			collectEmpiresBuildingHelperSpots(m_iUseBuildTarget, avoidSpots);
-			avoidSpots.push_back(m_vUseBuildSpot);
+			collectEmpiresBuildingHelperSpots(m_useBuild.target, avoidSpots);
+			avoidSpots.push_back(m_useBuild.spot);
 			avoidSpots.push_back(getOrigin());
 			Vector newSpot;
-			if (findEmpiresBuildStandSpot(building, newSpot, &avoidSpots) && Dist2D(newSpot, m_vUseBuildSpot) > 64.0f)
+			if (findEmpiresBuildStandSpot(building, newSpot, &avoidSpots) && Dist2D(newSpot, m_useBuild.spot) > 64.0f)
 			{
-				m_iUseBuildStage = 1;
-				m_bUseBuildInReach = false;
-				m_bUseBuildNavIssued = false;
-				m_vUseBuildSpot = newSpot;
-				m_flUseBuildBestDistance = Dist2D(getOrigin(), newSpot);
-				m_flUseBuildProgressAt = now;
-				m_flUseBuildNextNav = 0.0f;
+				m_useBuild.stage = 1;
+				m_useBuild.inReach = false;
+				m_useBuild.navIssued = false;
+				m_useBuild.spot = newSpot;
+				m_useBuild.bestDistance = Dist2D(getOrigin(), newSpot);
+				m_useBuild.progressAt = now;
+				m_useBuild.nextNav = 0.0f;
 				return true;
 			}
 		}
 		lookEmpiresHealTarget(aim);
-		m_vUseBuildAim = aim;
+		m_useBuild.aim = aim;
 		m_fForwardSpeed = 0.0f;
 		m_fSideSpeed = (userId & 1) != 0 ? 200.0f : -200.0f;
-		m_bUseBuildInReach = false;
+		m_useBuild.inReach = false;
 		return true;
 	}
 
@@ -411,48 +407,48 @@ bool CBotEmpires::handleEmpiresUseBuild()
 		cancelNavigationAttempt("use-build-reach");
 		m_pSchedules->freeMemory();
 	}
-	if (!m_bUseBuildInReach)
+	if (!m_useBuild.inReach)
 	{
-		m_bUseBuildInReach = true;
-		m_flUseBuildProgressAt = now;
-		m_flUseBuildPressAt = 0.0f;
+		m_useBuild.inReach = true;
+		m_useBuild.progressAt = now;
+		m_useBuild.pressAt = 0.0f;
 	}
 	holdEmpiresHealPosition();
-	m_vUseBuildAim = aim;
+	m_useBuild.aim = aim;
 	lookEmpiresHealTarget(aim);
-	if (now - m_flUseBuildProgressAt > kUseBuildNoProgress)
+	if (now - m_useBuild.progressAt > kUseBuildNoProgress)
 	{
 		// Stage 1: let go, aim anew from another stand spot; stage 2: give the building up for a while.
 		std::vector<Vector> avoidSpots;
-		collectEmpiresBuildingHelperSpots(m_iUseBuildTarget, avoidSpots);
-		avoidSpots.push_back(m_vUseBuildSpot);
+		collectEmpiresBuildingHelperSpots(m_useBuild.target, avoidSpots);
+		avoidSpots.push_back(m_useBuild.spot);
 		Vector spot;
-		if (m_iUseBuildStage < 2 && findEmpiresBuildStandSpot(building, spot, &avoidSpots))
+		if (m_useBuild.stage < 2 && findEmpiresBuildStandSpot(building, spot, &avoidSpots))
 		{
 			RCBOT_DIAG("[RCBOT2] stall-escalate who=use-build stage=1 reason=no-progress userid=%d building=%d hp=%d aim_dist=%.0f\n",
-				userId, m_iUseBuildTarget, health, aimDist);
+				userId, m_useBuild.target, health, aimDist);
 			m_pButtons->letGo(IN_USE);
-			m_iUseBuildStage = 2;
-			m_bUseBuildInReach = false;
-			m_bUseBuildNavIssued = false;
-			m_vUseBuildSpot = spot;
-			m_vUseBuildAim = vec3_origin;
-			m_flUseBuildBestDistance = Dist2D(getOrigin(), spot);
-			m_flUseBuildProgressAt = now;
-			m_flUseBuildNextNav = 0.0f;
+			m_useBuild.stage = 2;
+			m_useBuild.inReach = false;
+			m_useBuild.navIssued = false;
+			m_useBuild.spot = spot;
+			m_useBuild.aim = vec3_origin;
+			m_useBuild.bestDistance = Dist2D(getOrigin(), spot);
+			m_useBuild.progressAt = now;
+			m_useBuild.nextNav = 0.0f;
 			return true;
 		}
 		RCBOT_DIAG("[RCBOT2] stall-escalate who=use-build stage=2 reason=no-progress userid=%d building=%d hp=%d aim_dist=%.0f\n",
-			userId, m_iUseBuildTarget, health, aimDist);
+			userId, m_useBuild.target, health, aimDist);
 		endEmpiresUseBuild("no-progress", kUseBuildSkip);
 		return false;
 	}
-	if (now >= m_flUseBuildPressAt)
+	if (now >= m_useBuild.pressAt)
 	{
-		m_flUseBuildPressAt = now + 0.45f;
+		m_useBuild.pressAt = now + 0.45f;
 		m_pButtons->holdButton(IN_USE, 0.0f, 0.25f, 0.0f);
 	}
-	else if (now >= m_flUseBuildPressAt - 0.2f)
+	else if (now >= m_useBuild.pressAt - 0.2f)
 		m_pButtons->letGo(IN_USE);
 	return true;
 }

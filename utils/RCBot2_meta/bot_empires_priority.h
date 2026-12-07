@@ -213,6 +213,16 @@ inline bool HumanOrderSuppressesSideTasks(bool strictHumanOrder)
 	return strictHumanOrder;
 }
 
+// Strict human Move/Guard orders must abort autonomous wreck/wall deconstruction, while
+// Attack-Target / Attack-Location orders intentionally execute wall/structure/carcass
+// deconstruction via getTasks() -> handleEmpiresWallDeconstruct() / tickEngibotRecycleOrder().
+inline bool HumanOrderAllowsDeconstruct(bool strictHumanOrder, int commandType)
+{
+	if (!strictHumanOrder)
+		return true;
+	return commandType == kOrderAttackTarget || commandType == kOrderAttackLocation;
+}
+
 // Move-Order marches directly without stopping for ranged firefights (fires on the move instead).
 // Guard/Attack orders also march directly until arriving inside the leash/anchor radius.
 inline bool HumanOrderAllowsSkirmishPause(bool strictHumanOrder, int commandType, bool insideAnchorOrLeash)

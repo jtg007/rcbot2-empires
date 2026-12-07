@@ -73,11 +73,33 @@ SEVERE_CLOBBER_REASONS = frozenset({
 })
 RE_PAIR = re.compile(r"(\w+)=([^\s]+)")
 RE_US = re.compile(r"\bus=(\d+)\b")
+RE_US_MAX = re.compile(r"\bus_max=([0-9]+(?:\.[0-9]+)?)\b")
+RE_CRASH = re.compile(
+    r"segmentation fault|core dumped|double free|signal 11|\baborted\b|corrupted (size|double)|"
+    r"malloc\(\)|free\(\): |watchdog|host_error",
+    re.I,
+)
+RE_ENGINE_PLUGIN_ERR = re.compile(
+    r"undefined symbol|Failed to load plugin|ED_Alloc:\s*no free edicts"
+)
+RE_SM_EXCEPTION = re.compile(r"\[SM\]\s+Exception reported")
+RE_SM_BLAMING = re.compile(r"\[SM\]\s+Blaming:|\bBlaming:\s+\S+\.smx")
+RE_NON_FINITE = re.compile(r"\[RCBOT2\]\s+viewangles non-finite")
+RE_VOID_SUICIDE = re.compile(r"\[RCBOT2\]\s+void-suicide")
+RE_RCBOT_WARNING = re.compile(r"\[RCBOT2\]\s+WARNING")
+RE_DATATABLE_WARNING = re.compile(r"DataTable warning")
 RE_TOTAL_ROW = re.compile(
     r"^TOTAL\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)"
 )
 RE_CRASHES = re.compile(r"^Crashes:\s*(.+)$")
 RE_SESSION = re.compile(r"^Session:\s*(.+)$")
+
+
+def parse_int_field(fields, key, default=0):
+    try:
+        return int(fields.get(key, default))
+    except (TypeError, ValueError):
+        return default
 
 
 def parse_vec(text):
@@ -243,7 +265,7 @@ def analyze_snapshots(session_dir):
     return res
 
 
-def audit_run(run_dir, session_override=None, short_scenario=False):
+def audit_run(run_dir, session_override=None, short_scenario=False, flow_path=None):
     log_path = os.path.join(run_dir, "server.log")
     if not os.path.isfile(log_path):
         raise FileNotFoundError(f"Missing server.log in {run_dir}")
@@ -253,6 +275,16 @@ def audit_run(run_dir, session_override=None, short_scenario=False):
         "run_dir": os.path.abspath(run_dir),
         "run_name": os.path.basename(os.path.abspath(run_dir)),
         "crashes": "unknown",
+        "log_crashes": 0,
+        "log_crash_sample": "",
+        "engine_plugin_errors": 0,
+        "engine_plugin_error_sample": "",
+        "sm_exceptions": 0,
+        "sm_exception_sample": "",
+        "viewangles_non_finite": 0,
+        "void_suicides": 0,
+        "rcbot_warnings": 0,
+        "datatable_warnings": 0,
         "alive_s": 0,
         "moved": 0,
         "stuck_events": 0,
@@ -301,14 +333,26 @@ def audit_run(run_dir, session_override=None, short_scenario=False):
         "jump_total": 0,
         "cpu_max_us": 0,
         "cpu_spikes_15ms": 0,
+        "nav_path_slow": 0,
+        "nav_path_slow_max_us": 0,
+        "nav_vehicle_slow": 0,
+        "nav_vehicle_slow_max_us": 0,
+        "threat_map_max_us": 0,
         "stall_escalate_total": 0,
+        "stall_escalate_stage3": 0,
         "stall_escalate_by_who": {},
         "owner_conflicts": 0,
+        "owner_conflicts_logged": 0,
+        "owner_conflicts_suppressed": 0,
         "owner_conflicts_by_pair": {},
         "cmd_clobbers": 0,
+        "cmd_clobbers_logged": 0,
+        "cmd_clobbers_suppressed": 0,
         "cmd_clobbers_severe": 0,
+        "cmd_clobbers_severe_suppressed": 0,
         "cmd_clobbers_by_reason": {},
         "match_flow_deviations": [],
+        "match_flow_error": None,
         # 29.11. playtest 184942 package (TODO 25-32)
         "buildup_done": {},
         "lane_escorts": 0,
@@ -361,7 +405,39 @@ def audit_run(run_dir, session_override=None, short_scenario=False):
     with open(log_path, "r", errors="replace") as fh:
         log_lines = fh.readlines()
 
+    prev_was_sm_exc = False
     for line in log_lines:
+        # Direct server.log safety & engine checks (also active when DEV_NO_RECORDER=1).
+        if RE_CRASH.search(line):
+            metrics["log_crashes"] += 1
+            if not metrics["log_crash_sample"]:
+                metrics["log_crash_sample"] = line.strip()[:140]
+        if RE_ENGINE_PLUGIN_ERR.search(line):
+            metrics["engine_plugin_errors"] += 1
+            if not metrics["engine_plugin_error_sample"]:
+                metrics["engine_plugin_error_sample"] = line.strip()[:140]
+        if RE_SM_EXCEPTION.search(line):
+            metrics["sm_exceptions"] += 1
+            if not metrics["sm_exception_sample"]:
+                metrics["sm_exception_sample"] = line.strip()[:140]
+            prev_was_sm_exc = True
+        elif RE_SM_BLAMING.search(line):
+            if not prev_was_sm_exc:
+                metrics["sm_exceptions"] += 1
+                if not metrics["sm_exception_sample"]:
+                    metrics["sm_exception_sample"] = line.strip()[:140]
+            prev_was_sm_exc = False
+        else:
+            prev_was_sm_exc = False
+        if RE_NON_FINITE.search(line):
+            metrics["viewangles_non_finite"] += 1
+        if RE_VOID_SUICIDE.search(line):
+            metrics["void_suicides"] += 1
+        if RE_RCBOT_WARNING.search(line):
+            metrics["rcbot_warnings"] += 1
+        if RE_DATATABLE_WARNING.search(line):
+            metrics["datatable_warnings"] += 1
+
         if "why=no-armour-weapon" in line:
             metrics["no_armour_weapon"] += 1
         elif "vehicle give-up " in line:
@@ -509,29 +585,56 @@ def audit_run(run_dir, session_override=None, short_scenario=False):
         if m:
             metrics["stall_escalate_total"] += 1
             fields = dict(RE_PAIR.findall(m.group(1)))
+            if fields.get("stage") == "3":
+                metrics["stall_escalate_stage3"] += 1
             key = f"{fields.get('who', '?')}:{fields.get('reason', '?')}"
             stall_counts[key] += 1
 
         m = RE_OWNER_CONFLICT.search(line)
         if m:
-            metrics["owner_conflicts"] += 1
             fields = dict(RE_PAIR.findall(m.group(1)))
-            owner_conflict_counts[fields.get("active", "?")] += 1
+            suppressed = max(0, parse_int_field(fields, "suppressed", 0))
+            inc = 1 + suppressed
+            metrics["owner_conflicts"] += inc
+            metrics["owner_conflicts_logged"] += 1
+            metrics["owner_conflicts_suppressed"] += suppressed
+            owner_conflict_counts[fields.get("active", "?")] += inc
 
         m = RE_CMD_CLOBBER.search(line)
         if m:
-            metrics["cmd_clobbers"] += 1
             fields = dict(RE_PAIR.findall(m.group(1)))
+            suppressed = max(0, parse_int_field(fields, "suppressed", 0))
+            inc = 1 + suppressed
+            metrics["cmd_clobbers"] += inc
+            metrics["cmd_clobbers_logged"] += 1
+            metrics["cmd_clobbers_suppressed"] += suppressed
             reason = fields.get("reason", "?")
             owner = fields.get("owner", "?")
             if reason in SEVERE_CLOBBER_REASONS:
-                metrics["cmd_clobbers_severe"] += 1
-            cmd_clobber_counts[f"{owner}:{reason}"] += 1
+                metrics["cmd_clobbers_severe"] += inc
+                metrics["cmd_clobbers_severe_suppressed"] += suppressed
+            cmd_clobber_counts[f"{owner}:{reason}"] += inc
 
-        if ("[RCBOT2] nav-detour " in line or "[RCBOT2] vehicle-nav " in line or "[RCBOT2] threat-map " in line):
+        if ("[RCBOT2] nav-detour " in line or "[RCBOT2] vehicle-nav " in line or
+                "[RCBOT2] nav-path-slow " in line or "[RCBOT2] nav-vehicle-slow " in line):
             um = RE_US.search(line)
             if um:
                 us = int(um.group(1))
+                if "[RCBOT2] nav-path-slow " in line:
+                    metrics["nav_path_slow"] += 1
+                    metrics["nav_path_slow_max_us"] = max(metrics["nav_path_slow_max_us"], us)
+                elif "[RCBOT2] nav-vehicle-slow " in line:
+                    metrics["nav_vehicle_slow"] += 1
+                    metrics["nav_vehicle_slow_max_us"] = max(metrics["nav_vehicle_slow_max_us"], us)
+                if us > metrics["cpu_max_us"]:
+                    metrics["cpu_max_us"] = us
+                if us >= 15000:
+                    metrics["cpu_spikes_15ms"] += 1
+        elif "[RCBOT2] threat-map " in line:
+            um = RE_US_MAX.search(line) or RE_US.search(line)
+            if um:
+                us = int(round(float(um.group(1))))
+                metrics["threat_map_max_us"] = max(metrics["threat_map_max_us"], us)
                 if us > metrics["cpu_max_us"]:
                     metrics["cpu_max_us"] = us
                 if us >= 15000:
@@ -546,24 +649,28 @@ def audit_run(run_dir, session_override=None, short_scenario=False):
     metrics["cmd_clobbers_by_reason"] = dict(cmd_clobber_counts.most_common(12))
 
     # Match flow rules (MATCH_FLOW.md) — only meaningful in full matches, not short scenarios.
-    flow_path = os.path.join(REPO_ROOT, "MATCH_FLOW.md")
-    if not short_scenario and match_flow is not None and os.path.isfile(flow_path):
+    resolved_flow = flow_path if flow_path is not None else os.path.join(REPO_ROOT, "MATCH_FLOW.md")
+    if not short_scenario and match_flow is not None and os.path.isfile(resolved_flow):
         try:
-            with open(flow_path, "r") as fh:
+            with open(resolved_flow, "r", encoding="utf-8") as fh:
                 lim = match_flow.parse_limits(fh.read())
-            events, states = match_flow.parse_log(log_lines)
-            all_t = [x["t"] for x in events] + [x["t"] for x in states]
-            end_t = max(all_t) if all_t else 0.0
-            for team in (2, 3):
-                if any(x["team"] == team for x in events) or any(x["team"] == team for x in states):
-                    rows = match_flow.check_team(team, events, states, lim, end_t)
-                    for name, status, detail in rows:
-                        if status in ("LATE", "MISSING", "FAIL"):
-                            metrics["match_flow_deviations"].append(
-                                f"{match_flow.TEAMS[team]} {name}: {status} ({detail})"
-                            )
-        except Exception:
-            pass
+            levels = match_flow.split_levels(log_lines)
+            multi = len(levels) > 1
+            for level_idx, level_lines in enumerate(levels, 1):
+                events, states = match_flow.parse_log(level_lines)
+                all_t = [x["t"] for x in events] + [x["t"] for x in states]
+                end_t = max(all_t) if all_t else 0.0
+                prefix = f"[map {level_idx}] " if multi else ""
+                for team in (2, 3):
+                    if any(x["team"] == team for x in events) or any(x["team"] == team for x in states):
+                        rows = match_flow.check_team(team, events, states, lim, end_t)
+                        for name, status, detail in rows:
+                            if status in ("LATE", "MISSING", "VIOLATION", "FAIL"):
+                                metrics["match_flow_deviations"].append(
+                                    f"{prefix}{match_flow.TEAMS[team]} {name}: {status} ({detail})"
+                                )
+        except Exception as exc:
+            metrics["match_flow_error"] = f"{type(exc).__name__}: {exc}"
 
     # Recorder snapshot analysis
     snap_info = analyze_snapshots(metrics["session_dir"]) if metrics["session_dir"] else {"available": False}
@@ -575,11 +682,39 @@ def audit_run(run_dir, session_override=None, short_scenario=False):
     def check(cat, name, level, detail):
         checks.append({"category": cat, "name": name, "level": level, "detail": detail})
 
-    # 1. Stability & movement
+    # 1. Stability, safety & movement
     if metrics["crashes"] not in ("none", "unknown"):
-        check("stability", "crashes", "FAIL", metrics["crashes"])
+        detail = metrics["crashes"]
+        if metrics["log_crashes"] > 0:
+            detail += f" (server.log: {metrics['log_crashes']} hit(s))"
+        check("stability", "crashes", "FAIL", detail)
+    elif metrics["log_crashes"] > 0:
+        metrics["crashes"] = f"YES (server.log: {metrics['log_crashes']})"
+        check("stability", "crashes", "FAIL",
+              f"{metrics['log_crashes']} hit(s) in server.log ({metrics['log_crash_sample']})")
+    elif metrics["crashes"] == "unknown":
+        metrics["crashes"] = "none (log-only)"
+        check("stability", "crashes", "PASS", metrics["crashes"])
     else:
         check("stability", "crashes", "PASS", metrics["crashes"])
+
+    check("stability", "engine_plugin_errors",
+          "FAIL" if metrics["engine_plugin_errors"] > 0 else "PASS",
+          f"{metrics['engine_plugin_errors']} hit(s)" +
+          (f" ({metrics['engine_plugin_error_sample']})" if metrics["engine_plugin_error_sample"] else ""))
+    check("stability", "sm_exceptions",
+          "FAIL" if metrics["sm_exceptions"] > 0 else "PASS",
+          f"{metrics['sm_exceptions']} exception(s)" +
+          (f" ({metrics['sm_exception_sample']})" if metrics["sm_exception_sample"] else ""))
+    check("stability", "viewangles_non_finite",
+          "FAIL" if metrics["viewangles_non_finite"] > 0 else "PASS",
+          f"{metrics['viewangles_non_finite']} event(s)")
+    check("stability", "void_suicide",
+          "FAIL" if metrics["void_suicides"] > 0 else "PASS",
+          f"{metrics['void_suicides']} event(s)")
+    check("stability", "log_warnings",
+          "WARN" if (metrics["rcbot_warnings"] > 0 or metrics["datatable_warnings"] > 0) else "PASS",
+          f"rcbot_warnings={metrics['rcbot_warnings']} datatable_warnings={metrics['datatable_warnings']}")
 
     if metrics["alive_s"] > 0:
         stuck_pct = 100.0 * metrics["stuck_s"] / metrics["alive_s"]
@@ -600,6 +735,19 @@ def audit_run(run_dir, session_override=None, short_scenario=False):
     check("movement", "goal_roam_loops",
           "FAIL" if metrics["goal_roam_fail_loops"] > 0 else "PASS",
           f"{metrics['goal_roam_fail_loops']} bot/entity pairs failed >=5x")
+
+    st_tot = metrics["stall_escalate_total"]
+    st_s3 = metrics["stall_escalate_stage3"]
+    if short_scenario:
+        st_lvl = "FAIL" if (st_tot >= 40 or st_s3 >= 10) else ("WARN" if (st_tot >= 15 or st_s3 >= 3) else "PASS")
+        st_detail = f"total={st_tot} stage3={st_s3}"
+    else:
+        bot_min = metrics["alive_s"] / 60.0 if metrics["alive_s"] > 0 else 0.0
+        st_pm = (st_tot / bot_min) if bot_min >= 10.0 else 0.0
+        st_lvl = ("FAIL" if (st_tot >= 120 or st_s3 >= 25 or st_pm > 1.5)
+                  else ("WARN" if (st_tot >= 40 or st_s3 >= 5 or st_pm > 0.5) else "PASS"))
+        st_detail = f"total={st_tot} stage3={st_s3}" + (f" ({st_pm:.2f}/bot-min)" if bot_min >= 10.0 else "")
+    check("movement", "stall_escalations", st_lvl, st_detail)
 
     # 2. Combat & infantry
     if snap_info.get("available"):
@@ -652,30 +800,45 @@ def audit_run(run_dir, session_override=None, short_scenario=False):
               "WARN" if hover else "PASS",
               ", ".join(f"#{h['bot_id']}:{h['seconds']}s" for h in hover) if hover else "none")
     if not short_scenario:
-        mf_n = len(metrics["match_flow_deviations"])
-        if mf_n > 0:
-            check("economy", "match_flow", "WARN", f"{mf_n} deviation(s)")
+        if metrics["match_flow_error"]:
+            check("economy", "match_flow", "FAIL", f"parser error: {metrics['match_flow_error']}")
         else:
-            check("economy", "match_flow", "PASS", "0 deviations")
+            mf_n = len(metrics["match_flow_deviations"])
+            if mf_n > 0:
+                check("economy", "match_flow", "WARN", f"{mf_n} deviation(s)")
+            else:
+                check("economy", "match_flow", "PASS", "0 deviations")
 
     # 5. Realism, arbitration smoke detectors & escalations
     check("realism", "field_class_switch_suicide",
           "FAIL" if metrics["class_switch_field_kills"] > 0 else "PASS",
           f"total={metrics['class_switch_kills']} in_field={metrics['class_switch_field_kills']}")
     conflict_top = ", ".join(f"{k}={v}" for k, v in list(metrics["owner_conflicts_by_pair"].items())[:4])
+    conflict_sup = (
+        f" [logged={metrics['owner_conflicts_logged']} suppressed={metrics['owner_conflicts_suppressed']}]"
+        if metrics["owner_conflicts_suppressed"] > 0 else ""
+    )
     check("arbitration", "owner_conflicts",
           "FAIL" if metrics["owner_conflicts"] > 0 else "PASS",
-          f"{metrics['owner_conflicts']} event(s)" + (f" ({conflict_top})" if conflict_top else ""))
+          f"{metrics['owner_conflicts']} event(s){conflict_sup}" + (f" ({conflict_top})" if conflict_top else ""))
     clobber_top = ", ".join(f"{k}={v}" for k, v in list(metrics["cmd_clobbers_by_reason"].items())[:4])
+    clobber_sup = (
+        f" [logged={metrics['cmd_clobbers_logged']} suppressed={metrics['cmd_clobbers_suppressed']}]"
+        if metrics["cmd_clobbers_suppressed"] > 0 else ""
+    )
     check("arbitration", "cmd_clobbers",
           "FAIL" if metrics["cmd_clobbers_severe"] > 0 else ("WARN" if metrics["cmd_clobbers"] > 0 else "PASS"),
-          f"total={metrics['cmd_clobbers']} severe={metrics['cmd_clobbers_severe']}" +
+          f"total={metrics['cmd_clobbers']} severe={metrics['cmd_clobbers_severe']}{clobber_sup}" +
           (f" ({clobber_top})" if clobber_top else ""))
 
-    # 6. Performance
+    # 6. Performance (includes nav-detour, vehicle-nav, nav-path-slow, nav-vehicle-slow, threat-map us_max)
+    cpu_lvl = ("FAIL" if metrics["cpu_max_us"] >= 150000
+               else ("WARN" if metrics["cpu_spikes_15ms"] > 10 or metrics["cpu_max_us"] >= 40000 else "PASS"))
     check("perf", "cpu_spikes_>=15ms",
-          "WARN" if metrics["cpu_spikes_15ms"] > 10 or metrics["cpu_max_us"] >= 40000 else "PASS",
-          f"max={metrics['cpu_max_us']/1000.0:.1f}ms spikes(>=15ms)={metrics['cpu_spikes_15ms']}")
+          cpu_lvl,
+          f"max={metrics['cpu_max_us']/1000.0:.1f}ms spikes(>=15ms)={metrics['cpu_spikes_15ms']} "
+          f"(nav_path_slow={metrics['nav_path_slow']} nav_veh_slow={metrics['nav_vehicle_slow']} "
+          f"threat_max={metrics['threat_map_max_us']/1000.0:.2f}ms)")
     # Whole bot frame (rcbot_empires_frame_profile, TODO 27): start lag when all bots leave the spawn.
     check("perf", "bot_frames_>=15ms",
           "WARN" if metrics["bot_frames_15ms"] > 50 or metrics["bot_frame_max_us"] >= 50000 else "PASS",
@@ -741,6 +904,8 @@ def print_compare(a, b):
         ("goal-roam loops", a["goal_roam_fail_loops"], b["goal_roam_fail_loops"], False),
         ("owner-conflicts", a.get("owner_conflicts", 0), b.get("owner_conflicts", 0), False),
         ("cmd-clobbers", a.get("cmd_clobbers", 0), b.get("cmd_clobbers", 0), False),
+        ("nav-path-slow", a.get("nav_path_slow", 0), b.get("nav_path_slow", 0), False),
+        ("nav-veh-slow", a.get("nav_vehicle_slow", 0), b.get("nav_vehicle_slow", 0), False),
         ("CPU max (ms)", round(a["cpu_max_us"] / 1000.0, 1), round(b["cpu_max_us"] / 1000.0, 1), False),
         ("bot frames>=15ms", a.get("bot_frames_15ms", 0), b.get("bot_frames_15ms", 0), False),
         ("skirmish median s", a.get("skirmish_median_secs", 0.0), b.get("skirmish_median_secs", 0.0), True),

@@ -36,25 +36,64 @@ esac
 MODE="$1"
 shift || true
 
+audit_short_run() {
+  local label="$1" run_dir="$2"
+  if [[ -z "$run_dir" || ! -f "$run_dir/server.log" ]]; then
+    echo "FAIL audit ($label): missing server.log (run_dir=${run_dir:-none})"
+    return 1
+  fi
+  python3 -I "$ROOT/scripts/dev_quality_audit.py" --short "$run_dir"
+}
+
 run_fast() {
   local fail=0
-  echo "=== [1/4] Regression suite (dev_check.sh: 50 unit tests + 5 core scenarios) ==="
-  if scripts/dev_check.sh; then
+  echo "=== [1/4] Regression suite (dev_check.sh: 60 unit tests + 5 core scenarios + spcomp) ==="
+  if ! scripts/check_sourcemod.sh; then
+    echo "FAIL check_sourcemod"
+    fail=1
+  fi
+  local chk_out chk_rc=0 chk_tmp sc sc_run
+  chk_out="$(mktemp)"
+  scripts/dev_check.sh 2>&1 | tee "$chk_out" || chk_rc=$?
+  if (( chk_rc == 0 )); then
     echo "PASS dev_check"
   else
     echo "FAIL dev_check"
     fail=1
   fi
+  chk_tmp="$(sed -nE 's/^Rohausgaben: (.*)$/\1/p' "$chk_out" | tail -n 1)"
+  rm -f "$chk_out"
+  if [[ -n "$chk_tmp" && -d "$chk_tmp" ]]; then
+    for sc in chain move pad turret revive; do
+      sc_run="$(sed -nE 's/^== Run: .*\((.*)\)$/\1/p' "$chk_tmp/$sc.txt" 2>/dev/null | head -n 1)"
+      echo "--- Audit dev_check/$sc ---"
+      audit_short_run "dev_check/$sc" "$sc_run" || fail=1
+    done
+  else
+    echo "FAIL dev_check (missing Rohausgaben directory for audit)"
+    fail=1
+  fi
 
   echo "=== [2/4] Two-tank gate column check (dev_gate.sh east 2) ==="
-  local gate_out
-  gate_out="$(scripts/dev_gate.sh east 2 2>&1)" || fail=1
+  local gate_out gate_rc=0 gate_tmp gi g_run
+  gate_out="$(DEV_SKIP_BUILD=1 scripts/dev_gate.sh east 2 2>&1)" || gate_rc=$?
   printf '%s\n' "$gate_out"
-  if grep -qE 'give-ups=[1-9]|passed=[01]\b' <<<"$gate_out"; then
-    echo "FAIL dev_gate (tank failed gate pass or gave up)"
+  if (( gate_rc != 0 )) || grep -qE 'FAILED|Crashes: YES|give-ups=[1-9]|passed=[01]\b' <<<"$gate_out"; then
+    echo "FAIL dev_gate (tank failed gate pass, gave up, or crashed)"
     fail=1
   else
     echo "PASS dev_gate"
+  fi
+  gate_tmp="$(sed -nE 's/^Raw output: (.*)$/\1/p' <<<"$gate_out" | tail -n 1)"
+  if [[ -n "$gate_tmp" && -d "$gate_tmp" ]]; then
+    for gi in 1 2; do
+      g_run="$(sed -nE 's/^== Run: .*\((.*)\)$/\1/p' "$gate_tmp/run$gi.log" 2>/dev/null | head -n 1)"
+      echo "--- Audit dev_gate/run$gi ---"
+      audit_short_run "dev_gate/run$gi" "$g_run" || fail=1
+    done
+  else
+    echo "FAIL dev_gate (missing Raw output directory for audit)"
+    fail=1
   fi
 
   echo "=== [3/4] Refinery escort placement check (emp_canyon, 4x) ==="
@@ -67,9 +106,7 @@ run_fast() {
     scripts/dev.sh emp_canyon 4 6 2>&1)" || fail=1
   printf '%s\n' "$esc_out" | grep -E 'Run:|assign building=.*refinery|Run result' || true
   esc_run="$(sed -nE 's/^== Run: .*\((.*)\)$/\1/p' <<<"$esc_out" | head -n 1)"
-  if [[ -n "$esc_run" ]]; then
-    python3 -I "$ROOT/scripts/dev_quality_audit.py" --short "$esc_run" || fail=1
-  fi
+  audit_short_run "escort" "$esc_run" || fail=1
 
   echo "=== [4/4] Ordered infantry 2v2 skirmish check (emp_crossroads, 1x) ==="
   local sk_out sk_run
@@ -82,9 +119,7 @@ run_fast() {
     scripts/dev.sh emp_crossroads 4 2 2>&1)" || fail=1
   printf '%s\n' "$sk_out" | grep -E 'Run:|pause-order|resume-order|Run result' || true
   sk_run="$(sed -nE 's/^== Run: .*\((.*)\)$/\1/p' <<<"$sk_out" | head -n 1)"
-  if [[ -n "$sk_run" ]]; then
-    python3 -I "$ROOT/scripts/dev_quality_audit.py" --short "$sk_run" || fail=1
-  fi
+  audit_short_run "skirmish-2v2" "$sk_run" || fail=1
   return "$fail"
 }
 

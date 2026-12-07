@@ -10,6 +10,7 @@
 //   - bot_empires_vehicle_exit.cpp    (GIVE_UP_EXIT, STUN_EXIT/THROW, unstick/stall-escalate, drive finalize)
 
 #include "bot_empires.h"
+#include "bot_empires_internal.h"
 #include "bot_profile.h"
 #include "bot_empires_binary.h"
 #include "bot_empires_team_economy.h"
@@ -163,6 +164,7 @@ struct EmpiresVehicleTickContext
 	bool backTurnStalled = false;
 	bool haltedByEdge = false;
 	bool friendlyAheadClose = false;
+	bool gateQueueYielding = false;
 	bool retreatReversing = false;
 
 	// Controls & turret output (Controls, CombatFire, DrivingFinalize)
@@ -464,8 +466,6 @@ const char* StageName(EmpiresVehicleStage stage);
 float NormalizeYaw(float yaw);
 float YawTo(const Vector& from, const Vector& to);
 Vector YawDir(float yaw);
-float Dist2D(const Vector& a, const Vector& b);
-bool IsClass(const edict_t* e, const char* name);
 bool GroundAt(const Vector& p, float refZ, float maxRise = 0.0f, bool steepIsDrop = false);
 void RefreshPushZones();
 bool SafeHeading(const Vector& origin, float yaw, float lookAhead);
@@ -486,9 +486,7 @@ edict_t* RepairRequestVehicle(int team);
 Vector NearestOnVehicle(edict_t* vehicle, const Vector& p);
 void ReadVehicleWeapons(const CBotEmpires* bot, edict_t* turret, EmpiresVehicleBrain& v);
 bool VehicleCarriesMissile(edict_t* turret);
-bool IsCommanderChassis(int chassis);
 bool IsArtilleryChassis(int chassis);
-bool IsApcChassis(int chassis);
 TeamVehicleSaturation ScanTeamVehicleSaturation(const CBotEmpires* bot, int team, int fallbackTeamBots);
 void TraceShells(int userId, edict_t* target);
 bool HasClearFireLine(edict_t* self, edict_t* vehicle, const Vector& eye, edict_t* target,
@@ -522,6 +520,7 @@ bool FindFactoryStandSpot(edict_t* factory, const Vector& near, Vector& spot, in
 void ClaimWaitSpot(int team, int vehicle, const Vector& spot, float now);
 bool WaitSpotTaken(int team, int vehicle, const Vector& spot, float now);
 bool VehicleSpotFree(const Vector& spot);
+bool ApcParkSpotFree(const Vector& spot, float vehicleWidth);
 bool EnemyCommanderOrigin(int enemyTeam, Vector& out);
 bool DebugBuildVehicles();
 Vector EntityCenter(edict_t* e);

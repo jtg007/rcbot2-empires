@@ -124,30 +124,30 @@ bool BendLineOfSightToCorner(edict_t* selfEdict, const Vector& eye, const Vector
 
 void CBotEmpires::resetEmpiresLookState()
 {
-	m_lookPitchSpring.Reset();
-	m_lookYawSpring.Reset();
-	m_lookHeadSteady.Reset();
-	m_flLookSpringLastTime = 0.0f;
-	m_eLookContentPriority = EmpiresLookLogic::LookPriority::BORING;
-	m_flLookContentExpireAt = 0.0f;
-	m_flVerticalLookHoldUntil = 0.0f;
-	m_flNavLookLogAt = 0.0f;
-	m_walkFace = EmpiresLookLogic::WalkFaceState();
-	m_flSmartIdleLogAt = 0.0f;
-	m_iSmartIdleWallPicks = 0;
-	m_iSmartIdleOpenPicks = 0;
-	m_flCombatOffTargetSince = -1.0f;
-	m_flCombatBurstStart = -1.0f;
-	m_flCombatPolishLogAt = 0.0f;
-	m_flTacticalReloadNextCheck = 0.0f;
-	m_tacticalReloadGuard.Reset();
-	for (int& maxClip : m_iMaxClipSeen)
+	m_look.pitchSpring.Reset();
+	m_look.yawSpring.Reset();
+	m_look.headSteady.Reset();
+	m_look.springLastTime = 0.0f;
+	m_look.contentPriority = EmpiresLookLogic::LookPriority::BORING;
+	m_look.contentExpireAt = 0.0f;
+	m_look.verticalHoldUntil = 0.0f;
+	m_look.navLogAt = 0.0f;
+	m_look.walkFace = EmpiresLookLogic::WalkFaceState();
+	m_look.smartIdleLogAt = 0.0f;
+	m_look.smartIdleWallPicks = 0;
+	m_look.smartIdleOpenPicks = 0;
+	m_look.combatOffTargetSince = -1.0f;
+	m_look.combatBurstStart = -1.0f;
+	m_look.combatPolishLogAt = 0.0f;
+	m_look.tacticalReloadNextCheck = 0.0f;
+	m_look.tacticalReloadGuard.Reset();
+	for (int& maxClip : m_look.maxClipSeen)
 		maxClip = 0;
-	m_cornerCache = EmpiresCombatAim::CornerCache();
-	m_iAimErrTarget = -1;
-	m_flAimErrSince = 0.0f;
-	m_flAimErrNext = 0.0f;
-	m_vAimBaseErr = Vector(0.0f, 0.0f, 0.0f);
+	m_look.cornerCache = EmpiresCombatAim::CornerCache();
+	m_look.aimErrTarget = -1;
+	m_look.aimErrSince = 0.0f;
+	m_look.aimErrNext = 0.0f;
+	m_look.aimBaseErr = Vector(0.0f, 0.0f, 0.0f);
 }
 
 // Diagnostic (tester 04.12.: "bots walking at the enemy tanks backwards"): real foot velocity against
@@ -161,12 +161,10 @@ void CBotEmpires::trackEmpiresWalkView(const CBotCmd& command)
 		int episodeLook = 0;
 	};
 	static WalkView s_walk[RCBOT_MAXPLAYERS];
-	if (gpGlobals == nullptr || engine == nullptr || m_pEdict == nullptr || m_pEdict->GetUnknown() == nullptr ||
-		!EmpiresBinaryOffsetsTrusted())
+	if (gpGlobals == nullptr || engine == nullptr || m_pEdict == nullptr || m_pEdict->IsFree())
 		return;
 	const int idx = engine->IndexOfEdict(m_pEdict);
-	const CBaseEntity* base = m_pEdict->GetUnknown()->GetBaseEntity();
-	if (idx <= 0 || idx >= RCBOT_MAXPLAYERS || base == nullptr)
+	if (idx <= 0 || idx >= RCBOT_MAXPLAYERS)
 		return;
 	WalkView& w = s_walk[idx];
 	const float now = gpGlobals->curtime;
@@ -180,7 +178,13 @@ void CBotEmpires::trackEmpiresWalkView(const CBotCmd& command)
 		return;
 	}
 	const bool onFoot = empiresInfantryLookContext() && !onLadder();
-	const Vector vel = *reinterpret_cast<const Vector*>(reinterpret_cast<const char*>(base) + 0x22c); // m_vecAbsVelocity
+	Vector vel(0.0f, 0.0f, 0.0f);
+	if (!CClassInterface::getVelocity(m_pEdict, &vel))
+	{
+		const CBaseEntity* base = m_pEdict->GetUnknown() != nullptr ? m_pEdict->GetUnknown()->GetBaseEntity() : nullptr;
+		if (base != nullptr && EmpiresBinaryOffsetsTrusted())
+			vel = *reinterpret_cast<const Vector*>(reinterpret_cast<const char*>(base) + 0x22c);
+	}
 	const float speed = vel.Length2D();
 	const bool walking = onFoot && speed > 60.0f && speed < 600.0f;
 	Vector fwd;
@@ -206,8 +210,8 @@ void CBotEmpires::trackEmpiresWalkView(const CBotCmd& command)
 				"skirmish=%d shaken=%d cover=%d order=%d lastseen=%.1f at=(%.0f %.0f %.0f)\n",
 				engine->GetPlayerUserId(m_pEdict), w.episodeSecs, w.episodeDist, g_szLookTaskToString[w.episodeLook], seen ? 1 : 0,
 				enemy != nullptr ? distanceFrom(enemy) : -1.0f,
-				enemy != nullptr && EmpiresVehiclePlayerVehicle(this, enemy) >= 0 ? 1 : 0, m_bSkirmishActive ? 1 : 0,
-				m_bShakenActive ? 1 : 0, now < m_flMeshCoverUntil ? 1 : 0, isEmpiresCommanderMoveActive() ? 1 : 0,
+				enemy != nullptr && EmpiresVehiclePlayerVehicle(this, enemy) >= 0 ? 1 : 0, m_skirmish.active ? 1 : 0,
+				m_shaken.active ? 1 : 0, now < m_hurtCover.meshCoverUntil ? 1 : 0, isEmpiresCommanderMoveActive() ? 1 : 0,
 				m_fLastSeeEnemy > 0.0f ? engine->Time() - m_fLastSeeEnemy : -1.0f,
 				getOrigin().x, getOrigin().y, getOrigin().z);
 		}
@@ -241,15 +245,22 @@ void CBotEmpires::faceEmpiresWalkDirection()
 	if (base == nullptr)
 		return;
 	const float now = engine->Time();
-	// Unknown binary (Windows): direction to the next route point, speed from the bot's own position check.
-	Vector vel = m_vMoveTo - getOrigin();
-	vel.z = 0.0f;
-	if (EmpiresBinaryOffsetsTrusted())
-		vel = *reinterpret_cast<const Vector*>(reinterpret_cast<const char*>(base) + 0x22c); // m_vecAbsVelocity
-	else if (vel.NormalizeInPlace() > 24.0f)
-		vel *= m_vVelocity.Length2D();
-	else
-		vel.Init();
+	// Portable velocity via m_vecVelocity[0] SendProp; fallback to +0x22c or route direction.
+	Vector vel(0.0f, 0.0f, 0.0f);
+	if (!CClassInterface::getVelocity(m_pEdict, &vel))
+	{
+		if (EmpiresBinaryOffsetsTrusted())
+			vel = *reinterpret_cast<const Vector*>(reinterpret_cast<const char*>(base) + 0x22c); // m_vecAbsVelocity
+		else
+		{
+			vel = m_vMoveTo - getOrigin();
+			vel.z = 0.0f;
+			if (vel.NormalizeInPlace() > 24.0f)
+				vel *= m_vVelocity.Length2D();
+			else
+				vel.Init();
+		}
+	}
 	const Vector eye = getEyePosition();
 	const Vector to = m_vLookAt - eye;
 
@@ -257,15 +268,15 @@ void CBotEmpires::faceEmpiresWalkDirection()
 	in.walking = empiresInfantryLookContext() && moveToIsValid() && !onLadder() && vel.Length2D() > 60.0f &&
 		lookAtIsValid() && to.Length2D() > 1.0f && m_iLookTask != LOOK_GROUND;
 	const bool seen = m_pEnemy.get() != nullptr && hasSomeConditions(CONDITION_SEE_CUR_ENEMY);
-	const bool ownRecent = m_pLastEnemy.get() != nullptr && !m_bEmpiresLastEnemyReported && m_fLastSeeEnemy > 0.0f &&
+	const bool ownRecent = m_pLastEnemy.get() != nullptr && !m_footCombat.lastEnemyReported && m_fLastSeeEnemy > 0.0f &&
 		now - m_fLastSeeEnemy < EmpiresLookLogic::kLastEnemyHoldSec;
-	const bool engaged = seen && m_bEmpiresCombatEngaged;
-	in.holdView = m_bSkirmishActive || m_bShakenActive || (engaged && distanceFrom(m_pEnemy.get()) < 900.0f);
+	const bool engaged = seen && m_footCombat.engaged;
+	in.holdView = m_skirmish.active || m_shaken.active || (engaged && distanceFrom(m_pEnemy.get()) < 900.0f);
 	in.fightTarget = engaged || (ownRecent && !seen) || (m_iLookTask == LOOK_HURT_ORIGIN && now < m_fLookSetTime);
 	in.actionTarget = seen || m_iLookTask == LOOK_VECTOR || m_iLookTask == LOOK_EDICT;
 	const float moveYaw = std::atan2(vel.y, vel.x) * EmpiresLookLogic::kRadToDeg;
 	in.lookOffMoveDeg = std::atan2(to.y, to.x) * EmpiresLookLogic::kRadToDeg - moveYaw;
-	if (!EmpiresLookLogic::StepWalkFace(m_walkFace, in, now))
+	if (!EmpiresLookLogic::StepWalkFace(m_look.walkFace, in, now))
 		return;
 	Vector dir(vel.x, vel.y, 0.0f);
 	dir.NormalizeInPlace();
@@ -291,13 +302,13 @@ bool CBotEmpires::handleCustomLookAtTask(const eLookTask lookTask, const float f
 	const bool sameTask = (m_iLookTask == lookTask);
 	const bool accept = (lookTask == LOOK_HURT_ORIGIN && m_iLookTask != LOOK_ENEMY) ||
 		EmpiresLookLogic::ShouldAcceptLookRequest(
-		m_eLookContentPriority,
-		m_flLookContentExpireAt,
+		m_look.contentPriority,
+		m_look.contentExpireAt,
 		newPri,
 		sameTask,
 		now,
-		m_lookHeadSteady.IsSteady(),
-		m_lookHeadSteady.SteadyDuration(now));
+		m_look.headSteady.IsSteady(),
+		m_look.headSteady.SteadyDuration(now));
 	if (!accept)
 		return true; // handled (rejected by content priority)
 
@@ -308,18 +319,18 @@ bool CBotEmpires::handleCustomLookAtTask(const eLookTask lookTask, const float f
 		resetEmpiresZoomIfNeeded("look-task", false);
 	}
 	m_iLookPriority = m_iMoveLookPriority;
-	m_eLookContentPriority = newPri;
+	m_look.contentPriority = newPri;
 	if (fTime > 0.0f)
 	{
 		m_fLookSetTime = now + fTime;
-		m_flLookContentExpireAt = now + fTime;
+		m_look.contentExpireAt = now + fTime;
 	}
 	else if (!sameTask)
 	{
 		// Keep a short hold window for urgent/important tasks unless explicitly timed.
 		const float hold = newPri >= EmpiresLookLogic::LookPriority::IMPORTANT ? 0.15f : 0.0f;
 		m_fLookSetTime = now + hold;
-		m_flLookContentExpireAt = now + hold;
+		m_look.contentExpireAt = now + hold;
 	}
 	return true;
 }
@@ -328,17 +339,17 @@ bool CBotEmpires::applyCustomLookAngles(const QAngle& requiredAngles, QAngle& vi
 {
 	// Etappe 4: Apply mortar & turret-rocket precision aim at the look layer so outgoing
 	// commands already carry the exact ballistic angles before alterOutgoingUserCmd().
-	if (m_flEmpiresTurretRocketUntil > 0.0f)
+	if (m_turretAttack.rocketUntil > 0.0f)
 	{
-		viewAngles.x = EmpiresActionArbitration::NormalizePitchDeg(m_qEmpiresTurretRocketAim.x);
-		viewAngles.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(m_qEmpiresTurretRocketAim.y);
+		viewAngles.x = EmpiresActionArbitration::NormalizePitchDeg(m_turretAttack.rocketAim.x);
+		viewAngles.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(m_turretAttack.rocketAim.y);
 		viewAngles.z = 0.0f;
 		return true;
 	}
-	if (isEmpiresMortarActionActive() && m_bEmpiresMortarAimRequested && m_bEmpiresMortarAimComputed)
+	if (isEmpiresMortarActionActive() && m_mortar.aimRequested && m_mortar.aimComputed)
 	{
-		viewAngles.x = EmpiresActionArbitration::NormalizePitchDeg(m_qEmpiresMortarAimAngles.x);
-		viewAngles.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(m_qEmpiresMortarAimAngles.y);
+		viewAngles.x = EmpiresActionArbitration::NormalizePitchDeg(m_mortar.aimAngles.x);
+		viewAngles.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(m_mortar.aimAngles.y);
 		viewAngles.z = 0.0f;
 		return true;
 	}
@@ -347,9 +358,9 @@ bool CBotEmpires::applyCustomLookAngles(const QAngle& requiredAngles, QAngle& vi
 
 	const float now = engine->Time();
 	float dt = gpGlobals != nullptr && gpGlobals->frametime > 0.0005f ? gpGlobals->frametime : 0.015f;
-	if (m_flLookSpringLastTime > 0.0f && now > m_flLookSpringLastTime)
-		dt = (std::min)(now - m_flLookSpringLastTime, 0.1f);
-	m_flLookSpringLastTime = now;
+	if (m_look.springLastTime > 0.0f && now > m_look.springLastTime)
+		dt = (std::min)(now - m_look.springLastTime, 0.1f);
+	m_look.springLastTime = now;
 
 	const bool combat = (m_iLookTask == LOOK_ENEMY) ||
 		(m_pEnemy.get() != nullptr && hasSomeConditions(CONDITION_SEE_CUR_ENEMY));
@@ -382,12 +393,12 @@ bool CBotEmpires::applyCustomLookAngles(const QAngle& requiredAngles, QAngle& vi
 
 	float pitch = viewAngles.x;
 	float yaw = viewAngles.y;
-	EmpiresLookLogic::StepViewAngles(m_lookPitchSpring, m_lookYawSpring,
+	EmpiresLookLogic::StepViewAngles(m_look.pitchSpring, m_look.yawSpring,
 		pitch, yaw, targetPitch, targetYaw, dt, combat, urgent, skill01, freezePitch);
 
 	viewAngles.x = pitch;
 	viewAngles.y = yaw;
-	m_lookHeadSteady.Update(now, dt, pitch, yaw);
+	m_look.headSteady.Update(now, dt, pitch, yaw);
 	return true;
 }
 
@@ -438,7 +449,7 @@ bool CBotEmpires::resolveEmpiresRealisticLookVector()
 			(m_iLookTask == LOOK_AROUND && navMoving))
 		{
 			// Own recent LOS loss: hold the last seen spot (or corner toward it) at chest height for 2.5 s.
-			const bool selfSighted = m_pLastEnemy.get() != nullptr && !m_bEmpiresLastEnemyReported;
+			const bool selfSighted = m_pLastEnemy.get() != nullptr && !m_footCombat.lastEnemyReported;
 			const float lastDist2D = selfSighted ? (m_vLastSeeEnemy - origin).Length2D() : 0.0f;
 			if (EmpiresLookLogic::ShouldHoldLastEnemyLook(selfSighted, now, m_fLastSeeEnemy,
 				EmpiresLookLogic::kLastEnemyHoldSec, lastDist2D))
@@ -455,8 +466,8 @@ bool CBotEmpires::resolveEmpiresRealisticLookVector()
 			Vector lookTarget;
 			bool vertical = onLadder();
 			if (vertical || m_vVelocity.z > 48.0f)
-				m_flVerticalLookHoldUntil = now + 0.2f;
-			const bool verticalHeld = vertical || now < m_flVerticalLookHoldUntil;
+				m_look.verticalHoldUntil = now + 0.2f;
+			const bool verticalHeld = vertical || now < m_look.verticalHoldUntil;
 
 			if (RCBotNavMeshProvider::GetLookaheadTarget(this, EmpiresLookLogic::kDefaultNavLookaheadDist,
 				lookTarget, vertical))
@@ -466,9 +477,9 @@ bool CBotEmpires::resolveEmpiresRealisticLookVector()
 					// Already level-clamped by PickNavLookaheadPoint.
 				}
 				setLookAt(lookTarget);
-				if (gpGlobals != nullptr && gpGlobals->curtime >= m_flNavLookLogAt)
+				if (gpGlobals != nullptr && gpGlobals->curtime >= m_look.navLogAt)
 				{
-					m_flNavLookLogAt = gpGlobals->curtime + 10.0f;
+					m_look.navLogAt = gpGlobals->curtime + 10.0f;
 					QAngle want;
 					VectorAngles(lookTarget - eye, want);
 					CBotGlobals::fixFloatAngle(&want.x);
@@ -511,7 +522,7 @@ bool CBotEmpires::resolveEmpiresRealisticLookVector()
 		if (m_fLookAroundTime < now || facingWallNow)
 		{
 			// If we recently saw an enemy ourselves (< 20 s), check if we can hold them or their corner.
-			const bool hasRecentOwnThreat = m_pLastEnemy.get() != nullptr && !m_bEmpiresLastEnemyReported &&
+			const bool hasRecentOwnThreat = m_pLastEnemy.get() != nullptr && !m_footCombat.lastEnemyReported &&
 				(now - m_fLastSeeEnemy) < 20.0f && (m_vLastSeeEnemy - origin).Length2D() > 64.0f;
 			float threatYaw = 0.0f;
 			if (hasRecentOwnThreat)
@@ -555,18 +566,18 @@ bool CBotEmpires::resolveEmpiresRealisticLookVector()
 			m_fLookAroundTime = now + randomFloat(3.0f, 5.0f);
 
 			if (facingWallNow)
-				++m_iSmartIdleWallPicks;
+				++m_look.smartIdleWallPicks;
 			else
-				++m_iSmartIdleOpenPicks;
+				++m_look.smartIdleOpenPicks;
 
-			if (gpGlobals != nullptr && gpGlobals->curtime >= m_flSmartIdleLogAt)
+			if (gpGlobals != nullptr && gpGlobals->curtime >= m_look.smartIdleLogAt)
 			{
-				m_flSmartIdleLogAt = gpGlobals->curtime + 30.0f;
+				m_look.smartIdleLogAt = gpGlobals->curtime + 30.0f;
 				RCBOT_DIAG("[RCBOT2] smart-idle-look userid=%d wall_escapes=%d open_picks=%d cur_clear=%.0f chosen_yaw=%.0f\n",
-					engine->GetPlayerUserId(m_pEdict), m_iSmartIdleWallPicks, m_iSmartIdleOpenPicks,
+					engine->GetPlayerUserId(m_pEdict), m_look.smartIdleWallPicks, m_look.smartIdleOpenPicks,
 					currentClear, chosenYaw);
-				m_iSmartIdleWallPicks = 0;
-				m_iSmartIdleOpenPicks = 0;
+				m_look.smartIdleWallPicks = 0;
+				m_look.smartIdleOpenPicks = 0;
 			}
 		}
 		setLookAt(m_vLookAroundOffset);
@@ -598,48 +609,48 @@ void CBotEmpires::tickEmpiresTacticalReload()
 		return;
 
 	const int wid = weapon->getID();
-	if (wid >= 0 && wid < kEmpiresMaxTrackedWeapons && clip1 > m_iMaxClipSeen[wid])
-		m_iMaxClipSeen[wid] = clip1;
+	if (wid >= 0 && wid < kEmpiresMaxTrackedWeapons && clip1 > m_look.maxClipSeen[wid])
+		m_look.maxClipSeen[wid] = clip1;
 
 	const float now = engine->Time();
-	if (now < m_flTacticalReloadNextCheck)
+	if (now < m_look.tacticalReloadNextCheck)
 		return;
-	m_flTacticalReloadNextCheck = now + 0.5f;
+	m_look.tacticalReloadNextCheck = now + 0.5f;
 
 	const bool hasVisibleEnemy = m_pEnemy.get() != nullptr && hasSomeConditions(CONDITION_SEE_CUR_ENEMY);
 	const float sinceEnemy = m_fLastSeeEnemy > 0.0f ? (now - m_fLastSeeEnemy) : 100.0f;
-	const bool busyAction = m_iAmmoCrateStage != 0 || m_deploy.stage != 0 ||
-		m_iEmpiresBuildingActionMode != 0 || m_iReviveTarget != 0 || m_iHealTarget != 0 ||
-		m_bHealAttacking || m_bWreckClearAttacking || isEmpiresMortarActionActive() ||
+	const bool busyAction = m_ammoCrate.stage != 0 || m_deploy.stage != 0 ||
+		m_buildingAttack.mode != 0 || m_revive.target != 0 || m_heal.target != 0 ||
+		m_heal.attacking || m_wreckClear.attacking || isEmpiresMortarActionActive() ||
 		isEmpiresScoutBinocularActionActive() || isEmpiresEngineerBuildActionActive() ||
 		isEmpiresEngineerRepairActionActive() || isEmpiresMineActionActive() ||
-		m_iCommanderEntryStage != 0 || m_iCommanderBuildStage != 0 ||
+		m_commanderEntry.stage != 0 || m_commanderBuild.stage != 0 ||
 		isEmpiresCommanderMoveActive();
 	const bool meleeOrExplosive = weapon->isMelee() || weapon->isExplosive() || weapon->isSpecial();
-	const int maxClip = (wid >= 0 && wid < kEmpiresMaxTrackedWeapons) ? m_iMaxClipSeen[wid] : 0;
+	const int maxClip = (wid >= 0 && wid < kEmpiresMaxTrackedWeapons) ? m_look.maxClipSeen[wid] : 0;
 	int primaryAmmoType = -1, secondaryAmmoType = -1;
 	CClassInterface::getAmmoTypes(activeEdict, &primaryAmmoType, &secondaryAmmoType);
 	const int reserve = primaryAmmoType >= 0 ? getAmmo(primaryAmmoType) : weapon->getAmmo(this);
 
-	if (m_tacticalReloadGuard.IsBlocked(wid, clip1, now))
+	if (m_look.tacticalReloadGuard.IsBlocked(wid, clip1, now))
 		return;
 
 	if (EmpiresLookLogic::ShouldTacticalReload(hasVisibleEnemy, sinceEnemy, clip1, maxClip,
 		reserve, busyAction, meleeOrExplosive))
 	{
-		if (m_tacticalReloadGuard.NoteAttempt(wid, clip1, now))
+		if (m_look.tacticalReloadGuard.NoteAttempt(wid, clip1, now))
 		{
 			RCBOT_DIAG("[RCBOT2] stall-escalate who=tactical-reload stage=1 reason=clip-unchanged userid=%d weapon=%s clip=%d/%d reserve=%d\n",
 				engine->GetPlayerUserId(m_pEdict), weapon->getWeaponInfo()->getWeaponName(),
 				clip1, maxClip, reserve);
-			m_flTacticalReloadNextCheck = now + 3.0f;
+			m_look.tacticalReloadNextCheck = now + 3.0f;
 			return;
 		}
 		if (m_pButtons != nullptr && m_pButtons->canPressButton(IN_RELOAD))
 			m_pButtons->holdButton(IN_RELOAD, 0.0f, 0.2f);
 		else
 			reload();
-		m_flTacticalReloadNextCheck = now + 3.0f;
+		m_look.tacticalReloadNextCheck = now + 3.0f;
 		RCBOT_DIAG("[RCBOT2] tactical-reload userid=%d weapon=%s clip=%d/%d reserve=%d quiet=%.1f\n",
 			engine->GetPlayerUserId(m_pEdict), weapon->getWeaponInfo()->getWeaponName(),
 			clip1, maxClip, reserve, sinceEnemy);
@@ -693,29 +704,29 @@ bool CBotEmpires::empiresCombatFireReady(edict_t* pEnemy, CBotWeapon* pWeapon)
 
 	const bool melee = pWeapon->isMelee();
 	const bool scoped = pWeapon->getWeaponInfo()->isScoped();
-	const float offElapsed = m_flCombatOffTargetSince >= 0.0f ? (now - m_flCombatOffTargetSince) : 0.0f;
+	const float offElapsed = m_look.combatOffTargetSince >= 0.0f ? (now - m_look.combatOffTargetSince) : 0.0f;
 
 	if (!EmpiresLookLogic::ShouldAllowCombatFire(dist2D, viewDot, enemyDot, offElapsed, melee, scoped))
 	{
-		if (m_flCombatOffTargetSince < 0.0f)
-			m_flCombatOffTargetSince = now;
-		m_flCombatBurstStart = -1.0f;
-		if (gpGlobals != nullptr && gpGlobals->curtime >= m_flCombatPolishLogAt)
+		if (m_look.combatOffTargetSince < 0.0f)
+			m_look.combatOffTargetSince = now;
+		m_look.combatBurstStart = -1.0f;
+		if (gpGlobals != nullptr && gpGlobals->curtime >= m_look.combatPolishLogAt)
 		{
-			m_flCombatPolishLogAt = gpGlobals->curtime + 5.0f;
+			m_look.combatPolishLogAt = gpGlobals->curtime + 5.0f;
 			RCBOT_DIAG("[RCBOT2] fire-hold userid=%d reason=align dist=%.0f dot=%.3f enemy_dot=%.2f\n",
 				engine->GetPlayerUserId(m_pEdict), dist2D, viewDot, enemyDot);
 		}
 		return false;
 	}
 
-	m_flCombatOffTargetSince = -1.0f;
+	m_look.combatOffTargetSince = -1.0f;
 
 	// Long-range automatic burst cadence (> 750 HU): short recoil pause to improve hit rate.
 	const bool automatic = pWeapon->mustHoldAttack() && !melee && !pWeapon->isExplosive();
-	if (m_flCombatBurstStart < 0.0f)
-		m_flCombatBurstStart = now;
-	if (EmpiresLookLogic::ShouldPauseForLongRangeBurst(dist2D, automatic, scoped, now - m_flCombatBurstStart))
+	if (m_look.combatBurstStart < 0.0f)
+		m_look.combatBurstStart = now;
+	if (EmpiresLookLogic::ShouldPauseForLongRangeBurst(dist2D, automatic, scoped, now - m_look.combatBurstStart))
 		return false;
 
 	return true;
@@ -732,21 +743,21 @@ bool CBotEmpires::bendEmpiresLosToCorner(const Vector& eye, const Vector& target
 	const EmpiresCombatAim::Vec3 t{ target.x, target.y, target.z };
 	bool found = false;
 	EmpiresCombatAim::Vec3 r;
-	if (!EmpiresCombatAim::CornerCacheLookup(m_cornerCache, now, e, t, found, r))
+	if (!EmpiresCombatAim::CornerCacheLookup(m_look.cornerCache, now, e, t, found, r))
 	{
 		Vector corner = target;
 		found = BendLineOfSightToCorner(m_pEdict, eye, target, corner);
 		r = EmpiresCombatAim::Vec3{ corner.x, corner.y, corner.z };
-		EmpiresCombatAim::CornerCacheStore(m_cornerCache, now, e, t, found, r);
+		EmpiresCombatAim::CornerCacheStore(m_look.cornerCache, now, e, t, found, r);
 	}
 	if (found)
 		out = Vector(r.x, r.y, r.z);
-	if (gpGlobals != nullptr && gpGlobals->curtime >= m_flCornerCacheLogAt)
+	if (gpGlobals != nullptr && gpGlobals->curtime >= m_look.cornerCacheLogAt)
 	{
-		m_flCornerCacheLogAt = gpGlobals->curtime + 30.0f;
+		m_look.cornerCacheLogAt = gpGlobals->curtime + 30.0f;
 		RCBOT_DIAG("[RCBOT2] corner-cache userid=%d hits=%d misses=%d\n", engine->GetPlayerUserId(m_pEdict),
-			m_cornerCache.hits, m_cornerCache.misses);
-		m_cornerCache.hits = m_cornerCache.misses = 0;
+			m_look.cornerCache.hits, m_look.cornerCache.misses);
+		m_look.cornerCache.hits = m_look.cornerCache.misses = 0;
 	}
 	return found;
 }
@@ -800,13 +811,13 @@ void CBotEmpires::modAim(edict_t* pEntity, Vector& v_origin, Vector* v_desired_o
 	};
 
 	// Base error: resampled every 0.3 s (slow drift), smaller the longer the bot holds this target.
-	if (index != m_iAimErrTarget)
+	if (index != m_look.aimErrTarget)
 	{
-		m_iAimErrTarget = index;
-		m_flAimErrSince = now;
-		m_flAimErrNext = 0.0f;
+		m_look.aimErrTarget = index;
+		m_look.aimErrSince = now;
+		m_look.aimErrNext = 0.0f;
 	}
-	if (now >= m_flAimErrNext || now < m_flAimErrSince)
+	if (now >= m_look.aimErrNext || now < m_look.aimErrSince)
 	{
 		bool scopedSteady = false;
 		if (weapon != nullptr && weapon->getWeaponInfo() != nullptr && weapon->getWeaponInfo()->isScoped() &&
@@ -816,12 +827,12 @@ void CBotEmpires::modAim(edict_t* pEntity, Vector& v_origin, Vector* v_desired_o
 			scopedSteady = readEmpiresEntityBoolProperty(weapon->getWeaponEntity(), "m_bInIronSights", scoped) && scoped;
 		}
 		const float degrees = EmpiresCombatAim::BaseErrorDegrees(skill,
-			EmpiresCombatAim::SettleFactor(now - m_flAimErrSince), scopedSteady);
+			EmpiresCombatAim::SettleFactor(now - m_look.aimErrSince), scopedSteady);
 		const float radius = EmpiresCombatAim::BaseErrorLinear(degrees, fDist) * EmpiresCombatAim::kBellScale;
-		m_vAimBaseErr = Vector(bell() * radius, bell() * radius, bell() * radius);
-		m_flAimErrNext = now + EmpiresCombatAim::kBaseErrorResampleSeconds;
+		m_look.aimBaseErr = Vector(bell() * radius, bell() * radius, bell() * radius);
+		m_look.aimErrNext = now + EmpiresCombatAim::kBaseErrorResampleSeconds;
 	}
-	const Vector baseErr = melee ? Vector(0.0f, 0.0f, 0.0f) : m_vAimBaseErr * errorScale;
+	const Vector baseErr = melee ? Vector(0.0f, 0.0f, 0.0f) : m_look.aimBaseErr * errorScale;
 
 	v_desired_offset->x = EmpiresCombatAim::MovementError(bell(), rel.x, distFactor, v_size.x) * errorScale + baseErr.x;
 	v_desired_offset->y = EmpiresCombatAim::MovementError(bell(), rel.y, distFactor, v_size.y) * errorScale + baseErr.y;
@@ -829,13 +840,13 @@ void CBotEmpires::modAim(edict_t* pEntity, Vector& v_origin, Vector* v_desired_o
 	v_desired_offset->z += headOffset * skill + randomFloat(0.0f, 1.0f - skill) * headOffset * errorScale;
 
 	if (guidedRocket)
-		++m_iAimSteadyRocket;
-	if (gpGlobals->curtime >= m_flAimLogAt)
+		++m_look.aimSteadyRocket;
+	if (gpGlobals->curtime >= m_look.aimLogAt)
 	{
-		m_flAimLogAt = gpGlobals->curtime + 30.0f;
+		m_look.aimLogAt = gpGlobals->curtime + 30.0f;
 		RCBOT_DIAG("[RCBOT2] aim-v2 userid=%d target=%d dist=%.0f base=%.1f settle=%.2f steady_rpg=%d\n",
-			engine->GetPlayerUserId(m_pEdict), index, fDist, m_vAimBaseErr.Length(), now - m_flAimErrSince,
-			m_iAimSteadyRocket);
-		m_iAimSteadyRocket = 0;
+			engine->GetPlayerUserId(m_pEdict), index, fDist, m_look.aimBaseErr.Length(), now - m_look.aimErrSince,
+			m_look.aimSteadyRocket);
+		m_look.aimSteadyRocket = 0;
 	}
 }
