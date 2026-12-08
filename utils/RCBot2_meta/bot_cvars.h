@@ -184,6 +184,7 @@ extern ConVar rcbot_empires_tank_escort;
 extern ConVar rcbot_empires_humans_first;
 extern ConVar rcbot_empires_buddy_wait;
 extern ConVar rcbot_empires_personalities;
+extern ConVar rcbot_empires_squad_doctrine;
 extern ConVar rcbot_empires_tactical_callouts;
 extern ConVar rcbot_empires_scout_hide;
 extern ConVar rcbot_empires_road_mines;

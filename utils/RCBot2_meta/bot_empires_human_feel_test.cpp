@@ -344,6 +344,76 @@ int main()
 			"jumps directly when focus is > 4500 HU away (minimap click)");
 	}
 
+	// Etappe C2 (Teil-Commit 2): Sector prefix stripping, chat tick debouncing & epoch-guarded comm kick-votes.
+	{
+		// 1. Empires map-sector prefixes like (A4), (C3), (B12), (D-4), [A4] stripped cleanly.
+		Check(NormalizeChatCommand("(A4) ammo") == "ammo", "C2-CHAT-1 strips (A4) prefix before ammo");
+		Check(NormalizeChatCommand("\"(C3): !sl\"") == "!sl", "C2-CHAT-2 strips quoted (C3): prefix before !sl");
+		Check(NormalizeChatCommand("(B12) - revive") == "revive", "C2-CHAT-3 strips (B12) - prefix");
+		Check(NormalizeChatCommand("[D-4] Need Ammo") == "need ammo", "C2-CHAT-4 strips [D-4] prefix and lowercases");
+		Check(NormalizeChatCommand("(A4)").empty(), "C2-CHAT-5 bare sector prefix normalizes empty");
+		Check(NormalizeChatCommand("(hello) ammo") == "(hello) ammo", "C2-CHAT-6 non-sector parenthetical untouched");
+		Check(NormalizeChatCommand("(123) ammo") == "(123) ammo", "C2-CHAT-7 digits-only parenthetical untouched");
+		Check(NormalizeChatCommand("(A) ammo") == "(a) ammo", "C2-CHAT-8 letter-only parenthetical untouched");
+		Check(IsVehicleHandoverChatCommand("(A4) drive") &&
+			IsVehicleHandoverChatCommand("\"(C3) Let me drive\"") &&
+			!IsVehicleHandoverChatCommand("(hello) drive"),
+			"C2-CHAT-9 vehicle handover command accepts sector prefixes and rejects non-sector prefixes");
+
+		// 2. Chat dispatch debouncer deduplicates same-tick / minimal-window forwarding duplicates.
+		ChatDispatchDebouncer db;
+		Check(db.shouldAccept(7, "squad:revive", 500, 10.00f), "C2-DEDUPE-1 first dispatch accepted");
+		Check(!db.shouldAccept(7, "squad:revive", 500, 10.00f), "C2-DEDUPE-2 identical same-tick dispatch suppressed");
+		Check(!db.shouldAccept(7, "squad:revive", 501, 10.05f), "C2-DEDUPE-3 forwarding dispatch inside minimal window suppressed");
+		Check(db.shouldAccept(7, "ammo", 500, 10.00f), "C2-DEDUPE-4 different command by same sender on same tick accepted");
+		Check(db.shouldAccept(8, "squad:revive", 500, 10.00f), "C2-DEDUPE-5 same command by different sender on same tick accepted");
+		Check(db.shouldAccept(7, "squad:revive", 520, 10.25f), "C2-DEDUPE-6 same command accepted after debounce window");
+		Check(db.shouldAccept(7, "squad:revive", 10, 1.00f), "C2-DEDUPE-7 map-change tick/time rollback accepted cleanly");
+		db.reset();
+		Check(db.shouldAccept(7, "squad:revive", 10, 1.00f), "C2-DEDUPE-8 reset clears debouncer history");
+
+		// 3. Epoch-guarded Commander kick-vote tracker.
+		CommanderKickVoteTracker kv;
+		std::uint64_t bot1Token = 0;
+		std::uint64_t bot2Token = 0;
+		// No commander seated -> votes ignored.
+		Check(!kv.recordHumanVote(101, 0, 2, 10.0f) && kv.count == 0,
+			"C2-KICK-1 kick vote ignored when no commander is seated");
+		// 1 of 3 humans votes against Commander 10 -> not yet majority.
+		Check(!kv.recordHumanVote(101, 10, 3, 20.0f) && kv.count == 1 && kv.commanderUserId == 10,
+			"C2-KICK-2 1/3 human vote recorded without triggering yet");
+		// Same human voting twice does not double-count.
+		Check(!kv.recordHumanVote(101, 10, 3, 21.0f) && kv.count == 1,
+			"C2-KICK-3 duplicate vote from same human ignored");
+		// 2nd human votes against Commander 10 -> 2/3 >= 50% triggers bot follow-vote!
+		Check(kv.recordHumanVote(102, 10, 3, 22.0f) && kv.isHoldoffActive(22.0f),
+			"C2-KICK-4 2/3 human votes triggers bot follow-vote wave");
+		Check(kv.shouldBotFollowVote(bot1Token, 10, 23.0f),
+			"C2-KICK-5 bot1 follows kick vote once for Commander 10");
+		Check(!kv.shouldBotFollowVote(bot1Token, 10, 23.5f),
+			"C2-KICK-6 bot1 does not double-vote in same wave");
+		// Commander 10 leaves the CV -> seat epoch bumps, votes & in-flight bot follow cancel immediately!
+		const std::uint64_t epochBeforeLeave = kv.seatEpoch;
+		Check(!kv.shouldBotFollowVote(bot2Token, 0, 24.0f) &&
+			kv.seatEpoch > epochBeforeLeave && kv.count == 0 && kv.commanderUserId == 0,
+			"C2-KICK-7 leaving CV expires prior votes and cancels in-flight bot follow immediately");
+		// Holdoff stays active briefly so auto-commander does not instantly jump back in.
+		Check(kv.isHoldoffActive(24.0f), "C2-KICK-8 auto-commander holdoff persists briefly after vote-out");
+		// New Commander 20 enters CV -> fresh seat epoch; 1/3 vote does NOT inherit old votes from Commander 10!
+		Check(!kv.recordHumanVote(103, 20, 3, 26.0f) && kv.count == 1 && kv.commanderUserId == 20,
+			"C2-KICK-9 new Commander 20 starts with clean vote slate (no carryover from Commander 10)");
+		// 2nd fresh human vote against Commander 20 triggers cleanly even within old Commander 10's holdoff!
+		Check(kv.recordHumanVote(101, 20, 3, 27.0f),
+			"C2-KICK-10 fresh >=50% votes against new Commander 20 works in its new seat epoch");
+		// Direct swap Commander 20 -> Commander 30 immediately cancels pending bot vote for Commander 20!
+		Check(!kv.shouldBotFollowVote(bot2Token, 30, 28.0f) && kv.count == 0 && kv.commanderUserId == 30,
+			"C2-KICK-11 direct commander swap 20->30 immediately cancels pending bot follow-votes");
+		// Re-entering same Commander 30 after vacancy (30 -> 0 -> 30) starts a fresh seat epoch.
+		Check(!kv.recordHumanVote(101, 30, 3, 30.0f) && kv.count == 1, "C2-KICK-12a vote recorded for Commander 30");
+		Check(kv.syncCommander(0, 31.0f) && kv.count == 0, "C2-KICK-12b Commander 30 leaves CV");
+		Check(kv.syncCommander(30, 32.0f) && kv.count == 0, "C2-KICK-12c Commander 30 re-enters in fresh seat epoch");
+	}
+
 	if (g_failures == 0)
 		std::printf("human feel tests PASS\n");
 	return g_failures == 0 ? 0 : 1;

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -322,5 +323,77 @@ inline bool NeedsLedgeCrouchJump(float stepDz, float dist2D)
 {
 	return stepDz > 36.0f && stepDz <= 66.0f && dist2D < 96.0f;
 }
+
+// Stack-backed pointer deduplication set for local NavMesh spatial-grid queries.
+// Avoids mutating CNavArea::m_nearNavSearchMarker across areas (zero dirty cache
+// lines, re-entrant, immune to static searchMarker collisions across query types).
+class LocalVisitedPointerSet
+{
+public:
+	static constexpr std::size_t kInlineCapacity = 256u; // power of 2
+	static constexpr std::size_t kInlineMask = kInlineCapacity - 1u;
+	static constexpr std::size_t kInlineLoadLimit = 160u;
+
+	LocalVisitedPointerSet() = default;
+	LocalVisitedPointerSet(const LocalVisitedPointerSet&) = delete;
+	LocalVisitedPointerSet& operator=(const LocalVisitedPointerSet&) = delete;
+
+	bool Insert(const void* ptr)
+	{
+		if (ptr == nullptr)
+			return false;
+		if (!m_useOverflow)
+		{
+			std::size_t slot = HashPtr(ptr) & kInlineMask;
+			for (;;)
+			{
+				const void* cur = m_inline[slot];
+				if (cur == ptr)
+					return false;
+				if (cur == nullptr)
+				{
+					if (m_inlineCount < kInlineLoadLimit)
+					{
+						m_inline[slot] = ptr;
+						++m_inlineCount;
+						return true;
+					}
+					SpillToOverflow();
+					break;
+				}
+				slot = (slot + 1u) & kInlineMask;
+			}
+		}
+		return m_overflow.insert(ptr).second;
+	}
+
+	bool Overflowed() const { return m_useOverflow; }
+
+private:
+	static std::size_t HashPtr(const void* ptr)
+	{
+		std::uintptr_t v = reinterpret_cast<std::uintptr_t>(ptr);
+		v ^= v >> 16;
+		v *= 0x45d9f3bu;
+		v ^= v >> 16;
+		return static_cast<std::size_t>(v);
+	}
+
+	void SpillToOverflow()
+	{
+		m_useOverflow = true;
+		m_overflow.reserve(kInlineCapacity * 2u);
+		for (std::size_t i = 0; i < kInlineCapacity; ++i)
+		{
+			if (m_inline[i] != nullptr)
+				m_overflow.insert(m_inline[i]);
+		}
+	}
+
+	const void* m_inline[kInlineCapacity] = {};
+	std::size_t m_inlineCount = 0u;
+	bool m_useOverflow = false;
+	std::unordered_set<const void*> m_overflow;
+};
 
 } // namespace RCBotNavPerf

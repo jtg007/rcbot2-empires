@@ -31,6 +31,9 @@ int main()
 	Check(ParseWord("targets") == Kind::Targets && ParseWord("tar") == Kind::Targets && ParseWord("orders") == Kind::Orders &&
 		ParseWord("research") == Kind::Research && ParseWord("\"!rec\"") == Kind::Recycle && ParseWord("record") == Kind::None,
 		"words without a building");
+	Check(ParseWord("(A4) rax") == Kind::Barracks && ParseWord("\"(C3): vf\"") == Kind::VehicleFactory &&
+		ParseWord("(B12) !rec") == Kind::Recycle && ParseWord("(hello) rax") == Kind::None,
+		"sector-prefixed build requests");
 	Check(MenuKind(1) == Kind::Targets && MenuKind(2) == Kind::Refinery && MenuKind(8) == Kind::Wall && MenuKind(9) == Kind::Radar &&
 		MenuKind(0) == Kind::None && MenuKind(10) == Kind::None && MenuKind(-1) == Kind::None, "SquadControl menu");
 

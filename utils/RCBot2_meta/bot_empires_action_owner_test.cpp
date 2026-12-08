@@ -1315,6 +1315,31 @@ void testBuildCoverSprintAndShelteredRepairZeroConflictZeroClobber()
 		assert(eval.activeCount == 2);
 		assert(eval.owner == EmpiresActionOwner::BUILD_ASSIGNMENT);
 	}
+
+	// 4) Etappe C2: HEAL_REVIVE kit-deploy work holds engineer kit (!allowsFootWeapons) and suppresses sprint,
+	//    while walking to the body keeps firearms enabled; preemption clears reviveKitWork cleanly.
+	{
+		StateSnapshot sWalk;
+		sWalk.reviveActive = true;
+		sWalk.reviveKitWork = false;
+		const EvaluationResult evalWalk = Evaluate(sWalk);
+		assert(!evalWalk.hasConflict);
+		assert(evalWalk.owner == EmpiresActionOwner::HEAL_REVIVE);
+		assert(evalWalk.capabilities.allowsFootWeapons);
+
+		StateSnapshot sKit;
+		sKit.reviveActive = true;
+		sKit.reviveKitWork = true;
+		const EvaluationResult evalKit = Evaluate(sKit);
+		assert(!evalKit.hasConflict);
+		assert(evalKit.owner == EmpiresActionOwner::HEAL_REVIVE);
+		assert(!evalKit.capabilities.allowsFootWeapons);
+		assert((evalKit.capabilities.allowedButtonsMask & kSpeed) == 0u);
+		assert((evalKit.capabilities.blockedButtonsMask & kSpeed) != 0u);
+
+		ClearCompetingEngineerModes(sKit, EmpiresActionOwner::VEHICLE);
+		assert(!sKit.reviveActive && !sKit.reviveKitWork);
+	}
 }
 
 int main()

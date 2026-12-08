@@ -696,18 +696,278 @@ inline bool ShouldHandoverVehicleToHuman(bool enabled, bool isCommanderCV, int c
 		humanInSeatSeconds >= kHumanVehicleAutoHandoverSeconds;
 }
 
-inline bool IsVehicleHandoverChatCommand(const char* rawText)
+// =============================================================================
+// Etappe C2: Empires chat sector-prefix stripping, tick debouncing &
+//            epoch-guarded Commander kick-vote tracker
+// =============================================================================
+
+// Strips leading quotes/whitespace and optional Empires map-sector coordinate
+// prefixes such as "(A4) ", "(C3): ", "(B12) ", "(D-4) ", or "[A4] " while
+// leaving non-sector parenthetical text like "(hello)" untouched.
+inline const char* StripLeadingSectorPrefix(const char* rawText)
 {
 	if (rawText == nullptr)
-		return false;
-	std::string s(rawText);
-	while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '"'))
-		s.erase(s.begin());
-	while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '"' || s.back() == '\r' || s.back() == '\n'))
+		return "";
+	const char* p = rawText;
+	while (*p == ' ' || *p == '\t' || *p == '"' || *p == '\'')
+		++p;
+	for (int pass = 0; pass < 2; ++pass)
+	{
+		const char open = *p;
+		const char close = open == '(' ? ')' : (open == '[' ? ']' : '\0');
+		if (close == '\0')
+			break;
+		const char* q = p + 1;
+		while (*q == ' ' || *q == '\t')
+			++q;
+		int letters = 0;
+		while (letters < 2 && ((*q >= 'A' && *q <= 'Z') || (*q >= 'a' && *q <= 'z')))
+		{
+			++q;
+			++letters;
+		}
+		if (letters == 0)
+			break;
+		if (*q == '-' || *q == ' ')
+			++q;
+		int digits = 0;
+		while (digits < 2 && (*q >= '0' && *q <= '9'))
+		{
+			++q;
+			++digits;
+		}
+		if (digits == 0)
+			break;
+		while (*q == ' ' || *q == '\t')
+			++q;
+		if (*q != close)
+			break;
+		++q; // consume ')' or ']'
+		while (*q == ' ' || *q == '\t')
+			++q;
+		if ((*q == ':' || *q == '-') &&
+			(q[1] == ' ' || q[1] == '\t' || q[1] == '\0' || q[1] == '"' || q[1] == '\''))
+		{
+			++q;
+			while (*q == ' ' || *q == '\t')
+				++q;
+		}
+		p = q;
+	}
+	return p;
+}
+
+inline std::string NormalizeChatCommand(const char* rawText)
+{
+	std::string s;
+	if (rawText == nullptr)
+		return s;
+	const char* p = StripLeadingSectorPrefix(rawText);
+	while (*p != '\0')
+	{
+		s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+		++p;
+	}
+	while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' ||
+		s.back() == '\n' || s.back() == '"' || s.back() == '\''))
+	{
 		s.pop_back();
-	for (char& ch : s)
-		if (ch >= 'A' && ch <= 'Z')
-			ch = static_cast<char>(ch - 'A' + 'a');
+	}
+	return s;
+}
+
+inline std::uint32_t HashNormalizedChat(const char* normalizedText)
+{
+	std::uint32_t h = 2166136261u;
+	if (normalizedText == nullptr)
+		return h;
+	for (const char* p = normalizedText; *p != '\0'; ++p)
+	{
+		h ^= static_cast<unsigned char>(*p);
+		h *= 16777619u;
+	}
+	return h;
+}
+
+constexpr float kChatDispatchDebounceSeconds = 0.15f;
+
+// Deduplicates identical normalized chat dispatches from the same sender
+// within the same server tick or minimal forwarding window (e.g. SquadControl
+// forwarding say_team -> say_squad). Fixed-capacity ring buffer, zero heap
+// allocations, resilient to map-change clock/tick rollbacks.
+struct ChatDispatchDebouncer
+{
+	static constexpr int kCapacity = 16;
+	struct Entry
+	{
+		int senderUserId = -1;
+		std::uint32_t textHash = 0u;
+		int tick = -1;
+		float time = -1000.0f;
+		bool used = false;
+	};
+	Entry entries[kCapacity];
+	int nextSlot = 0;
+
+	void reset()
+	{
+		for (int i = 0; i < kCapacity; ++i)
+			entries[i] = Entry{};
+		nextSlot = 0;
+	}
+
+	bool shouldAccept(int senderUserId, const char* normalizedText, int tick, float now,
+		float windowSeconds = kChatDispatchDebounceSeconds)
+	{
+		if (senderUserId <= 0 || normalizedText == nullptr || normalizedText[0] == '\0')
+			return false;
+		const std::uint32_t hash = HashNormalizedChat(normalizedText);
+		for (int i = 0; i < kCapacity; ++i)
+		{
+			Entry& e = entries[i];
+			if (!e.used || e.senderUserId != senderUserId || e.textHash != hash)
+				continue;
+			const bool sameTick = (tick >= 0 && e.tick == tick);
+			const bool withinWindow = (now >= e.time && (now - e.time) <= windowSeconds);
+			if (sameTick || withinWindow)
+				return false;
+			e.tick = tick;
+			e.time = now;
+			return true;
+		}
+		entries[nextSlot] = { senderUserId, hash, tick, now, true };
+		nextSlot = (nextSlot + 1) % kCapacity;
+		return true;
+	}
+};
+
+constexpr float kCommKickVoteWindowSeconds = 30.0f;
+constexpr float kCommKickBotFollowSeconds = 10.0f;
+constexpr float kCommKickHoldoffSeconds = 90.0f;
+
+// Couples recorded human emp_kick_commander votes and bot vote-follow waves to
+// an explicit Commander seat epoch (active commander userId + seat changes).
+// Whenever the current commander leaves the CV or another player takes the
+// seat, all prior kick votes and in-flight bot follow-votes expire at once.
+struct CommanderKickVoteTracker
+{
+	static constexpr int kMaxVoters = 16;
+
+	int commanderUserId = 0;
+	std::uint64_t seatEpoch = 0;
+	int voterUserIds[kMaxVoters] = {};
+	float voterTimes[kMaxVoters] = {};
+	int count = 0;
+	float holdoffUntil = 0.0f;
+	float botVoteUntil = 0.0f;
+	std::uint64_t botVoteSeatEpoch = 0;
+	int botVoteCommanderUserId = 0;
+	std::uint64_t voteToken = 0;
+
+	void reset()
+	{
+		commanderUserId = 0;
+		seatEpoch = 0;
+		for (int i = 0; i < kMaxVoters; ++i)
+		{
+			voterUserIds[i] = 0;
+			voterTimes[i] = 0.0f;
+		}
+		count = 0;
+		holdoffUntil = 0.0f;
+		botVoteUntil = 0.0f;
+		botVoteSeatEpoch = 0;
+		botVoteCommanderUserId = 0;
+		voteToken = 0;
+	}
+
+	bool syncCommander(int currentCommanderUserId, float now)
+	{
+		const int normUid = currentCommanderUserId > 0 ? currentCommanderUserId : 0;
+		if (holdoffUntil > now + 120.0f)
+			holdoffUntil = 0.0f;
+		if (botVoteUntil > now + 60.0f)
+			botVoteUntil = 0.0f;
+		if (normUid == commanderUserId)
+			return false;
+		commanderUserId = normUid;
+		++seatEpoch;
+		count = 0;
+		botVoteUntil = 0.0f;
+		botVoteSeatEpoch = 0;
+		botVoteCommanderUserId = 0;
+		return true;
+	}
+
+	bool recordHumanVote(int voterUserId, int currentCommanderUserId, int eligibleHumans, float now)
+	{
+		syncCommander(currentCommanderUserId, now);
+		if (voterUserId <= 0 || commanderUserId <= 0)
+			return false;
+
+		int writeIdx = 0;
+		bool alreadyVoted = false;
+		for (int i = 0; i < count; ++i)
+		{
+			if (voterTimes[i] <= now && now - voterTimes[i] <= kCommKickVoteWindowSeconds)
+			{
+				if (voterUserIds[i] == voterUserId)
+					alreadyVoted = true;
+				voterUserIds[writeIdx] = voterUserIds[i];
+				voterTimes[writeIdx] = voterTimes[i];
+				++writeIdx;
+			}
+		}
+		count = writeIdx;
+		if (alreadyVoted)
+			return false;
+		if (count < kMaxVoters)
+		{
+			voterUserIds[count] = voterUserId;
+			voterTimes[count] = now;
+			++count;
+		}
+		if (botVoteSeatEpoch == seatEpoch && (now < botVoteUntil || now < holdoffUntil))
+			return false;
+		const int denom = eligibleHumans > 1 ? eligibleHumans : 1;
+		if (count >= 1 && count * 2 >= denom)
+		{
+			holdoffUntil = now + kCommKickHoldoffSeconds;
+			botVoteUntil = now + kCommKickBotFollowSeconds;
+			botVoteSeatEpoch = seatEpoch;
+			botVoteCommanderUserId = commanderUserId;
+			++voteToken;
+			return true;
+		}
+		return false;
+	}
+
+	bool shouldBotFollowVote(std::uint64_t& botLastVoteToken, int currentCommanderUserId, float now)
+	{
+		syncCommander(currentCommanderUserId, now);
+		if (commanderUserId <= 0 || voteToken == 0)
+			return false;
+		if (now >= botVoteUntil)
+			return false;
+		if (botVoteSeatEpoch != seatEpoch || botVoteCommanderUserId != commanderUserId)
+			return false;
+		if (botLastVoteToken == voteToken)
+			return false;
+		botLastVoteToken = voteToken;
+		return true;
+	}
+
+	bool isHoldoffActive(float now)
+	{
+		if (holdoffUntil > now + 120.0f)
+			holdoffUntil = 0.0f;
+		return now < holdoffUntil;
+	}
+};
+
+inline bool IsVehicleHandoverChatCommand(const char* rawText)
+{
+	const std::string s = NormalizeChatCommand(rawText);
 	return s == "drive" || s == "!drive" || s == "/drive" ||
 		s == "mine" || s == "out" || s == "get out" ||
 		s == "exit" || s == "let me drive" || s == "swap";

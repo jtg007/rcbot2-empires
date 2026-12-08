@@ -183,6 +183,10 @@ std::map<std::pair<unsigned, unsigned>, float> s_infantryBlockedEdges;
 // Links permanently blocked for infantry only (e.g. <20 HU steep pedestrian curbs where infantry has
 // on_ground=0 and cannot jump, while vehicles roll right over them; never closes vehicle base gates).
 std::set<std::pair<unsigned, unsigned>> s_infantryPermanentBlockedEdges;
+// Etappe C2: Detour-proven observed infantry stuck edges. Strictly excluded in infantry A* Pass 1,
+// allowed with steep fallback penalty in Pass 2 if a proven detour later closes, and cleared on
+// LevelInit / LevelShutdown / CNavMesh::m_meshRevision changes.
+RCBotNavStuckBlock::ObservedInfantryEdgeRegistry s_observedInfantryEdges;
 // Links a vehicle got stuck on (infantry may still use them). When minHeight > 0,
 // the block is height-scoped (low-clearance overhang) so shorter chassis like Jeeps keep passing.
 struct VehicleEdgeBlock
@@ -210,9 +214,12 @@ unsigned s_vehHotEpoch = 0;
 constexpr float kWaterDepthStep = 8.0f;
 constexpr float kWaterDepthMax = 256.0f;
 
+void SyncNavCachesToMeshRevision();
+
 // Water depth over the area's floor at its centre, in kWaterDepthStep steps (0 = dry).
 float AreaWaterDepth(CNavArea* area)
 {
+	SyncNavCachesToMeshRevision();
 	if (area == nullptr || !area->IsUnderwater() || enginetrace == nullptr)
 		return 0.0f;
 	const unsigned id = area->GetID();
@@ -244,6 +251,40 @@ unsigned s_vehicleObstacleRemovedGen = 0;
 std::unordered_set<std::uint64_t> s_knownVehicleObstacles;
 int s_knownVehicleObstaclesTick = -1;
 std::uint64_t s_cachedVehicleNavWorldEpoch = 1ULL;
+std::uint64_t s_syncedMeshRevision = 0ULL;
+
+void ResetWave5NavCaches();
+
+void ClearStaticAreaCaches()
+{
+	s_waterDepthVec.clear();
+	s_areaInclineVec.clear();
+	s_areaCeilingClearanceVec.clear();
+	s_vehicleNarrowByBucket.clear();
+	s_vehOccupiedGen.clear();
+	s_vehOccupiedEpoch = 0;
+	s_vehHotGen.clear();
+	s_vehHotVal.clear();
+	s_vehHotEpoch = 0;
+}
+
+// Synchronize all derived nav caches (Etappe B3, P0-b, P1-a) whenever the
+// underlying CNavMesh is reloaded (nav_load), generated, or edited in place.
+void SyncNavCachesToMeshRevision()
+{
+	if (TheNavMesh == nullptr)
+		return;
+	const std::uint64_t rev = static_cast<std::uint64_t>(TheNavMesh->GetMeshRevision());
+	if (rev == s_syncedMeshRevision)
+		return;
+	s_syncedMeshRevision = rev;
+	s_observedInfantryEdges.SyncToMeshRevision(rev);
+	ResetNavComponents();
+	ClearStaticAreaCaches();
+	ResetWave5NavCaches();
+	++s_blockGeneration;
+	++s_vehicleBlockGen;
+}
 
 unsigned BlockGeneration()
 {
@@ -273,9 +314,11 @@ int OpenExitCount(const unsigned areaId, const unsigned exceptToAreaId)
 {
 	if (!IsLoaded())
 		return 0;
+	SyncNavCachesToMeshRevision();
 	CNavArea *area = TheNavMesh->GetNavAreaByID(areaId);
 	if (area == nullptr)
 		return 0;
+	const float now = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
 	int open = 0;
 	for (int dir = 0; dir < NUM_DIRECTIONS; ++dir)
 		for (int k = 0; k < area->GetAdjacentCount(static_cast<NavDirType>(dir)); ++k)
@@ -286,8 +329,10 @@ int OpenExitCount(const unsigned areaId, const unsigned exceptToAreaId)
 			const std::pair<unsigned, unsigned> key{areaId, other->GetID()};
 			if (s_blockedEdges.count(key) != 0 || s_infantryPermanentBlockedEdges.count(key) != 0)
 				continue;
+			if (s_observedInfantryEdges.IsActive(areaId, other->GetID(), now))
+				continue;
 			const auto timed = s_timedBlockedEdges.find(key);
-			if (timed != s_timedBlockedEdges.end() && gpGlobals != nullptr && gpGlobals->curtime < timed->second)
+			if (timed != s_timedBlockedEdges.end() && gpGlobals != nullptr && now < timed->second)
 				continue;
 			++open;
 		}
@@ -396,9 +441,15 @@ int BlockEdgesBehindBox(const Vector &from, const Vector &mins, const Vector &ma
 	// plans 39->2, 39->269, ... straight through the gate, and no link crosses the box.
 	// Block the links of such areas whose shared edge lies behind the door seen from 'from'.
 	const Vector lift(0, 0, 20);
+	Extent query;
+	query.lo = Vector(mins.x, mins.y, mins.z - 20.0f);
+	query.hi = Vector(maxs.x, maxs.y, maxs.z);
+	CUtlVector<CNavArea *> candidates;
+	TheNavMesh->CollectAreasOverlappingExtent(query, &candidates);
 	int count = 0;
-	for (CNavArea *area : TheNavAreas)
+	FOR_EACH_VEC(candidates, i)
 	{
+		CNavArea *area = candidates[i];
 		if (area == nullptr)
 			continue;
 		const Vector &nw = area->GetCorner(NORTH_WEST);
@@ -581,10 +632,15 @@ int BlockSteepBrushEdges(edict_t *brush, const Vector &mins, const Vector &maxs,
 	const Vector padMaxs = maxs + Vector(16.0f, 16.0f, 0.0f);
 	const Vector segMins = mins - Vector(16.0f, 16.0f, 53.0f);
 	const Vector segMaxs = maxs + Vector(16.0f, 16.0f, 0.0f);
+	Extent query;
+	query.lo = Vector(padMins.x, padMins.y, mins.z - 72.0f);
+	query.hi = Vector(padMaxs.x, padMaxs.y, maxs.z + 16.0f);
+	CUtlVector<CNavArea *> candidates;
+	TheNavMesh->CollectAreasOverlappingExtent(query, &candidates);
 	int count = 0;
-	FOR_EACH_VEC(TheNavAreas, i)
+	FOR_EACH_VEC(candidates, i)
 	{
-		CNavArea *area = TheNavAreas[i];
+		CNavArea *area = candidates[i];
 		if (area == nullptr)
 			continue;
 		const Vector &nw = area->GetCorner(NORTH_WEST);
@@ -674,10 +730,15 @@ int BlockUnsupportedBrushEdges(const Vector &mins, const Vector &maxs, const flo
 		}
 	} filter;
 
+	Extent query;
+	query.lo = Vector(mins.x, mins.y, mins.z - 32.0f);
+	query.hi = Vector(maxs.x, maxs.y, maxs.z + 32.0f);
+	CUtlVector<CNavArea *> candidates;
+	TheNavMesh->CollectAreasOverlappingExtent(query, &candidates);
 	int count = 0;
-	FOR_EACH_VEC(TheNavAreas, i)
+	FOR_EACH_VEC(candidates, i)
 	{
-		CNavArea *area = TheNavAreas[i];
+		CNavArea *area = candidates[i];
 		if (area == nullptr)
 			continue;
 		const Vector &nw = area->GetCorner(NORTH_WEST);
@@ -761,9 +822,14 @@ int ClearTimedBlocksInBox(const Vector &mins, const Vector &maxs)
 	if (!IsLoaded())
 		return 0;
 	std::unordered_set<unsigned> boxAreas;
-	FOR_EACH_VEC(TheNavAreas, i)
+	Extent query;
+	query.lo = Vector(mins.x, mins.y, mins.z - 64.0f);
+	query.hi = Vector(maxs.x, maxs.y, maxs.z + 64.0f);
+	CUtlVector<CNavArea *> candidates;
+	TheNavMesh->CollectAreasOverlappingExtent(query, &candidates);
+	FOR_EACH_VEC(candidates, i)
 	{
-		CNavArea *area = TheNavAreas[i];
+		CNavArea *area = candidates[i];
 		if (area == nullptr)
 			continue;
 		const Vector &nw = area->GetCorner(NORTH_WEST);
@@ -853,11 +919,16 @@ int BlockEdgesThroughBox(const Vector &mins, const Vector &maxs, const float sec
 	};
 	const Vector middle = (mins + maxs) * 0.5f;
 	const float reach = (maxs - mins).Length() + 1500.0f;
+	Extent query;
+	query.lo = middle - Vector(reach, reach, reach);
+	query.hi = middle + Vector(reach, reach, reach);
+	CUtlVector<CNavArea *> candidates;
+	TheNavMesh->CollectAreasOverlappingExtent(query, &candidates);
 	int count = 0;
-	FOR_EACH_VEC(TheNavAreas, i)
+	FOR_EACH_VEC(candidates, i)
 	{
-		CNavArea *area = TheNavAreas[i];
-		if ((area->GetCenter() - middle).Length() > reach ||
+		CNavArea *area = candidates[i];
+		if (area == nullptr || (area->GetCenter() - middle).Length() > reach ||
 			(keepFromArea >= 0 && area->GetID() == static_cast<unsigned>(keepFromArea)))
 			continue;
 		for (int dir = 0; dir < NUM_DIRECTIONS; ++dir)
@@ -894,9 +965,15 @@ int BlockDropsUnderFloor(const Vector &floorPoint, const float radius)
 {
 	if (!IsLoaded())
 		return 0;
+	Extent query;
+	query.lo = floorPoint - Vector(radius, radius, 40.0f);
+	query.hi = floorPoint + Vector(radius, radius, 40.0f);
+	CUtlVector<CNavArea *> candidates;
+	TheNavMesh->CollectAreasOverlappingExtent(query, &candidates);
 	int count = 0;
-	for (CNavArea *area : TheNavAreas)
+	FOR_EACH_VEC(candidates, i)
 	{
+		CNavArea *area = candidates[i];
 		if (area == nullptr)
 			continue;
 		Vector top;
@@ -1058,18 +1135,12 @@ void ClearBlockedEdges()
 	s_timedBlockedEdges.clear();
 	s_infantryBlockedEdges.clear();
 	s_infantryPermanentBlockedEdges.clear();
+	s_observedInfantryEdges.Clear();
 	s_vehicleBlockedEdges.clear();
 	s_mapBrushUnbuiltBlocked.clear();
+	++s_blockGeneration;
 	++s_vehicleBlockGen;
-	s_waterDepthVec.clear();
-	s_areaInclineVec.clear();
-	s_areaCeilingClearanceVec.clear();
-	s_vehicleNarrowByBucket.clear();
-	s_vehOccupiedGen.clear();
-	s_vehOccupiedEpoch = 0;
-	s_vehHotGen.clear();
-	s_vehHotVal.clear();
-	s_vehHotEpoch = 0;
+	ClearStaticAreaCaches();
 	for (DangerCircle &circle : s_teamDanger)
 		circle.radius = 0.0f;
 }
@@ -1103,7 +1174,11 @@ void Initialize()
 void LevelInit()
 {
 	s_loadAttempted = false;
+	s_syncedMeshRevision = 0ULL;
+	s_observedInfantryEdges.ResetForLevel(0ULL);
 	ResetNavComponents();
+	ClearBlockedEdges();
+	ResetWave5NavCaches();
 }
 
 namespace
@@ -1220,14 +1295,14 @@ void Frame(const bool simulating)
 		TheNavMesh->Update();
 }
 
-void ResetWave5NavCaches();
-
 void LevelShutdown()
 {
 	if (TheNavMesh != nullptr)
 		TheNavMesh->Reset();
 
 	s_loadAttempted = false;
+	s_syncedMeshRevision = 0ULL;
+	s_observedInfantryEdges.ResetForLevel(0ULL);
 	ResetNavComponents();
 	ClearBlockedEdges();
 	ResetWave5NavCaches();
@@ -1242,7 +1317,11 @@ void Shutdown()
 	delete TheNavMesh;
 	TheNavMesh = nullptr;
 	s_loadAttempted = false;
+	s_syncedMeshRevision = 0ULL;
+	s_observedInfantryEdges.ResetForLevel(0ULL);
 	ResetNavComponents();
+	ClearBlockedEdges();
+	ResetWave5NavCaches();
 }
 
 bool IsLoaded()
@@ -1519,14 +1598,17 @@ bool NavAreaBuildPathHeap(CNavArea *startArea, CNavArea *goalArea, const Vector 
 class LearnedNavMeshCost
 {
 public:
-	LearnedNavMeshCost(CBot* observer)
+	LearnedNavMeshCost(CBot* observer,
+		RCBotNavStuckBlock::ObservedEdgePolicy observedPolicy = RCBotNavStuckBlock::ObservedEdgePolicy::STRICT_BLOCK)
 		: m_observer(observer),
 		  m_now(gpGlobals != nullptr ? gpGlobals->curtime : 0.0f),
 		  m_learningEnabled(eta_nav_learning.GetBool()),
 		  m_hasBlocked(!s_blockedEdges.empty()),
 		  m_hasInfPerm(!s_infantryPermanentBlockedEdges.empty()),
 		  m_hasTimed(!s_timedBlockedEdges.empty()),
-		  m_hasInfBlocked(!s_infantryBlockedEdges.empty())
+		  m_hasInfBlocked(!s_infantryBlockedEdges.empty()),
+		  m_hasObservedInfantry(!s_observedInfantryEdges.Empty()),
+		  m_observedPolicy(observedPolicy)
 	{
 		const int team = observer != nullptr ? ObserverTeam(observer) : -1;
 		if (team >= 0 && team < 4 && s_teamDanger[team].radius > 0.0f)
@@ -1539,6 +1621,7 @@ public:
 	}
 
 	bool HitTimedBlock() const { return m_hitTimedBlock; }
+	bool HitObservedInfantryBlock() const { return m_hitObservedInfantryBlock; }
 
 	float operator()(CNavArea* area, CNavArea* fromArea,
 		const CNavLadder* ladder, const CFuncElevator* elevator,
@@ -1561,6 +1644,21 @@ public:
 				m_hitTimedBlock = true;
 				return -1.0f;
 			}
+		}
+		float observedPenalty = 0.0f;
+		if (m_hasObservedInfantry)
+		{
+			bool hitObserved = false;
+			bool hitTimed = false;
+			const float obsCost = s_observedInfantryEdges.EdgeCost(
+				fromArea->GetID(), area->GetID(), m_now, m_observedPolicy, &hitObserved, &hitTimed);
+			if (hitObserved)
+				m_hitObservedInfantryBlock = true;
+			if (hitTimed)
+				m_hitTimedBlock = true;
+			if (obsCost < 0.0f)
+				return -1.0f;
+			observedPenalty = obsCost;
 		}
 		// Transient vehicle block: high soft cost for infantry so detours are taken
 		// without trapping bots in no-path or affecting vehicle routing.
@@ -1632,10 +1730,10 @@ public:
 				EmpiresAnalysis::RecordLearnedNavigationEdgeConsidered(m_observer,
 					RCBotNavigationExperience::Provider::NAVMESH, fromNode, toNode,
 					traversal, baseCost,
-					baseCost + waterPenalty + dangerPenalty + hotPenalty + vehiclePenalty + learnedPenalty,
+					baseCost + waterPenalty + dangerPenalty + hotPenalty + vehiclePenalty + observedPenalty + learnedPenalty,
 					learned);
 		}
-		return baseCost + crouchJumpPenalty + waterPenalty + dangerPenalty + hotPenalty + vehiclePenalty + learnedPenalty;
+		return baseCost + crouchJumpPenalty + waterPenalty + dangerPenalty + hotPenalty + vehiclePenalty + observedPenalty + learnedPenalty;
 	}
 
 private:
@@ -1647,7 +1745,10 @@ private:
 	bool m_hasInfPerm = false;
 	bool m_hasTimed = false;
 	bool m_hasInfBlocked = false;
+	bool m_hasObservedInfantry = false;
+	RCBotNavStuckBlock::ObservedEdgePolicy m_observedPolicy = RCBotNavStuckBlock::ObservedEdgePolicy::STRICT_BLOCK;
 	mutable bool m_hitTimedBlock = false;
+	mutable bool m_hitObservedInfantryBlock = false;
 	Vector m_dangerCenter;
 	float m_dangerRadius = 0.0f;
 	HotZones m_hot;
@@ -3109,6 +3210,7 @@ bool WalkableEitherWay(CNavArea* a, CNavArea* b)
 
 void EnsureNavComponents()
 {
+	SyncNavCachesToMeshRevision();
 	const unsigned count = static_cast<unsigned>(TheNavAreas.Count());
 	if (s_componentsValid && s_componentAreaCount == count)
 		return;
@@ -3342,51 +3444,84 @@ CNavArea* NearestAreaInDirectedMask(const Vector& point, const std::vector<bool>
 {
 	CNavArea* best = nullptr;
 	float bestDist = 0.0f;
-	FOR_EACH_VEC(TheNavAreas, i)
+	auto consider = [&](CNavArea* area)
 	{
-		CNavArea* area = TheNavAreas[i];
 		if (area == nullptr)
-			continue;
+			return;
 		const int idx = DenseIndexOf(area);
 		if (idx < 0 || static_cast<std::size_t>(idx) >= mask.size() || !mask[idx])
-			continue;
+			return;
 		Vector closest;
 		area->GetClosestPointOnArea(point, &closest);
 		if ((closest - point).Length2D() > maxDist2D || std::fabs(closest.z - point.z) > maxDz)
-			continue;
+			return;
 		const float dist = (closest - point).Length();
 		if (best == nullptr || dist < bestDist)
 		{
 			best = area;
 			bestDist = dist;
 		}
+	};
+	if (TheNavMesh != nullptr)
+	{
+		Extent query;
+		query.lo = Vector(point.x - maxDist2D, point.y - maxDist2D, point.z - maxDz);
+		query.hi = Vector(point.x + maxDist2D, point.y + maxDist2D, point.z + maxDz);
+		CUtlVector<CNavArea*> localAreas;
+		TheNavMesh->CollectAreasOverlappingExtent(query, &localAreas);
+		FOR_EACH_VEC(localAreas, i)
+			consider(localAreas[i]);
+		if (best != nullptr)
+		{
+			gapOut = bestDist;
+			return best;
+		}
 	}
+	FOR_EACH_VEC(TheNavAreas, i)
+		consider(TheNavAreas[i]);
 	gapOut = bestDist;
 	return best;
 }
 
 // Nearest area of the given component to point (2D and height limits).
+// Searches the NavMesh spatial grid locally first and falls back to a full scan only if empty.
 CNavArea* NearestAreaInComponent(const Vector& point, int component,
 	float maxDist2D, float maxDz, float& gapOut)
 {
 	CNavArea* best = nullptr;
 	float bestDist = 0.0f;
-	FOR_EACH_VEC(TheNavAreas, i)
+	auto consider = [&](CNavArea* area)
 	{
-		CNavArea* area = TheNavAreas[i];
 		if (area == nullptr || ComponentOf(area) != component)
-			continue;
+			return;
 		Vector closest;
 		area->GetClosestPointOnArea(point, &closest);
 		if ((closest - point).Length2D() > maxDist2D || std::fabs(closest.z - point.z) > maxDz)
-			continue;
+			return;
 		const float dist = (closest - point).Length();
 		if (best == nullptr || dist < bestDist)
 		{
 			best = area;
 			bestDist = dist;
 		}
+	};
+	if (TheNavMesh != nullptr)
+	{
+		Extent query;
+		query.lo = Vector(point.x - maxDist2D, point.y - maxDist2D, point.z - maxDz);
+		query.hi = Vector(point.x + maxDist2D, point.y + maxDist2D, point.z + maxDz);
+		CUtlVector<CNavArea*> localAreas;
+		TheNavMesh->CollectAreasOverlappingExtent(query, &localAreas);
+		FOR_EACH_VEC(localAreas, i)
+			consider(localAreas[i]);
+		if (best != nullptr)
+		{
+			gapOut = bestDist;
+			return best;
+		}
 	}
+	FOR_EACH_VEC(TheNavAreas, i)
+		consider(TheNavAreas[i]);
 	gapOut = bestDist;
 	return best;
 }
@@ -3712,6 +3847,110 @@ bool ResolveOwnBarracksEgress(const Vector& from, const Vector& to, CBot* observ
 }
 }
 
+bool TryBlockObservedInfantryEdge(unsigned fromAreaId, unsigned toAreaId, const float seconds,
+	std::size_t *outDetourNodes, std::size_t *outDetourEdges)
+{
+	if (outDetourNodes != nullptr)
+		*outDetourNodes = 0;
+	if (outDetourEdges != nullptr)
+		*outDetourEdges = 0;
+	if (!IsLoaded())
+		return false;
+	SyncNavCachesToMeshRevision();
+	CNavArea *fromArea = TheNavMesh->GetNavAreaByID(fromAreaId);
+	CNavArea *toArea = TheNavMesh->GetNavAreaByID(toAreaId);
+	if (fromArea == nullptr || toArea == nullptr)
+		return false;
+	EnsureNavComponents();
+	const float now = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
+
+	const auto edgeOpenForInfantry = [&](CNavArea *cur, CNavArea *next, bool isLadder) -> bool
+	{
+		if (cur == nullptr || next == nullptr || next == cur || next->IsBlocked(TEAM_ANY, false))
+			return false;
+		const unsigned a = cur->GetID();
+		const unsigned b = next->GetID();
+		const std::pair<unsigned, unsigned> key{a, b};
+		if (s_blockedEdges.count(key) != 0 || s_infantryPermanentBlockedEdges.count(key) != 0)
+			return false;
+		const auto timed = s_timedBlockedEdges.find(key);
+		if (timed != s_timedBlockedEdges.end() && now < timed->second)
+			return false;
+		if (s_observedInfantryEdges.IsActive(a, b, now))
+			return false;
+		if (!isLadder)
+		{
+			const float heightChange = cur->ComputeAdjacentConnectionHeightChange(next);
+			if (heightChange < -kMaxDropHeight)
+				return false;
+			if (heightChange > kMaxClimbHeight &&
+				!(heightChange <= RCBotNavPerf::kMaxCrouchJumpClimbHeight &&
+					s_crouchJumpRescueEdges.count(key) != 0))
+				return false;
+		}
+		return true;
+	};
+
+	const auto forEachNeighbor = [&](unsigned areaId, auto &&visitNeighbor)
+	{
+		CNavArea *cur = TheNavMesh->GetNavAreaByID(areaId);
+		if (cur == nullptr || cur->IsBlocked(TEAM_ANY, false))
+			return;
+		for (int dir = NORTH; dir < NUM_DIRECTIONS; ++dir)
+		{
+			const NavConnectVector *floorList = cur->GetAdjacentAreas(static_cast<NavDirType>(dir));
+			const int count = floorList->Count();
+			for (int k = 0; k < count; ++k)
+			{
+				CNavArea *next = floorList->Element(k).area;
+				if (!edgeOpenForInfantry(cur, next, false))
+					continue;
+				if (!visitNeighbor(next->GetID()))
+					return;
+			}
+		}
+		const NavLadderConnectVector *upList = cur->GetLadders(CNavLadder::LADDER_UP);
+		for (int k = 0; k < upList->Count(); ++k)
+		{
+			const CNavLadder *ladder = upList->Element(k).ladder;
+			if (ladder == nullptr)
+				continue;
+			CNavArea *tops[3] = { ladder->m_topForwardArea, ladder->m_topLeftArea, ladder->m_topRightArea };
+			for (CNavArea *top : tops)
+			{
+				if (!edgeOpenForInfantry(cur, top, true))
+					continue;
+				if (!visitNeighbor(top->GetID()))
+					return;
+			}
+		}
+		const NavLadderConnectVector *downList = cur->GetLadders(CNavLadder::LADDER_DOWN);
+		for (int k = 0; k < downList->Count(); ++k)
+		{
+			const CNavLadder *ladder = downList->Element(k).ladder;
+			if (ladder == nullptr)
+				continue;
+			if (edgeOpenForInfantry(cur, ladder->m_bottomArea, true))
+			{
+				if (!visitNeighbor(ladder->m_bottomArea->GetID()))
+					return;
+			}
+		}
+	};
+
+	bool newlyBlocked = false;
+	const RCBotNavStuckBlock::DetourProofResult proof =
+		s_observedInfantryEdges.TryBlockWithDetourProof(
+			fromAreaId, toAreaId, seconds, now, forEachNeighbor, &newlyBlocked);
+	if (outDetourNodes != nullptr)
+		*outDetourNodes = proof.nodesExpanded;
+	if (outDetourEdges != nullptr)
+		*outDetourEdges = proof.edgesExamined;
+	if (newlyBlocked)
+		++s_blockGeneration;
+	return proof.hasDetour;
+}
+
 PathResult BuildPath(const Vector &from, const Vector &to, Path &path,
 	CBot* observer)
 {
@@ -3850,15 +4089,32 @@ PathResult BuildPath(const Vector &from, const Vector &to, Path &path,
 		return PathResult::NO_PATH;
 	CNavArea *closestArea = nullptr;
 	s_learnedCostCalls = 0;
-	LearnedNavMeshCost learnedCost(observer);
-	const bool astarFound = NavAreaBuildPathHeap(startArea, goalArea, &to,
+	LearnedNavMeshCost learnedCost(observer, RCBotNavStuckBlock::ObservedEdgePolicy::STRICT_BLOCK);
+	bool astarFound = NavAreaBuildPathHeap(startArea, goalArea, &to,
 		learnedCost, &closestArea);
+	bool hitTimed = learnedCost.HitTimedBlock();
+	if (RCBotNavStuckBlock::ShouldRunObservedInfantryFallbackPass(
+		astarFound && closestArea == goalArea, learnedCost.HitObservedInfantryBlock()))
+	{
+		CNavArea *fallbackClosest = nullptr;
+		LearnedNavMeshCost fallbackCost(observer, RCBotNavStuckBlock::ObservedEdgePolicy::EMERGENCY_PENALTY);
+		const bool fallbackFound = NavAreaBuildPathHeap(startArea, goalArea, &to,
+			fallbackCost, &fallbackClosest);
+		hitTimed = hitTimed || fallbackCost.HitTimedBlock();
+		astarFound = fallbackFound;
+		closestArea = fallbackClosest;
+		if (fallbackFound && fallbackClosest == goalArea)
+		{
+			RCBOT_DIAG("[RCBOT2] navmesh-infantry-fallback-pass start=%u goal=%u userid=%d\n",
+				startArea->GetID(), goalArea->GetID(), ObserverUserId(observer));
+		}
+	}
 	slowLog.astarUs = slowLog.Since() - slowLog.nearestUs;
 	slowLog.calls = s_learnedCostCalls;
 	slowLog.astarOk = astarFound && closestArea == goalArea;
 	if (!astarFound)
 	{
-		RememberUnreachable(startArea, learnedCost.HitTimedBlock());
+		RememberUnreachable(startArea, hitTimed);
 		return PathResult::NO_PATH;
 	}
 	if (closestArea != goalArea)
@@ -4108,6 +4364,7 @@ bool AreaVehicleNarrowCached(const CNavArea* area, float bucketWidth, std::vecto
 
 bool AreaVehicleNarrow(const CNavArea* area, float width)
 {
+	SyncNavCachesToMeshRevision();
 	const int bucket = static_cast<int>(std::lround((std::max)(80.0f, width) / 20.0f));
 	const float bucketWidth = static_cast<float>(bucket) * 20.0f;
 	return AreaVehicleNarrowCached(area, bucketWidth, s_vehicleNarrowByBucket[bucket]);
@@ -4200,6 +4457,7 @@ const std::unordered_map<unsigned, float>* s_vehicleHotCost = nullptr;
 
 float AreaInclineTan(const CNavArea* area)
 {
+	SyncNavCachesToMeshRevision();
 	const unsigned id = area->GetID();
 	if (static_cast<std::size_t>(id) < s_areaInclineVec.size() && s_areaInclineVec[id] >= 0.0f)
 		return s_areaInclineVec[id];
@@ -4296,6 +4554,7 @@ std::uint64_t ComputeBuildingBoxesSignature(const std::vector<BuildingBox>& boxe
 // func_door gates and buildings so only permanent map overhangs/arches/tunnels are cached).
 float AreaCeilingClearanceCached(const CNavArea* area)
 {
+	SyncNavCachesToMeshRevision();
 	if (area == nullptr || enginetrace == nullptr)
 		return EmpiresVehicleClearance::kMaxCeilingProbeHeight;
 	const unsigned id = area->GetID();
@@ -4730,6 +4989,7 @@ namespace
 
 	void EnsureNavAreaGrid()
 	{
+		SyncNavCachesToMeshRevision();
 		const char* map = gpGlobals != nullptr ? STRING(gpGlobals->mapname) : "";
 		if (s_navAreaGridCount == TheNavAreas.Count() && s_navAreaGridMap == map)
 			return;
@@ -4876,6 +5136,7 @@ std::size_t StampAreasUnderBuildingsFlat(const edict_t* drivenVehicle, const Vec
 	std::uint64_t* outOccupiedSig = nullptr, bool* outStartBoxedIn = nullptr)
 {
 	EmpiresCpuProfile::Scope cpuScope(EmpiresCpuProfile::Subsystem::WallWreckDetour);
+	SyncNavCachesToMeshRevision();
 	if (outOccupiedSig != nullptr)
 		*outOccupiedSig = 0;
 	if (outStartBoxedIn != nullptr)
@@ -6576,9 +6837,11 @@ bool HasBlockedVehicleEdgeOnAreas(const std::vector<unsigned int> &areaIds, floa
 
 std::uint64_t VehicleNavWorldEpoch()
 {
+	SyncNavCachesToMeshRevision();
 	if (gpGlobals == nullptr || engine == nullptr)
 	{
 		std::uint64_t h = 14695981039346656037ULL;
+		h = EmpiresPerf::MixFnv1a64(h, s_syncedMeshRevision);
 		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(s_mapBrushBuiltGen));
 		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(s_vehicleObstacleRemovedGen));
 		return h == 0 ? 1ULL : h;
@@ -6619,6 +6882,7 @@ std::uint64_t VehicleNavWorldEpoch()
 	s_knownVehicleObstaclesTick = tick;
 
 	std::uint64_t h = 14695981039346656037ULL;
+	h = EmpiresPerf::MixFnv1a64(h, s_syncedMeshRevision);
 	h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(s_mapBrushBuiltGen));
 	h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(s_vehicleObstacleRemovedGen));
 	auto mixBox = [&](const int entIndex, const int serial, const int solidFlags,

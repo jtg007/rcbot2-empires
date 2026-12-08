@@ -7,7 +7,7 @@
 #include "bot_profile.h"
 #include "bot_waypoint.h"
 
-enum RCBotProfileVar : std::uint8_t {
+enum RCBotProfileVar : int {
 	RCBotProfile_iVisionTicks,
 	RCBotProfile_iPathTicks,
 	RCBotProfile_iVisionTicksClients,
@@ -16,6 +16,29 @@ enum RCBotProfileVar : std::uint8_t {
 	RCBotProfile_fAimSkill,
 	RCBotProfile_iClass,
 };
+
+namespace {
+CBotProfile* ResolveBotProfile(IPluginContext* pContext, const int client) {
+	if (gpGlobals == nullptr || client < 1 || client > gpGlobals->maxClients) {
+		pContext->ThrowNativeError("Invalid client index %d", client);
+		return nullptr;
+	}
+
+	const CBot* bot = CBots::getBot(client - 1);
+	if (!bot) {
+		pContext->ThrowNativeError("Client index %d is not a RCBot", client);
+		return nullptr;
+	}
+
+	CBotProfile* profile = bot->getProfile();
+	if (!profile) {
+		pContext->ThrowNativeError("Client index %d has no RCBot profile", client);
+		return nullptr;
+	}
+
+	return profile;
+}
+} // namespace
 
 int* GetIntProperty(CBotProfile* profile, RCBotProfileVar profileVar);
 float* GetFloatProperty(CBotProfile* profile, RCBotProfileVar profileVar);
@@ -38,21 +61,14 @@ cell_t sm_RCBotCreate(IPluginContext *pContext, const cell_t *params) {
 cell_t sm_RCBotSetProfileInt(IPluginContext* pContext, const cell_t* params) {
 	const int client = params[1];
 	const RCBotProfileVar profileVar = static_cast<RCBotProfileVar>(params[2]);
-	if (client < 1 || client > gpGlobals->maxClients) {
-		pContext->ThrowNativeError("Invalid client index %d", client);
-		return 0; // Ensure the function exits
+	CBotProfile* profile = ResolveBotProfile(pContext, client);
+	if (!profile) {
+		return 0;
 	}
 
-	const CBot* bot = CBots::getBot(client - 1);
-	if (!bot) {
-		pContext->ThrowNativeError("Client index %d is not a RCBot", client);
-		return 0; // Ensure the function exits
-	}
-
-	CBotProfile* profile = bot->getProfile();
 	int* value = GetIntProperty(profile, profileVar);
 	if (!value) {
-		pContext->ThrowNativeError("RCBot property %d is not an integer property", profileVar);
+		pContext->ThrowNativeError("RCBot property %d is not an integer property", static_cast<int>(profileVar));
 		return 0;
 	}
 	*value = params[3];
@@ -64,20 +80,14 @@ cell_t sm_RCBotSetProfileInt(IPluginContext* pContext, const cell_t* params) {
 cell_t sm_RCBotSetProfileFloat(IPluginContext *pContext, const cell_t *params) {
 	const int client = params[1];
 	const RCBotProfileVar profileVar = static_cast<RCBotProfileVar>(params[2]);
-	if (client < 1 || client > gpGlobals->maxClients) {
-		pContext->ThrowNativeError("Invalid client index %d", client);
+	CBotProfile* profile = ResolveBotProfile(pContext, client);
+	if (!profile) {
 		return 0;
 	}
 
-	const CBot* bot = CBots::getBot(client - 1);
-	if (!bot) {
-		return pContext->ThrowNativeError("Client index %d is not a RCBot", client);
-	}
-
-	CBotProfile* profile = bot->getProfile();
 	float* value = GetFloatProperty(profile, profileVar);
 	if (!value) {
-		pContext->ThrowNativeError("RCBot property %d is not a float property", profileVar);
+		pContext->ThrowNativeError("RCBot property %d is not a float property", static_cast<int>(profileVar));
 		return 0;
 	}
 	*value = sp_ctof(params[3]);
@@ -89,21 +99,14 @@ cell_t sm_RCBotSetProfileFloat(IPluginContext *pContext, const cell_t *params) {
 cell_t sm_RCBotGetProfileInt(IPluginContext *pContext, const cell_t *params) {
 	const int client = params[1];
 	const RCBotProfileVar profileVar = static_cast<RCBotProfileVar>(params[2]);
-	if (client < 1 || client > gpGlobals->maxClients) {
-		pContext->ThrowNativeError("Invalid client index %d", client);
+	CBotProfile* profile = ResolveBotProfile(pContext, client);
+	if (!profile) {
 		return 0;
 	}
 
-	const CBot* bot = CBots::getBot(client - 1);
-	if (!bot) {
-		pContext->ThrowNativeError("Client index %d is not a RCBot", client);
-		return 0;
-	}
-	
-	CBotProfile* profile = bot->getProfile();
 	const int* value = GetIntProperty(profile, profileVar);
 	if (!value) {
-		pContext->ThrowNativeError("RCBot property %d is not an integer property", profileVar);
+		pContext->ThrowNativeError("RCBot property %d is not an integer property", static_cast<int>(profileVar));
 		return 0;
 	}
 	return *value;
@@ -113,21 +116,14 @@ cell_t sm_RCBotGetProfileInt(IPluginContext *pContext, const cell_t *params) {
 cell_t sm_RCBotGetProfileFloat(IPluginContext* pContext, const cell_t* params) {
 	const int client = params[1];
 	const RCBotProfileVar profileVar = static_cast<RCBotProfileVar>(params[2]);
-	if (client < 1 || client > gpGlobals->maxClients) {
-		pContext->ThrowNativeError("Invalid client index %d", client);
+	CBotProfile* profile = ResolveBotProfile(pContext, client);
+	if (!profile) {
 		return 0;
 	}
 
-	const CBot* bot = CBots::getBot(client - 1);
-	if (!bot) {
-		pContext->ThrowNativeError("Client index %d is not a RCBot", client);
-		return 0;
-	}
-
-	CBotProfile* profile = bot->getProfile();
 	const float* value = GetFloatProperty(profile, profileVar);
 	if (!value) {
-		pContext->ThrowNativeError("RCBot property %d is not a float property", profileVar);
+		pContext->ThrowNativeError("RCBot property %d is not a float property", static_cast<int>(profileVar));
 		return 0;
 	}
 	return sp_ftoc(*value);
@@ -137,7 +133,7 @@ bool EmpiresIsEngibot(const edict_t* player);
 
 cell_t sm_RCBotIsClientBot(IPluginContext *pContext, const cell_t *params) {
 	const int client = params[1];
-	if (client < 1 || client > gpGlobals->maxClients) {
+	if (gpGlobals == nullptr || client < 1 || client > gpGlobals->maxClients) {
 		pContext->ThrowNativeError("Invalid client index %d", client);
 		return 0;
 	}
@@ -146,7 +142,7 @@ cell_t sm_RCBotIsClientBot(IPluginContext *pContext, const cell_t *params) {
 
 cell_t sm_RCBotIsEngibot(IPluginContext *pContext, const cell_t *params) {
 	const int client = params[1];
-	if (client < 1 || client > gpGlobals->maxClients) {
+	if (gpGlobals == nullptr || client < 1 || client > gpGlobals->maxClients) {
 		pContext->ThrowNativeError("Invalid client index %d", client);
 		return 0;
 	}
@@ -167,6 +163,9 @@ cell_t sm_RCBotGetMaxBots(IPluginContext *pContext, const cell_t *params) {
 }
 
 int* GetIntProperty(CBotProfile* profile, const RCBotProfileVar profileVar) {
+	if (!profile) {
+		return nullptr;
+	}
 	switch (profileVar) {
 		case RCBotProfile_iVisionTicks:
 			return &profile->m_iVisionTicks;
@@ -184,6 +183,9 @@ int* GetIntProperty(CBotProfile* profile, const RCBotProfileVar profileVar) {
 }
 
 float* GetFloatProperty(CBotProfile* profile, const RCBotProfileVar profileVar) {
+	if (!profile) {
+		return nullptr;
+	}
 	switch (profileVar) {
 		case RCBotProfile_fBraveness:
 			return &profile->m_fBraveness;

@@ -7,12 +7,52 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace EmpiresPerf
 {
+// ---------------------------------------------------------------------------
+// 0. SendProp / DataMap cache key (supports borrowed lookup + owned storage)
+// ---------------------------------------------------------------------------
+struct PropKey
+{
+	const void* tableOwner = nullptr; // const ServerClass* or const datamap_t*
+	const char* propName = nullptr;
+	std::string ownedName;
+
+	const char* ResolvedName() const
+	{
+		return propName != nullptr ? propName : ownedName.c_str();
+	}
+
+	bool operator==(const PropKey& o) const
+	{
+		if (tableOwner != o.tableOwner)
+			return false;
+		if (propName != nullptr && propName == o.propName)
+			return true;
+		return std::strcmp(ResolvedName(), o.ResolvedName()) == 0;
+	}
+};
+
+struct PropKeyHash
+{
+	std::size_t operator()(const PropKey& k) const
+	{
+		std::size_t h = reinterpret_cast<std::uintptr_t>(k.tableOwner) * 2654435761u;
+		const char* s = k.ResolvedName();
+		while (*s != '\0')
+		{
+			h = (h * 131u) ^ static_cast<unsigned char>(*s);
+			++s;
+		}
+		return h;
+	}
+};
+
 // ---------------------------------------------------------------------------
 // 1. Central Tick World Snapshot classification & staleness logic
 // ---------------------------------------------------------------------------

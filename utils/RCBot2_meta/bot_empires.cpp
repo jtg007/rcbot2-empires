@@ -2145,6 +2145,7 @@ bool CBotEmpires::hurt(edict_t* pAttacker, const int iHealthNow,
 			interruptEmpiresEngineerSupportForCombat("damage-interrupt");
 		const float maxHealth = m_pPlayerInfo != nullptr ? static_cast<float>(m_pPlayerInfo->GetMaxHealth()) : 100.0f;
 		const EmpiresHumanFeel::PersonalityWeights pw = getEmpiresPersonalityWeights();
+		const float doctrineHurtScale = getEmpiresInfantryDoctrine().hurtWindowScale;
 		const bool longRangeCoverNow = m_antiVehicle.avoidCover || (forceLongRangeCover && gpGlobals != nullptr &&
 			gpGlobals->curtime >= m_hurtCover.hurtWindow.cooldownUntil);
 		if (longRangeCoverNow)
@@ -2159,7 +2160,7 @@ bool CBotEmpires::hurt(edict_t* pAttacker, const int iHealthNow,
 			m_hurtCover.polledHurtOrigin.DistToSqr(getOrigin()) > 64.0f * 64.0f;
 		const bool windowCoverNow = !bDontHide && gpGlobals != nullptr &&
 			EmpiresSkirmishLogic::AddHurtDamageEx(m_hurtCover.hurtWindow, gpGlobals->curtime, damage,
-				maxHealth * pw.hurtCoverScale, unseenWithOrigin);
+				maxHealth * pw.hurtCoverScale * doctrineHurtScale, unseenWithOrigin);
 		if (m_pSchedules == nullptr || gpGlobals == nullptr || (!longRangeCoverNow && !windowCoverNow))
 		{
 			logEmpiresHurtCoverSkip(gpGlobals != nullptr && gpGlobals->curtime < m_hurtCover.hurtWindow.cooldownUntil ? "cooldown" : "window",
@@ -3805,6 +3806,7 @@ EmpiresActionArbitration::StateSnapshot CBotEmpires::captureEmpiresActionOwnerSn
 	s.ammoCrateStage = m_ammoCrate.stage;
 	s.engineerResupplyActionActive = isEmpiresEngineerResupplyActionActive();
 	s.reviveActive = m_revive.target != 0;
+	s.reviveKitWork = m_revive.target != 0 && m_revive.kitWork;
 	s.healActive = m_heal.target != 0;
 	s.healAttacking = m_heal.attacking;
 	s.wreckClearAttacking = m_wreckClear.attacking;
@@ -7223,6 +7225,165 @@ EmpiresHumanFeel::Personality CBotEmpires::getEmpiresPersonality()
 EmpiresHumanFeel::PersonalityWeights CBotEmpires::getEmpiresPersonalityWeights()
 {
 	return EmpiresHumanFeel::WeightsFor(getEmpiresPersonality(), rcbot_empires_personalities.GetBool());
+}
+
+std::uint32_t CBotEmpires::getEmpiresDoctrineSeed() const
+{
+	const char* name = m_pPlayerInfo != nullptr ? m_pPlayerInfo->GetName() : nullptr;
+	const int uid = (engine != nullptr && m_pEdict != nullptr && !m_pEdict->IsFree())
+		? engine->GetPlayerUserId(m_pEdict) : 0;
+	return EmpiresSquadDoctrine::HashSeed(name, uid);
+}
+
+EmpiresSquadDoctrine::InfantryDoctrineProfile CBotEmpires::getEmpiresInfantryDoctrine(int knownClassId)
+{
+	if (!rcbot_empires_squad_doctrine.GetBool() || m_pEdict == nullptr || m_pEdict->IsFree() ||
+		engine == nullptr || gpGlobals == nullptr || playerinfomanager == nullptr)
+		return EmpiresSquadDoctrine::InfantryDoctrineProfile();
+
+	int myClass = knownClassId;
+	if (myClass < 0)
+	{
+		bool desired = false, desiredKnown = false;
+		const char* prop = nullptr;
+		if (!readEmpiresClass(m_pEdict, myClass, desired, desiredKnown, prop))
+			myClass = -1;
+	}
+	const int myTeam = getTeam();
+	const int myUid = engine->GetPlayerUserId(m_pEdict);
+	const std::uint32_t mySeed = getEmpiresDoctrineSeed();
+	int mySquad = 0;
+	if (!readEmpiresEntityIntProperty(m_pEdict, "m_iSquad", mySquad) || mySquad < 0)
+		mySquad = 0;
+
+	EmpiresSquadDoctrine::SquadMemberDesc members[EmpiresSquadDoctrine::kMaxSquadMembers];
+	int memberCount = 0;
+	if (mySquad > 0 && (myTeam == EMP_TEAM_NF || myTeam == EMP_TEAM_BE))
+	{
+		for (int i = 1; i <= gpGlobals->maxClients && memberCount < EmpiresSquadDoctrine::kMaxSquadMembers; ++i)
+		{
+			edict_t* p = engine->PEntityOfEntIndex(i);
+			if (p == nullptr || p->IsFree())
+				continue;
+			IPlayerInfo* info = playerinfomanager->GetPlayerInfo(p);
+			if (info == nullptr || !info->IsConnected() || info->IsObserver() || info->IsHLTV() ||
+				info->GetTeamIndex() != myTeam)
+				continue;
+			int sq = 0;
+			if (!readEmpiresEntityIntProperty(p, "m_iSquad", sq) || sq != mySquad)
+				continue;
+			const int uid = engine->GetPlayerUserId(p);
+			if (uid <= 0)
+				continue;
+			int cls = -1;
+			bool clsDes = false, clsDesKnown = false;
+			const char* clsProp = nullptr;
+			if (!readEmpiresClass(p, cls, clsDes, clsDesKnown, clsProp))
+				cls = -1;
+			int pos = -1;
+			(void)readEmpiresEntityIntProperty(p, "m_iSquadPosition", pos);
+			EmpiresSquadDoctrine::SquadMemberDesc desc;
+			desc.memberId = uid;
+			desc.classId = cls;
+			desc.seed = EmpiresSquadDoctrine::HashSeed(info->GetName(), uid);
+			desc.isLeader = (pos == 0);
+			members[memberCount++] = desc;
+		}
+	}
+	return EmpiresSquadDoctrine::EvaluateInfantryDoctrine(
+		true, mySquad, myUid, myClass, mySeed, members, memberCount);
+}
+
+void CBotEmpires::describeEmpiresEngineerForDoctrine(EmpiresSquadDoctrine::EngineerCandidateDesc& out)
+{
+	out = EmpiresSquadDoctrine::EngineerCandidateDesc();
+	if (m_pEdict == nullptr || m_pEdict->IsFree() || engine == nullptr ||
+		gpGlobals == nullptr || playerinfomanager == nullptr)
+		return;
+	out.memberId = engine->GetPlayerUserId(m_pEdict);
+	out.seed = getEmpiresDoctrineSeed();
+	int mySquad = 0;
+	if (!readEmpiresEntityIntProperty(m_pEdict, "m_iSquad", mySquad) || mySquad <= 0)
+		return;
+	out.squadId = mySquad;
+	const int myTeam = getTeam();
+	if (myTeam != EMP_TEAM_NF && myTeam != EMP_TEAM_BE)
+		return;
+	const Vector myOrigin = getOrigin();
+	for (int i = 1; i <= gpGlobals->maxClients; ++i)
+	{
+		edict_t* p = engine->PEntityOfEntIndex(i);
+		if (p == nullptr || p->IsFree() || p == m_pEdict)
+			continue;
+		IPlayerInfo* info = playerinfomanager->GetPlayerInfo(p);
+		if (info == nullptr || !info->IsConnected() || info->IsDead() || info->IsObserver() ||
+			info->IsHLTV() || info->GetTeamIndex() != myTeam || info->GetHealth() <= 0 ||
+			EmpiresPlayerLifeStateDead(p))
+			continue;
+		int sq = 0;
+		if (!readEmpiresEntityIntProperty(p, "m_iSquad", sq) || sq != mySquad)
+			continue;
+		bool isCmd = false;
+		if (CEmpiresMod::readCommanderFlag(p, isCmd) && isCmd)
+			continue;
+		out.hasSquadmates = true;
+		if (EmpiresVehiclePlayerVehicle(this, p) < 0 &&
+			(CBotGlobals::entityOrigin(p) - myOrigin).Length2D() <= 900.0f)
+		{
+			out.nearSquadmates = true;
+			break;
+		}
+	}
+}
+
+EmpiresSquadDoctrine::EngineerDoctrineProfile CBotEmpires::getEmpiresEngineerSupportDoctrine()
+{
+	if (!rcbot_empires_squad_doctrine.GetBool() || m_pEdict == nullptr || m_pEdict->IsFree() ||
+		engine == nullptr || gpGlobals == nullptr || playerinfomanager == nullptr ||
+		!isEmpiresEngineerClass() || EmpiresIsEngibot(m_pEdict))
+		return EmpiresSquadDoctrine::EngineerDoctrineProfile();
+
+	const int myTeam = getTeam();
+	if (myTeam != EMP_TEAM_NF && myTeam != EMP_TEAM_BE)
+		return EmpiresSquadDoctrine::EngineerDoctrineProfile();
+	const int myUid = engine->GetPlayerUserId(m_pEdict);
+
+	EmpiresSquadDoctrine::EngineerCandidateDesc freeList[EmpiresSquadDoctrine::kMaxTeamEngineers];
+	int freeCount = 0;
+	for (int slot = 0; slot < RCBOT_MAXPLAYERS && freeCount < EmpiresSquadDoctrine::kMaxTeamEngineers; ++slot)
+	{
+		CBot* bot = CBots::getBot(slot);
+		if (bot == nullptr || !bot->inUse() || bot->getEdict() == nullptr || !bot->isAlive())
+			continue;
+		edict_t* e = bot->getEdict();
+		if (e->IsFree() || CClassInterface::getTeam(e) != myTeam)
+			continue;
+		CBotEmpires* eng = static_cast<CBotEmpires*>(bot);
+		if (!eng->isEmpiresEngineerClass() || EmpiresIsEngibot(e) ||
+			EmpiresLawlietIsCrew(myTeam, engine->IndexOfEdict(e)))
+			continue;
+		if (eng->empiresVehicleOwnsBot() || EmpiresVehiclePlayerVehicle(this, e) >= 0 ||
+			eng->commanderDutyBlocksSideTasks())
+			continue;
+		if (eng != this &&
+			(eng->m_buildAssign.stage != 0 || eng->m_turretBuild.refinery != 0 ||
+			 eng->hasActiveHumanCommanderOrder() || eng->hasActiveEmpiresMoveAnchor() ||
+			 eng->empiresVehicleRepairClaimed()))
+			continue;
+		EmpiresSquadDoctrine::EngineerCandidateDesc desc;
+		eng->describeEmpiresEngineerForDoctrine(desc);
+		if (desc.memberId > 0)
+			freeList[freeCount++] = desc;
+	}
+	return EmpiresSquadDoctrine::EvaluateEngineerDoctrine(
+		true, myUid, freeList, freeCount, /*buildCandidateCount=*/0,
+		/*isBootstrap=*/false, /*isHumanRequestOrOrder=*/false);
+}
+
+EmpiresSquadDoctrine::VehicleDoctrineProfile CBotEmpires::getEmpiresVehicleDoctrine(int chassis) const
+{
+	return EmpiresSquadDoctrine::EvaluateVehicleDoctrine(
+		rcbot_empires_squad_doctrine.GetBool(), chassis, getEmpiresDoctrineSeed());
 }
 
 // Like a human: sprint on long walks with nothing in sight and keep a stamina reserve for the fight;
@@ -11407,8 +11568,8 @@ bool CBotEmpires::readLeadActuationParty(CBotEmpires* reader,
 	if (pEdict == nullptr || pEdict->IsFree())
 		return false;
 	IPlayerInfo* pInfo = playerinfomanager->GetPlayerInfo(pEdict);
-	if (pInfo == nullptr || !pInfo->IsConnected() ||
-		pInfo->IsObserver())
+	if (pInfo == nullptr || !pInfo->IsConnected() || pInfo->IsHLTV() ||
+		!RCBotEmpiresVacancyRevive::IsEmpiresPlayTeam(pInfo->GetTeamIndex()))
 		return false;
 	party.connected = true;
 	party.team = pInfo->GetTeamIndex();
@@ -11725,13 +11886,14 @@ void CBotEmpires::updateEmpiresVacancyReviveIntervention()
 			continue;
 		IPlayerInfo* pInfo =
 			playerinfomanager->GetPlayerInfo(pPlayer);
-		if (pInfo == nullptr || !pInfo->IsConnected())
-			continue;
-		if (pInfo->GetTeamIndex() != team)
+		if (pInfo == nullptr)
 			continue;
 		int memberSquad = -1;
 		if (!readEmpiresEntityIntProperty(pPlayer, "m_iSquad",
-			memberSquad) || memberSquad != ownSquad)
+			memberSquad) ||
+			!IsReadableSquadMember(pInfo->IsConnected(), pInfo->IsHLTV(),
+				pInfo->GetTeamIndex(), team, memberSquad, ownSquad,
+				pInfo->IsObserver()))
 			continue;
 		VacancyMember member;
 		member.userId = engine->GetPlayerUserId(pPlayer);
@@ -11745,8 +11907,9 @@ void CBotEmpires::updateEmpiresVacancyReviveIntervention()
 			pPlayer, "m_iSquadPosition", position);
 		member.position = member.positionKnown ? position : -1;
 		const int health = pInfo->GetHealth();
-		member.alive = !pInfo->IsObserver() && !pInfo->IsDead() &&
-			health > 0;
+		member.alive = IsSquadMemberAlive(pInfo->IsConnected(),
+			pInfo->IsObserver(), pInfo->IsDead(), health,
+			EmpiresPlayerLifeStateDead(pPlayer));
 		int classId = -1;
 		bool classDesired = false;
 		bool classDesiredKnown = false;
@@ -12271,7 +12434,7 @@ void CBotEmpires::observeEmpiresSquadRuntimeShadow()
 			observation.state.squadPosition = p.squadPosition;
 			observation.state.origin = { p.origin.x, p.origin.y, p.origin.z };
 			observation.state.velocity = { p.velocity.x, p.velocity.y, p.velocity.z };
-			if (!p.connected || p.observer)
+			if (!p.connected || (!RCBotEmpiresVacancyRevive::IsEmpiresPlayTeam(p.team) && p.observer))
 				observation.state.lifecycle = RCBotSquadDecision::MemberLifecycle::DISCONNECTED;
 			else if (!p.alive)
 				observation.state.lifecycle = RCBotSquadDecision::MemberLifecycle::DEAD;
@@ -12330,7 +12493,8 @@ void CBotEmpires::observeEmpiresSquadRuntimeShadow()
 		const Vector observedVelocity = velocity.IsValid() ? velocity : vec3_origin;
 		observation.state.velocity = {
 			observedVelocity.x, observedVelocity.y, observedVelocity.z };
-		if (!observation.state.connected || pInfo->IsObserver())
+		if (!observation.state.connected ||
+			(!RCBotEmpiresVacancyRevive::IsEmpiresPlayTeam(pInfo->GetTeamIndex()) && pInfo->IsObserver()))
 			observation.state.lifecycle =
 				RCBotSquadDecision::MemberLifecycle::DISCONNECTED;
 		else if (!observation.state.alive)
@@ -12687,11 +12851,13 @@ void CBotEmpires::observeEmpiresSquadGameplay()
 				edict_t* pPlayer = engine->PEntityOfEntIndex(index);
 				IPlayerInfo* pInfo = pPlayer != nullptr ?
 					playerinfomanager->GetPlayerInfo(pPlayer) : nullptr;
-				if (pPlayer == nullptr || pPlayer->IsFree() || pInfo == nullptr ||
-					!pInfo->IsConnected() || pInfo->IsObserver() || pInfo->GetTeamIndex() != team)
+				if (pPlayer == nullptr || pPlayer->IsFree() || pInfo == nullptr)
 					continue;
 				int mateSq = 0;
-				if (readEmpiresEntityIntProperty(pPlayer, "m_iSquad", mateSq) && mateSq == squad)
+				if (readEmpiresEntityIntProperty(pPlayer, "m_iSquad", mateSq) &&
+					RCBotEmpiresVacancyRevive::IsReadableSquadMember(
+						pInfo->IsConnected(), pInfo->IsHLTV(),
+						pInfo->GetTeamIndex(), team, mateSq, squad, pInfo->IsObserver()))
 				{
 					++sameSquadMembers;
 					if (!pInfo->IsFakeClient())
@@ -12729,7 +12895,7 @@ void CBotEmpires::observeEmpiresSquadGameplay()
 		IPlayerInfo* pInfo = pPlayer != nullptr ?
 			playerinfomanager->GetPlayerInfo(pPlayer) : nullptr;
 		if (pPlayer == nullptr || pPlayer->IsFree() || pInfo == nullptr ||
-			!pInfo->IsConnected() || pInfo->IsObserver() ||
+			!pInfo->IsConnected() || pInfo->IsHLTV() ||
 			pInfo->GetTeamIndex() != team)
 		{
 			continue;
@@ -13098,16 +13264,16 @@ int CBotEmpires::countEmpiresSquadBots(const int team, const int squad) const
 		edict_t* pPlayer = engine->PEntityOfEntIndex(index);
 		IPlayerInfo* pInfo = pPlayer != nullptr ?
 			playerinfomanager->GetPlayerInfo(pPlayer) : nullptr;
-		if (pPlayer == nullptr || pPlayer->IsFree() || pInfo == nullptr ||
-			!pInfo->IsConnected() || pInfo->IsObserver() ||
-			pInfo->GetTeamIndex() != team)
+		if (pPlayer == nullptr || pPlayer->IsFree() || pInfo == nullptr)
 		{
 			continue;
 		}
 
 		int observedSquad = -1;
 		if (!readEmpiresEntityIntProperty(pPlayer, "m_iSquad", observedSquad) ||
-			observedSquad != squad)
+			!RCBotEmpiresVacancyRevive::IsReadableSquadMember(
+				pInfo->IsConnected(), pInfo->IsHLTV(),
+				pInfo->GetTeamIndex(), team, observedSquad, squad, pInfo->IsObserver()))
 		{
 			continue;
 		}
@@ -13150,22 +13316,24 @@ int CBotEmpires::findEmpiresSquadLeader(const int team, const int squad) const
 		edict_t* pPlayer = engine->PEntityOfEntIndex(index);
 		IPlayerInfo* pInfo = pPlayer != nullptr ?
 			playerinfomanager->GetPlayerInfo(pPlayer) : nullptr;
-		if (pPlayer == nullptr || pPlayer->IsFree() || pInfo == nullptr ||
-			!pInfo->IsConnected() || pInfo->IsObserver() ||
-			pInfo->GetTeamIndex() != team)
+		if (pPlayer == nullptr || pPlayer->IsFree() || pInfo == nullptr)
 		{
 			continue;
 		}
 
 		int observedSquad = -1;
 		if (!readEmpiresEntityIntProperty(pPlayer, "m_iSquad", observedSquad) ||
-			observedSquad != squad)
+			!RCBotEmpiresVacancyRevive::IsReadableSquadMember(
+				pInfo->IsConnected(), pInfo->IsHLTV(),
+				pInfo->GetTeamIndex(), team, observedSquad, squad, pInfo->IsObserver()))
 		{
 			continue;
 		}
 
 		const bool isHuman = EmpiresIsHuman(pPlayer);
-		const bool alive = !pInfo->IsDead() && pInfo->GetHealth() > 0 && !EmpiresPlayerLifeStateDead(pPlayer);
+		const bool alive = RCBotEmpiresVacancyRevive::IsSquadMemberAlive(
+			pInfo->IsConnected(), pInfo->IsObserver(), pInfo->IsDead(),
+			pInfo->GetHealth(), EmpiresPlayerLifeStateDead(pPlayer));
 		if (isHuman)
 		{
 			humanInSquad = true;
@@ -13215,7 +13383,7 @@ void CBotEmpires::tickEmpiresSquadLeadershipPolicy()
 	if (m_pEdict == nullptr || m_pPlayerInfo == nullptr ||
 		engine == nullptr || playerinfomanager == nullptr || gpGlobals == nullptr ||
 		!m_pPlayerInfo->IsConnected() || !m_pPlayerInfo->IsFakeClient() ||
-		m_pPlayerInfo->IsObserver())
+		m_pPlayerInfo->IsHLTV())
 		return;
 
 	if (g_empiresLeadActuationActive)
@@ -13272,11 +13440,13 @@ void CBotEmpires::tickEmpiresSquadLeadershipPolicy()
 		edict_t* pPlayer = engine->PEntityOfEntIndex(index);
 		IPlayerInfo* pInfo = pPlayer != nullptr && !pPlayer->IsFree() ?
 			playerinfomanager->GetPlayerInfo(pPlayer) : nullptr;
-		if (pInfo == nullptr || !pInfo->IsConnected() || pInfo->IsObserver() ||
-			pInfo->GetTeamIndex() != team)
+		if (pInfo == nullptr)
 			continue;
 		int mSquad = -1;
-		if (!readEmpiresEntityIntProperty(pPlayer, "m_iSquad", mSquad) || mSquad != squad)
+		if (!readEmpiresEntityIntProperty(pPlayer, "m_iSquad", mSquad) ||
+			!RCBotEmpiresVacancyRevive::IsReadableSquadMember(
+				pInfo->IsConnected(), pInfo->IsHLTV(),
+				pInfo->GetTeamIndex(), team, mSquad, squad, pInfo->IsObserver()))
 			continue;
 		const bool isHuman = EmpiresIsHuman(pPlayer);
 		if (!isHuman)
@@ -13299,7 +13469,9 @@ void CBotEmpires::tickEmpiresSquadLeadershipPolicy()
 		c.position = posKnown ? mPos : -1;
 		c.positionKnown = posKnown;
 		c.connected = true;
-		c.alive = !pInfo->IsDead() && pInfo->GetHealth() > 0 && !EmpiresPlayerLifeStateDead(pPlayer);
+		c.alive = RCBotEmpiresVacancyRevive::IsSquadMemberAlive(
+			pInfo->IsConnected(), pInfo->IsObserver(), pInfo->IsDead(),
+			pInfo->GetHealth(), EmpiresPlayerLifeStateDead(pPlayer));
 		c.human = isHuman;
 		c.classId = classId;
 		members.push_back(c);
@@ -13501,20 +13673,13 @@ struct QueuedHumanReviveRequest
 	float reviveFiredAt = 0.0f;
 	float lastPromoteAt = 0.0f;
 };
-struct CommVoteTracker
-{
-	int voterUserIds[16] = {};
-	float voterTimes[16] = {};
-	int count = 0;
-	float holdoffUntil = 0.0f;
-	float botVoteUntil = 0.0f;
-	int voteEpoch = 0;
-};
-
+EmpiresHumanFeel::ChatDispatchDebouncer s_humanChatDebouncer;
+EmpiresHumanFeel::CommanderKickVoteTracker s_commVote[4];
+std::uint64_t s_botLastCommVoteToken[RCBOT_MAXPLAYERS] = {};
+int s_commVoteSyncTick[4] = { -1, -1, -1, -1 };
+int s_commVoteSyncedCommander[4] = { 0, 0, 0, 0 };
 QueuedHumanSlRequest s_queuedSlRequests[8];
 QueuedHumanReviveRequest s_queuedReviveRequests[8];
-CommVoteTracker s_commVote[4];
-int s_botLastCommVoteEpoch[RCBOT_MAXPLAYERS] = {};
 float s_botNextSquadPowerAt[RCBOT_MAXPLAYERS] = {};
 float s_botSquadPowerCooldownUntil[RCBOT_MAXPLAYERS] = {};
 float s_botFollowNextNavAt[RCBOT_MAXPLAYERS] = {};
@@ -13522,15 +13687,20 @@ Vector s_botFollowLastGoal[RCBOT_MAXPLAYERS] = {};
 
 void ResetEmpiresSquadChatAndFollowStatics()
 {
+	s_humanChatDebouncer.reset();
 	for (auto& r : s_queuedSlRequests)
 		r = QueuedHumanSlRequest{};
 	for (auto& r : s_queuedReviveRequests)
 		r = QueuedHumanReviveRequest{};
-	for (auto& c : s_commVote)
-		c = CommVoteTracker{};
+	for (int t = 0; t < 4; ++t)
+	{
+		s_commVote[t].reset();
+		s_commVoteSyncTick[t] = -1;
+		s_commVoteSyncedCommander[t] = 0;
+	}
 	for (int i = 0; i < RCBOT_MAXPLAYERS; ++i)
 	{
-		s_botLastCommVoteEpoch[i] = 0;
+		s_botLastCommVoteToken[i] = 0;
 		s_botNextSquadPowerAt[i] = 0.0f;
 		s_botSquadPowerCooldownUntil[i] = 0.0f;
 		s_botFollowNextNavAt[i] = 0.0f;
@@ -13540,21 +13710,7 @@ void ResetEmpiresSquadChatAndFollowStatics()
 
 std::string trimLowerChat(const char* raw)
 {
-	std::string s;
-	if (raw == nullptr)
-		return s;
-	const char* p = raw;
-	while (*p == ' ' || *p == '\t' || *p == '"' || *p == '\'')
-		++p;
-	while (*p != '\0')
-	{
-		s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
-		++p;
-	}
-	while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' ||
-		s.back() == '\n' || s.back() == '"' || s.back() == '\''))
-		s.pop_back();
-	return s;
+	return EmpiresHumanFeel::NormalizeChatCommand(raw);
 }
 } // namespace
 
@@ -13579,6 +13735,74 @@ bool EmpiresChatReviveBlocksHumanLeadHandoff(const int team, const int squad, co
 int EmpiresVehiclePlayerVehicle(const CBotEmpires* bot, const edict_t* player);
 bool EmpiresDispatchServerClientCommand(edict_t* player, const char* cmdLine);
 
+namespace
+{
+int FindActiveTeamCommanderUserId(const int team)
+{
+	if ((team != EMP_TEAM_NF && team != EMP_TEAM_BE) || engine == nullptr ||
+		playerinfomanager == nullptr || gpGlobals == nullptr)
+		return 0;
+	const char* wantCv = team == EMP_TEAM_NF ? "emp_nf_commander" : "emp_imp_commander";
+	int cvEntIdx = -1;
+	if (rcbot_empires_world_snapshot_cache.GetBool())
+	{
+		for (const EmpiresSnapshotVehicle& sv : GetEmpiresWorldSnapshot().vehicles)
+		{
+			if (std::strcmp(sv.className, wantCv) == 0 && sv.edict != nullptr && !sv.edict->IsFree())
+			{
+				cvEntIdx = engine->IndexOfEdict(sv.edict);
+				break;
+			}
+		}
+	}
+	else for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+	{
+		edict_t* e = engine->PEntityOfEntIndex(i);
+		if (e != nullptr && !e->IsFree() && e->GetClassName() != nullptr &&
+			std::strcmp(e->GetClassName(), wantCv) == 0)
+		{
+			cvEntIdx = i;
+			break;
+		}
+	}
+	for (int i = 1; i <= gpGlobals->maxClients; ++i)
+	{
+		edict_t* p = engine->PEntityOfEntIndex(i);
+		if (p == nullptr || p->IsFree())
+			continue;
+		IPlayerInfo* pi = playerinfomanager->GetPlayerInfo(p);
+		if (pi == nullptr || !pi->IsConnected() || pi->IsHLTV() || pi->GetTeamIndex() != team)
+			continue;
+		bool isCmd = false;
+		if (CEmpiresMod::readCommanderFlag(p, isCmd) && isCmd)
+			return engine->GetPlayerUserId(p);
+		if (cvEntIdx > 0 && EmpiresVehiclePlayerVehicle(nullptr, p) == cvEntIdx)
+			return engine->GetPlayerUserId(p);
+	}
+	return 0;
+}
+
+int SyncCommKickVoteCommander(const int team, const float now, const bool forceLive)
+{
+	if (team != EMP_TEAM_NF && team != EMP_TEAM_BE)
+		return 0;
+	const int tick = gpGlobals != nullptr ? gpGlobals->tickcount : -1;
+	if (!forceLive && tick >= 0 && s_commVoteSyncTick[team] == tick)
+		return s_commVoteSyncedCommander[team];
+	const int activeCommanderUid = FindActiveTeamCommanderUserId(team);
+	const int prevCommanderUid = s_commVote[team].commanderUserId;
+	if (s_commVote[team].syncCommander(activeCommanderUid, now))
+	{
+		RCBOT_DIAG("[RCBOT2] comm-vote-epoch-reset team=%d prev_cmd=%d new_cmd=%d seat_epoch=%llu\n",
+			team, prevCommanderUid, activeCommanderUid,
+			static_cast<unsigned long long>(s_commVote[team].seatEpoch));
+	}
+	s_commVoteSyncTick[team] = tick;
+	s_commVoteSyncedCommander[team] = activeCommanderUid;
+	return activeCommanderUid;
+}
+} // namespace
+
 void EmpiresHandleHumanChatCommand(edict_t* speaker, const char* text, const bool teamOnly, const bool fromSaySquadCmd)
 {
 	if (speaker == nullptr || speaker->IsFree() || text == nullptr ||
@@ -13600,6 +13824,11 @@ void EmpiresHandleHumanChatCommand(edict_t* speaker, const char* text, const boo
 	if (isSquadChat && !fromSaySquadCmd && !cmd.empty() && cmd[0] == ';')
 		cmd = trimLowerChat(cmd.c_str() + 1);
 	if (cmd.empty())
+		return;
+	// Debounce duplicate same-tick / forwarding-plugin dispatches (e.g. SquadControl
+	// forwarding say_team ;revive -> say_squad revive in the same tick).
+	const std::string dedupeKey = isSquadChat ? (std::string("squad:") + cmd) : cmd;
+	if (!s_humanChatDebouncer.shouldAccept(userId, dedupeKey.c_str(), gpGlobals->tickcount, now))
 		return;
 
 	// 1. Vehicle handover chat command (works in ANY non-CV vehicle).
@@ -13691,55 +13920,31 @@ void EmpiresRecordHumanCommKickVote(edict_t* voter)
 		engine == nullptr || playerinfomanager == nullptr || gpGlobals == nullptr)
 		return;
 	IPlayerInfo* info = playerinfomanager->GetPlayerInfo(voter);
-	if (info == nullptr || !info->IsConnected() || !EmpiresIsHuman(voter))
+	if (info == nullptr || !info->IsConnected() || info->IsHLTV() || !EmpiresIsHuman(voter))
 		return;
 	const int team = info->GetTeamIndex();
 	if (team != EMP_TEAM_NF && team != EMP_TEAM_BE)
 		return;
 	const float now = gpGlobals->curtime;
 	const int uid = engine->GetPlayerUserId(voter);
-	CommVoteTracker& tr = s_commVote[team];
-	// Prune expired votes (> 30 s) or clock rewind.
-	int writeIdx = 0;
-	bool alreadyVoted = false;
-	for (int i = 0; i < tr.count; ++i)
-	{
-		if (tr.voterTimes[i] <= now && now - tr.voterTimes[i] <= 30.0f)
-		{
-			if (tr.voterUserIds[i] == uid)
-				alreadyVoted = true;
-			tr.voterUserIds[writeIdx] = tr.voterUserIds[i];
-			tr.voterTimes[writeIdx] = tr.voterTimes[i];
-			++writeIdx;
-		}
-	}
-	tr.count = writeIdx;
-	if (alreadyVoted)
-		return;
-	if (tr.count < 16)
-	{
-		tr.voterUserIds[tr.count] = uid;
-		tr.voterTimes[tr.count] = now;
-		++tr.count;
-	}
-	if (now < tr.holdoffUntil || now < tr.botVoteUntil)
+	const int activeCommanderUid = SyncCommKickVoteCommander(team, now, true);
+	if (activeCommanderUid <= 0)
 		return;
 	int eligibleHumans = 0;
 	for (int i = 1; i <= gpGlobals->maxClients; ++i)
 	{
 		edict_t* p = engine->PEntityOfEntIndex(i);
 		IPlayerInfo* pi = p != nullptr && !p->IsFree() ? playerinfomanager->GetPlayerInfo(p) : nullptr;
-		if (pi != nullptr && pi->IsConnected() && EmpiresIsHuman(p) && !pi->IsObserver() &&
+		if (pi != nullptr && pi->IsConnected() && !pi->IsHLTV() && EmpiresIsHuman(p) &&
 			pi->GetTeamIndex() == team)
 			++eligibleHumans;
 	}
-	if (tr.count >= 1 && tr.count * 2 >= (std::max)(1, eligibleHumans))
+	if (s_commVote[team].recordHumanVote(uid, activeCommanderUid, eligibleHumans, now))
 	{
-		tr.holdoffUntil = now + 90.0f;
-		tr.botVoteUntil = now + 10.0f;
-		++tr.voteEpoch;
-		RCBOT_DIAG("[RCBOT2] comm-vote-follow triggered team=%d human_votes=%d eligible_humans=%d holdoff=90s\n",
-			team, tr.count, eligibleHumans);
+		RCBOT_DIAG("[RCBOT2] comm-vote-follow triggered team=%d cmd=%d seat_epoch=%llu human_votes=%d eligible_humans=%d holdoff=90s\n",
+			team, activeCommanderUid,
+			static_cast<unsigned long long>(s_commVote[team].seatEpoch),
+			s_commVote[team].count, eligibleHumans);
 	}
 }
 
@@ -13747,9 +13952,8 @@ bool EmpiresIsCommVoteOutHoldoff(int team, float now)
 {
 	if (team != EMP_TEAM_NF && team != EMP_TEAM_BE)
 		return false;
-	if (s_commVote[team].holdoffUntil > now + 120.0f)
-		s_commVote[team].holdoffUntil = 0.0f;
-	return now < s_commVote[team].holdoffUntil;
+	(void)SyncCommKickVoteCommander(team, now, false);
+	return s_commVote[team].isHoldoffActive(now);
 }
 
 bool CBotEmpires::isFollowingBotSquadLeader() const
@@ -13826,11 +14030,27 @@ bool CBotEmpires::handleEmpiresFollowBotSquadLeader(const bool regroupOnly)
 	const float distToLeader = (leaderOrigin - origin).Length2D();
 	if (regroupOnly && distToLeader <= 520.0f)
 		return false;
-	// Bounded offset 160-300 HU around leader based on slot index.
+	// Bounded offset 160-300 HU around leader: when squad doctrine is enabled, stagger Breachers
+	// abreast/forward-flank and Overwatch 200-300 HU rear-flank to prevent stacking on the same point.
 	const int entIdx = engine->IndexOfEdict(m_pEdict);
-	const float angle = static_cast<float>((entIdx % 6) * 60) * 0.01745329f;
-	const float radius = 180.0f + static_cast<float>((entIdx % 3) * 45);
-	const Vector desiredSpot = leaderOrigin + Vector(std::cos(angle) * radius, std::sin(angle) * radius, 0.0f);
+	Vector desiredSpot;
+	const EmpiresSquadDoctrine::InfantryDoctrineProfile followDoc = getEmpiresInfantryDoctrine();
+	if (followDoc.role != EmpiresSquadDoctrine::InfantryRole::NEUTRAL)
+	{
+		Vector leaderFwd(1.0f, 0.0f, 0.0f);
+		IPlayerInfo* lInfo = playerinfomanager != nullptr ? playerinfomanager->GetPlayerInfo(leader) : nullptr;
+		if (lInfo != nullptr)
+			AngleVectors(lInfo->GetAbsAngles(), &leaderFwd, nullptr, nullptr);
+		float offX = 0.0f, offY = 0.0f;
+		EmpiresSquadDoctrine::ComputeSquadFollowOffset(followDoc, leaderFwd.x, leaderFwd.y, offX, offY);
+		desiredSpot = leaderOrigin + Vector(offX, offY, 0.0f);
+	}
+	else
+	{
+		const float angle = static_cast<float>((entIdx % 6) * 60) * 0.01745329f;
+		const float radius = 180.0f + static_cast<float>((entIdx % 3) * 45);
+		desiredSpot = leaderOrigin + Vector(std::cos(angle) * radius, std::sin(angle) * radius, 0.0f);
+	}
 	const float now = gpGlobals->curtime;
 	if (entIdx <= 0 || entIdx >= RCBOT_MAXPLAYERS)
 		return false;
@@ -13873,7 +14093,7 @@ void CBotEmpires::tickEmpiresBotSquadLeaderPowers()
 {
 	if (m_pEdict == nullptr || m_pEdict->IsFree() ||
 		m_pPlayerInfo == nullptr || !m_pPlayerInfo->IsConnected() || !m_pPlayerInfo->IsFakeClient() ||
-		m_pPlayerInfo->IsObserver() || engine == nullptr || helpers == nullptr ||
+		m_pPlayerInfo->IsHLTV() || engine == nullptr || helpers == nullptr ||
 		playerinfomanager == nullptr || gpGlobals == nullptr)
 		return;
 	const int team = m_pPlayerInfo->GetTeamIndex();
@@ -13884,16 +14104,16 @@ void CBotEmpires::tickEmpiresBotSquadLeaderPowers()
 		return;
 	const float now = gpGlobals->curtime;
 
-	// 1. Follow human comm-kick vote (send emp_kick_commander once per epoch; 0x64c530).
+	// 1. Follow human comm-kick vote (bound to current Commander seat epoch; 0x64c530).
+	const int activeCommanderUid = SyncCommKickVoteCommander(team, now, false);
 	if (rcbot_empires_vote_follow_humans.GetBool() &&
 		!EmpiresIsHuman(m_pEdict) &&
-		now < s_commVote[team].botVoteUntil &&
-		s_botLastCommVoteEpoch[entIdx] != s_commVote[team].voteEpoch)
+		s_commVote[team].shouldBotFollowVote(s_botLastCommVoteToken[entIdx], activeCommanderUid, now))
 	{
-		s_botLastCommVoteEpoch[entIdx] = s_commVote[team].voteEpoch;
 		helpers->ClientCommand(m_pEdict, "emp_kick_commander\n");
-		RCBOT_DIAG("[RCBOT2] comm-vote-follow bot-voted userid=%d team=%d\n",
-			engine->GetPlayerUserId(m_pEdict), team);
+		RCBOT_DIAG("[RCBOT2] comm-vote-follow bot-voted userid=%d team=%d cmd=%d seat_epoch=%llu\n",
+			engine->GetPlayerUserId(m_pEdict), team, activeCommanderUid,
+			static_cast<unsigned long long>(s_commVote[team].seatEpoch));
 	}
 
 	int squad = -1;
@@ -13967,9 +14187,12 @@ void CBotEmpires::tickEmpiresBotSquadLeaderPowers()
 				playerinfomanager->GetPlayerInfo(human) : nullptr;
 			int humanSquad = 0;
 			const bool humanConnected = humanInfo != nullptr && humanInfo->IsConnected() &&
-				!humanInfo->IsObserver() && humanInfo->GetTeamIndex() == team;
+				!humanInfo->IsHLTV() && humanInfo->GetTeamIndex() == team;
 			const bool humanSameSquad = humanConnected &&
-				readEmpiresEntityIntProperty(human, "m_iSquad", humanSquad) && humanSquad == squad;
+				readEmpiresEntityIntProperty(human, "m_iSquad", humanSquad) &&
+				RCBotEmpiresVacancyRevive::IsReadableSquadMember(
+					humanInfo->IsConnected(), humanInfo->IsHLTV(),
+					humanInfo->GetTeamIndex(), team, humanSquad, squad, humanInfo->IsObserver());
 			if (!humanConnected)
 			{
 				req = QueuedHumanReviveRequest();
@@ -13982,6 +14205,8 @@ void CBotEmpires::tickEmpiresBotSquadLeaderPowers()
 			int driverEngUid = -1;
 			bool driverIsLeader = false;
 			int actualPos0LeaderUid = -1;
+			bool actualPos0LeaderIsHuman = false;
+			bool actualPos0LeaderAlive = false;
 			int deadCount = 0;
 			int sqPts = -1;
 			bool ptsKnown = false;
@@ -13989,21 +14214,30 @@ void CBotEmpires::tickEmpiresBotSquadLeaderPowers()
 			{
 				edict_t* m = engine->PEntityOfEntIndex(piIdx);
 				IPlayerInfo* mi = m != nullptr && !m->IsFree() ? playerinfomanager->GetPlayerInfo(m) : nullptr;
-				if (mi == nullptr || !mi->IsConnected() || mi->IsObserver() || mi->GetTeamIndex() != team)
+				if (mi == nullptr)
 					continue;
 				int mSq = 0;
-				if (!readEmpiresEntityIntProperty(m, "m_iSquad", mSq) || mSq != squad)
+				if (!readEmpiresEntityIntProperty(m, "m_iSquad", mSq) ||
+					!RCBotEmpiresVacancyRevive::IsReadableSquadMember(
+						mi->IsConnected(), mi->IsHLTV(),
+						mi->GetTeamIndex(), team, mSq, squad, mi->IsObserver()))
 					continue;
+				const bool mAlive = RCBotEmpiresVacancyRevive::IsSquadMemberAlive(
+					mi->IsConnected(), mi->IsObserver(), mi->IsDead(),
+					mi->GetHealth(), EmpiresPlayerLifeStateDead(m));
 				int mPos = -1;
 				if (readEmpiresEntityIntProperty(m, "m_iSquadPosition", mPos) && mPos == 0)
+				{
 					actualPos0LeaderUid = engine->GetPlayerUserId(m);
+					actualPos0LeaderIsHuman = EmpiresIsHuman(m);
+					actualPos0LeaderAlive = mAlive;
+				}
 				int mPts = -1;
 				if (!ptsKnown && readEmpiresEntityIntProperty(m, "m_iEmpSquadXP", mPts) && mPts >= 0)
 				{
 					sqPts = mPts;
 					ptsKnown = true;
 				}
-				const bool mAlive = !mi->IsDead() && mi->GetHealth() > 0 && !EmpiresPlayerLifeStateDead(m);
 				if (!mAlive)
 				{
 					++deadCount;
@@ -14034,22 +14268,30 @@ void CBotEmpires::tickEmpiresBotSquadLeaderPowers()
 			RCBotEmpiresVacancyRevive::ChatReviveInput cin;
 			cin.requesterConnected = humanConnected;
 			cin.requesterSameSquad = humanSameSquad;
-			cin.requesterAlive = !humanInfo->IsDead() && humanInfo->GetHealth() > 0 && !EmpiresPlayerLifeStateDead(human);
+			cin.requesterAlive = RCBotEmpiresVacancyRevive::IsSquadMemberAlive(
+				humanInfo->IsConnected(), humanInfo->IsObserver(), humanInfo->IsDead(),
+				humanInfo->GetHealth(), EmpiresPlayerLifeStateDead(human));
 			cin.deadSquadCount = deadCount;
 			cin.pointsKnown = ptsKnown;
 			cin.squadPoints = sqPts;
 			cin.hasLivingEngineer = true;
 			cin.engineerIsLeader = (position == 0);
 			cin.leaderExists = (leaderUid > 0);
+			cin.leaderIsHuman = actualPos0LeaderIsHuman;
+			cin.leaderAlive = actualPos0LeaderAlive;
+			cin.requesterUserId = req.humanUserId;
+			cin.leaderUserId = leaderUid;
 			const RCBotEmpiresVacancyRevive::ChatReviveDecision dec =
 				RCBotEmpiresVacancyRevive::EvaluateChatRevive(cin);
 
 			if (dec.action == RCBotEmpiresVacancyRevive::ChatReviveAction::DROP_ALIVE ||
-				dec.action == RCBotEmpiresVacancyRevive::ChatReviveAction::DROP_INVALID)
+				dec.action == RCBotEmpiresVacancyRevive::ChatReviveAction::DROP_INVALID ||
+				dec.action == RCBotEmpiresVacancyRevive::ChatReviveAction::BLOCKED_HUMAN_LEADER)
 			{
 				RCBOT_DIAG("[RCBOT2] human-chat revive-drop userid=%d squad=%d reason=%s\n",
 					req.humanUserId, squad,
-					dec.action == RCBotEmpiresVacancyRevive::ChatReviveAction::DROP_ALIVE ? "alive" : "invalid");
+					dec.action == RCBotEmpiresVacancyRevive::ChatReviveAction::DROP_ALIVE ? "alive" :
+					(dec.action == RCBotEmpiresVacancyRevive::ChatReviveAction::BLOCKED_HUMAN_LEADER ? "human-leader-active" : "invalid"));
 				req = QueuedHumanReviveRequest();
 			}
 			else if (dec.action == RCBotEmpiresVacancyRevive::ChatReviveAction::FIRE_NOW)
@@ -14144,15 +14386,20 @@ void CBotEmpires::tickEmpiresBotSquadLeaderPowers()
 	{
 		edict_t* p = engine->PEntityOfEntIndex(i);
 		IPlayerInfo* pi = p != nullptr && !p->IsFree() ? playerinfomanager->GetPlayerInfo(p) : nullptr;
-		if (pi == nullptr || !pi->IsConnected() || pi->IsObserver() || pi->GetTeamIndex() != team)
+		if (pi == nullptr)
 			continue;
 		int mSq = -1;
-		if (!readEmpiresEntityIntProperty(p, "m_iSquad", mSq) || mSq != squad)
+		if (!readEmpiresEntityIntProperty(p, "m_iSquad", mSq) ||
+			!RCBotEmpiresVacancyRevive::IsReadableSquadMember(
+				pi->IsConnected(), pi->IsHLTV(),
+				pi->GetTeamIndex(), team, mSq, squad, pi->IsObserver()))
 			continue;
 		if (EmpiresIsHuman(p))
 			humanInSquad = true;
-		const bool dead = pi->IsDead() || pi->GetHealth() <= 0 || EmpiresPlayerLifeStateDead(p);
-		if (dead)
+		const bool alive = RCBotEmpiresVacancyRevive::IsSquadMemberAlive(
+			pi->IsConnected(), pi->IsObserver(), pi->IsDead(),
+			pi->GetHealth(), EmpiresPlayerLifeStateDead(p));
+		if (!alive)
 			++deadCount;
 		else if (pi->GetHealth() < 75 && (CBotGlobals::entityOrigin(p) - myOrigin).Length2D() <= 900.0f)
 			++hurtNearby;
@@ -16737,7 +16984,7 @@ void CBotEmpires::tickEmpiresDeadSquadLeadership()
 {
 	if (m_pEdict == nullptr || m_pEdict->IsFree() ||
 		m_pPlayerInfo == nullptr || !m_pPlayerInfo->IsConnected() || !m_pPlayerInfo->IsFakeClient() ||
-		m_pPlayerInfo->IsObserver() || engine == nullptr || helpers == nullptr || gpGlobals == nullptr)
+		m_pPlayerInfo->IsHLTV() || engine == nullptr || helpers == nullptr || gpGlobals == nullptr)
 		return;
 
 	if (g_empiresLeadActuationActive && !g_vacancyTransaction.active)
@@ -17714,6 +17961,7 @@ void CBotEmpires::freeMapMemory()
 	m_revive.until = 0.0f;
 	m_revive.nextNav = 0.0f;
 	m_revive.sent = 0.0f;
+	m_revive.kitWork = false;
 	m_revive.nextSearch = 0.0f;
 	m_revive.nextLog = 0.0f;
 	m_revive.deathTime = 0.0f;

@@ -140,6 +140,7 @@ void CBotEmpires::abortEmpiresRevive(const char* reason)
 		s_reviveClaim[m_revive.target].until = 0.0f;
 	m_revive.target = 0;
 	m_revive.sent = 0.0f;
+	m_revive.kitWork = false;
 }
 
 bool CBotEmpires::handleEmpiresRevive()
@@ -207,6 +208,7 @@ bool CBotEmpires::handleEmpiresRevive()
 			}
 			m_revive.target = 0;
 			m_revive.sent = 0.0f;
+			m_revive.kitWork = false;
 			cancelNavigationAttempt("revive-end");
 			return false;
 		}
@@ -218,7 +220,12 @@ bool CBotEmpires::handleEmpiresRevive()
 		m_revive.nextSearch = now + 0.5f;
 		m_revive.retries.erase(std::remove_if(m_revive.retries.begin(), m_revive.retries.end(),
 			[now](const ReviveRetry& retry) { return now >= retry.until; }), m_revive.retries.end());
+		const EmpiresSquadDoctrine::EngineerDoctrineProfile engDoc = getEmpiresEngineerSupportDoctrine();
+		int mySquad = 0;
+		if (!readEmpiresEntityIntProperty(m_pEdict, "m_iSquad", mySquad) || mySquad < 0)
+			mySquad = 0;
 		float best = kReviveSearchRange;
+		float bestScore = 1.0e9f;
 		for (int i = 1; i <= gpGlobals->maxClients; ++i)
 		{
 			edict_t* player = engine->PEntityOfEntIndex(i);
@@ -256,7 +263,16 @@ bool CBotEmpires::handleEmpiresRevive()
 			}
 			const Vector body = RagdollOrigin(r, player);
 			const float d = (body - getOrigin()).Length();
-			if (d < best)
+			int targetSquad = 0;
+			const bool sameSquad = mySquad > 0 && readEmpiresEntityIntProperty(player, "m_iSquad", targetSquad) &&
+				targetSquad == mySquad;
+			const float searchRange = kReviveSearchRange + (sameSquad ? engDoc.reviveRangeBonusHu : 0.0f);
+			if (d >= searchRange)
+				continue;
+			float score = d + (sameSquad ? engDoc.reviveSquadScoreBonusHu : 0.0f);
+			if (rcbot_empires_humans_first.GetBool() && !info->IsFakeClient())
+				score -= 1000.0f;
+			if (score < bestScore)
 			{
 				if (d > kReviveSendRange)
 				{
@@ -268,6 +284,7 @@ bool CBotEmpires::handleEmpiresRevive()
 						continue;
 					}
 				}
+				bestScore = score;
 				best = d;
 				target = player;
 				ragdoll = r;
@@ -294,6 +311,7 @@ bool CBotEmpires::handleEmpiresRevive()
 		m_revive.replanned = false;
 		m_revive.nextNav = 0.0f;
 		m_revive.sent = 0.0f;
+		m_revive.kitWork = false;
 		const Vector at = RagdollOrigin(ragdoll, target);
 		RCBOT_DIAG("[RCBOT2] revive start kind=%s userid=%d target=%d target_userid=%d at=(%.0f %.0f %.0f) dist=%.0f\n",
 			RCBotEmpiresVacancyRevive::EngineerToolReviveLogTag(), userId,
@@ -310,6 +328,7 @@ bool CBotEmpires::handleEmpiresRevive()
 	const bool inToolReach = RCBotEmpiresVacancyRevive::IsWithinEngineerToolReviveReach(dist, absDz, hasLos);
 	if (!inToolReach)
 	{
+		m_revive.kitWork = false;
 		const bool idle = m_pSchedules == nullptr || m_pSchedules->isEmpty();
 		if (dist <= 160.0f && absDz <= RCBotEmpiresVacancyRevive::kEngineerToolReviveMaxHeightDiff && idle)
 		{
@@ -330,6 +349,7 @@ bool CBotEmpires::handleEmpiresRevive()
 				s_reviveClaim[m_revive.target].until = 0.0f;
 				m_revive.retries.push_back({m_revive.targetUserId, now + 3.0f});
 				m_revive.target = 0;
+				m_revive.kitWork = false;
 				return false;
 			}
 			RCBOT_DIAG("[RCBOT2] revive walk kind=%s userid=%d target=%d dist=%.0f dz=%.0f los=%d\n",
@@ -338,36 +358,60 @@ bool CBotEmpires::handleEmpiresRevive()
 		return true;
 	}
 
-	// Close: kit out, then send once per 1.5 s while the target stays dead.
-	stopMoving();
+	// Close: hold kit under HEAL_REVIVE ownership, wait for kit deploy/primary-attack
+	// readiness (m_flNextPrimaryAttack / m_flNextAttack), then fire emp_revive.
+	if (!m_revive.kitWork)
+		m_revive.until = (std::max)(m_revive.until, now + 3.0f);
+	m_revive.kitWork = true;
+	haltEmpiresFootLocomotion(nullptr);
 	const char* kit = team == 2 ? "weapon_emp_nf_engineer_kit" : "weapon_emp_imp_engineer_kit";
 	edict_t* weapon = CClassInterface::getCurrentWeapon(m_pEdict);
-	if (weapon == nullptr || weapon->GetClassName() == nullptr || std::strcmp(weapon->GetClassName(), kit) != 0)
+	const bool kitEquipped = weapon != nullptr && weapon->GetClassName() != nullptr &&
+		std::strcmp(weapon->GetClassName(), kit) == 0;
+
+	RCBotEmpiresVacancyRevive::EngineerToolReviveReadyInput readyIn;
+	readyIn.kitEquipped = kitEquipped;
+	readyIn.minClip = kReviveClip;
+	readyIn.now = now;
+	readyIn.lastSentAt = m_revive.sent;
+	if (kitEquipped)
+	{
+		readEmpiresEntityIntProperty(weapon, "m_iClip1", readyIn.clip);
+		readyIn.nextPrimaryKnown = readEmpiresWeaponFloatProperty(
+			weapon, "m_flNextPrimaryAttack", readyIn.nextPrimaryAttack);
+		readyIn.playerNextAttackKnown = readEmpiresFloatProperty(
+			m_pEdict, "m_flNextAttack", readyIn.playerNextAttack);
+	}
+
+	const RCBotEmpiresVacancyRevive::EngineerToolReviveState readyState =
+		RCBotEmpiresVacancyRevive::EvaluateEngineerToolReviveReadiness(readyIn);
+	if (readyState == RCBotEmpiresVacancyRevive::EngineerToolReviveState::SELECT_KIT)
 	{
 		selectWeaponName(kit);
 		return true;
 	}
-	int clip = -1;
-	readEmpiresEntityIntProperty(weapon, "m_iClip1", clip);
-	if (clip < kReviveClip)
+	if (readyState == RCBotEmpiresVacancyRevive::EngineerToolReviveState::LOW_CLIP)
 	{
 		RCBOT_DIAG("[RCBOT2] revive end kind=%s userid=%d target=%d reason=low-clip clip=%d sent=0\n",
-			RCBotEmpiresVacancyRevive::EngineerToolReviveLogTag(), userId, m_revive.target, clip);
+			RCBotEmpiresVacancyRevive::EngineerToolReviveLogTag(), userId, m_revive.target, readyIn.clip);
 		s_reviveClaim[m_revive.target].until = 0.0f;
 		m_revive.target = 0;
+		m_revive.kitWork = false;
 		m_revive.nextSearch = now + 15.0f;
 		return false;
 	}
-	if (now >= m_revive.sent + 1.5f)
+	if (readyState == RCBotEmpiresVacancyRevive::EngineerToolReviveState::WAIT_DEPLOY_READY ||
+		readyState == RCBotEmpiresVacancyRevive::EngineerToolReviveState::WAIT_RETRY_COOLDOWN)
 	{
-		char command[96];
-		snprintf(command, sizeof(command), "emp_revive %d %d %d %d\n", m_revive.target, static_cast<int>(at.x),
-			static_cast<int>(at.y), static_cast<int>(at.z + 8.0f));
-		helpers->ClientCommand(m_pEdict, command);
-		m_revive.sent = now;
-		RCBOT_DIAG("[RCBOT2] revive send kind=%s userid=%d target=%d clip=%d dist=%.0f dz=%.0f los=1\n",
-			RCBotEmpiresVacancyRevive::EngineerToolReviveLogTag(), userId, m_revive.target, clip, dist, absDz);
+		return true;
 	}
+	char command[96];
+	snprintf(command, sizeof(command), "emp_revive %d %d %d %d\n", m_revive.target, static_cast<int>(at.x),
+		static_cast<int>(at.y), static_cast<int>(at.z + 8.0f));
+	helpers->ClientCommand(m_pEdict, command);
+	m_revive.sent = now;
+	RCBOT_DIAG("[RCBOT2] revive send kind=%s userid=%d target=%d clip=%d dist=%.0f dz=%.0f los=1\n",
+		RCBotEmpiresVacancyRevive::EngineerToolReviveLogTag(), userId, m_revive.target, readyIn.clip, dist, absDz);
 	return true;
 }
 

@@ -282,8 +282,8 @@ bool DoorClosed(edict_t* door)
 		DoorDatamapInt(door, "m_toggle_state", state) && state == 1;
 }
 
-// Keep the links through closed input-only doors blocked while they stay closed,
-// so routes do not lead into them at all. Refreshed every second, short expiry.
+// Keep the links through closed input-only doors, sliding/lock gates, and engineer
+// map brushes blocked while active. Single entity pass over maxEntities, refreshed every second.
 void UpdateInputOnlyDoorBlocks()
 {
 	static float s_next = 0.0f;
@@ -293,54 +293,11 @@ void UpdateInputOnlyDoorBlocks()
 	const float now = gpGlobals->curtime;
 	if (now < s_next && now > s_next - 5.0f)
 		return;
+	if (now < s_next - 5.0f)
+		s_closed.clear();
 	s_next = now + 1.0f;
 	s_closed.resize(gpGlobals->maxEntities, -1);
-	// A trigger volume at the door opens it when walked into (as_escort bridge3_door1:
-	// trigger_multiple in the doorway). Those doors stay open to routing.
-	std::vector<std::pair<Vector, Vector>> triggers;
-	for (int index = gpGlobals->maxClients + 1; index < gpGlobals->maxEntities; ++index)
-	{
-		edict_t* trigger = INDEXENT(index);
-		const char* name = trigger != nullptr && !trigger->IsFree() ? trigger->GetClassName() : nullptr;
-		ICollideable* collide = name != nullptr ? trigger->GetCollideable() : nullptr;
-		if (collide == nullptr || (std::strcmp(name, "trigger_multiple") != 0 && std::strcmp(name, "trigger_once") != 0))
-			continue;
-		Vector mins, maxs;
-		collide->WorldSpaceSurroundingBounds(&mins, &maxs);
-		triggers.emplace_back(mins, maxs);
-	}
-	for (int index = gpGlobals->maxClients + 1; index < gpGlobals->maxEntities; ++index)
-	{
-		edict_t* door = INDEXENT(index);
-		if (door == nullptr || door->IsFree() || !InputOnlyDoor(door))
-			continue;
-		ICollideable* collide = door->GetCollideable();
-		if (collide == nullptr)
-			continue;
-		Vector mins, maxs;
-		collide->WorldSpaceSurroundingBounds(&mins, &maxs);
-		bool triggered = false;
-		for (const auto& box : triggers)
-			triggered = triggered || (box.first.x <= maxs.x + 96.0f && box.second.x >= mins.x - 96.0f &&
-				box.first.y <= maxs.y + 96.0f && box.second.y >= mins.y - 96.0f &&
-				box.first.z <= maxs.z + 96.0f && box.second.z >= mins.z - 96.0f);
-		if (triggered)
-			continue;
-		const bool closed = DoorClosed(door);
-		int links = 0;
-		if (closed)
-		{
-			links = RCBotNavMesh::BlockEdgesThroughBox(mins - Vector(8, 8, 0), maxs + Vector(8, 8, 0), 2.5f,
-				s_closed[index] != 1);
-		}
-		if (s_closed[index] != (closed ? 1 : 0))
-			RCBOT_DIAG("[RCBOT2] navmesh-input-door door=%d state=%s links=%d\n", index,
-				closed ? "closed" : "open", links);
-		s_closed[index] = closed ? 1 : 0;
-	}
-	// Sliding gates (func_movelinear, opened by map logic only) and solid lock/gate func_brush
-	// barriers (e.g. emp_dmz tunnel1_lock_*/tunnel2_lock_*): block the links their box covers
-	// right now. An open gate has moved aside or disabled solidity and covers no walkway.
+
 	auto isLockGateBrushName = [](const char* tn) -> bool {
 		if (tn == nullptr || tn[0] == '\0')
 			return false;
@@ -352,56 +309,144 @@ void UpdateInputOnlyDoorBlocks()
 		return std::strstr(buf, "lock") != nullptr || std::strstr(buf, "gate") != nullptr ||
 			std::strstr(buf, "door") != nullptr || std::strstr(buf, "block") != nullptr;
 	};
+
+	struct DoorCandidate
+	{
+		int index = 0;
+		edict_t* edict = nullptr;
+		Vector mins = vec3_origin;
+		Vector maxs = vec3_origin;
+	};
+	struct GateCandidate
+	{
+		int index = 0;
+		const char* className = nullptr;
+		Vector mins = vec3_origin;
+		Vector maxs = vec3_origin;
+	};
+	struct BrushCandidate
+	{
+		int index = 0;
+		edict_t* edict = nullptr;
+		Vector mins = vec3_origin;
+		Vector maxs = vec3_origin;
+	};
+
+	// Single entity scan collects triggers, input-only doors, movable/lock gates, and map brushes.
+	std::vector<std::pair<Vector, Vector>> triggers;
+	std::vector<DoorCandidate> inputDoors;
+	std::vector<GateCandidate> gates;
+	std::vector<BrushCandidate> mapBrushes;
+
 	for (int index = gpGlobals->maxClients + 1; index < gpGlobals->maxEntities; ++index)
 	{
-		edict_t* gate = INDEXENT(index);
-		const char* name = gate != nullptr && !gate->IsFree() ? gate->GetClassName() : nullptr;
+		edict_t* ent = INDEXENT(index);
+		const char* name = ent != nullptr && !ent->IsFree() ? ent->GetClassName() : nullptr;
 		if (name == nullptr)
 			continue;
+
+		ICollideable* collide = ent->GetCollideable();
+		if (collide == nullptr)
+			continue;
+
+		if (std::strcmp(name, "trigger_multiple") == 0 || std::strcmp(name, "trigger_once") == 0)
+		{
+			Vector mins, maxs;
+			collide->WorldSpaceSurroundingBounds(&mins, &maxs);
+			triggers.emplace_back(mins, maxs);
+			continue;
+		}
+
+		if (std::strncmp(name, "func_door", 9) == 0)
+		{
+			if (InputOnlyDoor(ent))
+			{
+				DoorCandidate c;
+				c.index = index;
+				c.edict = ent;
+				collide->WorldSpaceSurroundingBounds(&c.mins, &c.maxs);
+				inputDoors.push_back(c);
+			}
+			continue;
+		}
+
+		if (std::strcmp(name, "emp_eng_map_brush") == 0)
+		{
+			BrushCandidate b;
+			b.index = index;
+			b.edict = ent;
+			collide->WorldSpaceSurroundingBounds(&b.mins, &b.maxs);
+			mapBrushes.push_back(b);
+			continue;
+		}
+
 		const bool isLinear = std::strcmp(name, "func_movelinear") == 0;
 		bool isLockBrush = false;
 		if (!isLinear && std::strcmp(name, "func_brush") == 0)
 		{
-			CBaseEntity* base = gate->GetUnknown() != nullptr ? gate->GetUnknown()->GetBaseEntity() : nullptr;
+			CBaseEntity* base = ent->GetUnknown() != nullptr ? ent->GetUnknown()->GetBaseEntity() : nullptr;
 			const datamap_t* map = base != nullptr ? CBaseEntity_GetDataDescMap(base) : nullptr;
 			const unsigned offset = map != nullptr ? UTIL_FindInDataMap(map, "m_iName") : 0;
 			const char* tn = offset != 0 ? *reinterpret_cast<const char* const*>(reinterpret_cast<char*>(base) + offset) : nullptr;
 			isLockBrush = isLockGateBrushName(tn);
 		}
-		if (!isLinear && !isLockBrush)
+		if (isLinear || isLockBrush)
+		{
+			if (collide->GetSolid() == SOLID_NONE || (collide->GetSolidFlags() & FSOLID_NOT_SOLID) != 0)
+				continue;
+			GateCandidate g;
+			g.index = index;
+			g.className = name;
+			collide->WorldSpaceSurroundingBounds(&g.mins, &g.maxs);
+			gates.push_back(g);
+		}
+	}
+
+	// 1. Input-only func_door* (skip doors opened by a nearby trigger volume, e.g. as_escort bridge3_door1).
+	for (const DoorCandidate& d : inputDoors)
+	{
+		bool triggered = false;
+		for (const auto& box : triggers)
+			triggered = triggered || (box.first.x <= d.maxs.x + 96.0f && box.second.x >= d.mins.x - 96.0f &&
+				box.first.y <= d.maxs.y + 96.0f && box.second.y >= d.mins.y - 96.0f &&
+				box.first.z <= d.maxs.z + 96.0f && box.second.z >= d.mins.z - 96.0f);
+		if (triggered)
 			continue;
-		ICollideable* collide = gate->GetCollideable();
-		if (collide == nullptr || collide->GetSolid() == SOLID_NONE ||
-			(collide->GetSolidFlags() & FSOLID_NOT_SOLID) != 0)
-			continue;
-		Vector mins, maxs;
-		collide->WorldSpaceSurroundingBounds(&mins, &maxs);
-		const int links = RCBotNavMesh::BlockEdgesThroughBox(mins - Vector(8, 8, 0), maxs + Vector(8, 8, 0), 2.5f,
+		const bool closed = DoorClosed(d.edict);
+		int links = 0;
+		if (closed)
+		{
+			links = RCBotNavMesh::BlockEdgesThroughBox(d.mins - Vector(8, 8, 0), d.maxs + Vector(8, 8, 0), 2.5f,
+				s_closed[d.index] != 1);
+		}
+		if (s_closed[d.index] != (closed ? 1 : 0))
+			RCBOT_DIAG("[RCBOT2] navmesh-input-door door=%d state=%s links=%d\n", d.index,
+				closed ? "closed" : "open", links);
+		s_closed[d.index] = closed ? 1 : 0;
+	}
+
+	// 2. Sliding gates (func_movelinear) and solid lock/gate func_brush barriers.
+	for (const GateCandidate& g : gates)
+	{
+		const int links = RCBotNavMesh::BlockEdgesThroughBox(g.mins - Vector(8, 8, 0), g.maxs + Vector(8, 8, 0), 2.5f,
 			false);
 		const bool closed = links > 0;
-		if (s_closed[index] != (closed ? 1 : 0))
+		if (s_closed[g.index] != (closed ? 1 : 0))
 			RCBOT_DIAG("[RCBOT2] navmesh-gate gate=%d class=%s state=%s links=%d box=(%.0f %.0f %.0f)-(%.0f %.0f %.0f)\n",
-				index, name, closed ? "closed" : "open", links, mins.x, mins.y, mins.z, maxs.x, maxs.y, maxs.z);
-		s_closed[index] = closed ? 1 : 0;
+				g.index, g.className, closed ? "closed" : "open", links,
+				g.mins.x, g.mins.y, g.mins.z, g.maxs.x, g.maxs.y, g.maxs.z);
+		s_closed[g.index] = closed ? 1 : 0;
 	}
-	// Built engineer map brushes (e.g. Crossroads one-way base ramps): directionally block
-	// links whose hull sweep hits a steep/vertical face while leaving gentle exit ramps and
-	// walkable bridges open. Unbuilt brushes whose nav areas float without real floor
-	// underneath (e.g. emp_mvalley dam ramps, as_escort bridges) block entry until built.
-	for (int index = gpGlobals->maxClients + 1; index < gpGlobals->maxEntities; ++index)
+
+	// 3. Built and unbuilt engineer map brushes (e.g. Crossroads one-way ramps, emp_mvalley dam ramps).
+	for (const BrushCandidate& b : mapBrushes)
 	{
-		edict_t* brush = INDEXENT(index);
-		const char* name = brush != nullptr && !brush->IsFree() ? brush->GetClassName() : nullptr;
-		if (name == nullptr || std::strcmp(name, "emp_eng_map_brush") != 0 || brush->GetCollideable() == nullptr)
-			continue;
-		Vector mins, maxs;
-		brush->GetCollideable()->WorldSpaceSurroundingBounds(&mins, &maxs);
 		int links = 0;
 		int newState = 0;
 		const char* stateLabel = "open";
-		if (RCBotNavMesh::IsBuiltEmpiresMapObject(brush))
+		if (RCBotNavMesh::IsBuiltEmpiresMapObject(b.edict))
 		{
-			links = RCBotNavMesh::BlockSteepBrushEdges(brush, mins, maxs, 2.5f, s_closed[index] != 1);
+			links = RCBotNavMesh::BlockSteepBrushEdges(b.edict, b.mins, b.maxs, 2.5f, s_closed[b.index] != 1);
 			if (links > 0)
 			{
 				newState = 1;
@@ -410,24 +455,24 @@ void UpdateInputOnlyDoorBlocks()
 		}
 		else
 		{
-			links = RCBotNavMesh::BlockUnsupportedBrushEdges(mins, maxs, 2.5f, s_closed[index] != 2);
+			links = RCBotNavMesh::BlockUnsupportedBrushEdges(b.mins, b.maxs, 2.5f, s_closed[b.index] != 2);
 			if (links > 0)
 			{
 				newState = 2;
 				stateLabel = "unbuilt-blocked";
 			}
 		}
-		const int prevState = s_closed[index];
-		RCBotNavMesh::SetMapBrushUnbuiltBlocked(index, newState == 2);
+		const int prevState = s_closed[b.index];
+		RCBotNavMesh::SetMapBrushUnbuiltBlocked(b.index, newState == 2);
 		if (prevState == 2 && newState != 2)
 		{
 			const int cleared = RCBotNavMesh::ClearTimedBlocksInBox(
-				mins - Vector(32.0f, 32.0f, 32.0f), maxs + Vector(32.0f, 32.0f, 32.0f));
-			RCBOT_DIAG("[RCBOT2] navmesh-map-brush brush=%d unlocked cleared_links=%d\n", index, cleared);
+				b.mins - Vector(32.0f, 32.0f, 32.0f), b.maxs + Vector(32.0f, 32.0f, 32.0f));
+			RCBOT_DIAG("[RCBOT2] navmesh-map-brush brush=%d unlocked cleared_links=%d\n", b.index, cleared);
 		}
 		if (prevState != newState)
-			RCBOT_DIAG("[RCBOT2] navmesh-map-brush brush=%d state=%s links=%d\n", index, stateLabel, links);
-		s_closed[index] = newState;
+			RCBOT_DIAG("[RCBOT2] navmesh-map-brush brush=%d state=%s links=%d\n", b.index, stateLabel, links);
+		s_closed[b.index] = newState;
 	}
 }
 
@@ -1066,6 +1111,7 @@ void Frame()
 					(CClassInterface::getPlayerFlags(bot->getEdict()) & FL_ONGROUND) != 0 ? 1 : 0,
 					route.jumps, engine->Time() - route.lastJump, gpGlobals->tickcount);
 				bool worldBlocked = false;
+				bool hardPhysicalBlock = false;
 				bool doorBlocked = false;
 				bool vehicleBlocked = false;
 				bool buildingBlocked = false;
@@ -1266,6 +1312,7 @@ void Frame()
 					else if (floorOutcome == RCBotNavStuckBlock::BuriedFloorOutcome::WORLD_FLOOR_BLOCKED)
 					{
 						worldBlocked = true;
+						hardPhysicalBlock = true;
 						// The roof edge carries several such links side by side (as_escort
 						// (4488 2612) then (4500 2575)): block them all at once.
 						const int blockedLinks = RCBotNavMesh::BlockDropsUnderFloor(here, 128.0f);
@@ -1288,7 +1335,10 @@ void Frame()
 					RCBOT_DIAG("[RCBOT2] navmesh-stuck-ceiling rise=%.0f frac=%.2f ladder=%d\n",
 						target.z - here.z, upTrace.fraction, climbLadder ? 1 : 0);
 					if (!climbLadder || upTrace.startsolid || upTrace.fraction < 1.0f)
+					{
 						worldBlocked = true;
+						hardPhysicalBlock = true;
+					}
 				}
 				// The mesh links this step through geometry: forbid the link so the
 				// retry plans around it (crossroads (3054 -6393), (-217 -9552)).
@@ -1427,26 +1477,49 @@ void Frame()
 								here.x, here.y, here.z);
 						return seconds;
 					};
+					const auto applyStuckEdgeBlock = [&](unsigned fromId, unsigned toId, const char* suffix)
+					{
+						if (hardPhysicalBlock)
+						{
+							RCBotNavMesh::BlockEdge(fromId, toId, stuckBlockSeconds(fromId, toId));
+							RCBOT_DIAG("[RCBOT2] navmesh-edge-blocked from=%u to=%u%s\n", fromId, toId, suffix);
+							return;
+						}
+						std::size_t detourNodes = 0;
+						std::size_t detourEdges = 0;
+						if (RCBotNavMesh::TryBlockObservedInfantryEdge(
+							fromId, toId, edgeSeconds, &detourNodes, &detourEdges))
+						{
+							RCBOT_DIAG("[RCBOT2] navmesh-edge-blocked from=%u to=%u observed=1 detour_nodes=%zu detour_edges=%zu%s\n",
+								fromId, toId, detourNodes, detourEdges, suffix);
+							return;
+						}
+						RCBOT_DIAG("[RCBOT2] navmesh-edge-block-skipped-no-detour from=%u to=%u nodes=%zu edges=%zu%s\n",
+							fromId, toId, detourNodes, detourEdges, suffix);
+						if (rcbot_empires_nav_keep_last_exit.GetBool() &&
+							RCBotNavMesh::OpenExitCount(fromId, toId) == 0)
+						{
+							lastExitHit = true;
+							lastExitArea = fromId;
+							RCBOT_DIAG("[RCBOT2] stall-escalate who=navmesh stage=1 reason=last-exit userid=%d area=%u to=%u block_seconds=0 at=(%.0f %.0f %.0f)\n",
+								engine != nullptr ? engine->GetPlayerUserId(bot->getEdict()) : -1, fromId, toId,
+								here.x, here.y, here.z);
+						}
+					};
 					bool blocked = false;
 					for (std::size_t i = 0; !blocked && i + 1 < route.path.areaIds.size(); ++i)
 					{
 						const int id = static_cast<int>(route.path.areaIds[i]);
 						if (id != exactArea && id != nearArea)
 							continue;
-						RCBotNavMesh::BlockEdge(route.path.areaIds[i], route.path.areaIds[i + 1],
-							stuckBlockSeconds(route.path.areaIds[i], route.path.areaIds[i + 1]));
-						RCBOT_DIAG("[RCBOT2] navmesh-edge-blocked from=%u to=%u\n",
-							route.path.areaIds[i], route.path.areaIds[i + 1]);
+						applyStuckEdgeBlock(route.path.areaIds[i], route.path.areaIds[i + 1], "");
 						blocked = true;
 					}
 					if (!blocked)
 					{
 						unsigned fromId = 0, toId = 0;
 						if (RCBotNavMesh::NearestEdgeOnPath(here, route.path.areaIds, fromId, toId))
-						{
-							RCBotNavMesh::BlockEdge(fromId, toId, stuckBlockSeconds(fromId, toId));
-							RCBOT_DIAG("[RCBOT2] navmesh-edge-blocked from=%u to=%u (nearest)\n", fromId, toId);
-						}
+							applyStuckEdgeBlock(fromId, toId, " (nearest)");
 						else
 							RCBOT_DIAG("[RCBOT2] navmesh-edge-block-miss exact=%d near=%d areas=%zu\n",
 								exactArea, nearArea, route.path.areaIds.size());

@@ -94,6 +94,11 @@ int OpenExitCount(unsigned areaId, unsigned exceptToAreaId);
 void BlockInfantryEdge(unsigned fromAreaId, unsigned toAreaId, float seconds = 15.0f);
 bool BlockInfantryEdgeNearestOnPath(const Vector &position, const std::vector<unsigned int> &areaIds,
 	unsigned &fromAreaId, unsigned &toAreaId, float seconds = 15.0f);
+// Etappe C2: Proof-based observed infantry stuck edge block. Marks (fromAreaId -> toAreaId)
+// as observed-blocked for infantry ONLY when a budgeted local graph detour to toAreaId exists
+// without using that edge. Returns true iff a local detour was proven and the edge is active.
+bool TryBlockObservedInfantryEdge(unsigned fromAreaId, unsigned toAreaId, float seconds = 0.0f,
+	std::size_t *outDetourNodes = nullptr, std::size_t *outDetourEdges = nullptr);
 // Blocks every area link whose line between the area centres passes through the box
 // (a closed door covers several links). Returns how many links were blocked.
 // keepFromArea >= 0: links leaving that area stay open (the bot stands in it, TODO 8.1a).

@@ -1040,7 +1040,8 @@ struct VehicleRetreatEval
 
 inline VehicleRetreatEval EvaluateVehicleRetreat(float hullFrac, float totalFrac,
 	bool hasKnownArmorSide, float worstArmorFrac, float bestArmorFrac,
-	float nearestPadDist, bool isSpawnApc, float spawnApcHullThreshold = 0.60f)
+	float nearestPadDist, bool isSpawnApc, float spawnApcHullThreshold = 0.60f,
+	float hullThresholdDelta = 0.0f, float armorThresholdDelta = 0.0f)
 {
 	VehicleRetreatEval out;
 	float distBuffer = 0.0f;
@@ -1049,13 +1050,21 @@ inline VehicleRetreatEval EvaluateVehicleRetreat(float hullFrac, float totalFrac
 		const float t = (nearestPadDist - 2000.0f) / 10000.0f;
 		distBuffer = (t > 1.0f ? 1.0f : t) * 0.08f;
 	}
-	const float baseHull = isSpawnApc ? spawnApcHullThreshold : 0.52f;
+	const float clampedHullDelta = isSpawnApc ? 0.0f :
+		(hullThresholdDelta < -0.06f ? -0.06f : (hullThresholdDelta > 0.06f ? 0.06f : hullThresholdDelta));
+	const float clampedArmorDelta = isSpawnApc ? 0.0f :
+		(armorThresholdDelta < -0.04f ? -0.04f : (armorThresholdDelta > 0.04f ? 0.04f : armorThresholdDelta));
+	const float baseHull = isSpawnApc ? spawnApcHullThreshold : (0.52f + clampedHullDelta);
 	out.effectiveHullThreshold = baseHull + distBuffer;
 	if (out.effectiveHullThreshold > 0.72f)
 		out.effectiveHullThreshold = 0.72f;
-	out.effectiveArmorThreshold = 0.25f + distBuffer * 0.5f;
+	if (!isSpawnApc && out.effectiveHullThreshold < 0.42f)
+		out.effectiveHullThreshold = 0.42f;
+	out.effectiveArmorThreshold = 0.25f + clampedArmorDelta + distBuffer * 0.5f;
 	if (out.effectiveArmorThreshold > 0.35f)
 		out.effectiveArmorThreshold = 0.35f;
+	if (!isSpawnApc && out.effectiveArmorThreshold < 0.18f)
+		out.effectiveArmorThreshold = 0.18f;
 
 	out.lowTotalOrHull = hullFrac < out.effectiveHullThreshold || totalFrac < out.effectiveHullThreshold;
 	out.sideBreached = hasKnownArmorSide &&

@@ -45,12 +45,56 @@ inline const char* Label(const Kind kind)
 }
 
 // The whole message must be the word: "we need a ref" is talk, not a request.
+// Strips optional leading Empires map-sector prefixes like "(A4) " or "(C3): ".
 inline Kind ParseWord(const char* text)
 {
 	if (text == nullptr)
 		return Kind::None;
+	const char* start = text;
+	while (*start == ' ' || *start == '\t' || *start == '"' || *start == '\'')
+		++start;
+	if (*start == '(' || *start == '[')
+	{
+		const char close = *start == '(' ? ')' : ']';
+		const char* q = start + 1;
+		while (*q == ' ' || *q == '\t')
+			++q;
+		int letters = 0;
+		while (letters < 2 && ((*q >= 'A' && *q <= 'Z') || (*q >= 'a' && *q <= 'z')))
+		{
+			++q;
+			++letters;
+		}
+		if (letters > 0)
+		{
+			if (*q == '-' || *q == ' ')
+				++q;
+			int digits = 0;
+			while (digits < 2 && (*q >= '0' && *q <= '9'))
+			{
+				++q;
+				++digits;
+			}
+			while (*q == ' ' || *q == '\t')
+				++q;
+			if (digits > 0 && *q == close)
+			{
+				++q;
+				while (*q == ' ' || *q == '\t')
+					++q;
+				if ((*q == ':' || *q == '-') &&
+					(q[1] == ' ' || q[1] == '\t' || q[1] == '\0' || q[1] == '"'))
+				{
+					++q;
+					while (*q == ' ' || *q == '\t')
+						++q;
+				}
+				start = q;
+			}
+		}
+	}
 	std::string word;
-	for (const char* p = text; *p != '\0' && word.size() < 32; ++p)
+	for (const char* p = start; *p != '\0' && word.size() < 32; ++p)
 	{
 		const unsigned char c = static_cast<unsigned char>(*p);
 		if (c == '"' || c == '\n' || c == '\r')

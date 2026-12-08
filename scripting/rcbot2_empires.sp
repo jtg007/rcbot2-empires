@@ -62,10 +62,13 @@ ConVar g_CvarVoteResetEmpty;
 ConVar g_CvarVoteResetMap;
 ConVar g_CvarVoteIgnoreSpec;
 ConVar g_CvarAutoStopHumans;
+ConVar g_CvarIdleStandby;
+ConVar g_CvarIdleStandbyDelay;
 ConVar g_CvarChatPrefix;
 
 // Cached RCBot2 Metamod ConVars
 ConVar g_CvarBotsEnabled;
+ConVar g_CvarBotQuota;
 ConVar g_CvarEngiBot;
 ConVar g_CvarEngiBotMaxHumans;
 ConVar g_CvarEngiBotNames;
@@ -109,6 +112,18 @@ int g_iAddQueueClass[MAX_ADD_QUEUE];
 int g_iAddQueueCount = 0;
 Handle g_hAddQueueTimer = null;
 Handle g_hEmptyResetTimer = null;
+Handle g_hIdleStandbyTimer = null;
+
+// Idle standby state (update-safe empty-server park & idempotent human wake)
+bool g_bIdleStandbyParked = false;
+bool g_bIdleStandbyHadBotsEnabled = false;
+bool g_bIdleStandbyUsedQuotaFile = false;
+float g_flIdleStandbySavedQuotaInterval = -1.0;
+bool g_bIdleStandbyHadFixedQuota = false;
+int g_iIdleStandbySavedFixedQuota = 0;
+bool g_bIdleStandbySavedMinMax = false;
+int g_iIdleStandbySavedMinBots = -1;
+int g_iIdleStandbySavedMaxBots = -1;
 
 // Admin menu per-client team selection for Add Bot submenu
 int g_iMenuAddTeam[MAXPLAYERS + 1];
@@ -156,8 +171,15 @@ public void OnPluginStart()
 		"1 = eligible !votebots voters are humans on NF/BE (alive or respawning), falling back to all connected in-game humans if no human is on NF/BE yet.", 0, true, 0.0, true, 1.0);
 	g_CvarAutoStopHumans = CreateConVar("sm_rcbot_autostop_humans", "0",
 		"Automatically disable normal bots (rcbot_bots_enabled 0) once at least this many humans are online (0 = off).", 0, true, 0.0, true, float(MAXPLAYERS));
+	g_CvarIdleStandby = CreateConVar("sm_rcbot_idle_standby", "0",
+		"Opt-in idle standby for 24/7 servers: park active bots to 0 after sm_rcbot_idle_standby_delay seconds with 0 connected humans so sv_hibernate_when_empty can sleep natively, then restore on human connect (0 = off, 1 = on).", 0, true, 0.0, true, 1.0);
+	g_CvarIdleStandbyDelay = CreateConVar("sm_rcbot_idle_standby_delay", "180",
+		"Seconds with 0 connected human players before sm_rcbot_idle_standby parks bots to 0 (minimum 15).", 0, true, 15.0, true, 3600.0);
 	g_CvarChatPrefix = CreateConVar("sm_rcbot_chat_prefix", "[RCBot2]",
 		"Prefix for chat and command replies.");
+
+	g_CvarIdleStandby.AddChangeHook(OnIdleStandbyConVarChanged);
+	g_CvarIdleStandbyDelay.AddChangeHook(OnIdleStandbyConVarChanged);
 
 	AutoExecConfig(true, "rcbot2_empires");
 
@@ -209,6 +231,7 @@ public void OnLibraryAdded(const char[] name)
 	if (StrEqual(name, "RCBot2", false))
 	{
 		RefreshOptionalFeatures();
+		CacheRCBotConVars();
 	}
 }
 
@@ -222,6 +245,7 @@ public void OnLibraryRemoved(const char[] name)
 	else if (StrEqual(name, "RCBot2", false))
 	{
 		RefreshOptionalFeatures();
+		ClearRCBotConVars();
 	}
 }
 
@@ -232,6 +256,7 @@ public void OnMapStart()
 	g_iAddQueueCount = 0;
 	g_hAddQueueTimer = null;
 	g_hEmptyResetTimer = null;
+	g_hIdleStandbyTimer = null;
 	RefreshOptionalFeatures();
 	CacheRCBotConVars();
 }
@@ -254,6 +279,26 @@ public void OnConfigsExecuted()
 			g_bVoteOverrideActive = false;
 		}
 	}
+
+	if (!g_CvarIdleStandby.BoolValue)
+	{
+		ClearIdleStandbyState("disabled-on-config");
+	}
+	else if (g_bIdleStandbyParked)
+	{
+		if (CountHumans(false) > 0)
+		{
+			WakeFromIdleStandby(0);
+		}
+		else if (CacheRCBotConVars())
+		{
+			EnforceIdleStandbyPark();
+		}
+	}
+	else
+	{
+		ScheduleIdleStandbyIfEmpty(false);
+	}
 }
 
 public void OnMapEnd()
@@ -261,11 +306,22 @@ public void OnMapEnd()
 	g_iAddQueueCount = 0;
 	g_hAddQueueTimer = null;
 	g_hEmptyResetTimer = null;
+	g_hIdleStandbyTimer = null;
+}
+
+public void OnClientConnected(int client)
+{
+	if (!IsHumanClientIndex(client))
+	{
+		return;
+	}
+	CancelIdleStandbyTimer();
+	WakeFromIdleStandby(client);
 }
 
 public void OnClientPutInServer(int client)
 {
-	if (client < 1 || client > MaxClients || IsFakeClient(client))
+	if (!IsHumanClientIndex(client))
 	{
 		return;
 	}
@@ -274,6 +330,8 @@ public void OnClientPutInServer(int client)
 		delete g_hEmptyResetTimer;
 		g_hEmptyResetTimer = null;
 	}
+	CancelIdleStandbyTimer();
+	WakeFromIdleStandby(client);
 	CheckHighPopAutoStop();
 }
 
@@ -281,9 +339,13 @@ public void OnClientDisconnect_Post(int client)
 {
 	g_iMenuAddTeam[client] = TEAM_UNASSIGNED;
 
-	if (g_CvarVoteResetEmpty.BoolValue && g_bVoteOverrideActive && CountHumans(false) == 0 && g_hEmptyResetTimer == null)
+	if (CountHumans(false) == 0)
 	{
-		g_hEmptyResetTimer = CreateTimer(5.0, Timer_CheckEmptyReset, _, TIMER_FLAG_NO_MAPCHANGE);
+		if (g_CvarVoteResetEmpty.BoolValue && g_bVoteOverrideActive && g_hEmptyResetTimer == null)
+		{
+			g_hEmptyResetTimer = CreateTimer(5.0, Timer_CheckEmptyReset, _, TIMER_FLAG_NO_MAPCHANGE);
+		}
+		ScheduleIdleStandbyIfEmpty(false);
 	}
 }
 
@@ -302,7 +364,236 @@ public Action Timer_CheckEmptyReset(Handle timer)
 	}
 	g_bVoteOverrideActive = false;
 	LogMessage("All human players left; restored rcbot_bots_enabled to default (%d).", g_bDefaultBotsEnabled ? 1 : 0);
+	ScheduleIdleStandbyIfEmpty(false);
 	return Plugin_Stop;
+}
+
+// ---------------------------------------------------------------------------
+// Update-safe idle standby (empty-server park & idempotent human wake)
+// ---------------------------------------------------------------------------
+
+bool IsHumanClientIndex(int client)
+{
+	return (client >= 1 && client <= MaxClients &&
+		IsClientConnected(client) &&
+		!IsFakeClient(client) &&
+		!IsClientSourceTV(client) &&
+		!IsClientReplay(client));
+}
+
+void CancelIdleStandbyTimer()
+{
+	if (g_hIdleStandbyTimer != null)
+	{
+		delete g_hIdleStandbyTimer;
+		g_hIdleStandbyTimer = null;
+	}
+}
+
+void ResetIdleStandbySnapshot()
+{
+	g_bIdleStandbyParked = false;
+	g_bIdleStandbyHadBotsEnabled = false;
+	g_bIdleStandbyUsedQuotaFile = false;
+	g_flIdleStandbySavedQuotaInterval = -1.0;
+	g_bIdleStandbyHadFixedQuota = false;
+	g_iIdleStandbySavedFixedQuota = 0;
+	g_bIdleStandbySavedMinMax = false;
+	g_iIdleStandbySavedMinBots = -1;
+	g_iIdleStandbySavedMaxBots = -1;
+}
+
+void ClearIdleStandbyState(const char[] reason)
+{
+	bool wasActive = (g_bIdleStandbyParked || g_hIdleStandbyTimer != null);
+	CancelIdleStandbyTimer();
+	ResetIdleStandbySnapshot();
+	if (wasActive && reason[0] != '\0')
+	{
+		LogMessage("Idle standby state cleared (%s).", reason);
+	}
+}
+
+int CountTotalRCBots()
+{
+	int nf, be, other, enf, ebe, eother;
+	CountBotBreakdown(nf, be, other, enf, ebe, eother);
+	return nf + be + other + enf + ebe + eother;
+}
+
+bool AreBotsActiveForIdleStandby()
+{
+	if (CountTotalRCBots() > 0)
+	{
+		return true;
+	}
+	if (AreBotsEffectivelyOn())
+	{
+		return true;
+	}
+	if (g_CvarBotQuota != null && g_CvarBotQuota.IntValue > 0)
+	{
+		return true;
+	}
+	return (g_CvarBotsEnabled != null && g_CvarBotsEnabled.BoolValue);
+}
+
+void EnforceIdleStandbyPark()
+{
+	g_iAddQueueCount = 0;
+	if (g_CvarQuotaInterval != null && g_CvarQuotaInterval.FloatValue > 0.0)
+	{
+		g_CvarQuotaInterval.SetFloat(-1.0);
+	}
+	if (g_CvarBotQuota != null && g_CvarBotQuota.IntValue > 0)
+	{
+		g_CvarBotQuota.SetInt(0);
+	}
+	if (g_bIdleStandbySavedMinMax)
+	{
+		SetMinMaxBots(-1, 0);
+	}
+	if (g_CvarBotsEnabled != null)
+	{
+		g_CvarBotsEnabled.SetBool(false);
+	}
+}
+
+void ScheduleIdleStandbyIfEmpty(bool resetExistingTimer)
+{
+	if (!g_CvarIdleStandby.BoolValue || g_bIdleStandbyParked)
+	{
+		return;
+	}
+	if (CountHumans(false) > 0)
+	{
+		CancelIdleStandbyTimer();
+		return;
+	}
+	if (!CacheRCBotConVars() || !AreBotsActiveForIdleStandby())
+	{
+		return;
+	}
+	if (g_hIdleStandbyTimer != null)
+	{
+		if (!resetExistingTimer)
+		{
+			return;
+		}
+		CancelIdleStandbyTimer();
+	}
+
+	float delay = g_CvarIdleStandbyDelay.FloatValue;
+	if (delay < 15.0)
+	{
+		delay = 15.0;
+	}
+	g_hIdleStandbyTimer = CreateTimer(delay, Timer_IdleStandbyPark, _, TIMER_FLAG_NO_MAPCHANGE);
+}
+
+public Action Timer_IdleStandbyPark(Handle timer)
+{
+	g_hIdleStandbyTimer = null;
+
+	if (!g_CvarIdleStandby.BoolValue || g_bIdleStandbyParked || CountHumans(false) > 0)
+	{
+		return Plugin_Stop;
+	}
+	if (!CacheRCBotConVars() || !AreBotsActiveForIdleStandby())
+	{
+		return Plugin_Stop;
+	}
+
+	// Capture active target configuration before parking bots to 0.
+	g_bIdleStandbyHadBotsEnabled = g_CvarBotsEnabled.BoolValue;
+	g_bIdleStandbyUsedQuotaFile = IsQuotaFileActive();
+	g_flIdleStandbySavedQuotaInterval = (g_CvarQuotaInterval != null) ? g_CvarQuotaInterval.FloatValue : -1.0;
+	g_bIdleStandbyHadFixedQuota = (g_CvarBotQuota != null);
+	g_iIdleStandbySavedFixedQuota = (g_CvarBotQuota != null) ? g_CvarBotQuota.IntValue : 0;
+	g_iIdleStandbySavedMinBots = GetCurrentMinBots();
+	g_iIdleStandbySavedMaxBots = GetCurrentMaxBots();
+	g_bIdleStandbySavedMinMax = (!g_bIdleStandbyUsedQuotaFile && (g_iIdleStandbySavedMinBots > -1 || g_iIdleStandbySavedMaxBots > -1));
+	g_bIdleStandbyParked = true;
+
+	EnforceIdleStandbyPark();
+
+	// Kick remaining bots immediately so sv_hibernate_when_empty can sleep natively on Linux & Windows.
+	int kickedNormal = KickBotsFiltered(TEAM_UNASSIGNED, false, 0);
+	int kickedEngi = KickBotsFiltered(TEAM_UNASSIGNED, true, 0);
+
+	LogMessage("Idle standby parked bots to 0 after %.0fs with 0 humans (kicked=%d normal, %d engibots; mode=%s).",
+		g_CvarIdleStandbyDelay.FloatValue, kickedNormal, kickedEngi,
+		g_bIdleStandbyUsedQuotaFile ? "bot_quota.ini" : (g_bIdleStandbyHadFixedQuota ? "rcbot_bot_quota" : "min/max"));
+	return Plugin_Stop;
+}
+
+void WakeFromIdleStandby(int client)
+{
+	// Idempotent guard: only the first wake transition restores the saved snapshot.
+	if (!g_bIdleStandbyParked)
+	{
+		return;
+	}
+
+	bool hadBotsEnabled = g_bIdleStandbyHadBotsEnabled;
+	bool usedQuotaFile = g_bIdleStandbyUsedQuotaFile;
+	float savedQuotaInterval = g_flIdleStandbySavedQuotaInterval;
+	bool hadFixedQuota = g_bIdleStandbyHadFixedQuota;
+	int savedFixedQuota = g_iIdleStandbySavedFixedQuota;
+	bool savedMinMax = g_bIdleStandbySavedMinMax;
+	int savedMinBots = g_iIdleStandbySavedMinBots;
+	int savedMaxBots = g_iIdleStandbySavedMaxBots;
+
+	ResetIdleStandbySnapshot();
+
+	if (!CacheRCBotConVars())
+	{
+		LogMessage("Idle standby wake (client %d) skipped: RCBot2 core ConVars unavailable.", client);
+		return;
+	}
+
+	// If an admin manually re-enabled bots externally via RCON while parked, do not clobber live settings.
+	if (g_CvarBotsEnabled.BoolValue || CountNormalBots() > 0)
+	{
+		LogMessage("Idle standby wake (client %d): bots already active externally, keeping current config.", client);
+		return;
+	}
+
+	if (usedQuotaFile && savedQuotaInterval > 0.0 && g_CvarQuotaInterval != null)
+	{
+		g_CvarQuotaInterval.SetFloat(savedQuotaInterval);
+	}
+	if (hadFixedQuota && g_CvarBotQuota != null)
+	{
+		g_CvarBotQuota.SetInt(savedFixedQuota);
+	}
+	if (savedMinMax)
+	{
+		SetMinMaxBots(savedMinBots, savedMaxBots);
+	}
+	g_CvarBotsEnabled.SetBool(hadBotsEnabled);
+
+	LogMessage("Human connected (client %d); idle standby restored bots (enabled=%d, mode=%s).",
+		client, hadBotsEnabled ? 1 : 0,
+		usedQuotaFile ? "bot_quota.ini" : (hadFixedQuota ? "rcbot_bot_quota" : "min/max"));
+}
+
+public void OnIdleStandbyConVarChanged(ConVar convar, const char[] oldValue, const char[] newValue)
+{
+	if (!g_CvarIdleStandby.BoolValue)
+	{
+		ClearIdleStandbyState("sm_rcbot_idle_standby=0");
+		return;
+	}
+	if (convar == g_CvarIdleStandbyDelay)
+	{
+		if (g_hIdleStandbyTimer != null)
+		{
+			ScheduleIdleStandbyIfEmpty(true);
+		}
+		return;
+	}
+	ScheduleIdleStandbyIfEmpty(false);
 }
 
 public void Event_PlayerTeam(Event event, const char[] name, bool dontBroadcast)
@@ -326,42 +617,73 @@ void RefreshOptionalFeatures()
 	g_bHasNativeGetMaxBots = (GetFeatureStatus(FeatureType_Native, "RCBot2_GetMaxBots") == FeatureStatus_Available);
 }
 
+void ClearRCBotConVars()
+{
+	g_CvarBotsEnabled = null;
+	g_CvarBotQuota = null;
+	g_CvarEngiBot = null;
+	g_CvarEngiBotMaxHumans = null;
+	g_CvarEngiBotNames = null;
+	g_CvarAutoCommander = null;
+	g_CvarVehicles = null;
+	g_CvarVehicleDrivers = null;
+	g_CvarDynamicClasses = null;
+	g_CvarAllowedClasses = null;
+	g_CvarMinScouts = null;
+	g_CvarMinRiflemen = null;
+	g_CvarMinGrenadiers = null;
+	g_CvarMinEngineers = null;
+	g_CvarWaitForHumanTeam = null;
+	g_CvarQuotaInterval = null;
+	g_CvarIgnoreSpectators = null;
+}
+
 bool CacheRCBotConVars()
 {
+	// Always re-resolve via FindConVar so cached handles never go stale across
+	// a Metamod unload/reload of the RCBot2 core plugin.
+	g_CvarBotsEnabled = FindConVar("rcbot_bots_enabled");
 	if (g_CvarBotsEnabled == null)
-		g_CvarBotsEnabled = FindConVar("rcbot_bots_enabled");
-	if (g_CvarEngiBot == null)
-		g_CvarEngiBot = FindConVar("rcbot_empires_engibot");
-	if (g_CvarEngiBotMaxHumans == null)
-		g_CvarEngiBotMaxHumans = FindConVar("rcbot_empires_engibot_max_humans");
-	if (g_CvarEngiBotNames == null)
-		g_CvarEngiBotNames = FindConVar("rcbot_empires_engibot_names");
-	if (g_CvarAutoCommander == null)
-		g_CvarAutoCommander = FindConVar("rcbot_empires_auto_commander");
-	if (g_CvarVehicles == null)
-		g_CvarVehicles = FindConVar("rcbot_empires_vehicles");
-	if (g_CvarVehicleDrivers == null)
-		g_CvarVehicleDrivers = FindConVar("rcbot_empires_vehicle_drivers");
-	if (g_CvarDynamicClasses == null)
-		g_CvarDynamicClasses = FindConVar("rcbot_empires_dynamic_classes");
-	if (g_CvarAllowedClasses == null)
-		g_CvarAllowedClasses = FindConVar("rcbot_empires_allowed_classes");
-	if (g_CvarMinScouts == null)
-		g_CvarMinScouts = FindConVar("rcbot_empires_min_scouts");
-	if (g_CvarMinRiflemen == null)
-		g_CvarMinRiflemen = FindConVar("rcbot_empires_min_riflemen");
-	if (g_CvarMinGrenadiers == null)
-		g_CvarMinGrenadiers = FindConVar("rcbot_empires_min_grenadiers");
-	if (g_CvarMinEngineers == null)
-		g_CvarMinEngineers = FindConVar("rcbot_empires_min_engineers");
-	if (g_CvarWaitForHumanTeam == null)
-		g_CvarWaitForHumanTeam = FindConVar("rcbot_wait_for_human_team");
-	if (g_CvarQuotaInterval == null)
-		g_CvarQuotaInterval = FindConVar("rcbot_bot_quota_interval");
-	if (g_CvarIgnoreSpectators == null)
-		g_CvarIgnoreSpectators = FindConVar("rcbot_ignore_spectators");
+	{
+		ClearRCBotConVars();
+		return false;
+	}
 
-	return (g_CvarBotsEnabled != null);
+	g_CvarBotQuota = FindConVar("rcbot_bot_quota");
+
+	g_CvarEngiBot = FindConVar("rcbot_empires_engibot");
+	g_CvarEngiBotMaxHumans = FindConVar("rcbot_empires_engibot_max_humans");
+	g_CvarEngiBotNames = FindConVar("rcbot_empires_engibot_names");
+	g_CvarAutoCommander = FindConVar("rcbot_empires_auto_commander");
+	g_CvarVehicles = FindConVar("rcbot_empires_vehicles");
+	g_CvarVehicleDrivers = FindConVar("rcbot_empires_vehicle_drivers");
+	g_CvarDynamicClasses = FindConVar("rcbot_empires_dynamic_classes");
+	g_CvarAllowedClasses = FindConVar("rcbot_empires_allowed_classes");
+	g_CvarMinScouts = FindConVar("rcbot_empires_min_scouts");
+	g_CvarMinRiflemen = FindConVar("rcbot_empires_min_riflemen");
+	g_CvarMinGrenadiers = FindConVar("rcbot_empires_min_grenadiers");
+	g_CvarMinEngineers = FindConVar("rcbot_empires_min_engineers");
+	g_CvarWaitForHumanTeam = FindConVar("rcbot_wait_for_human_team");
+	g_CvarQuotaInterval = FindConVar("rcbot_bot_quota_interval");
+	g_CvarIgnoreSpectators = FindConVar("rcbot_ignore_spectators");
+
+	return true;
+}
+
+void FormatAllowedClasses(char[] buffer, int maxlen)
+{
+	g_CvarAllowedClasses = FindConVar("rcbot_empires_allowed_classes");
+	if (g_CvarAllowedClasses == null)
+	{
+		strcopy(buffer, maxlen, "default");
+		return;
+	}
+	g_CvarAllowedClasses.GetString(buffer, maxlen);
+	TrimString(buffer);
+	if (buffer[0] == '\0')
+	{
+		strcopy(buffer, maxlen, "default");
+	}
 }
 
 void GetPrefix(char[] buffer, int maxlen)
@@ -455,6 +777,7 @@ bool IsClientEngibot(int client)
 		return true;
 	}
 
+	g_CvarEngiBotNames = FindConVar("rcbot_empires_engibot_names");
 	if (g_CvarEngiBotNames != null)
 	{
 		char list[256];
@@ -595,6 +918,7 @@ int GetCurrentMaxBots()
 
 bool IsQuotaFileActive()
 {
+	g_CvarQuotaInterval = FindConVar("rcbot_bot_quota_interval");
 	return (g_CvarQuotaInterval != null && g_CvarQuotaInterval.FloatValue > 0.0);
 }
 
@@ -632,6 +956,48 @@ void SetMinMaxBots(int minBots, int maxBots)
 // ---------------------------------------------------------------------------
 // Parsing helpers
 // ---------------------------------------------------------------------------
+
+bool ParseStrictIntArg(const char[] rawArg, int minVal, int maxVal, int &outValue)
+{
+	char buf[32];
+	strcopy(buf, sizeof(buf), rawArg);
+	TrimString(buf);
+	int len = strlen(buf);
+	if (len == 0)
+	{
+		return false;
+	}
+
+	int start = 0;
+	if (buf[0] == '+' || buf[0] == '-')
+	{
+		if (len == 1)
+		{
+			return false;
+		}
+		start = 1;
+	}
+	for (int i = start; i < len; i++)
+	{
+		if (buf[i] < '0' || buf[i] > '9')
+		{
+			return false;
+		}
+	}
+
+	int parsed = 0;
+	int consumed = StringToIntEx(buf, parsed, 10);
+	if (consumed != len)
+	{
+		return false;
+	}
+	if (parsed < minVal || parsed > maxVal)
+	{
+		return false;
+	}
+	outValue = parsed;
+	return true;
+}
 
 bool ParseBoolArg(const char[] arg, bool currentValue, bool &outValue)
 {
@@ -918,12 +1284,14 @@ void CheckHighPopAutoStop()
 	}
 }
 
-void ApplyBotsEnabledState(bool enable, bool fromVote)
+bool ApplyBotsEnabledState(bool enable, bool fromVote)
 {
 	if (!CacheRCBotConVars())
 	{
-		return;
+		return false;
 	}
+
+	ClearIdleStandbyState(fromVote ? "votebots" : "manual-bots-toggle");
 
 	if (enable)
 	{
@@ -953,6 +1321,7 @@ void ApplyBotsEnabledState(bool enable, bool fromVote)
 			g_bVoteOverrideActive = true;
 		}
 	}
+	return true;
 }
 
 bool AreBotsEffectivelyOn()
@@ -1010,15 +1379,20 @@ public Action Command_BotStatus(int client, int args)
 		Format(fillDesc, sizeof(fillDesc), "min=%d max=%d", minB, maxB);
 	}
 
+	char allowedClasses[32];
+	FormatAllowedClasses(allowedClasses, sizeof(allowedClasses));
+
 	ReplyPrefix(client, "Humans: %d (NF:%d BE:%d Spec:%d) | Bots: %d (NF:%d BE:%d) | EngiBots: %d (NF:%d BE:%d)",
 		totalHumans, hNF, hBE, hSpec, totalNormal, bNF, bBE, totalEngi, eNF, eBE);
-	ReplyPrefix(client, "Normal Bots: %s | Fill: %s | AutoCmd: %s | Vehicles: %s | DynClass: %s | EngiBots: %s",
+	ReplyPrefix(client, "Normal Bots: %s | Fill: %s | AutoCmd: %s | Vehicles: %s | DynClass: %s | AllowedClasses: %s | EngiBots: %s | IdleStandby: %s",
 		g_CvarBotsEnabled.BoolValue ? "ON" : "OFF",
 		fillDesc,
 		(g_CvarAutoCommander != null && g_CvarAutoCommander.BoolValue) ? "ON" : "OFF",
 		(g_CvarVehicles != null && g_CvarVehicles.BoolValue) ? "ON" : "OFF",
 		(g_CvarDynamicClasses != null && g_CvarDynamicClasses.BoolValue) ? "ON" : "OFF",
-		(g_CvarEngiBot != null && g_CvarEngiBot.BoolValue) ? "ON" : "OFF");
+		allowedClasses,
+		(g_CvarEngiBot != null && g_CvarEngiBot.BoolValue) ? "ON" : "OFF",
+		g_bIdleStandbyParked ? "PARKED" : (!g_CvarIdleStandby.BoolValue ? "OFF" : (g_hIdleStandbyTimer != null ? "ARMED" : "ON")));
 
 	if (g_CvarVoteEnabled.BoolValue)
 	{
@@ -1258,6 +1632,11 @@ public Action Command_ForceVoteBots(int client, int args)
 
 void StartVoteBots(int initiator, bool wantEnable, bool forced)
 {
+	if (!EnsureRCBotLoaded(initiator))
+	{
+		return;
+	}
+
 	if (IsVoteInProgress())
 	{
 		ReplyPrefix(initiator, "Another vote is already in progress.");
@@ -1278,7 +1657,11 @@ void StartVoteBots(int initiator, bool wantEnable, bool forced)
 	// SourceMod vote menu is shown and finishes immediately once the sole voter votes).
 	if (voterCount == 1 && !forced && g_CvarVoteSoloInstant.BoolValue)
 	{
-		ApplyBotsEnabledState(wantEnable, true);
+		if (!ApplyBotsEnabledState(wantEnable, true))
+		{
+			ReplyPrefix(initiator, "RCBot2 is not loaded on this server - bots unchanged.");
+			return;
+		}
 		g_flNextVoteTime = GetGameTime() + g_CvarVoteCooldown.FloatValue;
 
 		if (initiator > 0)
@@ -1393,7 +1776,14 @@ public void Handler_VoteBotsResult(Menu menu, int num_votes, int num_clients, co
 
 	if (passed)
 	{
-		ApplyBotsEnabledState(g_bPendingVoteEnable, true);
+		if (!ApplyBotsEnabledState(g_bPendingVoteEnable, true))
+		{
+			ChatAllPrefix("Vote passed (%d Yes, %d No - %d%%), but RCBot2 is not loaded - bots unchanged.",
+				yesVotes, noVotes, pct);
+			LogMessage("Bot vote passed (%d Yes, %d No, %d%%) but RCBot2 core was not loaded; vote cooldown not started.",
+				yesVotes, noVotes, pct);
+			return;
+		}
 		ChatAllPrefix("Vote passed (%d Yes, %d No - %d%%) - RCBot2 bots %s!",
 			yesVotes, noVotes, pct, g_bPendingVoteEnable ? "ENABLED" : "DISABLED");
 		LogMessage("Bot vote passed (%d Yes, %d No, %d%%) -> bots %s.",
@@ -1511,6 +1901,7 @@ public Action Command_AddBot(int client, int args)
 		TrimString(customName);
 	}
 
+	ClearIdleStandbyState("manual-addbot");
 	EnsureMaxBotsForManualAdd(1, client);
 	IssueAddBot(botClass, team, customName);
 
@@ -1583,6 +1974,7 @@ public Action Command_AddBots(int client, int args)
 		}
 	}
 
+	ClearIdleStandbyState("manual-addbots");
 	EnsureMaxBotsForManualAdd(count, client);
 	QueueBulkAddBots(count, team, botClass);
 
@@ -1711,6 +2103,7 @@ public Action Command_BotFill(int client, int args)
 
 	if (StrEqual(arg, "off", false) || StrEqual(arg, "0") || StrEqual(arg, "-1"))
 	{
+		ClearIdleStandbyState("manual-botfill-off");
 		if (g_CvarQuotaInterval != null && g_CvarQuotaInterval.FloatValue > 0.0)
 		{
 			g_CvarQuotaInterval.SetFloat(-1.0);
@@ -1728,6 +2121,7 @@ public Action Command_BotFill(int client, int args)
 		return Plugin_Handled;
 	}
 
+	ClearIdleStandbyState("manual-botfill");
 	g_bVoteOverrideActive = false;
 	g_CvarBotsEnabled.SetBool(true);
 	if (g_CvarQuotaInterval != null && g_CvarQuotaInterval.FloatValue > 0.0)
@@ -1741,12 +2135,13 @@ public Action Command_BotFill(int client, int args)
 	return Plugin_Handled;
 }
 
-Action HandleFeatureToggleCommand(int client, int args, ConVar cvar, const char[] label, const char[] usage)
+Action HandleFeatureToggleCommand(int client, int args, const char[] cvarName, const char[] label, const char[] usage)
 {
 	if (!EnsureRCBotLoaded(client))
 	{
 		return Plugin_Handled;
 	}
+	ConVar cvar = FindConVar(cvarName);
 	if (cvar == null)
 	{
 		ReplyPrefix(client, "ConVar for %s not found.", label);
@@ -1777,12 +2172,12 @@ Action HandleFeatureToggleCommand(int client, int args, ConVar cvar, const char[
 
 public Action Command_BotCommander(int client, int args)
 {
-	return HandleFeatureToggleCommand(client, args, g_CvarAutoCommander, "bot Auto-Commander", "sm_botcmd [on|off|toggle]");
+	return HandleFeatureToggleCommand(client, args, "rcbot_empires_auto_commander", "bot Auto-Commander", "sm_botcmd [on|off|toggle]");
 }
 
 public Action Command_BotVehicles(int client, int args)
 {
-	return HandleFeatureToggleCommand(client, args, g_CvarVehicles, "bot vehicles", "sm_botveh [on|off|toggle]");
+	return HandleFeatureToggleCommand(client, args, "rcbot_empires_vehicles", "bot vehicles", "sm_botveh [on|off|toggle]");
 }
 
 public Action Command_BotTanks(int client, int args)
@@ -1805,15 +2200,19 @@ public Action Command_BotTanks(int client, int args)
 	}
 	char arg[32];
 	GetCmdArg(1, arg, sizeof(arg));
+	TrimString(arg);
 	if (StrEqual(arg, "auto", false) || StrEqual(arg, "default", false))
 	{
 		g_CvarVehicleDrivers.SetInt(-1);
 		ReplyPrefix(client, "Bot tank drivers per team set to auto.");
 		return Plugin_Handled;
 	}
-	int count = StringToInt(arg);
-	if (count < 0) count = 0;
-	if (count > 16) count = 16;
+	int count = 0;
+	if (!ParseStrictIntArg(arg, 0, 16, count))
+	{
+		ReplyPrefix(client, "Invalid value '%s'. Usage: sm_bottanks <auto|0..16>", arg);
+		return Plugin_Handled;
+	}
 	g_CvarVehicleDrivers.SetInt(count);
 	ReplyPrefix(client, "Bot tank drivers per team set to %d.", count);
 	return Plugin_Handled;
@@ -1825,16 +2224,23 @@ public Action Command_BotMinClass(int client, int args)
 		return Plugin_Handled;
 	if (args < 2)
 	{
-		ReplyPrefix(client, "Usage: sm_botminclass <scout|rifle|gren|engi> <0..16> (allowed=%s)",
-			g_CvarAllowedClasses != null ? "configured" : "default");
+		char allowedClasses[32];
+		FormatAllowedClasses(allowedClasses, sizeof(allowedClasses));
+		ReplyPrefix(client, "Usage: sm_botminclass <scout|rifle|gren|engi> <0..16> (allowed=%s)", allowedClasses);
 		return Plugin_Handled;
 	}
 	char clsArg[32], numArg[16];
 	GetCmdArg(1, clsArg, sizeof(clsArg));
 	GetCmdArg(2, numArg, sizeof(numArg));
-	int count = StringToInt(numArg);
-	if (count < 0) count = 0;
-	if (count > 16) count = 16;
+	TrimString(clsArg);
+	TrimString(numArg);
+
+	int count = 0;
+	if (!ParseStrictIntArg(numArg, 0, 16, count))
+	{
+		ReplyPrefix(client, "Invalid count '%s'. Usage: sm_botminclass <scout|rifle|gren|engi> <0..16>", numArg);
+		return Plugin_Handled;
+	}
 
 	ConVar target = null;
 	char label[24];
@@ -1870,12 +2276,12 @@ public Action Command_BotMinClass(int client, int args)
 
 public Action Command_BotEngiBot(int client, int args)
 {
-	return HandleFeatureToggleCommand(client, args, g_CvarEngiBot, "buyable EngiBots (/buildengibot)", "sm_botengi [on|off|toggle]");
+	return HandleFeatureToggleCommand(client, args, "rcbot_empires_engibot", "buyable EngiBots (/buildengibot)", "sm_botengi [on|off|toggle]");
 }
 
 public Action Command_BotDynClass(int client, int args)
 {
-	return HandleFeatureToggleCommand(client, args, g_CvarDynamicClasses, "dynamic bot class switching", "sm_botdynclass [on|off|toggle]");
+	return HandleFeatureToggleCommand(client, args, "rcbot_empires_dynamic_classes", "dynamic bot class switching", "sm_botdynclass [on|off|toggle]");
 }
 
 public Action Command_BotQuota(int client, int args)
@@ -1914,6 +2320,7 @@ public Action Command_BotQuota(int client, int args)
 		newInterval = StringToFloat(arg);
 	}
 
+	ClearIdleStandbyState("manual-botquota");
 	g_CvarQuotaInterval.SetFloat(newInterval);
 	if (newInterval > 0.0)
 	{
@@ -2382,6 +2789,7 @@ public int Handler_FillMenu(Menu menu, MenuAction action, int client, int item)
 
 		if (StrEqual(info, "fill_off"))
 		{
+			ClearIdleStandbyState("menu-fill-off");
 			if (g_CvarQuotaInterval != null && g_CvarQuotaInterval.FloatValue > 0.0)
 			{
 				g_CvarQuotaInterval.SetFloat(-1.0);
@@ -2392,6 +2800,7 @@ public int Handler_FillMenu(Menu menu, MenuAction action, int client, int item)
 		}
 		else if (StrEqual(info, "quota_on"))
 		{
+			ClearIdleStandbyState("menu-quota-on");
 			g_bVoteOverrideActive = false;
 			g_CvarBotsEnabled.SetBool(true);
 			if (g_CvarQuotaInterval != null)
@@ -2426,6 +2835,7 @@ public int Handler_FillMenu(Menu menu, MenuAction action, int client, int item)
 			{
 				target = MaxClients;
 			}
+			ClearIdleStandbyState("menu-fill-target");
 			g_bVoteOverrideActive = false;
 			g_CvarBotsEnabled.SetBool(true);
 			if (g_CvarQuotaInterval != null && g_CvarQuotaInterval.FloatValue > 0.0)

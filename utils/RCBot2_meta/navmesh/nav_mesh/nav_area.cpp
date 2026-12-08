@@ -348,6 +348,11 @@ void CNavArea::Build( const Vector &nwCorner, const Vector &neCorner, const Vect
 		m_invDxCorners = m_invDyCorners = 0;
 	}
 
+	if ( TheNavMesh != NULL )
+	{
+		TheNavMesh->BumpMeshRevision();
+	}
+
 	CalcDebugID();
 }
 
@@ -797,6 +802,10 @@ void CNavArea::ConnectTo( CNavArea *area, NavDirType dir )
 	{
 		area->AddIncomingConnection( this, dirOpposite );
 	}	
+	if ( TheNavMesh != NULL )
+	{
+		TheNavMesh->BumpMeshRevision();
+	}
 	
 	//static char *dirName[] = { "NORTH", "EAST", "SOUTH", "WEST" };
 	//CONSOLE_ECHO( "  Connected area #%d to #%d, %s\n", m_id, area->m_id, dirName[ dir ] );
@@ -830,6 +839,7 @@ void CNavArea::Disconnect( CNavArea *area )
 	NavConnect connect;
 	connect.area = area;
 
+	bool disconnected = false;
 	for( int i = 0; i<NUM_DIRECTIONS; i++ )
 	{
 		NavDirType dir = (NavDirType) i;
@@ -837,6 +847,7 @@ void CNavArea::Disconnect( CNavArea *area )
 		int index = m_connect[ dir ].Find( connect );
 		if ( index != m_connect[ dir ].InvalidIndex() )
 		{
+			disconnected = true;
 			m_connect[ dir ].Remove( index );
 			if ( area->IsConnected( this, dirOpposite ) )
 			{
@@ -848,6 +859,10 @@ void CNavArea::Disconnect( CNavArea *area )
 				area->m_incomingConnect[ dirOpposite ].FindAndRemove( connect );
 			}
 		}		
+	}
+	if ( disconnected && TheNavMesh != NULL )
+	{
+		TheNavMesh->BumpMeshRevision();
 	}
 }
 
@@ -3673,6 +3688,11 @@ void CNavArea::SetCorner( NavCornerType corner, const Vector& newPosition )
 		m_invDxCorners = m_invDyCorners = 0;
 	}
 
+	if ( TheNavMesh != NULL )
+	{
+		TheNavMesh->BumpMeshRevision();
+	}
+
 	CalcDebugID();
 }
 
@@ -4424,6 +4444,11 @@ void CNavArea::RaiseCorner( NavCornerType corner, int amount, bool raiseAdjacent
 	else
 	{
 		m_invDxCorners = m_invDyCorners = 0;
+	}
+
+	if ( TheNavMesh != NULL )
+	{
+		TheNavMesh->BumpMeshRevision();
 	}
 
 	if ( !raiseAdjacentCorners || nav_corner_adjust_adjacent.GetFloat() <= 0.0f )

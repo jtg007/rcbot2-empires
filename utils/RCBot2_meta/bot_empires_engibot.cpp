@@ -82,8 +82,7 @@ bool StartsWithCommand(const char* text, const char* command)
 {
 	if (text == nullptr)
 		return false;
-	while (*text == ' ' || *text == '"')
-		++text;
+	text = EmpiresHumanFeel::StripLeadingSectorPrefix(text);
 	if (*text != '/' && *text != '!')
 		return false;
 	++text;

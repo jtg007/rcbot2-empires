@@ -19,6 +19,91 @@ void Expect(const bool cond, const char* msg)
 	}
 }
 
+void TestPropKeyOwnedStringEqualityAndCollisions()
+{
+	using namespace EmpiresPerf;
+
+	const int dummyTableA = 1;
+	const int dummyTableB = 2;
+
+	PropKey ownedA;
+	ownedA.tableOwner = &dummyTableA;
+	ownedA.propName = nullptr;
+	ownedA.ownedName = "m_iHealth";
+
+	PropKey ownedB;
+	ownedB.tableOwner = &dummyTableA;
+	ownedB.propName = nullptr;
+	ownedB.ownedName = "m_iMaxHealth";
+
+	PropKey ownedACopy;
+	ownedACopy.tableOwner = &dummyTableA;
+	ownedACopy.propName = nullptr;
+	ownedACopy.ownedName = "m_iHealth";
+
+	PropKey ownedOtherTable;
+	ownedOtherTable.tableOwner = &dummyTableB;
+	ownedOtherTable.propName = nullptr;
+	ownedOtherTable.ownedName = "m_iHealth";
+
+	// Two distinct owned keys on the same table must NEVER compare equal (regression: nullptr == nullptr).
+	Expect(!(ownedA == ownedB), "distinct owned PropKeys on same table are not equal");
+	Expect(ownedA == ownedACopy, "identical owned PropKeys on same table are equal");
+	Expect(!(ownedA == ownedOtherTable), "same owned prop name on different tables are not equal");
+
+	// Borrowed lookup key matches stored owned key and respects pointer/content equality.
+	PropKey lookupA;
+	lookupA.tableOwner = &dummyTableA;
+	lookupA.propName = "m_iHealth";
+	Expect(lookupA == ownedA, "borrowed PropKey matches owned PropKey");
+	Expect(!(lookupA == ownedB), "borrowed PropKey does not match different owned PropKey");
+
+	char dynBuf[] = "m_iHealth";
+	PropKey lookupADyn;
+	lookupADyn.tableOwner = &dummyTableA;
+	lookupADyn.propName = dynBuf;
+	Expect(lookupA == lookupADyn, "distinct non-null pointers with identical string compare equal");
+
+	// Force a guaranteed hash-bucket collision between two different owned keys in the same table.
+	struct ConstantHash
+	{
+		std::size_t operator()(const PropKey&) const { return 42u; }
+	};
+	std::unordered_map<PropKey, int, ConstantHash> collidingMap;
+	collidingMap.emplace(ownedA, 100);
+	collidingMap.emplace(ownedB, 200);
+	Expect(collidingMap.size() == 2, "colliding bucket retains both distinct owned PropKeys");
+
+	PropKey lookupB;
+	lookupB.tableOwner = &dummyTableA;
+	lookupB.propName = "m_iMaxHealth";
+	auto itA = collidingMap.find(lookupA);
+	auto itB = collidingMap.find(lookupB);
+	Expect(itA != collidingMap.end() && itA->second == 100, "lookup finds first owned key after collision");
+	Expect(itB != collidingMap.end() && itB->second == 200, "lookup finds second owned key after collision");
+
+	// Also exercise production PropKeyHash across many owned keys + rehashes on one table.
+	std::unordered_map<PropKey, int, PropKeyHash> prodMap;
+	for (int i = 0; i < 64; ++i)
+	{
+		PropKey store;
+		store.tableOwner = &dummyTableA;
+		store.propName = nullptr;
+		store.ownedName = "m_prop_" + std::to_string(i);
+		prodMap.emplace(std::move(store), i * 10);
+	}
+	Expect(prodMap.size() == 64, "production PropKeyHash map keeps all 64 owned keys across rehashes");
+	for (int i = 0; i < 64; ++i)
+	{
+		const std::string name = "m_prop_" + std::to_string(i);
+		PropKey q;
+		q.tableOwner = &dummyTableA;
+		q.propName = name.c_str();
+		auto it = prodMap.find(q);
+		Expect(it != prodMap.end() && it->second == i * 10, "production PropKeyHash lookup returns exact value");
+	}
+}
+
 void TestSnapshotClassificationAndTracker()
 {
 	using namespace EmpiresPerf;
@@ -677,6 +762,7 @@ void TestVehicleReplanThrottle()
 
 int main()
 {
+	TestPropKeyOwnedStringEqualityAndCollisions();
 	TestSnapshotClassificationAndTracker();
 	TestIncrementalObstacleCacheEquivalence();
 	TestFrameHeavyBudget();

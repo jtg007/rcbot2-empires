@@ -2386,8 +2386,56 @@ void CBotEmpires::tickCommanderEconomy()
 	// Unfinished or damaged buildings by priority tier (TODO 9.2): core first, then front, then the rest;
 	// an engineer on a lower-tier job (turret, wall, camera, earlier assignment) can be pulled off.
 	bool haveFinishedBarracks = false;
+	int finishedRefineries = 0;
+	bool haveFinishedRadar = false;
+	bool haveFinishedVf = false;
 	for (const BuildingInfo& info : buildings)
-		haveFinishedBarracks = haveFinishedBarracks || (info.type == Barracks && !info.underConstruction);
+	{
+		if (info.underConstruction)
+			continue;
+		if (info.type == Barracks)
+			haveFinishedBarracks = true;
+		else if (info.type == Refinery)
+			++finishedRefineries;
+		else if (info.type == Radar)
+			haveFinishedRadar = true;
+		else if (info.type == VehicleFactory)
+			haveFinishedVf = true;
+	}
+	// Etappe C3: build allocation-free engineer doctrine snapshot for multi-engineer weighting.
+	// Hard guarantee: Home-Bootstrap (MATCH_FLOW R1-R5), human wishes, and single-engineer pools
+	// always receive 0.0 build penalty.
+	const bool homeBootstrapActive = EmpiresSquadDoctrine::IsHomeBootstrapActive(
+		haveFinishedBarracks, finishedRefineries, haveFinishedRadar, haveFinishedVf);
+	EmpiresSquadDoctrine::EngineerCandidateDesc freeEngDescs[EmpiresSquadDoctrine::kMaxTeamEngineers];
+	int freeEngDescCount = 0;
+	if (rcbot_empires_squad_doctrine.GetBool() && freeEngineers.size() >= 2)
+	{
+		for (CBotEmpires* eng : freeEngineers)
+		{
+			if (freeEngDescCount >= EmpiresSquadDoctrine::kMaxTeamEngineers)
+				break;
+			EmpiresSquadDoctrine::EngineerCandidateDesc desc;
+			eng->describeEmpiresEngineerForDoctrine(desc);
+			if (desc.memberId > 0)
+				freeEngDescs[freeEngDescCount++] = desc;
+		}
+	}
+	const auto engineerDoctrineFor = [&](CBotEmpires* eng, int candCount, bool isBootstrapOrHuman)
+	{
+		if (!rcbot_empires_squad_doctrine.GetBool() || freeEngDescCount <= 1 || eng == nullptr || eng->getEdict() == nullptr)
+			return EmpiresSquadDoctrine::EngineerDoctrineProfile();
+		const int uid = engine->GetPlayerUserId(eng->getEdict());
+		return EmpiresSquadDoctrine::EvaluateEngineerDoctrine(
+			true, uid, freeEngDescs, freeEngDescCount, candCount,
+			homeBootstrapActive || isBootstrapOrHuman, isBootstrapOrHuman);
+	};
+	const auto engineerWeightedDist = [&](CBotEmpires* eng, float rawDist, int candCount, bool isBootstrapOrHuman)
+	{
+		const EmpiresSquadDoctrine::EngineerDoctrineProfile prof =
+			engineerDoctrineFor(eng, candCount, isBootstrapOrHuman);
+		return EmpiresSquadDoctrine::AdjustedBuildDistance(rawDist, prof.buildDistanceAdjustHu);
+	};
 	const bool selfBuild = commanderEngineer && !wishes.HasBuilding(); // stays in the seat for an open player request
 	std::vector<std::pair<int, const BuildingInfo*>> byTier;
 	for (const BuildingInfo& info : buildings)
@@ -2608,16 +2656,20 @@ void CBotEmpires::tickCommanderEconomy()
 		// The vehicle factory: the nearest preemptable engineer, whatever his job (the walk dominated:
 		// DMZ 27.11. an engineer 6500 HU away got it, the build started 30/82 s after placement).
 		const bool nearestFirst = (factoryBuild && rcbot_empires_factory_builders.GetInt() > 1) || isWished(info.entity);
+		const bool protectBuild = isWished(info.entity) || factoryBuild || tier <= EmpiresPriority::TIER_EMERGENCY;
+		const int candCount = static_cast<int>(candidates.size());
 		std::sort(candidates.begin(), candidates.end(), [&](CBotEmpires* a, CBotEmpires* b)
 		{
 			const bool aLast = engine->GetPlayerUserId(a->getEdict()) == tries->lastUserId;
 			const bool bLast = engine->GetPlayerUserId(b->getEdict()) == tries->lastUserId;
 			if (aLast != bLast)
 				return bLast;
+			const float distA = engineerWeightedDist(a, a->distanceFrom(building), candCount, protectBuild);
+			const float distB = engineerWeightedDist(b, b->distanceFrom(building), candCount, protectBuild);
 			if (nearestFirst)
-				return a->distanceFrom(building) < b->distanceFrom(building);
-			return EmpiresPriority::BetterCandidateNear(a->empiresEngineerJob(), a->distanceFrom(building),
-				b->empiresEngineerJob(), b->distanceFrom(building), rcbot_empires_build_assign_near.GetFloat());
+				return distA < distB;
+			return EmpiresPriority::BetterCandidateNear(a->empiresEngineerJob(), distA,
+				b->empiresEngineerJob(), distB, rcbot_empires_build_assign_near.GetFloat());
 		});
 		CBotEmpires* const chosen = candidates.front();
 		// Do not dispatch a cross-map repair walk (> 2900 HU) for an already-finished refinery;
@@ -2660,10 +2712,13 @@ void CBotEmpires::tickCommanderEconomy()
 		const bool assigned = chosen->requestEmpiresBuildAssignment(building, tier);
 		if (assigned)
 			tries->lastUserId = engine->GetPlayerUserId(chosen->getEdict());
-		RCBOT_DIAG("[RCBOT2] commander-econ assign building=%d class=%s health=%d/%d engineer_userid=%d requested=%d try=%d tier=%s job=%s builder=%d/%d dist=%.0f wished=%d\n",
+		const EmpiresSquadDoctrine::EngineerDoctrineProfile chosenDoc =
+			engineerDoctrineFor(chosen, candCount, protectBuild);
+		RCBOT_DIAG("[RCBOT2] commander-econ assign building=%d class=%s health=%d/%d engineer_userid=%d requested=%d try=%d tier=%s job=%s builder=%d/%d dist=%.0f wished=%d erole=%s\n",
 			info.entity, building->GetClassName(), info.health, info.maxHealth,
 			engine->GetPlayerUserId(chosen->getEdict()), assigned ? 1 : 0, tries->tries, EmpiresPriority::TierName(tier),
-			EmpiresPriority::TierName(job.tier), builders + 1, maxBuilders, chosen->distanceFrom(building), isWished(info.entity) ? 1 : 0);
+			EmpiresPriority::TierName(job.tier), builders + 1, maxBuilders, chosen->distanceFrom(building), isWished(info.entity) ? 1 : 0,
+			EmpiresSquadDoctrine::EngineerRoleName(chosenDoc.role));
 		if (assigned)
 			freeEngineers.erase(std::remove(freeEngineers.begin(), freeEngineers.end(), chosen), freeEngineers.end());
 		break; // one assignment per tick
@@ -3115,7 +3170,8 @@ void CBotEmpires::tickCommanderEconomy()
 							if (engPass == 1 && eLane >= EmpiresTeamDirector::FLANK_A && eLane <= EmpiresTeamDirector::FLANK_C &&
 								!laneHasOuterRef[eLane])
 								continue;
-							const float d = engineer->distanceFrom(site.origin);
+							const float d = engineerWeightedDist(engineer, engineer->distanceFrom(site.origin),
+								static_cast<int>(freeEngineers.size()), inventory.count[Refinery] < 1);
 							if (d < engineerDist)
 							{
 								engineerDist = d;
@@ -3157,7 +3213,9 @@ void CBotEmpires::tickCommanderEconomy()
 				// Not off a wall click (pad test 20261124-152547: escort pulled the engineer 6200 away mid-click).
 				if (engineer->empiresDeployBusy())
 					continue;
-				const float score = RefineryScore(site.income, engineer->distanceFrom(site.origin) + site.distance, site.enemySide);
+				const float engDist = engineerWeightedDist(engineer, engineer->distanceFrom(site.origin),
+					static_cast<int>(freeEngineers.size()), inventory.count[Refinery] < 2);
+				const float score = RefineryScore(site.income, engDist + site.distance, site.enemySide);
 				if (score > bestScore)
 				{
 					bestScore = score;
@@ -3587,7 +3645,8 @@ void CBotEmpires::tickCommanderEconomy()
 						continue;
 					if (engPass == 0 && botLane(engineer) != lane)
 						continue;
-					const float d = engineer->distanceFrom(target);
+					const float d = engineerWeightedDist(engineer, engineer->distanceFrom(target),
+						static_cast<int>(freeEngineers.size()), false);
 					if (d < walkerDist)
 					{
 						walkerDist = d;

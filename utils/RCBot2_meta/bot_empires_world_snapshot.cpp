@@ -32,38 +32,8 @@ bool EmpiresVehicleIsWreck(const edict_t* vehicle);
 
 namespace
 {
-struct PropKey
-{
-	const void* tableOwner = nullptr; // const ServerClass* or const datamap_t*
-	const char* propName = nullptr;
-	std::string ownedName;
-
-	bool operator==(const PropKey& o) const
-	{
-		if (tableOwner != o.tableOwner)
-			return false;
-		if (propName == o.propName)
-			return true;
-		const char* a = propName != nullptr ? propName : ownedName.c_str();
-		const char* b = o.propName != nullptr ? o.propName : o.ownedName.c_str();
-		return std::strcmp(a, b) == 0;
-	}
-};
-
-struct PropKeyHash
-{
-	std::size_t operator()(const PropKey& k) const
-	{
-		std::size_t h = reinterpret_cast<std::uintptr_t>(k.tableOwner) * 2654435761u;
-		const char* s = k.propName != nullptr ? k.propName : k.ownedName.c_str();
-		while (*s != '\0')
-		{
-			h = (h * 131u) ^ static_cast<unsigned char>(*s);
-			++s;
-		}
-		return h;
-	}
-};
+using EmpiresPerf::PropKey;
+using EmpiresPerf::PropKeyHash;
 
 struct CachedSendProp
 {
@@ -648,7 +618,7 @@ bool ReadEntityBool(const edict_t* edict, const char* propName, bool& outValue)
 		const CachedSendProp& sp = LookupSendProp(pClass, propName);
 		if (sp.found && sp.type == DPT_Int && sp.numElements == 1)
 		{
-			outValue = *reinterpret_cast<const bool*>(reinterpret_cast<const char*>(entity) + sp.offset);
+			outValue = (*reinterpret_cast<const unsigned char*>(reinterpret_cast<const char*>(entity) + sp.offset)) != 0;
 			return true;
 		}
 	}
@@ -656,7 +626,7 @@ bool ReadEntityBool(const edict_t* edict, const char* propName, bool& outValue)
 	const unsigned dmOffset = LookupDataMapOffset(entity, propName);
 	if (dmOffset == 0)
 		return false;
-	outValue = *reinterpret_cast<const bool*>(reinterpret_cast<const char*>(entity) + dmOffset);
+	outValue = (*reinterpret_cast<const unsigned char*>(reinterpret_cast<const char*>(entity) + dmOffset)) != 0;
 	return true;
 }
 
@@ -834,7 +804,7 @@ bool ReadPlayerBool(const edict_t* edict, const char* propName, bool& outValue)
 	const CachedSendProp& sp = LookupSendProp(playerClass, propName);
 	if (!sp.found || sp.type != DPT_Int || sp.numElements != 1)
 		return false;
-	outValue = *reinterpret_cast<const bool*>(reinterpret_cast<const char*>(entity) + sp.offset);
+	outValue = (*reinterpret_cast<const unsigned char*>(reinterpret_cast<const char*>(entity) + sp.offset)) != 0;
 	return true;
 }
 
@@ -891,6 +861,23 @@ int ReadCommandTargetIndex(const edict_t* edict)
 		return -1;
 	const int* typePtr = reinterpret_cast<const int*>(reinterpret_cast<const char*>(entity) + sp.offset);
 	return typePtr[4];
+}
+
+bool ReadCommandTargetElement0(const edict_t* edict, int& outValue)
+{
+	outValue = -1;
+	if (servergamedll == nullptr)
+		return false;
+	const ServerClass* pClass = nullptr;
+	CBaseEntity* entity = GetBaseEntitySafe(edict, &pClass);
+	if (entity == nullptr || pClass == nullptr)
+		return false;
+	const CachedSendProp& typeSp = LookupSendProp(pClass, "m_iCommandType");
+	const CachedSendProp& locSp = LookupSendProp(pClass, "m_vCommandLocation");
+	if (!typeSp.found || !locSp.found || typeSp.offset == 0 || locSp.offset != typeSp.offset + 4)
+		return false;
+	outValue = *reinterpret_cast<const int*>(reinterpret_cast<const char*>(entity) + typeSp.offset + 0x10);
+	return true;
 }
 
 void Reset()

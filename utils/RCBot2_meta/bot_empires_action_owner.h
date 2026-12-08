@@ -184,6 +184,7 @@ struct StateSnapshot
 	int ammoCrateStage = 0; // 0 none, 1-2 approach, >= 3 placing
 	bool engineerResupplyActionActive = false;
 	bool reviveActive = false;
+	bool reviveKitWork = false; // standing beside ragdoll deploying/firing engineer kit
 	bool healActive = false;
 	bool healAttacking = false;
 	bool wreckClearAttacking = false;
@@ -339,12 +340,19 @@ inline EmpiresActionCapabilities EffectiveCapabilities(EmpiresActionOwner owner,
 		}
 		break;
 	case EmpiresActionOwner::HEAL_REVIVE:
-		if (!snap.healAttacking)
+		if (!snap.healAttacking && !snap.reviveKitWork)
 		{
 			caps.allowsFootWeapons = true;
 			caps.requiresPrecisionPitch = false;
 			caps.allowedButtonsMask |= kFootFire;
 			caps.blockedButtonsMask &= ~kFootFire;
+		}
+		else if (snap.reviveKitWork)
+		{
+			// Standing beside the ragdoll deploying/firing the engineer kit:
+			// keep the kit selected (allowsFootWeapons=false) and suppress sprint cleanly.
+			caps.allowedButtonsMask &= ~kSpeed;
+			caps.blockedButtonsMask |= kSpeed;
 		}
 		break;
 	case EmpiresActionOwner::TURRET_REFINERY:
@@ -771,6 +779,7 @@ inline void ClearCompetingEngineerModes(StateSnapshot& snap, EmpiresActionOwner 
 	if (p.clearHealRevive)
 	{
 		snap.reviveActive = false;
+		snap.reviveKitWork = false;
 		snap.healActive = false;
 		snap.healAttacking = false;
 	}

@@ -306,6 +306,9 @@ bool CBotEmpires::tickEmpiresVehicleDriveGoal(EmpiresVehicleTickContext& ctx)
 		// Against stationary buildings: stop in clear sight at 550..1500 HU and shell them.
 		// Against vehicles/infantry: keep moderate tactical angling (front/strong side
 		// toward enemy, slower weave so cannon aim stays steady).
+		// Etappe C3: combat tanks stagger standoff band (~+-15%) and initial flank side.
+		const EmpiresSquadDoctrine::VehicleDoctrineProfile vehDoc = getEmpiresVehicleDoctrine(chassis);
+		const float rangeScale = vehDoc.standoffRangeScale;
 		const bool targetIsBuilding = target->GetClassName() != nullptr &&
 			(std::strncmp(target->GetClassName(), "emp_building_", 13) == 0 ||
 				std::strcmp(target->GetClassName(), "emp_eng_walls") == 0);
@@ -329,7 +332,8 @@ bool CBotEmpires::tickEmpiresVehicleDriveGoal(EmpiresVehicleTickContext& ctx)
 			// 3.26 step 4: persistent fire-blocked -> flank sideways to clear the line of fire.
 			const float bearing = YawTo(origin, targetAt);
 			if (v.fightDir == 0.0f)
-				v.fightDir = randomFloat(0.0f, 1.0f) < 0.5f ? 1.0f : -1.0f;
+				v.fightDir = vehDoc.preferredFlankSign != 0 ? static_cast<float>(vehDoc.preferredFlankSign)
+					: (randomFloat(0.0f, 1.0f) < 0.5f ? 1.0f : -1.0f);
 			float yaw = NormalizeYaw(bearing + v.fightDir * 80.0f);
 			if (!SafeHeading(origin, yaw, 700.0f))
 			{
@@ -349,12 +353,15 @@ bool CBotEmpires::tickEmpiresVehicleDriveGoal(EmpiresVehicleTickContext& ctx)
 		}
 		else if (targetIsBuilding)
 		{
-			if (distance > 1500.0f || !sight)
+			const float bldMaxDist = 1500.0f * rangeScale;
+			const float bldArrive = 1200.0f * rangeScale;
+			const float bldMinDist = 550.0f * rangeScale;
+			if (distance > bldMaxDist || !sight)
 			{
 				driveTo = targetAt;
-				arrive = sight ? 1200.0f : 300.0f;
+				arrive = sight ? bldArrive : 300.0f;
 			}
-			else if (distance < 550.0f &&
+			else if (distance < bldMinDist &&
 				SafeHeading(origin, NormalizeYaw(YawTo(targetAt, origin)), 400.0f))
 			{
 				driveTo = origin + YawDir(YawTo(targetAt, origin)) * 450.0f;
@@ -370,25 +377,30 @@ bool CBotEmpires::tickEmpiresVehicleDriveGoal(EmpiresVehicleTickContext& ctx)
 				throttle = 0.0f;
 			}
 		}
-		else if (distance > 1900.0f || !sight)
+		else if (distance > 1900.0f * rangeScale || !sight)
 		{
 			driveTo = targetAt;
-			arrive = sight ? 1400.0f : 300.0f;
+			arrive = sight ? (1400.0f * rangeScale) : 300.0f;
 		}
 		else
 		{
 			if (v.fightDir == 0.0f || now >= v.fightSwitch)
 			{
-				v.fightDir = v.fightDir == 0.0f ? (randomFloat(0.0f, 1.0f) < 0.5f ? 1.0f : -1.0f) : -v.fightDir;
+				v.fightDir = v.fightDir == 0.0f
+					? (vehDoc.preferredFlankSign != 0 ? static_cast<float>(vehDoc.preferredFlankSign)
+						: (randomFloat(0.0f, 1.0f) < 0.5f ? 1.0f : -1.0f))
+					: -v.fightDir;
 				v.fightSwitch = now + randomFloat(3.0f, 6.0f);
 			}
-			// Far: angle in. Sweet spot (750..1400): moderate weave keeping front armor angled.
+			// Far: angle in. Sweet spot (750..1400 * rangeScale): moderate weave keeping front armor angled.
 			// Against infantry, keep the front angled toward the target (avoid turning 120 deg away,
 			// which blends cannon depression down to the low rear limit: +2..+3 deg).
 			const int tIdx = engine->IndexOfEdict(target);
 			const bool targetIsInfantry = tIdx >= 1 && tIdx <= gpGlobals->maxClients;
-			const float offset = distance > 1400.0f ? 30.0f :
-				(targetIsInfantry ? (distance < 550.0f ? 90.0f : 35.0f) : (distance < 750.0f ? 120.0f : 50.0f));
+			const float weaveFar = 1400.0f * rangeScale;
+			const float weaveNear = 750.0f * rangeScale;
+			const float offset = distance > weaveFar ? 30.0f :
+				(targetIsInfantry ? (distance < 550.0f ? 90.0f : 35.0f) : (distance < weaveNear ? 120.0f : 50.0f));
 			const float bearing = YawTo(origin, targetAt);
 			float yaw = NormalizeYaw(bearing + v.fightDir * offset);
 			// Narrow road (rainbowroad +-1650): weave the way that has ground ahead.
@@ -405,13 +417,14 @@ bool CBotEmpires::tickEmpiresVehicleDriveGoal(EmpiresVehicleTickContext& ctx)
 			}
 			driveTo = origin + YawDir(yaw) * 600.0f;
 			arrive = 0.0f;
-			throttle = distance > 1400.0f ? 0.6f : 0.45f;
+			throttle = distance > weaveFar ? 0.6f : 0.45f;
 			v.fightMove = true;
 			if (now >= v.nextFightLog)
 			{
 				v.nextFightLog = now + 6.0f;
-				RCBOT_DIAG("[RCBOT2] vehicle fight-move userid=%d target=%d dist=%.0f dir=%.0f offset=%.0f\n", userId,
-					engine->IndexOfEdict(target), distance, v.fightDir, offset);
+				RCBOT_DIAG("[RCBOT2] vehicle fight-move userid=%d target=%d dist=%.0f dir=%.0f offset=%.0f vrole=%s\n", userId,
+					engine->IndexOfEdict(target), distance, v.fightDir, offset,
+					EmpiresSquadDoctrine::VehicleRoleName(vehDoc.role));
 			}
 		}
 	}

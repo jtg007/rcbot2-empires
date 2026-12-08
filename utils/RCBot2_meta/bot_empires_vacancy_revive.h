@@ -79,7 +79,11 @@ namespace RCBotEmpiresVacancyRevive
 				it->squad != squad || !it->positionKnown ||
 				it->position != 0)
 				continue;
-			if (leader == nullptr || it->userId < leader->userId)
+			// Any uncontrolled (human) position-0 leader always takes precedence so a bot
+			// can never treat a human-led squad as bot-owned even on tie-breaks.
+			if (leader == nullptr ||
+				(!it->controlled && leader->controlled) ||
+				(it->controlled == leader->controlled && it->userId < leader->userId))
 				leader = &(*it);
 		}
 		if (leader == nullptr)
@@ -330,6 +334,7 @@ namespace RCBotEmpiresVacancyRevive
 	// valid vertical offset, and clear line of sight.
 	constexpr float kEngineerToolReviveMaxDist3D = 88.0f;
 	constexpr float kEngineerToolReviveMaxHeightDiff = 56.0f;
+	constexpr float kEngineerToolReviveRetrySeconds = 1.5f;
 
 	inline bool IsWithinEngineerToolReviveReach(const float dist3D,
 		const float absHeightDiff, const bool hasLineOfSight)
@@ -339,11 +344,101 @@ namespace RCBotEmpiresVacancyRevive
 			hasLineOfSight;
 	}
 
+	// Etappe C2: Engineer-Tool deploy/primary-attack readiness gate.
+	// Prevents firing emp_revive before weapon deploy finishes (m_flNextPrimaryAttack
+	// / m_flNextAttack), avoiding wasted triggers into empty air and 1.5 s lockouts.
+	enum class EngineerToolReviveState : std::uint8_t
+	{
+		SELECT_KIT = 0,
+		LOW_CLIP,
+		WAIT_DEPLOY_READY,
+		WAIT_RETRY_COOLDOWN,
+		READY_TO_FIRE
+	};
+
+	struct EngineerToolReviveReadyInput
+	{
+		bool kitEquipped = false;
+		int clip = -1;
+		int minClip = 50;
+		float now = 0.0f;
+		bool nextPrimaryKnown = false;
+		float nextPrimaryAttack = 0.0f;
+		bool playerNextAttackKnown = false;
+		float playerNextAttack = 0.0f;
+		float lastSentAt = 0.0f;
+	};
+
+	inline EngineerToolReviveState EvaluateEngineerToolReviveReadiness(
+		const EngineerToolReviveReadyInput& in)
+	{
+		if (!in.kitEquipped)
+			return EngineerToolReviveState::SELECT_KIT;
+		if (in.clip < in.minClip)
+			return EngineerToolReviveState::LOW_CLIP;
+		if (in.nextPrimaryKnown && in.now < in.nextPrimaryAttack)
+			return EngineerToolReviveState::WAIT_DEPLOY_READY;
+		if (in.playerNextAttackKnown && in.now < in.playerNextAttack)
+			return EngineerToolReviveState::WAIT_DEPLOY_READY;
+		if (in.lastSentAt > 0.0f && in.now >= in.lastSentAt &&
+			in.now < in.lastSentAt + kEngineerToolReviveRetrySeconds)
+			return EngineerToolReviveState::WAIT_RETRY_COOLDOWN;
+		return EngineerToolReviveState::READY_TO_FIRE;
+	}
+
+	// Etappe C2: Fallen play-team squad members / leaders stay readable even when
+	// Empires briefly places them into dead/observer camera mode during respawn wait.
+	// True spectators (team 0/1) and HLTV remain excluded.
+	inline bool IsEmpiresPlayTeam(const int team)
+	{
+		return team == 2 || team == 3;
+	}
+
+	inline bool IsReadableSquadMember(const bool connected, const bool isHltv,
+		const int playerTeam, const int expectedTeam,
+		const int playerSquad, const int expectedSquad,
+		const bool isObserver)
+	{
+		(void)isObserver;
+		if (!connected || isHltv)
+			return false;
+		if (!IsEmpiresPlayTeam(expectedTeam) || playerTeam != expectedTeam)
+			return false;
+		if (expectedSquad > 0)
+			return playerSquad == expectedSquad;
+		return playerSquad > 0;
+	}
+
+	inline bool IsSquadMemberAlive(const bool connected, const bool isObserver,
+		const bool isDead, const int health, const bool lifeStateDead)
+	{
+		return connected && !isObserver && !isDead && health > 0 && !lifeStateDead;
+	}
+
+	// Etappe C2: Never allow a bot to request or take over squad leadership while
+	// another human player is currently the active squad leader of that squad.
+	// Only an explicitly requesting dead human SL may temporarily hand off lead for
+	// their own squad-chat revive (restored afterward).
+	inline bool CanBotTakeOverSquadLeadership(const bool leaderExists,
+		const bool leaderIsHuman, const bool leaderAlive,
+		const int leaderUserId, const int requesterUserId,
+		const bool explicitRequesterSelfRevive)
+	{
+		if (!leaderExists)
+			return false;
+		if (!leaderIsHuman)
+			return true;
+		if (leaderAlive || !explicitRequesterSelfRevive)
+			return false;
+		return leaderUserId > 0 && requesterUserId > 0 && leaderUserId == requesterUserId;
+	}
+
 	// Human team-chat "revive" request evaluator (user feedback 04.12.):
 	// Counts ALL dead squad members (including bots), uses the exact 4/6/8/10
 	// cost table, drops once the requester respawns, replies with exact points/dead
 	// count when short, and supports temporary promotion of a living Engineer-Bot
-	// even when the dead human is the squad leader himself.
+	// only when the leader is a bot or the dead human requester himself (never
+	// stealing lead from another or living human squad leader).
 	enum class ChatReviveAction : std::uint8_t
 	{
 		DROP_INVALID = 0,
@@ -351,7 +446,8 @@ namespace RCBotEmpiresVacancyRevive
 		WAIT_NO_ENGINEER,
 		WAIT_POINTS,
 		PROMOTE_ENGINEER,
-		FIRE_NOW
+		FIRE_NOW,
+		BLOCKED_HUMAN_LEADER
 	};
 
 	struct ChatReviveInput
@@ -365,6 +461,10 @@ namespace RCBotEmpiresVacancyRevive
 		bool hasLivingEngineer = false;
 		bool engineerIsLeader = false;
 		bool leaderExists = false;
+		bool leaderIsHuman = false;
+		bool leaderAlive = false;
+		int requesterUserId = -1;
+		int leaderUserId = -1;
 	};
 
 	struct ChatReviveDecision
@@ -374,10 +474,62 @@ namespace RCBotEmpiresVacancyRevive
 		int deadCount = 0;
 	};
 
+	inline const char* StripSquadChatSectorPrefix(const char* p)
+	{
+		if (p == nullptr)
+			return "";
+		while (*p == ' ' || *p == '\t' || *p == '"' || *p == '\'')
+			++p;
+		for (int pass = 0; pass < 2; ++pass)
+		{
+			const char open = *p;
+			const char close = open == '(' ? ')' : (open == '[' ? ']' : '\0');
+			if (close == '\0')
+				break;
+			const char* q = p + 1;
+			while (*q == ' ' || *q == '\t')
+				++q;
+			int letters = 0;
+			while (letters < 2 && ((*q >= 'A' && *q <= 'Z') || (*q >= 'a' && *q <= 'z')))
+			{
+				++q;
+				++letters;
+			}
+			if (letters == 0)
+				break;
+			if (*q == '-' || *q == ' ')
+				++q;
+			int digits = 0;
+			while (digits < 2 && (*q >= '0' && *q <= '9'))
+			{
+				++q;
+				++digits;
+			}
+			if (digits == 0)
+				break;
+			while (*q == ' ' || *q == '\t')
+				++q;
+			if (*q != close)
+				break;
+			++q;
+			while (*q == ' ' || *q == '\t')
+				++q;
+			if ((*q == ':' || *q == '-') &&
+				(q[1] == ' ' || q[1] == '\t' || q[1] == '\0' || q[1] == '"' || q[1] == '\''))
+			{
+				++q;
+				while (*q == ' ' || *q == '\t')
+					++q;
+			}
+			p = q;
+		}
+		return p;
+	}
+
 	// Parses chat input and detects SquadControl Plus squad chat:
-	// either the `say_squad` command directly, or `say_team` with a leading `;` prefix.
-	// Returns the normalized lowercase message body (with quotes, leading `;`, and outer
-	// whitespace stripped) in `outBody` (capped to outSize-1) and sets `outIsSquadChat`.
+	// either the `say_squad` command directly, or `say_team` with a leading `;` prefix,
+	// tolerating leading Empires map sector prefixes like `(A4)` or `(C3)` either before
+	// or after `;`.
 	inline bool ParseSquadChatReviveTrigger(const bool fromSaySquadCmd, const bool teamOnly,
 		const char* rawText, bool& outIsSquadChat, bool& outIsReviveCmd)
 	{
@@ -385,9 +537,7 @@ namespace RCBotEmpiresVacancyRevive
 		outIsReviveCmd = false;
 		if (rawText == nullptr)
 			return false;
-		const char* p = rawText;
-		while (*p == ' ' || *p == '\t' || *p == '"' || *p == '\'')
-			++p;
+		const char* p = StripSquadChatSectorPrefix(rawText);
 		if (fromSaySquadCmd)
 		{
 			outIsSquadChat = true;
@@ -396,8 +546,7 @@ namespace RCBotEmpiresVacancyRevive
 		{
 			outIsSquadChat = true;
 			++p;
-			while (*p == ' ' || *p == '\t')
-				++p;
+			p = StripSquadChatSectorPrefix(p);
 		}
 		char buf[32] = {};
 		int n = 0;
@@ -461,8 +610,18 @@ namespace RCBotEmpiresVacancyRevive
 			out.action = ChatReviveAction::FIRE_NOW;
 			return out;
 		}
-		out.action = in.leaderExists ? ChatReviveAction::PROMOTE_ENGINEER :
-			ChatReviveAction::WAIT_NO_ENGINEER;
+		if (!in.leaderExists)
+		{
+			out.action = ChatReviveAction::WAIT_NO_ENGINEER;
+			return out;
+		}
+		if (!CanBotTakeOverSquadLeadership(in.leaderExists, in.leaderIsHuman,
+			in.leaderAlive, in.leaderUserId, in.requesterUserId, true))
+		{
+			out.action = ChatReviveAction::BLOCKED_HUMAN_LEADER;
+			return out;
+		}
+		out.action = ChatReviveAction::PROMOTE_ENGINEER;
 		return out;
 	}
 }

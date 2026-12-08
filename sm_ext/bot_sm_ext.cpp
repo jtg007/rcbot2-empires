@@ -18,6 +18,7 @@ bool RCBotSourceModExt::OnExtensionLoad(IExtension *me, IShareSys *sys, char *er
 
 	/* Get the default interfaces from our configured SDK header */
 	if (!SM_AcquireInterfaces(error, maxlength)) {
+		sm_sdktools = nullptr;
 		SM_UnsetInterfaces();
 		return false;
 	}
@@ -28,6 +29,7 @@ bool RCBotSourceModExt::OnExtensionLoad(IExtension *me, IShareSys *sys, char *er
 }
 
 void RCBotSourceModExt::OnExtensionUnload() {
+	sm_sdktools = nullptr;
 	SM_UnsetInterfaces();
 }
 
@@ -113,6 +115,7 @@ bool SM_LoadExtension(char *error, const std::size_t maxlength) {
 }
 
 void SM_UnloadExtension() {
+	sm_sdktools = nullptr;
 	if (smexts == nullptr || myself == nullptr) {
 		SM_UnsetInterfaces();
 		return;

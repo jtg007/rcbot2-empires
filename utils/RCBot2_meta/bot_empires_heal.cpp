@@ -221,6 +221,10 @@ bool CBotEmpires::handleEmpiresHeal()
 		if (clip <= reserve)
 			return false;
 		const Vector eye = getEyePosition();
+		const EmpiresSquadDoctrine::EngineerDoctrineProfile engDoc = getEmpiresEngineerSupportDoctrine();
+		int mySquad = 0;
+		if (!readEmpiresEntityIntProperty(m_pEdict, "m_iSquad", mySquad) || mySquad < 0)
+			mySquad = 0;
 		float bestScore = 1.0e9f;
 		for (int i = 1; i <= gpGlobals->maxClients && i <= MAX_PLAYERS; ++i)
 		{
@@ -254,8 +258,12 @@ bool CBotEmpires::handleEmpiresHeal()
 				continue;
 			const Vector chest = Chest(player);
 			const float distance = (chest - eye).Length();
-			const float maxRange = medicCaller ? kHumanMedicCallRange : kHealSearchRange;
-			if (distance > (medicCaller ? kHumanMedicCallRange : kHealSearchRange * 2.0f))
+			int targetSquad = 0;
+			const bool sameSquad = mySquad > 0 && readEmpiresEntityIntProperty(player, "m_iSquad", targetSquad) &&
+				targetSquad == mySquad;
+			const float baseHealRange = kHealSearchRange + (sameSquad ? engDoc.healRangeBonusHu : 0.0f);
+			const float maxRange = medicCaller ? kHumanMedicCallRange : baseHealRange;
+			if (distance > (medicCaller ? kHumanMedicCallRange : baseHealRange * 2.0f))
 				continue;
 			const char* reject = distance > maxRange ? "far" :
 				(!medicCaller && std::fabs(chest.z - eye.z) > 150.0f) ? "height" :
@@ -276,6 +284,8 @@ bool CBotEmpires::handleEmpiresHeal()
 				score -= 2000.0f;
 			else if (rcbot_empires_humans_first.GetBool() && EmpiresIsHuman(player))
 				score -= 1000.0f;
+			else if (sameSquad)
+				score += engDoc.healSquadScoreBonus;
 			if (score < bestScore)
 			{
 				bestScore = score;

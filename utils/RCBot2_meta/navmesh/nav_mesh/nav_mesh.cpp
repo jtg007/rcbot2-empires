@@ -128,6 +128,7 @@ template bool ForEachActor(ForgetArea&);
 CNavMesh::CNavMesh( void )
 {
 	m_gridCellSize = 300.0f;
+	m_meshRevision = 1ULL;
 	m_editMode = NORMAL;
 	m_bQuitWhenFinished = false;
 	m_hostThreadModeRestoreValue = 0;
@@ -219,6 +220,7 @@ void CNavMesh::DestroyNavigationMesh( bool incremental )
 	m_blockedAreas.RemoveAll();
 	m_avoidanceObstacleAreas.RemoveAll();
 	m_transientAreas.RemoveAll();
+	++m_meshRevision;
 
 	if ( !incremental )
 	{
@@ -565,6 +567,7 @@ void CNavMesh::AddNavArea( CNavArea *area )
 	}
 
 	++m_areaCount;
+	++m_meshRevision;
 }
 
 //--------------------------------------------------------------------------------------------------------------
@@ -588,6 +591,7 @@ void CNavMesh::RemoveNavArea( CNavArea *area )
 	}
 
 	// remove from hash table
+	++m_meshRevision;
 	int key = ComputeHashKey( area->GetID() );
 
 	if (area->m_prevHash)

@@ -21,6 +21,7 @@
 #include "bot_empires_vehicle_kturn.h"
 #include "bot_empires_vehicle_quarantine.h"
 #include "bot_empires_human_feel.h"
+#include "bot_empires_squad_doctrine.h"
 #include "bot_empires_combat_relevance.h"
 #include "bot_empires_combat_telemetry.h"
 #include "bot_empires_start_anchor_recovery.h"
@@ -1313,6 +1314,12 @@ private:
 	bool m_bEmpiresPersonalityLogged = false;
 	EmpiresHumanFeel::Personality getEmpiresPersonality();
 	EmpiresHumanFeel::PersonalityWeights getEmpiresPersonalityWeights();
+	// Etappe C3: allocation-free, stateless squad doctrine evaluators (no loose fields on CBotEmpires).
+	std::uint32_t getEmpiresDoctrineSeed() const;
+	EmpiresSquadDoctrine::InfantryDoctrineProfile getEmpiresInfantryDoctrine(int knownClassId = -1);
+	void describeEmpiresEngineerForDoctrine(EmpiresSquadDoctrine::EngineerCandidateDesc& out);
+	EmpiresSquadDoctrine::EngineerDoctrineProfile getEmpiresEngineerSupportDoctrine();
+	EmpiresSquadDoctrine::VehicleDoctrineProfile getEmpiresVehicleDoctrine(int chassis) const;
 	// Badly hurt, no fight: walk to the nearest team engineer and wait there (TODO K5).
 	void tickEmpiresSeekMedic();
 	bool empiresSeekMedicActive() const { return m_seekMedic.userId >= 0; }
@@ -1401,6 +1408,7 @@ private:
 		bool replanned = false;
 		float nextNav = 0.0f;
 		float sent = 0.0f;
+		bool kitWork = false;
 		float nextSearch = 0.0f;
 		float nextLog = 0.0f;
 		float deathTime = 0.0f;

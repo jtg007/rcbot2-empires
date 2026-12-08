@@ -572,10 +572,13 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 					nearestPadDist = d;
 			}
 		}
+		const EmpiresSquadDoctrine::VehicleDoctrineProfile retreatDoc =
+			spawnApcHull ? EmpiresSquadDoctrine::VehicleDoctrineProfile() : getEmpiresVehicleDoctrine(chassis);
 		const EmpiresVehicleLoadout::VehicleRetreatEval retreatEval =
 			EmpiresVehicleLoadout::EvaluateVehicleRetreat(hullFrac, totalFrac,
 				worstSide >= 0, worstArmor, bestArmor >= 0.0f ? bestArmor : 1.0f,
-				nearestPadDist, spawnApcHull, rcbot_empires_apc_retreat_hull.GetFloat());
+				nearestPadDist, spawnApcHull, rcbot_empires_apc_retreat_hull.GetFloat(),
+				retreatDoc.retreatHullDelta, retreatDoc.retreatArmorDelta);
 		// 5.14a: a park spot under fire (hit from out of sight: turrets, mortars, rockets) is given up.
 		if (spawnApcHull && !v.retreating && v.goalValid && v.goalKind == 2 && v.supportKnown &&
 			Dist2D(origin, v.supportSpot) < 300.0f)
@@ -671,9 +674,10 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 				}
 			}
 			RCBOT_DIAG("[RCBOT2] vehicle retreat userid=%d veh=%d hp=%.0f/%.0f total=%.2f armor=%d/%d/%d/%d max=%d worst=%d "
-				"pad_dist=%.0f thresh=%.2f/%.2f pos=(%.0f %.0f %.0f)\n", userId, v.vehicleIndex, health, v.maxHealth,
+				"pad_dist=%.0f thresh=%.2f/%.2f pos=(%.0f %.0f %.0f) vrole=%s\n", userId, v.vehicleIndex, health, v.maxHealth,
 				totalFrac, armor[0], armor[1], armor[2], armor[3], armorMax, worstSide, nearestPadDist,
-				retreatEval.effectiveHullThreshold, retreatEval.effectiveArmorThreshold, origin.x, origin.y, origin.z);
+				retreatEval.effectiveHullThreshold, retreatEval.effectiveArmorThreshold, origin.x, origin.y, origin.z,
+				EmpiresSquadDoctrine::VehicleRoleName(retreatDoc.role));
 		}
 		if (v.retreating)
 		{

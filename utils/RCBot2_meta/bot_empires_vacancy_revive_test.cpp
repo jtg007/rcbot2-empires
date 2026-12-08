@@ -389,6 +389,146 @@ void TestSquadChatReviveTriggerAndEvaluation()
 	std::cout << "VAC-U15 PASS\n";
 }
 
+void TestSectorPrefixedSquadChatRevive()
+{
+	bool isSquad = false, isRev = false;
+	Require(ParseSquadChatReviveTrigger(false, true, "(A4) ;revive", isSquad, isRev) && isSquad && isRev,
+		"VAC-U16 say_team (A4) ;revive triggers");
+	Require(ParseSquadChatReviveTrigger(false, true, "; (C3) revive", isSquad, isRev) && isSquad && isRev,
+		"VAC-U16 say_team ; (C3) revive triggers");
+	Require(ParseSquadChatReviveTrigger(false, true, "\"(B12): ;!revive\"", isSquad, isRev) && isSquad && isRev,
+		"VAC-U16 quoted say_team (B12): ;!revive triggers");
+	Require(ParseSquadChatReviveTrigger(true, true, "(A4) revive", isSquad, isRev) && isSquad && isRev,
+		"VAC-U16 say_squad (A4) revive triggers");
+	Require(ParseSquadChatReviveTrigger(true, true, "(C3) !revive", isSquad, isRev) && isSquad && isRev,
+		"VAC-U16 say_squad (C3) !revive triggers");
+	Require(ParseSquadChatReviveTrigger(false, true, "(A4) revive", isSquad, isRev) && !isSquad && !isRev,
+		"VAC-U16 plain team chat (A4) revive stays rejected");
+	std::cout << "VAC-U16 PASS\n";
+}
+
+void TestEngineerToolDeployReadiness()
+{
+	EngineerToolReviveReadyInput in;
+	in.kitEquipped = false;
+	in.clip = 100;
+	in.minClip = 50;
+	in.now = 50.0f;
+	Require(EvaluateEngineerToolReviveReadiness(in) == EngineerToolReviveState::SELECT_KIT,
+		"VAC-U17 unequipped kit selects kit first");
+
+	in.kitEquipped = true;
+	in.clip = 40;
+	Require(EvaluateEngineerToolReviveReadiness(in) == EngineerToolReviveState::LOW_CLIP,
+		"VAC-U17 clip below 50 aborts with LOW_CLIP");
+
+	in.clip = 80;
+	in.nextPrimaryKnown = true;
+	in.nextPrimaryAttack = 50.85f;
+	Require(EvaluateEngineerToolReviveReadiness(in) == EngineerToolReviveState::WAIT_DEPLOY_READY,
+		"VAC-U17 waits while m_flNextPrimaryAttack deploy window is active");
+
+	in.now = 50.90f;
+	in.playerNextAttackKnown = true;
+	in.playerNextAttack = 51.10f;
+	Require(EvaluateEngineerToolReviveReadiness(in) == EngineerToolReviveState::WAIT_DEPLOY_READY,
+		"VAC-U17 waits while player m_flNextAttack is still active");
+
+	in.now = 51.15f;
+	Require(EvaluateEngineerToolReviveReadiness(in) == EngineerToolReviveState::READY_TO_FIRE,
+		"VAC-U17 fires once deploy and primary attack timers have elapsed");
+
+	in.lastSentAt = 51.15f;
+	in.now = 52.00f;
+	Require(EvaluateEngineerToolReviveReadiness(in) == EngineerToolReviveState::WAIT_RETRY_COOLDOWN,
+		"VAC-U17 respects 1.5 s retry cadence after sending");
+
+	in.now = 52.70f;
+	Require(EvaluateEngineerToolReviveReadiness(in) == EngineerToolReviveState::READY_TO_FIRE,
+		"VAC-U17 retries after 1.5 s if target is still down");
+	std::cout << "VAC-U17 PASS\n";
+}
+
+void TestDeadObserverSquadMemberReadability()
+{
+	// Fallen play-team squad member transiently in death/respawn observer state remains readable & dead.
+	Require(IsReadableSquadMember(true, false, 2, 2, 1, 1, true),
+		"VAC-U18 dead/observer NF squad member remains readable");
+	Require(IsReadableSquadMember(true, false, 3, 3, 2, 0, true),
+		"VAC-U18 dead/observer BE squad member readable with wildcard squad > 0");
+	Require(!IsSquadMemberAlive(true, true, true, 0, true),
+		"VAC-U18 dead/observer member classified as not alive");
+	Require(!IsSquadMemberAlive(true, true, false, 100, false),
+		"VAC-U18 observer camera state alone marks member not alive");
+	Require(IsSquadMemberAlive(true, false, false, 100, false),
+		"VAC-U18 living non-observer play-team member classified alive");
+
+	// Genuine spectators (team 0/1), HLTV, disconnected, or other squad stay excluded.
+	Require(!IsReadableSquadMember(true, false, 1, 2, 1, 1, true),
+		"VAC-U18 team-1 spectator excluded");
+	Require(!IsReadableSquadMember(true, false, 0, 2, 1, 1, true),
+		"VAC-U18 unassigned team-0 excluded");
+	Require(!IsReadableSquadMember(true, true, 2, 2, 1, 1, false),
+		"VAC-U18 HLTV excluded");
+	Require(!IsReadableSquadMember(false, false, 2, 2, 1, 1, false),
+		"VAC-U18 disconnected player excluded");
+	Require(!IsReadableSquadMember(true, false, 2, 2, 3, 1, false),
+		"VAC-U18 different squad excluded");
+	std::cout << "VAC-U18 PASS\n";
+}
+
+void TestForeignHumanSquadLeaderGuard()
+{
+	// Active living human squad leader: bot MUST NEVER request/take over squad lead!
+	Require(!CanBotTakeOverSquadLeadership(true, true, true, 10, 11, true),
+		"VAC-U19 living human SL blocks takeover even on squadmate revive request");
+	Require(!CanBotTakeOverSquadLeadership(true, true, false, 10, 11, true),
+		"VAC-U19 different human SL (user 10 != requester 11) blocks takeover");
+	Require(!CanBotTakeOverSquadLeadership(true, true, false, 10, 10, false),
+		"VAC-U19 autonomous vacancy never takes over dead human SL");
+	Require(CanBotTakeOverSquadLeadership(true, true, false, 10, 10, true),
+		"VAC-U19 dead human SL requesting own revive allows temporary handoff");
+	Require(CanBotTakeOverSquadLeadership(true, false, true, 20, 11, true),
+		"VAC-U19 bot SL allows handoff to living engineer");
+
+	// ChatRevive evaluation blocks promotion whenever another or living human leads the squad.
+	ChatReviveInput in;
+	in.requesterConnected = true;
+	in.requesterSameSquad = true;
+	in.requesterAlive = false;
+	in.deadSquadCount = 2;
+	in.pointsKnown = true;
+	in.squadPoints = 8;
+	in.hasLivingEngineer = true;
+	in.engineerIsLeader = false;
+	in.leaderExists = true;
+	in.leaderIsHuman = true;
+	in.leaderAlive = true;
+	in.leaderUserId = 10;
+	in.requesterUserId = 11;
+	Require(EvaluateChatRevive(in).action == ChatReviveAction::BLOCKED_HUMAN_LEADER,
+		"VAC-U19 EvaluateChatRevive blocks stealing lead from living human SL");
+
+	in.leaderAlive = false;
+	Require(EvaluateChatRevive(in).action == ChatReviveAction::BLOCKED_HUMAN_LEADER,
+		"VAC-U19 EvaluateChatRevive blocks stealing lead from another dead human SL");
+
+	in.requesterUserId = 10; // dead human SL requested revive for himself
+	Require(EvaluateChatRevive(in).action == ChatReviveAction::PROMOTE_ENGINEER,
+		"VAC-U19 EvaluateChatRevive allows temporary handoff when dead human SL asks himself");
+
+	// VacancyRevive gives human pos-0 precedence over any bot even if bot has lower userId.
+	std::vector<VacancyMember> mixedPos0;
+	mixedPos0.push_back(Member(2, 0, false, false, true));  // bot anomaly with lower userId
+	mixedPos0.push_back(Member(9, 0, true, false, false));  // living human SL
+	mixedPos0.push_back(Member(3, 1, true, true, true));    // bot engineer
+	mixedPos0.push_back(Member(4, 2, false, false, true));  // dead bot
+	Require(EvaluateVacancyRevive(mixedPos0, 2, 1, true, 10).eligibility ==
+		VacancyEligibility::LIVING_LEADER,
+		"VAC-U19 human pos-0 leader strictly blocks autonomous bot vacancy takeover");
+	std::cout << "VAC-U19 PASS\n";
+}
+
 } // namespace
 
 int main()
@@ -408,6 +548,10 @@ int main()
 	TestVacancyEpochSquadIsolation();
 	TestEngineerToolReviveReachAndTags();
 	TestSquadChatReviveTriggerAndEvaluation();
-	std::cout << "VAC-U1..U15 PASS; vacancy_revive_behavior_changes=0\n";
+	TestSectorPrefixedSquadChatRevive();
+	TestEngineerToolDeployReadiness();
+	TestDeadObserverSquadMemberReadability();
+	TestForeignHumanSquadLeaderGuard();
+	std::cout << "VAC-U1..U19 PASS; vacancy_revive_behavior_changes=0\n";
 	return 0;
 }

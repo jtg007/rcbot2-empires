@@ -33,6 +33,8 @@
 #include "dota_player.h"
 #endif
 
+#include "bot_navmesh_perf_logic.h"
+
 // NOTE: This has to be the last file included!
 #include "tier0/memdbgon.h"
 
@@ -3604,11 +3606,6 @@ bool CNavMesh::ForAllAreasOverlappingExtent( Functor &func, const Extent &extent
 #endif
 		return true;
 	}
-	static unsigned int searchMarker = RandomInt(0, 1024*1024 );
-	if ( ++searchMarker == 0 )
-	{
-		++searchMarker;
-	}
 
 	Extent areaExtent;
 
@@ -3618,12 +3615,34 @@ bool CNavMesh::ForAllAreasOverlappingExtent( Functor &func, const Extent &extent
 	int startY = WorldToGridY( extent.lo.y );
 	int endY = WorldToGridY( extent.hi.y );
 
+	if ( startX == endX && startY == endY )
+	{
+		int iGrid = startX + startY * m_gridSizeX;
+		if ( iGrid < 0 || iGrid >= m_grid.Count() )
+		{
+			ExecuteNTimes( 10, Warning( "** Walked off of the CNavMesh::m_grid in ForAllAreasOverlappingExtent()\n" ) );
+			return true;
+		}
+		NavAreaVector *areaVector = &m_grid[ iGrid ];
+		FOR_EACH_VEC( (*areaVector), it )
+		{
+			CNavArea *area = (*areaVector)[ it ];
+			if ( area == NULL )
+				continue;
+			area->GetExtent( &areaExtent );
+			if ( extent.IsOverlapping( areaExtent ) && !func( area ) )
+				return false;
+		}
+		return true;
+	}
+
+	RCBotNavPerf::LocalVisitedPointerSet visited;
 	for( int x = startX; x <= endX; ++x )
 	{
 		for( int y = startY; y <= endY; ++y )
 		{
 			int iGrid = x + y*m_gridSizeX;
-			if ( iGrid >= m_grid.Count() )
+			if ( iGrid < 0 || iGrid >= m_grid.Count() )
 			{
 				ExecuteNTimes( 10, Warning( "** Walked off of the CNavMesh::m_grid in ForAllAreasOverlappingExtent()\n" ) );
 				return true;
@@ -3631,17 +3650,12 @@ bool CNavMesh::ForAllAreasOverlappingExtent( Functor &func, const Extent &extent
 
 			NavAreaVector *areaVector = &m_grid[ iGrid ];
 
-			// find closest area in this cell
 			FOR_EACH_VEC( (*areaVector), it )
 			{
 				CNavArea *area = (*areaVector)[ it ];
-
-				// skip if we've already visited this area
-				if ( area->m_nearNavSearchMarker == searchMarker )
+				if ( area == NULL || !visited.Insert( area ) )
 					continue;
 
-				// mark as visited
-				area->m_nearNavSearchMarker = searchMarker;
 				area->GetExtent( &areaExtent );
 
 				if ( extent.IsOverlapping( areaExtent )
@@ -3667,12 +3681,6 @@ void CNavMesh::CollectAreasOverlappingExtent( const Extent &extent, CUtlVector< 
 		return;
 	}
 
-	static unsigned int searchMarker = RandomInt( 0, 1024*1024 );
-	if ( ++searchMarker == 0 )
-	{
-		++searchMarker;
-	}
-
 	Extent areaExtent;
 
 	// get list in cell that contains position
@@ -3681,12 +3689,34 @@ void CNavMesh::CollectAreasOverlappingExtent( const Extent &extent, CUtlVector< 
 	int startY = WorldToGridY( extent.lo.y );
 	int endY = WorldToGridY( extent.hi.y );
 
+	if ( startX == endX && startY == endY )
+	{
+		int iGrid = startX + startY * m_gridSizeX;
+		if ( iGrid < 0 || iGrid >= m_grid.Count() )
+		{
+			ExecuteNTimes( 10, Warning( "** Walked off of the CNavMesh::m_grid in CollectAreasOverlappingExtent()\n" ) );
+			return;
+		}
+		NavAreaVector *areaVector = &m_grid[ iGrid ];
+		for ( int v = 0; v < areaVector->Count(); ++v )
+		{
+			CNavArea *area = areaVector->Element( v );
+			if ( area == NULL )
+				continue;
+			area->GetExtent( &areaExtent );
+			if ( extent.IsOverlapping( areaExtent ) )
+				outVector->AddToTail( (NavAreaType *)area );
+		}
+		return;
+	}
+
+	RCBotNavPerf::LocalVisitedPointerSet visited;
 	for( int x = startX; x <= endX; ++x )
 	{
 		for( int y = startY; y <= endY; ++y )
 		{
 			int iGrid = x + y*m_gridSizeX;
-			if ( iGrid >= m_grid.Count() )
+			if ( iGrid < 0 || iGrid >= m_grid.Count() )
 			{
 				ExecuteNTimes( 10, Warning( "** Walked off of the CNavMesh::m_grid in CollectAreasOverlappingExtent()\n" ) );
 				return;
@@ -3694,17 +3724,12 @@ void CNavMesh::CollectAreasOverlappingExtent( const Extent &extent, CUtlVector< 
 
 			NavAreaVector *areaVector = &m_grid[ iGrid ];
 
-			// find closest area in this cell
 			for( int v=0; v<areaVector->Count(); ++v )
 			{
 				CNavArea *area = areaVector->Element( v );
-
-				// skip if we've already visited this area
-				if ( area->m_nearNavSearchMarker == searchMarker )
+				if ( area == NULL || !visited.Insert( area ) )
 					continue;
 
-				// mark as visited
-				area->m_nearNavSearchMarker = searchMarker;
 				area->GetExtent( &areaExtent );
 
 				if ( extent.IsOverlapping( areaExtent ) )
@@ -3722,16 +3747,10 @@ template void CNavMesh::CollectAreasOverlappingExtent(const Extent&,
 template < typename Functor >
 bool CNavMesh::ForAllAreasInRadius( Functor &func, const Vector &pos, float radius )
 {
-	// use a unique marker for this method, so it can be used within a SearchSurroundingArea() call
-	static unsigned int searchMarker = RandomInt(0, 1024*1024 );
-
-	++searchMarker;
-
-	if ( searchMarker == 0 )
+	if ( !m_grid.Count() )
 	{
-		++searchMarker;
+		return true;
 	}
-
 
 	// get list in cell that contains position
 	int originX = WorldToGridX( pos.x );
@@ -3743,29 +3762,43 @@ bool CNavMesh::ForAllAreasInRadius( Functor &func, const Vector &pos, float radi
 		shiftLimit = MAX( m_gridSizeX, m_gridSizeY );	// range 0 means all areas
 	}
 
-	for( int x = originX - shiftLimit; x <= originX + shiftLimit; ++x )
+	int startX = originX - shiftLimit;
+	int endX = originX + shiftLimit;
+	int startY = originY - shiftLimit;
+	int endY = originY + shiftLimit;
+	if ( startX < 0 ) startX = 0;
+	if ( endX >= m_gridSizeX ) endX = m_gridSizeX - 1;
+	if ( startY < 0 ) startY = 0;
+	if ( endY >= m_gridSizeY ) endY = m_gridSizeY - 1;
+
+	if ( startX == endX && startY == endY )
 	{
-		if ( x < 0 || x >= m_gridSizeX )
-			continue;
-
-		for( int y = originY - shiftLimit; y <= originY + shiftLimit; ++y )
+		NavAreaVector *areaVector = &m_grid[ startX + startY * m_gridSizeX ];
+		FOR_EACH_VEC( (*areaVector), it )
 		{
-			if ( y < 0 || y >= m_gridSizeY )
+			CNavArea *area = (*areaVector)[ it ];
+			if ( area == NULL )
 				continue;
+			if ( (( area->GetCenter() - pos ).LengthSqr() <= radiusSq || radiusSq == 0 )
+					&& !func( area ) ) {
+				return false;
+			}
+		}
+		return true;
+	}
 
+	RCBotNavPerf::LocalVisitedPointerSet visited;
+	for( int x = startX; x <= endX; ++x )
+	{
+		for( int y = startY; y <= endY; ++y )
+		{
 			NavAreaVector *areaVector = &m_grid[ x + y*m_gridSizeX ];
 
-			// find closest area in this cell
 			FOR_EACH_VEC( (*areaVector), it )
 			{
 				CNavArea *area = (*areaVector)[ it ];
-
-				// skip if we've already visited this area
-				if ( area->m_nearNavSearchMarker == searchMarker )
+				if ( area == NULL || !visited.Insert( area ) )
 					continue;
-
-				// mark as visited
-				area->m_nearNavSearchMarker = searchMarker;
 
 				if ( (( area->GetCenter() - pos ).LengthSqr() <= radiusSq || radiusSq == 0 )
 						&& !func( area ) ) {

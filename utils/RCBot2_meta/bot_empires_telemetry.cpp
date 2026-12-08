@@ -1,4 +1,5 @@
 #include "bot_empires_telemetry.h"
+#include "bot_empires_frame_histogram.h"
 
 #include "bot.h"
 #include "bot_local_yielding.h"
@@ -1588,22 +1589,54 @@ namespace
 
 		void observeBot(CBot* bot)
 		{
-			if (!m_active || !validBot(bot))
+			if (!m_active || !validBot(bot) || engine == nullptr ||
+				playerinfomanager == nullptr)
 				return;
 			const double now = elapsed();
 			const int botId = bot->getLocalYieldBotId();
-			if (botId >= 0)
+			auto existing = botId >= 0 ? m_bots.find(botId) : m_bots.end();
+			const bool hasExisting = existing != m_bots.end();
+			if (hasExisting && !EmpiresTelemetry::IsObserveBotPollDue(
+				true, now, existing->second.lastPoll, kStatePollSeconds))
+				return;
+
+			edict_t* edict = bot->getEdict();
+			IPlayerInfo* info = playerinfomanager->GetPlayerInfo(edict);
+			if (info == nullptr || !info->IsConnected())
 			{
-				const auto existing = m_bots.find(botId);
-				if (existing != m_bots.end() && existing->second.lastPoll >= 0.0 &&
-					now - existing->second.lastPoll < kStatePollSeconds)
-					return;
+				if (hasExisting)
+					existing->second.lastPoll = now;
+				return;
 			}
+			if (hasExisting)
+			{
+				const BotRecord& rec = existing->second;
+				const bool nowAlive = !info->IsObserver() && !info->IsDead() &&
+					info->GetHealth() > 0;
+				const bool changed =
+					engine->GetPlayerUserId(edict) != rec.last.userId ||
+					info->GetTeamIndex() != rec.last.team ||
+					bot->getDesiredClass() != rec.last.classId;
+				if (EmpiresTelemetry::ShouldSkipInactiveBotReadState(
+					rec.observed, rec.last.alive, nowAlive, changed,
+					now, rec.lastSnapshot, kSnapshotSeconds))
+				{
+					existing->second.lastPoll = now;
+					return;
+				}
+			}
+
 			BotState state;
 			if (!readState(bot, state))
+			{
+				if (hasExisting)
+					existing->second.lastPoll = now;
 				return;
-			BotRecord& record = m_bots[state.id];
-			if (record.lastPoll >= 0.0 && now - record.lastPoll < kStatePollSeconds)
+			}
+			BotRecord& record = (hasExisting && state.id == botId) ?
+				existing->second : m_bots[state.id];
+			if (!EmpiresTelemetry::IsObserveBotPollDue(
+				true, now, record.lastPoll, kStatePollSeconds))
 				return;
 			record.lastPoll = now;
 
@@ -2889,8 +2922,10 @@ namespace
 			for (int slot = 1; slot <= maxClients; ++slot)
 			{
 				CBot* candidate = CBots::getBot(slot);
+				if (!validBot(candidate))
+					continue;
 				BotState state;
-				if (candidate == nullptr || !readState(candidate, state))
+				if (!readState(candidate, state))
 					continue;
 				bots.push_back({candidate, state});
 			}
@@ -3162,6 +3197,8 @@ namespace EmpiresAnalysis
 	}
 	void ObserveBot(CBot* bot)
 	{
+		if (!g_recorder.isActive())
+			return;
 		EmpiresCpuProfile::Scope scope(EmpiresCpuProfile::Subsystem::Telemetry);
 		g_recorder.observeBot(bot);
 	}
@@ -3224,13 +3261,9 @@ namespace EmpiresCpuProfile
 		long long g_frameSubUs[kSubCount] = {};
 		int g_frameSubCalls[kSubCount] = {};
 
-		std::vector<std::uint32_t> g_allFrameUs;
-		long long g_cumTotalUs = 0;
+		EmpiresTelemetry::FrameTimeHistogram g_frameHist;
 		long long g_cumThinkUs = 0;
 		long long g_cumMoveUs = 0;
-		long long g_maxTotalUs = 0;
-		int g_over15ms = 0;
-		int g_over5ms = 0;
 		int g_lastBots = 0;
 		long long g_cumSubUs[kSubCount] = {};
 		long long g_cumSubMaxUs[kSubCount] = {};
@@ -3238,34 +3271,22 @@ namespace EmpiresCpuProfile
 		Clock::time_point g_lastDump{};
 		bool g_hasDump = false;
 
-		std::uint32_t Percentile(std::vector<std::uint32_t>& sorted, const double p)
-		{
-			if (sorted.empty())
-				return 0;
-			const std::size_t idx = static_cast<std::size_t>(
-				(std::min)(static_cast<double>(sorted.size() - 1),
-					(std::max)(0.0, p * static_cast<double>(sorted.size() - 1))));
-			return sorted[idx];
-		}
-
 		void DumpSummary(const char* tag)
 		{
-			if (g_allFrameUs.empty())
+			if (g_frameHist.Empty())
 				return;
-			std::vector<std::uint32_t> sorted = g_allFrameUs;
-			std::sort(sorted.begin(), sorted.end());
-			const std::size_t n = sorted.size();
-			const std::uint32_t med = Percentile(sorted, 0.50);
-			const std::uint32_t p95 = Percentile(sorted, 0.95);
-			const std::uint32_t p99 = Percentile(sorted, 0.99);
-			const double invN = 1.0 / static_cast<double>(n);
-			const double avgTotal = static_cast<double>(g_cumTotalUs) * invN;
+			const EmpiresTelemetry::FrameHistogramSummary summary = g_frameHist.Summarize();
+			const std::size_t n = static_cast<std::size_t>(summary.count);
+			const double invN = 1.0 / static_cast<double>(summary.count);
 			const double avgThink = static_cast<double>(g_cumThinkUs) * invN;
 			const double avgMove = static_cast<double>(g_cumMoveUs) * invN;
 			RCBOT_DIAG("[RCBOT2] %s ticks=%zu bots=%d avg_us=%.1f median_us=%u p95_us=%u p99_us=%u max_us=%lld over15ms=%d over5ms=%d think_avg=%.1f move_avg=%.1f\n",
-				tag, n, g_lastBots, avgTotal, med, p95, p99, g_maxTotalUs,
-				g_over15ms, g_over5ms, avgThink, avgMove);
+				tag, n, g_lastBots, summary.avgUs, summary.medianUs, summary.p95Us, summary.p99Us,
+				static_cast<long long>(summary.maxUs),
+				static_cast<int>(summary.over15ms), static_cast<int>(summary.over5ms),
+				avgThink, avgMove);
 
+			const long long cumTotalUs = static_cast<long long>(g_frameHist.SumUs());
 			long long accountedUs = 0;
 			std::string line;
 			line.reserve(512);
@@ -3274,15 +3295,15 @@ namespace EmpiresCpuProfile
 			{
 				accountedUs += g_cumSubUs[i];
 				const double avg = static_cast<double>(g_cumSubUs[i]) * invN;
-				const double pct = g_cumTotalUs > 0 ? (100.0 * static_cast<double>(g_cumSubUs[i]) / static_cast<double>(g_cumTotalUs)) : 0.0;
+				const double pct = cumTotalUs > 0 ? (100.0 * static_cast<double>(g_cumSubUs[i]) / static_cast<double>(cumTotalUs)) : 0.0;
 				const double callsPerTick = static_cast<double>(g_cumSubCalls[i]) * invN;
 				snprintf(buf, sizeof(buf), " %s=%.1f(%.1f%%,max=%lld,c=%.1f)",
 					kSubNames[i], avg, pct, g_cumSubMaxUs[i], callsPerTick);
 				line += buf;
 			}
-			const long long otherUs = g_cumTotalUs > accountedUs ? (g_cumTotalUs - accountedUs) : 0;
+			const long long otherUs = cumTotalUs > accountedUs ? (cumTotalUs - accountedUs) : 0;
 			const double otherAvg = static_cast<double>(otherUs) * invN;
-			const double otherPct = g_cumTotalUs > 0 ? (100.0 * static_cast<double>(otherUs) / static_cast<double>(g_cumTotalUs)) : 0.0;
+			const double otherPct = cumTotalUs > 0 ? (100.0 * static_cast<double>(otherUs) / static_cast<double>(cumTotalUs)) : 0.0;
 			snprintf(buf, sizeof(buf), " us_other=%.1f(%.1f%%)", otherAvg, otherPct);
 			line += buf;
 			RCBOT_DIAG("[RCBOT2] %s-sub%s\n", tag, line.c_str());
@@ -3316,20 +3337,9 @@ namespace EmpiresCpuProfile
 		g_stackDepth = 0;
 		if (!Enabled() || bots <= 0)
 			return;
-		if (g_allFrameUs.capacity() < 32768)
-			g_allFrameUs.reserve(32768);
-		const std::uint32_t clamped = totalUs > 0 ?
-			static_cast<std::uint32_t>((std::min)(totalUs, static_cast<long long>((std::numeric_limits<std::uint32_t>::max)()))) : 0u;
-		g_allFrameUs.push_back(clamped);
-		g_cumTotalUs += totalUs;
+		g_frameHist.Record(totalUs);
 		g_cumThinkUs += thinkUs;
 		g_cumMoveUs += moveUs;
-		if (totalUs > g_maxTotalUs)
-			g_maxTotalUs = totalUs;
-		if (totalUs >= 15000)
-			++g_over15ms;
-		if (totalUs >= 5000)
-			++g_over5ms;
 		g_lastBots = bots;
 		for (int i = 0; i < kSubCount; ++i)
 		{
@@ -3365,15 +3375,11 @@ namespace EmpiresCpuProfile
 
 	void Reset(const char* reason)
 	{
-		if (!g_allFrameUs.empty())
+		if (!g_frameHist.Empty())
 			DumpSummary(reason != nullptr ? reason : "cpu-profile-final");
-		g_allFrameUs.clear();
-		g_cumTotalUs = 0;
+		g_frameHist.Reset();
 		g_cumThinkUs = 0;
 		g_cumMoveUs = 0;
-		g_maxTotalUs = 0;
-		g_over15ms = 0;
-		g_over5ms = 0;
 		g_lastBots = 0;
 		g_stackDepth = 0;
 		g_inFrame = false;

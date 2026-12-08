@@ -159,14 +159,17 @@ void CWaypointNavigator::init()
 
 bool CWaypointNavigator::beliefLoad()
 {
+	m_bLoadBelief = false;
+	m_iBeliefTeam = m_pBot != nullptr ? static_cast<short>(m_pBot->getTeam()) : 0;
+
+	if (CWaypoints::numWaypoints() <= 0)
+		return false;
+
 	unsigned short int filebelief[CWaypoints::MAX_WAYPOINTS];
 
 	char filename[1024];
 
 	char mapname[512];
-
-	m_bLoadBelief = false;
-	m_iBeliefTeam = static_cast<short>(m_pBot->getTeam());
 
 	snprintf(mapname, sizeof(mapname), "%s%d", CBotGlobals::getMapName(), m_iBeliefTeam);
 
@@ -198,6 +201,15 @@ bool CWaypointNavigator::beliefLoad()
 // update belief array with averaged belief for this team
 bool CWaypointNavigator::beliefSave(const bool bOverride)
 {
+	if (CWaypoints::numWaypoints() <= 0)
+	{
+		if (m_pBot != nullptr)
+			m_iBeliefTeam = static_cast<short>(m_pBot->getTeam());
+		m_bBeliefChanged = false;
+		m_bLoadBelief = false;
+		return false;
+	}
+
 	unsigned short int filebelief[CWaypoints::MAX_WAYPOINTS];
 	char filename[1024];
 	char mapname[512];
@@ -248,6 +260,8 @@ bool CWaypointNavigator::beliefSave(const bool bOverride)
 
 bool CWaypointNavigator::wantToSaveBelief()
 {
+	if (CWaypoints::numWaypoints() <= 0)
+		return false;
 	// playing on this map for more than a normal load time
 	return m_bBeliefChanged && m_iBeliefTeam != m_pBot->getTeam();
 }

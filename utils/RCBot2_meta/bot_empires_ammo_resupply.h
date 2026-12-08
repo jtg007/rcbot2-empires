@@ -686,6 +686,7 @@ struct ProactiveReceiverCandidate
 	bool hasNearbyFriendlyCrate = false;
 	bool hasNearbyFriendlyArmory = false;
 	bool engibotOutOfLeash = false;
+	float squadDoctrineBonus = 0.0f; // Etappe C3: soft same-squad bonus for SQUAD_MEDIC_PIONEER (strictly < human +200)
 };
 
 inline int SelectBestProactiveReceiver(const ProactiveEngineerGuardInput& eng,
@@ -731,7 +732,7 @@ inline int SelectBestProactiveReceiver(const ProactiveEngineerGuardInput& eng,
 			continue;
 		}
 
-		const float score = (c.isHuman ? 200.0f : 0.0f) +
+		const float score = (c.isHuman ? 200.0f : 0.0f) + c.squadDoctrineBonus +
 			static_cast<float>(c.need.urgency) - c.dist2D * 0.25f;
 		if (bestIdx < 0 || score > bestScore + 0.01f ||
 			(std::fabs(score - bestScore) <= 0.01f && c.receiverUserId < candidates[bestIdx].receiverUserId))

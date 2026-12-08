@@ -291,6 +291,8 @@ public:
 	const CUtlVector< INavAvoidanceObstacle * > &GetObstructions( void ) const { return m_avoidanceObstacles; }
 
 	unsigned int GetNavAreaCount( void ) const	{ return m_areaCount; }	// return total number of nav areas
+	unsigned long long GetMeshRevision( void ) const { return m_meshRevision; } // monotonic structural load/edit revision
+	void BumpMeshRevision( void )				{ ++m_meshRevision; }
 
 	// See GetNavAreaFlags_t for flags
 	CNavArea *GetNavArea( const Vector &pos, float beneathLimt = 120.0f ) const;	// given a position, return the nav area that IsOverlapping and is *immediately* beneath it
@@ -644,6 +646,7 @@ private:
 	float m_minX;
 	float m_minY;
 	unsigned int m_areaCount;									// total number of nav areas
+	unsigned long long m_meshRevision;							// incremented on load/destroy/add/remove/edit mutations
 
 	bool m_isLoaded;											// true if a Navigation Mesh has been loaded
 	bool m_isOutOfDate;											// true if the Navigation Mesh is older than the actual BSP

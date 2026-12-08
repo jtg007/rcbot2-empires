@@ -729,13 +729,34 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 						Vector takenFallback(0, 0, 0);
 						bool takenFallbackKnown = false;
 						// 5.14a: the spawn APC tries the middle ring first (1200 sat in the fight at flags).
-						static const float kRadii[] = {1200.0f, 1600.0f, 2000.0f};
-						static const float kApcRadii[] = {1600.0f, 1200.0f, 2000.0f};
-						for (float radius : (spawnApc ? kApcRadii : kRadii))
+						// Etappe C3: combat tanks stagger standoff radius (~+-15%) and flank side preference.
+						const EmpiresSquadDoctrine::VehicleDoctrineProfile frontDoc =
+							spawnApc ? EmpiresSquadDoctrine::VehicleDoctrineProfile() : getEmpiresVehicleDoctrine(chassis);
+						const float combatRadii[3] = {
+							EmpiresSquadDoctrine::ClampFloat(1200.0f * frontDoc.standoffRangeScale, 1020.0f, 2200.0f),
+							EmpiresSquadDoctrine::ClampFloat(1600.0f * frontDoc.standoffRangeScale, 1020.0f, 2200.0f),
+							EmpiresSquadDoctrine::ClampFloat(2000.0f * frontDoc.standoffRangeScale, 1020.0f, 2200.0f)
+						};
+						static const float kApcRadii[3] = {1600.0f, 1200.0f, 2000.0f};
+						const float s = frontDoc.preferredFlankSign != 0 ? static_cast<float>(frontDoc.preferredFlankSign) : 1.0f;
+						const float combatOffsets[7] = {
+							frontDoc.preferFlankAngles ? 30.0f * s : 0.0f,
+							frontDoc.preferFlankAngles ? 60.0f * s : 30.0f * s,
+							frontDoc.preferFlankAngles ? -30.0f * s : -30.0f * s,
+							frontDoc.preferFlankAngles ? 0.0f : 60.0f * s,
+							-60.0f * s,
+							90.0f * s,
+							-90.0f * s
+						};
+						const float* radii = spawnApc ? kApcRadii : combatRadii;
+						for (int rIdx = 0; rIdx < 3; ++rIdx)
 						{
-							if (radius > 1900.0f && !enemyAnchor)
+							const float radius = radii[rIdx];
+							if (radius > 1900.0f && !enemyAnchor && spawnApc)
 								break; // third ring only around an enemy building (narrow Crossroads road)
-							const float* offsets = spawnApc ? kFlanks : kOffsets;
+							if (rIdx >= 2 && !enemyAnchor && !spawnApc)
+								break;
+							const float* offsets = spawnApc ? kFlanks : (frontDoc.role != EmpiresSquadDoctrine::VehicleRole::NEUTRAL ? combatOffsets : kOffsets);
 							const std::size_t offsetCount = spawnApc
 								? (sizeof(kFlanks) / sizeof(kFlanks[0]))
 								: (sizeof(kOffsets) / sizeof(kOffsets[0]));
@@ -1123,18 +1144,21 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 							}
 							const EmpiresVehiclePushContract::PushHoldSearchPlan searchPlan =
 								EmpiresVehiclePushContract::BuildPushHoldSearchPlan(userId, v.pushHoldFails);
+							const EmpiresSquadDoctrine::VehicleDoctrineProfile pushDoc = getEmpiresVehicleDoctrine(chassis);
 							Vector takenFallback(0, 0, 0);
 							bool takenFallbackKnown = false;
 							int tried = 0;
 							if (spreadPush)
 							{
-								static const float kAngles[] = {0.0f, 35.0f, -35.0f, 70.0f, -70.0f, 105.0f, -105.0f};
+								float spreadAngles[7];
+								EmpiresSquadDoctrine::FillPushSpreadAngles(pushDoc, searchPlan.startAngleIndex, spreadAngles);
 								for (int ri = 0; ri < searchPlan.rangeCount && !v.pushHoldKnown; ++ri)
 								{
-									const float range = searchPlan.ranges[ri];
+									const float range = EmpiresSquadDoctrine::ScalePushHoldRange(
+										searchPlan.ranges[ri], searchPlan.minBuildingDist, pushDoc);
 									for (int k = 0; k < 7 && !v.pushHoldKnown; ++k)
 									{
-										const float angle = kAngles[(searchPlan.startAngleIndex + k) % 7];
+										const float angle = spreadAngles[k];
 										Vector mesh;
 										++tried;
 										if (!RCBotNavMesh::ClosestPointOnMesh(building + YawDir(homeYaw + angle) * range, 300.0f, mesh) ||
@@ -1165,8 +1189,9 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 										}
 										v.pushHold = mesh;
 										v.pushHoldKnown = true;
-										RCBOT_DIAG("[RCBOT2] vehicle push-hold userid=%d building=(%.0f %.0f) hold=(%.0f %.0f %.0f) range=%.0f angle=%.0f tried=%d\n",
-											userId, building.x, building.y, mesh.x, mesh.y, mesh.z, range, angle, tried);
+										RCBOT_DIAG("[RCBOT2] vehicle push-hold userid=%d building=(%.0f %.0f) hold=(%.0f %.0f %.0f) range=%.0f angle=%.0f tried=%d vrole=%s\n",
+											userId, building.x, building.y, mesh.x, mesh.y, mesh.z, range, angle, tried,
+											EmpiresSquadDoctrine::VehicleRoleName(pushDoc.role));
 									}
 								}
 								if (!v.pushHoldKnown && takenFallbackKnown)
@@ -1174,8 +1199,9 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 									v.pushHold = takenFallback;
 									v.pushHoldKnown = true;
 									pickedCrowdedFallback = true;
-									RCBOT_DIAG("[RCBOT2] vehicle push-hold userid=%d building=(%.0f %.0f) hold=(%.0f %.0f %.0f) fallback=crowded tried=%d\n",
-										userId, building.x, building.y, takenFallback.x, takenFallback.y, takenFallback.z, tried);
+									RCBOT_DIAG("[RCBOT2] vehicle push-hold userid=%d building=(%.0f %.0f) hold=(%.0f %.0f %.0f) fallback=crowded tried=%d vrole=%s\n",
+										userId, building.x, building.y, takenFallback.x, takenFallback.y, takenFallback.z, tried,
+										EmpiresSquadDoctrine::VehicleRoleName(pushDoc.role));
 								}
 							}
 							else
@@ -1183,7 +1209,8 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 								static const float kLaterals[] = {0.0f, 300.0f, -300.0f};
 								for (int ri = 0; ri < searchPlan.rangeCount && !v.pushHoldKnown; ++ri)
 								{
-									const float range = searchPlan.ranges[ri];
+									const float range = EmpiresSquadDoctrine::ScalePushHoldRange(
+										searchPlan.ranges[ri], searchPlan.minBuildingDist, pushDoc);
 									for (int k = 0; k < 3 && !v.pushHoldKnown; ++k)
 									{
 										const float lateral = kLaterals[(searchPlan.startLateralIndex + k) % 3];
@@ -1204,8 +1231,9 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 											continue;
 										v.pushHold = mesh;
 										v.pushHoldKnown = true;
-										RCBOT_DIAG("[RCBOT2] vehicle push-hold userid=%d building=(%.0f %.0f) hold=(%.0f %.0f %.0f) range=%.0f lateral=%.0f tried=%d\n",
-											userId, building.x, building.y, mesh.x, mesh.y, mesh.z, range, lateral, tried);
+										RCBOT_DIAG("[RCBOT2] vehicle push-hold userid=%d building=(%.0f %.0f) hold=(%.0f %.0f %.0f) range=%.0f lateral=%.0f tried=%d vrole=%s\n",
+											userId, building.x, building.y, mesh.x, mesh.y, mesh.z, range, lateral, tried,
+											EmpiresSquadDoctrine::VehicleRoleName(pushDoc.role));
 									}
 								}
 							}

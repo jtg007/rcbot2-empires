@@ -248,6 +248,7 @@ Not yet sorted into the sections above; text from the cvar help.
 | `rcbot_empires_nav_occupied_cache` | 1 | TODO 17: vehicle route planning caches per building which nav areas it blocks instead of tracing every area against every building on each plan (was up to 33 ms); 2 = also run the legacy scan and log vehicle-nav occupied-verify, 0 = legacy scan only | `bot_navmesh_api.cpp` |
 | `rcbot_empires_order_move_fire` | 1 | a bot on foot under a commander move order still aims and fires at a visible enemy while it keeps walking (0 = the order suppresses all weapon use, legacy) | `bot_empires.cpp` |
 | `rcbot_empires_personalities` | 1 | TODO 8.5: deterministic bot personalities derived from the fixed bot name (frontliner, flanker, hunter, builder) applying light weights to existing combat, vehicle, and objective decisions (0 = off) | `bot_empires.cpp`, `bot_empires_objective.cpp`, `bot_empires_skirmish.cpp` |
+| `rcbot_empires_squad_doctrine` | 1 | Etappe C3: dynamic profile-free squad doctrine (infantry Breacher/Overwatch roles, multi-engineer Squad-Medic vs Lane-Builder weighting with single-engineer and Home-Bootstrap protection, and combat-vehicle Vanguard/Standoff staggering; 0 = exact neutral baseline) | `bot_empires_squad_doctrine.h`, `bot_empires.cpp`, `bot_empires_skirmish.cpp`, `bot_empires_commander_economy.cpp`, `bot_empires_vehicle_{combat,drive,repair}.cpp` |
 | `rcbot_empires_repair_weld_passing` | 1 | an engineer walking to the damaged side of a vehicle welds the nearest hull point whenever it is in kit reach, also when side armor is readable (0 = only from the side centre, legacy) | `bot_empires_vehicle.cpp` |
 | `rcbot_empires_road_mines` | 1 | TODO 5.31/5.25: grenadiers on foot drop anti-tank road mines along contested front lanes, flags, resource nodes and known enemy vehicle routes, up to 8 live mines (0 = off) | `bot_empires_objective.cpp` |
 | `rcbot_empires_scout_hide` | 1 | TODO 5.31/5.25: scouts equip the Hide skill (128) and crouch still in cover or while scouting without close enemies so Empires stealth activates (0 = off) | `bot_empires.cpp` |
@@ -261,3 +262,10 @@ Not yet sorted into the sections above; text from the cvar help.
 | `rcbot_empires_vehicle_push_hold_escalate` | 1 | push hold point before an enemy building: pick it with the aim sight test (cannon height to building centre); a vehicle at the hold without a target for 8 s tries another spot, after two drops the building for 60 s (0 = legacy) | `bot_empires_vehicle.cpp` |
 | `rcbot_empires_vehicle_spread_push` | 1 | TODO 21: tanks pushing the same enemy building claim distinct hold spots spaced >= 420 HU across angular firing lanes and keep spacing on column drives instead of bunching up (0 = legacy) | `bot_empires_vehicle.cpp` |
 | `rcbot_empires_vehicle_weapon_target_filter` | 1 | TODO 23: vehicles without armour-damaging ammo (MG-only APC or empty cannon/missiles) do not target or push enemy vehicles/buildings, shooting infantry with MG or resupplying instead (0 = legacy) | `bot_empires_vehicle.cpp` |
+
+## SourceMod Control Plugin (`rcbot2_empires.sp`) — Idle Standby
+
+| Cvar | Default | Description | Source |
+|---|---:|---|---|
+| `sm_rcbot_idle_standby` | 0 | Opt-in idle standby for 24/7 servers: parks active bots to 0 after `sm_rcbot_idle_standby_delay` seconds with 0 connected humans so `sv_hibernate_when_empty` can sleep natively on Linux & Windows, then idempotently restores the saved bot mode/quota on human connect (0 = off, 1 = on) | `scripting/rcbot2_empires.sp` |
+| `sm_rcbot_idle_standby_delay` | 180 | Seconds with 0 connected human players (excluding bots, HLTV/SourceTV, Replay) before `sm_rcbot_idle_standby` parks bots to 0 (minimum 15) | `scripting/rcbot2_empires.sp` |

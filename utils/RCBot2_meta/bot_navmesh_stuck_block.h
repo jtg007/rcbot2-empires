@@ -10,8 +10,15 @@
 #ifndef BOT_NAVMESH_STUCK_BLOCK_H
 #define BOT_NAVMESH_STUCK_BLOCK_H
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace RCBotNavStuckBlock
 {
@@ -265,6 +272,205 @@ inline bool IsGoalAtRotatedBuildingObb(float goalX, float goalY,
 	return lx >= obbMinX - padXY && lx <= obbMaxX + padXY &&
 		ly >= obbMinY - padXY && ly <= obbMaxY + padXY;
 }
+
+// Etappe C2: Proof-based infantry edge blocking with emergency fallback pass.
+// Before blocking an observed infantry stuck edge (from -> to), verify with a
+// tightly budgeted local BFS (excluding the candidate edge) that a valid local
+// detour to `to` still exists. Sole exits of rooms or narrow alleys are never
+// blocked. If a previously proven detour later closes (closed door or new
+// building), infantry A* Pass 2 may reuse observed-blocked edges at a steep
+// penalty instead of freezing the bot with NO_PATH. Hard physical blocks
+// (buried floors / drops under floor / ceilings) stay strictly forbidden.
+constexpr std::size_t kInfantryDetourMaxNodes = 32;
+constexpr std::size_t kInfantryDetourMaxEdges = 128;
+constexpr float kObservedInfantryFallbackPenalty = 12000.0f;
+
+struct DetourProofResult
+{
+	bool hasDetour = false;
+	std::size_t nodesExpanded = 0;
+	std::size_t edgesExamined = 0;
+};
+
+struct ObservedInfantryEdgeKey
+{
+	unsigned from = 0;
+	unsigned to = 0;
+
+	bool operator==(const ObservedInfantryEdgeKey& rhs) const
+	{
+		return from == rhs.from && to == rhs.to;
+	}
+};
+
+struct ObservedInfantryEdgeKeyHash
+{
+	std::size_t operator()(const ObservedInfantryEdgeKey& k) const
+	{
+		const std::size_t h1 = static_cast<std::size_t>(k.from) * 2654435761u;
+		const std::size_t h2 = static_cast<std::size_t>(k.to);
+		return h1 ^ (h2 + 0x9e3779b9u + (h1 << 6) + (h1 >> 2));
+	}
+};
+
+enum class ObservedEdgePolicy
+{
+	STRICT_BLOCK = 0,      // Pass 1: observed-blocked infantry edges are forbidden
+	EMERGENCY_PENALTY = 1  // Pass 2: observed-blocked infantry edges allowed at steep penalty
+};
+
+// Fixed-budget local BFS checking whether `toAreaId` is still reachable from
+// `fromAreaId` without traversing `(fromAreaId -> toAreaId)`.
+// `forEachNeighbor(areaId, visitNeighbor)` calls `visitNeighbor(neighborId)`
+// for each currently open outgoing infantry link and stops if it returns false.
+template<typename ForEachNeighborFn>
+inline DetourProofResult HasLocalInfantryDetour(
+	unsigned fromAreaId,
+	unsigned toAreaId,
+	ForEachNeighborFn&& forEachNeighbor,
+	std::size_t maxNodes = kInfantryDetourMaxNodes,
+	std::size_t maxEdges = kInfantryDetourMaxEdges)
+{
+	DetourProofResult res;
+	if (fromAreaId == toAreaId || maxNodes == 0 || maxEdges == 0)
+		return res;
+
+	std::vector<unsigned> queue;
+	queue.reserve((std::min)(maxNodes, static_cast<std::size_t>(64)));
+	std::unordered_set<unsigned> visited;
+	visited.reserve((std::min)(maxNodes * 2, static_cast<std::size_t>(128)));
+
+	queue.push_back(fromAreaId);
+	visited.insert(fromAreaId);
+
+	for (std::size_t head = 0; head < queue.size() && res.nodesExpanded < maxNodes && !res.hasDetour; ++head)
+	{
+		const unsigned cur = queue[head];
+		++res.nodesExpanded;
+		forEachNeighbor(cur, [&](unsigned next) -> bool
+		{
+			if (res.hasDetour || res.edgesExamined >= maxEdges)
+				return false;
+			if (cur == fromAreaId && next == toAreaId)
+				return true;
+			++res.edgesExamined;
+			if (next == toAreaId)
+			{
+				res.hasDetour = true;
+				return false;
+			}
+			if (visited.size() < maxNodes && visited.insert(next).second)
+				queue.push_back(next);
+			return res.edgesExamined < maxEdges;
+		});
+	}
+	return res;
+}
+
+inline bool ShouldRunObservedInfantryFallbackPass(bool pass1Succeeded, bool pass1HitObservedBlock)
+{
+	return !pass1Succeeded && pass1HitObservedBlock;
+}
+
+struct ObservedInfantryEdgeRegistry
+{
+	std::uint64_t syncedMeshRevision = 0;
+	// expireAt <= 0.0f: active until level/mesh revision change.
+	// expireAt > 0.0f: active while now < expireAt.
+	std::unordered_map<ObservedInfantryEdgeKey, float, ObservedInfantryEdgeKeyHash> edges;
+
+	void Clear()
+	{
+		edges.clear();
+	}
+
+	bool SyncToMeshRevision(std::uint64_t meshRevision)
+	{
+		if (meshRevision == syncedMeshRevision)
+			return false;
+		syncedMeshRevision = meshRevision;
+		edges.clear();
+		return true;
+	}
+
+	void ResetForLevel(std::uint64_t initialMeshRevision = 0)
+	{
+		syncedMeshRevision = initialMeshRevision;
+		edges.clear();
+	}
+
+	bool Empty() const
+	{
+		return edges.empty();
+	}
+
+	std::size_t Size() const
+	{
+		return edges.size();
+	}
+
+	bool IsActive(unsigned fromAreaId, unsigned toAreaId, float now) const
+	{
+		const auto it = edges.find({fromAreaId, toAreaId});
+		if (it == edges.end())
+			return false;
+		return it->second <= 0.0f || now < it->second;
+	}
+
+	float EdgeCost(unsigned fromAreaId, unsigned toAreaId, float now, ObservedEdgePolicy policy,
+		bool* outHitObserved = nullptr, bool* outHitTimed = nullptr) const
+	{
+		const auto it = edges.find({fromAreaId, toAreaId});
+		if (it == edges.end())
+			return 0.0f;
+		const bool isTimed = it->second > 0.0f;
+		if (isTimed && now >= it->second)
+			return 0.0f;
+		if (outHitObserved != nullptr)
+			*outHitObserved = true;
+		if (isTimed && outHitTimed != nullptr)
+			*outHitTimed = true;
+		if (policy == ObservedEdgePolicy::STRICT_BLOCK)
+			return -1.0f;
+		return kObservedInfantryFallbackPenalty;
+	}
+
+	template<typename ForEachNeighborFn>
+	DetourProofResult TryBlockWithDetourProof(
+		unsigned fromAreaId,
+		unsigned toAreaId,
+		float seconds,
+		float now,
+		ForEachNeighborFn&& forEachNeighbor,
+		bool* outNewlyBlocked = nullptr,
+		std::size_t maxNodes = kInfantryDetourMaxNodes,
+		std::size_t maxEdges = kInfantryDetourMaxEdges)
+	{
+		if (outNewlyBlocked != nullptr)
+			*outNewlyBlocked = false;
+		const DetourProofResult proof = HasLocalInfantryDetour(
+			fromAreaId, toAreaId, std::forward<ForEachNeighborFn>(forEachNeighbor), maxNodes, maxEdges);
+		if (!proof.hasDetour)
+			return proof;
+
+		const ObservedInfantryEdgeKey key{fromAreaId, toAreaId};
+		const float expireAt = seconds > 0.0f ? (now + seconds) : 0.0f;
+		const auto it = edges.find(key);
+		if (it == edges.end())
+		{
+			edges.emplace(key, expireAt);
+			if (outNewlyBlocked != nullptr)
+				*outNewlyBlocked = true;
+		}
+		else if (it->second > 0.0f && (expireAt <= 0.0f || expireAt > it->second))
+		{
+			it->second = expireAt;
+			if (outNewlyBlocked != nullptr)
+				*outNewlyBlocked = true;
+		}
+		return proof;
+	}
+};
 
 } // namespace RCBotNavStuckBlock
 

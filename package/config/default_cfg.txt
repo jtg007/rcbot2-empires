@@ -68,6 +68,9 @@ rcbot_empires_nav_wall_wreck_cache 1
 # Wave 5 CPU optimization: per-server-tick heavy background CPU budget in microseconds for A* routes, FactoryRoute, APC staging, flow-field, and commander scans (0 = unlimited).
 rcbot_empires_frame_heavy_budget_us 2500
 #
+# Dynamic profile-free squad doctrine (Breacher/Overwatch infantry, multi-engineer squad/lane weighting, Vanguard/Standoff tank staggering; 0 = neutral baseline).
+rcbot_empires_squad_doctrine 1
+#
 # Wave 5 CPU optimization: cache vehicle repair hull aim points (~0.45 s / 12 HU / 5 deg) and 1100-HU passage/lookahead rays (~0.20 s / 45 HU / 8 deg) (1 = on, 0 = off).
 rcbot_empires_ray_lookahead_cache 1
 #

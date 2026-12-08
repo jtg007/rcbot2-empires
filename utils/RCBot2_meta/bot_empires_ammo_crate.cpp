@@ -693,6 +693,10 @@ bool CBotEmpires::handleEmpiresAmmoRequest()
 			const Vector myPos = getOrigin();
 			const int selfIdx = engine->IndexOfEdict(m_pEdict);
 			const bool engibot = EmpiresIsEngibot(m_pEdict);
+			const EmpiresSquadDoctrine::EngineerDoctrineProfile engDoc = getEmpiresEngineerSupportDoctrine();
+			int mySquad = 0;
+			if (!readEmpiresEntityIntProperty(m_pEdict, "m_iSquad", mySquad) || mySquad < 0)
+				mySquad = 0;
 			EmpiresAmmoResupply::ProactiveReceiverCandidate cands[RCBOT_MAXPLAYERS];
 			int candCount = 0;
 
@@ -737,6 +741,10 @@ bool CBotEmpires::handleEmpiresAmmoRequest()
 					EmpiresAmmoResupply::kExistingSourceRadius,
 					hasCrate, hasArmory);
 
+				int targetSquad = 0;
+				const bool sameSquad = mySquad > 0 && readEmpiresEntityIntProperty(p, "m_iSquad", targetSquad) &&
+					targetSquad == mySquad;
+
 				EmpiresAmmoResupply::ProactiveReceiverCandidate c;
 				c.receiverEntIndex = i;
 				c.receiverUserId = targetUid;
@@ -750,6 +758,7 @@ bool CBotEmpires::handleEmpiresAmmoRequest()
 				c.hasNearbyFriendlyCrate = hasCrate;
 				c.hasNearbyFriendlyArmory = hasArmory;
 				c.engibotOutOfLeash = engibot && !EmpiresEngibotWithinLeash(m_pEdict, pos);
+				c.squadDoctrineBonus = sameSquad ? engDoc.proactiveAmmoSquadBonus : 0.0f;
 				cands[candCount++] = c;
 			}
 

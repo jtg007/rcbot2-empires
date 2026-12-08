@@ -78,178 +78,38 @@ namespace
 	bool readEmpiresEntityIntProperty(const edict_t* pEdict,
 		const char* propertyName, int& value)
 	{
-		value = -1;
-		if (pEdict == nullptr || pEdict->IsFree() ||
-			servergamedll == nullptr || propertyName == nullptr)
-			return false;
-
-		edict_t* pCurrentEdict = const_cast<edict_t*>(pEdict);
-		IServerUnknown* pUnknown = pCurrentEdict->GetUnknown();
-		IServerNetworkable* pNetworkable = pUnknown != nullptr ?
-			pUnknown->GetNetworkable() : nullptr;
-		const ServerClass* pClass = pNetworkable != nullptr ?
-			pNetworkable->GetServerClass() : nullptr;
-		if (pClass != nullptr && pClass->m_pTable != nullptr)
+		if (!EmpiresPropCache::ReadEntityInt(pEdict, propertyName, value))
 		{
-			SendProp* pProp = UTIL_FindSendProp(pClass->m_pTable, propertyName);
-			unsigned offset = 0;
-			if (pProp != nullptr && pProp->GetType() == DPT_Int &&
-				pProp->GetNumElements() == 1 &&
-				UTIL_FindSendPropInfo(pClass, propertyName, &offset) && offset != 0)
-			{
-				CClassInterfaceValue propertyValue(pClass->m_pNetworkName,
-					propertyName, 0);
-				propertyValue.findOffset();
-				int* pValue = propertyValue.getIntPointer(pCurrentEdict);
-				if (pValue != nullptr)
-				{
-					value = *pValue;
-					return true;
-				}
-			}
+			value = -1;
+			return false;
 		}
-
-		CBaseEntity* pEntity = pUnknown != nullptr ? pUnknown->GetBaseEntity() : nullptr;
-		if (pEntity == nullptr)
-			return false;
-
-		datamap_t* pMap = CBaseEntity_GetDataDescMap(pEntity);
-		const unsigned offset = pMap != nullptr ?
-			UTIL_FindInDataMap(pMap, propertyName) : 0;
-		if (offset == 0)
-			return false;
-
-		value = *reinterpret_cast<int*>(reinterpret_cast<char*>(pEntity) + offset);
 		return true;
 	}
 
 	bool readEmpiresEntityBoolProperty(const edict_t* pEdict,
 		const char* propertyName, bool& value)
 	{
-		value = false;
-		if (pEdict == nullptr || pEdict->IsFree() ||
-			servergamedll == nullptr || propertyName == nullptr)
-			return false;
-
-		edict_t* pCurrentEdict = const_cast<edict_t*>(pEdict);
-		IServerUnknown* pUnknown = pCurrentEdict->GetUnknown();
-		IServerNetworkable* pNetworkable = pUnknown != nullptr ?
-			pUnknown->GetNetworkable() : nullptr;
-		const ServerClass* pClass = pNetworkable != nullptr ?
-			pNetworkable->GetServerClass() : nullptr;
-		if (pClass != nullptr && pClass->m_pTable != nullptr)
-		{
-			SendProp* pProp = UTIL_FindSendProp(pClass->m_pTable, propertyName);
-			unsigned offset = 0;
-			if (pProp != nullptr && pProp->GetType() == DPT_Int &&
-				pProp->GetNumElements() == 1 &&
-				UTIL_FindSendPropInfo(pClass, propertyName, &offset) && offset != 0)
-			{
-				CClassInterfaceValue propertyValue(pClass->m_pNetworkName,
-					propertyName, 0);
-				propertyValue.findOffset();
-				bool* pValue = propertyValue.getBoolPointer(pCurrentEdict);
-				if (pValue != nullptr)
-				{
-					value = *pValue;
-					return true;
-				}
-			}
-		}
-
-		CBaseEntity* pEntity = pUnknown != nullptr ? pUnknown->GetBaseEntity() : nullptr;
-		if (pEntity == nullptr)
-			return false;
-
-		datamap_t* pMap = CBaseEntity_GetDataDescMap(pEntity);
-		const unsigned offset = pMap != nullptr ?
-			UTIL_FindInDataMap(pMap, propertyName) : 0;
-		if (offset == 0)
-			return false;
-
-		value = *reinterpret_cast<bool*>(reinterpret_cast<char*>(pEntity) + offset);
-		return true;
+		return EmpiresPropCache::ReadEntityBool(pEdict, propertyName, value);
 	}
 
 	bool readEmpiresEntityFloatProperty(const edict_t* pEdict,
 		const char* propertyName, float& value)
 	{
-		value = 0.0f;
-		if (pEdict == nullptr || pEdict->IsFree() || servergamedll == nullptr ||
-			propertyName == nullptr)
-			return false;
-		edict_t* entity = const_cast<edict_t*>(pEdict);
-		IServerUnknown* unknown = entity->GetUnknown();
-		CBaseEntity* base = unknown != nullptr ? unknown->GetBaseEntity() : nullptr;
-		IServerNetworkable* networkable = unknown != nullptr ?
-			unknown->GetNetworkable() : nullptr;
-		const ServerClass* serverClass = networkable != nullptr ?
-			networkable->GetServerClass() : nullptr;
-		unsigned offset = 0;
-		SendProp* prop = serverClass != nullptr && serverClass->m_pTable != nullptr ?
-			UTIL_FindSendProp(serverClass->m_pTable, propertyName) : nullptr;
-		if (base != nullptr && prop != nullptr && prop->GetType() == DPT_Float &&
-			UTIL_FindSendPropInfo(serverClass, propertyName, &offset) && offset != 0)
-		{
-			value = *reinterpret_cast<const float*>(
-				reinterpret_cast<const char*>(base) + offset);
-			return true;
-		}
-		datamap_t* map = base != nullptr ? CBaseEntity_GetDataDescMap(base) : nullptr;
-		const unsigned dataOffset = map != nullptr ?
-			UTIL_FindInDataMap(map, propertyName) : 0;
-		if (dataOffset == 0)
-			return false;
-		value = *reinterpret_cast<const float*>(
-			reinterpret_cast<const char*>(base) + dataOffset);
-		return true;
+		return EmpiresPropCache::ReadEntityFloat(pEdict, propertyName, value);
 	}
 
 	bool readEmpiresEntityVectorProperty(const edict_t* pEdict,
 		const char* propertyName, Vector& value)
 	{
-		if (pEdict == nullptr || pEdict->IsFree() || propertyName == nullptr ||
-			const_cast<edict_t*>(pEdict)->GetUnknown() == nullptr ||
-			const_cast<edict_t*>(pEdict)->GetNetworkable() == nullptr)
-			return false;
-		edict_t* entity = const_cast<edict_t*>(pEdict);
-		CBaseEntity* base = entity->GetUnknown()->GetBaseEntity();
-		ServerClass* serverClass = entity->GetNetworkable()->GetServerClass();
-		unsigned offset = 0;
-		if (base == nullptr || serverClass == nullptr ||
-			!UTIL_FindSendPropInfo(serverClass, propertyName, &offset) || offset == 0)
-			return false;
-		const float* components = reinterpret_cast<const float*>(
-			reinterpret_cast<const char*>(base) + offset);
-		value = Vector(components[0], components[1], components[2]);
-		return value.IsValid();
+		return EmpiresPropCache::ReadEntityVector(pEdict, propertyName, value);
 	}
 
 	// m_iCommandTarget is a 32-int array; Guard stores the target entity in
-	// element 0 (reverse-engineering/notes/commander-order-types.md). The int
-	// reader above rejects arrays, so read element 0 relative to
-	// m_iCommandType (+0x1458 -> +0x1468 in server_srv.so), guarded by the
-	// known m_vCommandLocation layout (+0x145c) so a changed binary fails.
+	// element 0 (reverse-engineering/notes/commander-order-types.md). Read
+	// element 0 via the cached SendProp layout check in EmpiresPropCache.
 	bool readEmpiresCommandTargetElement0(const edict_t* pEdict, int& value)
 	{
-		value = -1;
-		if (pEdict == nullptr || pEdict->IsFree() ||
-			const_cast<edict_t*>(pEdict)->GetUnknown() == nullptr ||
-			const_cast<edict_t*>(pEdict)->GetNetworkable() == nullptr)
-			return false;
-		edict_t* entity = const_cast<edict_t*>(pEdict);
-		CBaseEntity* base = entity->GetUnknown()->GetBaseEntity();
-		ServerClass* serverClass = entity->GetNetworkable()->GetServerClass();
-		unsigned typeOffset = 0;
-		unsigned locationOffset = 0;
-		if (base == nullptr || serverClass == nullptr ||
-			!UTIL_FindSendPropInfo(serverClass, "m_iCommandType", &typeOffset) ||
-			!UTIL_FindSendPropInfo(serverClass, "m_vCommandLocation", &locationOffset) ||
-			typeOffset == 0 || locationOffset != typeOffset + 4)
-			return false;
-		value = *reinterpret_cast<const int*>(
-			reinterpret_cast<const char*>(base) + typeOffset + 0x10);
-		return true;
+		return EmpiresPropCache::ReadCommandTargetElement0(pEdict, value);
 	}
 
 	bool readEmpiresKeyValueInt(CBaseEntity* pEntity, const char* key,
@@ -439,26 +299,11 @@ bool CEmpiresMod::readCommanderFlag(edict_t* player, bool& commander)
 		return false;
 	IServerNetworkable* networkable = player->GetNetworkable();
 	ServerClass* cls = networkable != nullptr ? networkable->GetServerClass() : nullptr;
-	CBaseEntity* entity = player->GetUnknown()->GetBaseEntity();
-	if (entity == nullptr || cls == nullptr || cls->m_pTable == nullptr ||
-		cls->GetName() == nullptr || std::strcmp(cls->GetName(), "CEmpPlayer") != 0)
+	if (cls == nullptr || cls->GetName() == nullptr ||
+		std::strcmp(cls->GetName(), "CEmpPlayer") != 0)
 		return false;
 
-	// Resolve against the running game's send table once. The stored flag is one byte.
-	static const SendTable* cachedTable = nullptr;
-	static unsigned offset = 0;
-	if (cachedTable != cls->m_pTable)
-	{
-		cachedTable = cls->m_pTable;
-		offset = 0;
-		SendProp* prop = UTIL_FindSendProp(cls->m_pTable, "m_bCommander");
-		if (prop != nullptr && prop->GetType() == DPT_Int && prop->GetNumElements() == 1 && prop->m_nBits == 1)
-			UTIL_FindSendPropInfo(cls, "m_bCommander", &offset);
-	}
-	if (offset == 0)
-		return false;
-	commander = reinterpret_cast<const unsigned char*>(entity)[offset] != 0;
-	return true;
+	return EmpiresPropCache::ReadEntityBool(player, "m_bCommander", commander);
 }
 
 void CEmpiresMod::updateCommanderOrders()
@@ -632,6 +477,52 @@ void CEmpiresMod::updateCapturePoints()
 		}
 		return;
 	}
+
+	struct LiveCapturePlayer
+	{
+		int team = -1;
+		int userId = -1;
+		Vector origin = vec3_origin;
+	};
+	std::vector<LiveCapturePlayer> livePlayers;
+	bool livePlayersCollected = false;
+	const auto ensureLivePlayers = [&]()
+	{
+		if (livePlayersCollected)
+			return;
+		livePlayersCollected = true;
+		if (engine == nullptr || playerinfomanager == nullptr || gpGlobals == nullptr)
+			return;
+		const int maxClients = (std::min)(gpGlobals->maxClients,
+			RCBOT_MAXPLAYERS - 1);
+		livePlayers.reserve(static_cast<std::size_t>((std::max)(0, maxClients)));
+		for (int clientIndex = 1; clientIndex <= maxClients; ++clientIndex)
+		{
+			edict_t* pClient = engine->PEntityOfEntIndex(clientIndex);
+			if (pClient == nullptr || pClient->IsFree())
+				continue;
+
+			IPlayerInfo* pInfo = playerinfomanager->GetPlayerInfo(pClient);
+			if (pInfo == nullptr || !pInfo->IsConnected() ||
+				!pInfo->IsPlayer() || pInfo->IsObserver() || pInfo->IsDead() ||
+				pInfo->GetHealth() <= 0)
+				continue;
+
+			const int team = pInfo->GetTeamIndex();
+			if (team != EMP_TEAM_NF && team != EMP_TEAM_BE)
+				continue;
+
+			const int userId = engine->GetPlayerUserId(pClient);
+			if (userId <= 0)
+				continue;
+
+			LiveCapturePlayer p;
+			p.team = team;
+			p.userId = userId;
+			p.origin = pInfo->GetAbsOrigin();
+			livePlayers.push_back(p);
+		}
+	};
 
 	std::vector<CapturePointObservation> current;
 	for (CBaseEntity* pEntity = servertools->FirstEntity(); pEntity != nullptr;
@@ -827,40 +718,19 @@ void CEmpiresMod::updateCapturePoints()
 		// player origin is inside the public capture brush bounds.  This does
 		// not decide capture ownership and does not write any game state; it
 		// only makes a later status transition attributable to a real actor.
-		if (captureBoundsKnown && engine != nullptr &&
-			playerinfomanager != nullptr && gpGlobals != nullptr)
+		if (captureBoundsKnown)
 		{
-			const int maxClients = (std::min)(gpGlobals->maxClients,
-				RCBOT_MAXPLAYERS - 1);
-			for (int clientIndex = 1; clientIndex <= maxClients; ++clientIndex)
+			ensureLivePlayers();
+			for (const LiveCapturePlayer& player : livePlayers)
 			{
-				edict_t* pClient = engine->PEntityOfEntIndex(clientIndex);
-				if (pClient == nullptr || pClient->IsFree())
+				if (player.origin.x < captureMins.x || player.origin.x > captureMaxs.x ||
+					player.origin.y < captureMins.y || player.origin.y > captureMaxs.y ||
+					player.origin.z < captureMins.z || player.origin.z > captureMaxs.z)
 					continue;
-
-				IPlayerInfo* pInfo = playerinfomanager->GetPlayerInfo(pClient);
-				if (pInfo == nullptr || !pInfo->IsConnected() ||
-					!pInfo->IsPlayer() || pInfo->IsObserver() || pInfo->IsDead() ||
-					pInfo->GetHealth() <= 0)
-					continue;
-
-				const int team = pInfo->GetTeamIndex();
-				if (team != EMP_TEAM_NF && team != EMP_TEAM_BE)
-					continue;
-
-				const Vector origin = pInfo->GetAbsOrigin();
-				if (origin.x < captureMins.x || origin.x > captureMaxs.x ||
-					origin.y < captureMins.y || origin.y > captureMaxs.y ||
-					origin.z < captureMins.z || origin.z > captureMaxs.z)
-					continue;
-
-				const int userId = engine->GetPlayerUserId(pClient);
-				if (userId <= 0)
-					continue;
-				if (team == EMP_TEAM_NF)
-					observation.nfOccupantUserIds.push_back(userId);
+				if (player.team == EMP_TEAM_NF)
+					observation.nfOccupantUserIds.push_back(player.userId);
 				else
-					observation.beOccupantUserIds.push_back(userId);
+					observation.beOccupantUserIds.push_back(player.userId);
 			}
 			std::sort(observation.nfOccupantUserIds.begin(),
 				observation.nfOccupantUserIds.end());

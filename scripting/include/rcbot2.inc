@@ -68,14 +68,14 @@ native int RCBot2_GetMaxBots();
  * Sets the profile property to the given integer value.
  * 
  * @noreturn
- * @error Client is not an RCBot2 bot or specified property is not an integer value
+ * @error Client is not an RCBot2 bot, bot has no profile, or specified property is not an integer value
  */
 native void RCBot2_SetProfileInt(int client, RCBotProfileVar property, int value);
 
 /**
- * Gets the float value for a given bot's profile property.
+ * Gets the integer value for a given bot's profile property.
  * 
- * @error Client is not an RCBot2 bot or specified property is not an integer value
+ * @error Client is not an RCBot2 bot, bot has no profile, or specified property is not an integer value
  */
 native int RCBot2_GetProfileInt(int client, RCBotProfileVar property);
 
@@ -83,14 +83,14 @@ native int RCBot2_GetProfileInt(int client, RCBotProfileVar property);
  * Sets the profile property to the given float value.
  * 
  * @noreturn
- * @error Client is not an RCBot2 bot or specified property is not a float value
+ * @error Client is not an RCBot2 bot, bot has no profile, or specified property is not a float value
  */
 native void RCBot2_SetProfileFloat(int client, RCBotProfileVar property, float value);
 
 /**
  * Gets the float value for a given bot's profile property.
  * 
- * @error Client is not an RCBot2 bot or specified property is not a float value
+ * @error Client is not an RCBot2 bot, bot has no profile, or specified property is not a float value
  */
 native float RCBot2_GetProfileFloat(int client, RCBotProfileVar property);
 

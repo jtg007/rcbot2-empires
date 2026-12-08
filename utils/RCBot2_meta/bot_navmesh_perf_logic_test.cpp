@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <set>
 #include <vector>
 
 namespace
@@ -133,6 +134,107 @@ void TestDirectedMainReachability()
 	assert(!RCBotNavPerf::NeedsLedgeCrouchJump(52.0f, 120.0f));
 }
 
+void TestLocalVisitedPointerSetAndGridEquivalence()
+{
+	// 1. Inline fast path + duplicate rejection + spill beyond kInlineLoadLimit
+	RCBotNavPerf::LocalVisitedPointerSet vis;
+	assert(!vis.Insert(nullptr));
+	int items[512] = {};
+	for (int i = 0; i < 150; ++i)
+	{
+		assert(vis.Insert(&items[i]));
+		assert(!vis.Insert(&items[i]));
+	}
+	assert(!vis.Overflowed());
+	for (int i = 150; i < 512; ++i)
+	{
+		assert(vis.Insert(&items[i]));
+		assert(!vis.Insert(&items[i]));
+	}
+	assert(vis.Overflowed());
+	// Already-inserted inline items must remain recognized after spill.
+	for (int i = 0; i < 150; ++i)
+		assert(!vis.Insert(&items[i]));
+
+	// 2. Spatial grid extent query + LocalVisitedPointerSet matches linear scan 100%
+	struct SynthArea
+	{
+		unsigned id;
+		float loX, loY, loZ;
+		float hiX, hiY, hiZ;
+	};
+	constexpr float kCell = 300.0f;
+	constexpr float kMinX = -1200.0f;
+	constexpr float kMinY = -1200.0f;
+	constexpr int kGridX = 9;
+	constexpr int kGridY = 9;
+	auto toGrid = [&](float w, float mn, int sz) -> int {
+		int c = static_cast<int>((w - mn) / kCell);
+		if (c < 0) c = 0;
+		else if (c >= sz) c = sz - 1;
+		return c;
+	};
+
+	std::vector<SynthArea> areas;
+	areas.reserve(240);
+	unsigned nextId = 1;
+	for (int i = 0; i < 240; ++i)
+	{
+		const float x = -1100.0f + static_cast<float>((i * 173) % 2100);
+		const float y = -1100.0f + static_cast<float>((i * 251) % 2100);
+		const float w = 80.0f + static_cast<float>((i * 47) % 420); // spans 1..3 cells
+		const float h = 80.0f + static_cast<float>((i * 71) % 420);
+		const float z = -200.0f + static_cast<float>((i * 31) % 400);
+		areas.push_back({ nextId++, x, y, z, x + w, y + h, z + 32.0f });
+	}
+	std::vector<std::vector<const SynthArea*>> grid(static_cast<std::size_t>(kGridX * kGridY));
+	for (const SynthArea& a : areas)
+	{
+		const int lx = toGrid(a.loX, kMinX, kGridX), hx = toGrid(a.hiX, kMinX, kGridX);
+		const int ly = toGrid(a.loY, kMinY, kGridY), hy = toGrid(a.hiY, kMinY, kGridY);
+		for (int gx = lx; gx <= hx; ++gx)
+			for (int gy = ly; gy <= hy; ++gy)
+				grid[static_cast<std::size_t>(gx + gy * kGridX)].push_back(&a);
+	}
+
+	const SynthArea queries[] = {
+		{ 0, -100.0f, -100.0f, -50.0f, 100.0f, 100.0f, 120.0f },     // small box
+		{ 0, -900.0f, -900.0f, -300.0f, 900.0f, 900.0f, 300.0f },    // large multi-cell box
+		{ 0, 500.0f, 500.0f, 0.0f, 520.0f, 520.0f, 50.0f },          // single cell box
+	};
+	for (const SynthArea& q : queries)
+	{
+		std::set<unsigned> linearSet;
+		for (const SynthArea& a : areas)
+		{
+			if (q.loX <= a.hiX && q.hiX >= a.loX && q.loY <= a.hiY && q.hiY >= a.loY &&
+				q.loZ <= a.hiZ && q.hiZ >= a.loZ)
+				linearSet.insert(a.id);
+		}
+		std::set<unsigned> gridSet;
+		const int sx = toGrid(q.loX, kMinX, kGridX), ex = toGrid(q.hiX, kMinX, kGridX);
+		const int sy = toGrid(q.loY, kMinY, kGridY), ey = toGrid(q.hiY, kMinY, kGridY);
+		RCBotNavPerf::LocalVisitedPointerSet seen;
+		for (int gx = sx; gx <= ex; ++gx)
+		{
+			for (int gy = sy; gy <= ey; ++gy)
+			{
+				for (const SynthArea* a : grid[static_cast<std::size_t>(gx + gy * kGridX)])
+				{
+					if ((sx != ex || sy != ey) && !seen.Insert(a))
+						continue;
+					if (q.loX <= a->hiX && q.hiX >= a->loX && q.loY <= a->hiY && q.hiY >= a->loY &&
+						q.loZ <= a->hiZ && q.hiZ >= a->loZ)
+					{
+						assert(gridSet.insert(a->id).second); // guaranteed zero duplicates!
+					}
+				}
+			}
+		}
+		assert(gridSet == linearSet);
+	}
+}
+
 } // namespace
 
 int main()
@@ -142,6 +244,7 @@ int main()
 	TestNearestStartOffsets();
 	TestVehicleRetryGuards();
 	TestDirectedMainReachability();
+	TestLocalVisitedPointerSetAndGridEquivalence();
 	std::puts("bot_navmesh_perf_logic_test: ALL PASS");
 	return 0;
 }

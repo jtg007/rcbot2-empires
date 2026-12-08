@@ -337,8 +337,10 @@ bool CBotEmpires::handleEmpiresSkirmish()
 	const EmpiresSkirmishLogic::SkirmishBandResult band = SkirmishBand(getCurrentWeapon(), classId, rocketStandoff,
 		classId == EMP_CLASS_GRENADIER && empiresHasRocket(), minDistOverride);
 	const EmpiresHumanFeel::PersonalityWeights pw = getEmpiresPersonalityWeights();
-	const float nearDist = band.nearDist * pw.skirmishBandScale;
-	const float farDist = band.farDist * pw.skirmishBandScale;
+	const EmpiresSquadDoctrine::InfantryDoctrineProfile sqDoc = getEmpiresInfantryDoctrine(classId);
+	const float combinedBandScale = EmpiresSquadDoctrine::ClampCombinedBandScale(pw.skirmishBandScale, sqDoc.bandScale);
+	const float nearDist = band.nearDist * combinedBandScale;
+	const float farDist = band.farDist * combinedBandScale;
 	// Step 6: scouts (and flanker-personality riflemen at closer range) circle to the other side
 	// of an enemy a teammate fights; engineers stay behind that teammate.
 	const Vector enemyPos = CBotGlobals::entityOrigin(enemy);
@@ -437,10 +439,11 @@ bool CBotEmpires::handleEmpiresSkirmish()
 		m_skirmish.noStepLogged = false;
 		m_skirmish.oddsAt = 0.0f;
 		m_skirmish.stage = 0;
-		m_skirmish.side = randomInt(0, 1) == 0 ? -1 : 1;
-		RCBOT_DIAG("[RCBOT2] skirmish start userid=%d enemy_userid=%d dist=%.0f band=%.0f-%.0f class=%d vehicle=%d flank=%d rear=%d\n",
+		m_skirmish.side = sqDoc.preferredSideSign != 0 ? sqDoc.preferredSideSign : (randomInt(0, 1) == 0 ? -1 : 1);
+		RCBOT_DIAG("[RCBOT2] skirmish start userid=%d enemy_userid=%d dist=%.0f band=%.0f-%.0f class=%d vehicle=%d flank=%d rear=%d role=%s\n",
 			engine->GetPlayerUserId(m_pEdict), engine->GetPlayerUserId(enemy), dist, nearDist, farDist,
-			classId, inVehicle ? 1 : 0, scoutFlank ? 1 : 0, engineerRear ? 1 : 0);
+			classId, inVehicle ? 1 : 0, scoutFlank ? 1 : 0, engineerRear ? 1 : 0,
+			EmpiresSquadDoctrine::InfantryRoleName(sqDoc.role));
 		calloutEmpiresEnemy(enemy);
 	}
 	else
@@ -590,15 +593,20 @@ bool CBotEmpires::handleEmpiresSkirmish()
 	if (m_skirmish.phase >= 4 && now < m_skirmish.phaseUntil && now - m_skirmish.phaseStarted > 1.0f)
 	{
 		const CBotWeapon* held = getCurrentWeapon();
-		if (!(held != nullptr && held->clipEmptyWithReserve(this)) && getHealthPercent() >= 0.35f &&
+		if (!(held != nullptr && held->clipEmptyWithReserve(this)) && getHealthPercent() >= sqDoc.hurtCoverHpThreshold &&
 			!(m_skirmish.enemies >= m_skirmish.allies + 2) && !empiresShaken(now))
 			m_skirmish.phaseUntil = now;
 	}
 	if (now >= m_skirmish.phaseUntil)
 	{
 		const CBotWeapon* weapon = getCurrentWeapon();
-		const bool reloading = weapon != nullptr && weapon->clipEmptyWithReserve(this);
-		const bool hurtBadly = getHealthPercent() < 0.35f;
+		const bool clipEmptyReload = weapon != nullptr && weapon->clipEmptyWithReserve(this);
+		const bool earlyReloadCover = sqDoc.earlyReloadCoverHpThreshold > 0.0f && !rocketStandoff &&
+			weapon != nullptr && weapon->getWeaponInfo() != nullptr && !weapon->getWeaponInfo()->isScoped() &&
+			getHealthPercent() < sqDoc.earlyReloadCoverHpThreshold &&
+			weapon->getClip1(this) > 0 && weapon->getClip1(this) <= 2 && weapon->getAmmo(this) > 0;
+		const bool reloading = clipEmptyReload || earlyReloadCover;
+		const bool hurtBadly = getHealthPercent() < sqDoc.hurtCoverHpThreshold;
 		// Step 2: weigh the fight. Outnumbered -> give ground; ahead -> press in.
 		int allies = 0, enemies = 1;
 		const bool useOdds = rcbot_empires_fight_odds.GetBool();
@@ -623,7 +631,7 @@ bool CBotEmpires::handleEmpiresSkirmish()
 			if (outnumbered && !(dist < nearDist || reloading || hurtBadly))
 				++m_skirmish.oddsBack;
 		}
-		else if (dist > (ahead ? nearDist * 1.5f : farDist * 0.8f))
+		else if (dist > (ahead ? nearDist * sqDoc.aheadAdvanceMult : farDist * sqDoc.baseAdvanceFarMult))
 			mode = "advance";
 
 		// Side away from the enemy's aim (YaPB): stay on the side of his facing line we are on,
@@ -638,6 +646,72 @@ bool CBotEmpires::handleEmpiresSkirmish()
 		}
 		if (randomFloat(0.0f, 1.0f) < pw.sideSwapChance)
 			m_skirmish.side = -m_skirmish.side;
+
+		// Etappe C3: OVERWATCH maintains a 200-300 HU depth/lateral offset behind/beside squadmates
+		// instead of stacking on the same firing point as the Breacher.
+		if (sqDoc.role == EmpiresSquadDoctrine::InfantryRole::OVERWATCH && !rocketStandoff &&
+			!scoutFlank && !engineerRear && playerinfomanager != nullptr)
+		{
+			int mySquad = 0;
+			if (readEmpiresEntityIntProperty(m_pEdict, "m_iSquad", mySquad) && mySquad > 0)
+			{
+				const int myTeam = getTeam();
+				float closestMateEnemyDist = 1.0e9f;
+				bool foundFrontMate = false;
+				Vector stackedMatePos(0.0f, 0.0f, 0.0f);
+				float stackedMateDist = EmpiresSquadDoctrine::kSquadStackingDistHu;
+				bool foundStackedMate = false;
+				for (int i = 1; i <= gpGlobals->maxClients; ++i)
+				{
+					edict_t* mate = engine->PEntityOfEntIndex(i);
+					if (mate == nullptr || mate->IsFree() || mate == m_pEdict)
+						continue;
+					IPlayerInfo* mInfo = playerinfomanager->GetPlayerInfo(mate);
+					if (mInfo == nullptr || !mInfo->IsConnected() || mInfo->IsDead() || mInfo->IsObserver() ||
+						mInfo->GetTeamIndex() != myTeam || mInfo->GetHealth() <= 0 ||
+						EmpiresPlayerLifeStateDead(mate) || EmpiresVehiclePlayerVehicle(this, mate) >= 0)
+						continue;
+					int mSq = 0;
+					if (!readEmpiresEntityIntProperty(mate, "m_iSquad", mSq) || mSq != mySquad)
+						continue;
+					const Vector mPos = CBotGlobals::entityOrigin(mate);
+					const float dMate = (mPos - origin).Length2D();
+					if (dMate < stackedMateDist)
+					{
+						stackedMateDist = dMate;
+						stackedMatePos = mPos;
+						foundStackedMate = true;
+					}
+					if (dMate <= 900.0f)
+					{
+						const float mEnemyDist = (mPos - enemyPos).Length2D();
+						if (mEnemyDist < closestMateEnemyDist)
+						{
+							closestMateEnemyDist = mEnemyDist;
+							foundFrontMate = true;
+						}
+					}
+				}
+				if (foundStackedMate)
+				{
+					const float mateSideDot = (stackedMatePos - origin).Dot(side);
+					m_skirmish.side = mateSideDot > 10.0f ? -1 :
+						(mateSideDot < -10.0f ? 1 : (sqDoc.preferredSideSign != 0 ? sqDoc.preferredSideSign : m_skirmish.side));
+				}
+				else if (sqDoc.preferredSideSign != 0 && m_skirmish.steps == 0)
+				{
+					m_skirmish.side = sqDoc.preferredSideSign;
+				}
+				if (foundFrontMate && closestMateEnemyDist < dist + 100.0f)
+				{
+					const float desiredDepth = closestMateEnemyDist + sqDoc.depthOffsetHu * 0.75f;
+					if (mode[0] == 'a' && dist <= desiredDepth + 80.0f)
+						mode = "strafe";
+					else if (mode[0] != 'b' && dist < closestMateEnemyDist + 100.0f)
+						mode = "back";
+				}
+			}
+		}
 
 		// Step 6 class roles.
 		m_skirmish.classMode = rocketStandoff ? 2 : 0;
@@ -730,7 +804,11 @@ bool CBotEmpires::handleEmpiresSkirmish()
 			return nextD <= leashRadius || nextD < curD;
 		};
 
-		const bool tacticalCover = !pause && mode[0] == 'b' && (reloading || hurtBadly || outnumbered) &&
+		const bool breacherDelayReloadCover = sqDoc.reloadCoverDelayCloseDist > 0.0f &&
+			reloading && !hurtBadly && !outnumbered && dist <= sqDoc.reloadCoverDelayCloseDist &&
+			getHealthPercent() >= 0.50f;
+		const bool tacticalCover = !pause && mode[0] == 'b' &&
+			((reloading && !breacherDelayReloadCover) || hurtBadly || outnumbered) &&
 			rcbot_empires_fight_cover.GetBool();
 		const bool initialCover = !pause && !tacticalCover && rcbot_empires_fight_cover.GetBool() &&
 			EmpiresSkirmishLogic::ShouldTryInitialContactCover(rcbot_empires_skirmish_contact_cover.GetBool(),
@@ -792,7 +870,7 @@ bool CBotEmpires::handleEmpiresSkirmish()
 			m_skirmish.goal = target;
 			++m_skirmish.covers;
 			m_skirmish.phaseStarted = now;
-			m_skirmish.phaseUntil = now + 3.5f;
+			m_skirmish.phaseUntil = now + sqDoc.coverWaitMaxSeconds;
 			RCBOT_DIAG("[RCBOT2] skirmish cover userid=%d reason=%s at=(%.0f %.0f %.0f) spot=(%.0f %.0f %.0f) allies=%d enemies=%d\n",
 				userId, coverReason, origin.x, origin.y, origin.z, target.x, target.y, target.z, allies, enemies);
 		}

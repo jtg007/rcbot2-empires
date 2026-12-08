@@ -24,6 +24,7 @@ namespace EmpiresPropCache
 	bool ReadPlayerClass(const edict_t* edict, int& outClassId, bool& outDesired, bool& outDesiredKnown,
 		const char*& outPropName);
 	int ReadCommandTargetIndex(const edict_t* edict);
+	bool ReadCommandTargetElement0(const edict_t* edict, int& outValue);
 	void Reset();
 }
 

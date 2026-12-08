@@ -1733,6 +1733,7 @@ NavErrorType CNavMesh::PostLoad( unsigned int version )
 
 	// the Navigation Mesh has been successfully loaded
 	m_isLoaded = true;
+	++m_meshRevision;
 	
 	return NAV_OK;
 }

@@ -1,8 +1,14 @@
 #include "bot_navmesh_stuck_block.h"
 #include "bot_empires_building_exit.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
+#include <map>
+#include <queue>
+#include <set>
+#include <vector>
 
 using namespace RCBotNavStuckBlock;
 
@@ -452,6 +458,250 @@ int main()
 			ClassifyBuriedFloorStuck(50.0f, 5.1f, 48.0f, false, 1.0f, "-") ==
 			BuriedFloorOutcome::NONE,
 			"P0A-FLOOR-6 reachable drop (<= 48 HU or unobstructed trace) is not blocked");
+	}
+
+	// Etappe C2 (Teil-Commit 1): Proof-based infantry edge blocking, Pass-2 fallback & mesh revision sync.
+	{
+		struct TestEdge
+		{
+			unsigned to;
+			float cost;
+		};
+		struct TestGraph
+		{
+			std::map<unsigned, std::vector<TestEdge>> adj;
+			std::set<std::pair<unsigned, unsigned>> hardBlocked;
+
+			void addEdge(unsigned u, unsigned v, float cost = 100.0f)
+			{
+				adj[u].push_back({v, cost});
+			}
+
+			void addBiEdge(unsigned u, unsigned v, float cost = 100.0f)
+			{
+				addEdge(u, v, cost);
+				addEdge(v, u, cost);
+			}
+		};
+
+		struct TwoPassResult
+		{
+			bool found = false;
+			bool usedFallback = false;
+			float totalCost = 0.0f;
+			std::vector<unsigned> path;
+		};
+
+		auto runSinglePass = [](const TestGraph& g, const ObservedInfantryEdgeRegistry& reg,
+			unsigned start, unsigned goal, float now, ObservedEdgePolicy policy,
+			bool& outHitObserved, float& outCost, std::vector<unsigned>& outPath) -> bool
+		{
+			outHitObserved = false;
+			outPath.clear();
+			std::map<unsigned, float> dist;
+			std::map<unsigned, unsigned> parent;
+			using Entry = std::pair<float, unsigned>;
+			std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> pq;
+			dist[start] = 0.0f;
+			pq.push({0.0f, start});
+
+			while (!pq.empty())
+			{
+				const auto top = pq.top();
+				pq.pop();
+				const float d = top.first;
+				const unsigned u = top.second;
+				if (d > dist[u] + 1e-3f)
+					continue;
+				if (u == goal)
+				{
+					outCost = d;
+					for (unsigned cur = goal;; cur = parent[cur])
+					{
+						outPath.push_back(cur);
+						if (cur == start)
+							break;
+					}
+					std::reverse(outPath.begin(), outPath.end());
+					return true;
+				}
+				const auto it = g.adj.find(u);
+				if (it == g.adj.end())
+					continue;
+				for (const TestEdge& e : it->second)
+				{
+					if (g.hardBlocked.count({u, e.to}) != 0)
+						continue;
+					bool hitObs = false;
+					const float obsCost = reg.EdgeCost(u, e.to, now, policy, &hitObs);
+					if (hitObs)
+						outHitObserved = true;
+					if (obsCost < 0.0f)
+						continue;
+					const float nd = d + e.cost + obsCost;
+					const auto dit = dist.find(e.to);
+					if (dit == dist.end() || nd < dit->second)
+					{
+						dist[e.to] = nd;
+						parent[e.to] = u;
+						pq.push({nd, e.to});
+					}
+				}
+			}
+			return false;
+		};
+
+		auto runTwoPass = [&](const TestGraph& g, const ObservedInfantryEdgeRegistry& reg,
+			unsigned start, unsigned goal, float now) -> TwoPassResult
+		{
+			TwoPassResult res;
+			bool hitObserved = false;
+			res.found = runSinglePass(g, reg, start, goal, now, ObservedEdgePolicy::STRICT_BLOCK,
+				hitObserved, res.totalCost, res.path);
+			if (ShouldRunObservedInfantryFallbackPass(res.found, hitObserved))
+			{
+				bool fallbackHit = false;
+				res.found = runSinglePass(g, reg, start, goal, now, ObservedEdgePolicy::EMERGENCY_PENALTY,
+					fallbackHit, res.totalCost, res.path);
+				res.usedFallback = res.found;
+			}
+			return res;
+		};
+
+		auto makeOpenNeighborEnum = [](const TestGraph& g, const ObservedInfantryEdgeRegistry& reg, float now)
+		{
+			return [&](unsigned areaId, auto&& visit)
+			{
+				const auto it = g.adj.find(areaId);
+				if (it == g.adj.end())
+					return;
+				for (const TestEdge& e : it->second)
+				{
+					if (g.hardBlocked.count({areaId, e.to}) != 0)
+						continue;
+					if (reg.IsActive(areaId, e.to, now))
+						continue;
+					if (!visit(e.to))
+						return;
+				}
+			};
+		};
+
+		// 1. Sole exit out of a multi-area room/alley -> MUST NOT be blocked.
+		{
+			TestGraph room;
+			room.addBiEdge(1, 10, 80.0f);
+			room.addBiEdge(10, 11, 80.0f);
+			room.addBiEdge(1, 2, 100.0f); // sole doorway out of the room
+			room.addBiEdge(2, 3, 100.0f);
+
+			ObservedInfantryEdgeRegistry reg;
+			reg.SyncToMeshRevision(1);
+			bool newlyBlocked = false;
+			const DetourProofResult proof = reg.TryBlockWithDetourProof(
+				1, 2, 0.0f, 10.0f, makeOpenNeighborEnum(room, reg, 10.0f), &newlyBlocked);
+			Expect(!proof.hasDetour && !newlyBlocked && reg.Empty() && !reg.IsActive(1, 2, 10.0f),
+				"C2-DETOUR-1 sole room exit is NEVER blocked even when room has interior areas");
+			const TwoPassResult route = runTwoPass(room, reg, 1, 3, 10.0f);
+			Expect(route.found && !route.usedFallback && route.path.size() == 3 &&
+				route.path[0] == 1 && route.path[1] == 2 && route.path[2] == 3,
+				"C2-DETOUR-2 bot keeps normal Pass-1 route out of single-exit room");
+		}
+
+		// 2. Local parallel detour exists -> edge IS blocked & Pass 1 chooses detour;
+		//    second parallel exit cannot also be blocked; when detour later closes -> Pass 2 fallback succeeds!
+		{
+			TestGraph alley;
+			alley.addBiEdge(1, 2, 100.0f); // direct narrow link where bot got stuck
+			alley.addBiEdge(1, 3, 120.0f); // parallel detour leg 1
+			alley.addBiEdge(3, 2, 120.0f); // parallel detour leg 2
+			alley.addBiEdge(2, 4, 100.0f); // onward to objective
+
+			ObservedInfantryEdgeRegistry reg;
+			reg.SyncToMeshRevision(5);
+			bool newlyBlocked = false;
+			const DetourProofResult proof = reg.TryBlockWithDetourProof(
+				1, 2, 0.0f, 20.0f, makeOpenNeighborEnum(alley, reg, 20.0f), &newlyBlocked);
+			Expect(proof.hasDetour && newlyBlocked && reg.IsActive(1, 2, 20.0f) &&
+				proof.nodesExpanded <= kInfantryDetourMaxNodes &&
+				proof.edgesExamined <= kInfantryDetourMaxEdges,
+				"C2-DETOUR-3 edge with local parallel detour IS marked observed-blocked within budget");
+
+			// Pass 1 picks the local parallel detour 1 -> 3 -> 2 -> 4.
+			const TwoPassResult detourRoute = runTwoPass(alley, reg, 1, 4, 20.0f);
+			Expect(detourRoute.found && !detourRoute.usedFallback &&
+				detourRoute.path.size() == 4 &&
+				detourRoute.path[0] == 1 && detourRoute.path[1] == 3 &&
+				detourRoute.path[2] == 2 && detourRoute.path[3] == 4,
+				"C2-DETOUR-4 Pass 1 routes around observed-blocked edge via proven parallel detour");
+
+			// Trying to also block the remaining parallel exit (1 -> 3) must fail (no remaining detour).
+			bool secondBlocked = false;
+			const DetourProofResult secondProof = reg.TryBlockWithDetourProof(
+				1, 3, 0.0f, 21.0f, makeOpenNeighborEnum(alley, reg, 21.0f), &secondBlocked);
+			Expect(!secondProof.hasDetour && !secondBlocked && !reg.IsActive(1, 3, 21.0f),
+				"C2-DETOUR-5 cannot also block the last remaining detour exit");
+
+			// Later a closed door or newly built barracks hard-blocks 3 -> 2.
+			alley.hardBlocked.insert({3, 2});
+			const TwoPassResult fallbackRoute = runTwoPass(alley, reg, 1, 4, 25.0f);
+			Expect(fallbackRoute.found && fallbackRoute.usedFallback &&
+				fallbackRoute.path.size() == 3 &&
+				fallbackRoute.path[0] == 1 && fallbackRoute.path[1] == 2 && fallbackRoute.path[2] == 4 &&
+				fallbackRoute.totalCost >= kObservedInfantryFallbackPenalty + 200.0f - 1.0f,
+				"C2-FALLBACK-1 when earlier detour closes, Pass 2 reuses observed edge with steep penalty instead of NO_PATH");
+
+			// Hard physical blocks (e.g. buried floor drop) stay strictly forbidden even in Pass 2!
+			alley.hardBlocked.insert({1, 2});
+			const TwoPassResult hardFail = runTwoPass(alley, reg, 1, 4, 26.0f);
+			Expect(!hardFail.found && !hardFail.usedFallback,
+				"C2-FALLBACK-2 hard physical block stays strictly forbidden even in Pass 2");
+			alley.hardBlocked.erase({1, 2});
+
+			// Mesh revision change (nav_load / nav_edit) clears all observed blocks cleanly.
+			Expect(!reg.SyncToMeshRevision(5) && reg.Size() == 1,
+				"C2-REV-1 identical mesh revision preserves observed edge blocks");
+			Expect(reg.SyncToMeshRevision(6) && reg.Empty() && !reg.IsActive(1, 2, 26.0f),
+				"C2-REV-2 incremented mesh revision clears stale observed edge blocks");
+		}
+
+		// 3. Budget cap & timed expiration & level reset.
+		{
+			// Build a 40-hop detour chain (> kInfantryDetourMaxNodes = 32): must stop within budget & refuse block.
+			TestGraph longDetour;
+			longDetour.addEdge(1, 2, 100.0f);
+			unsigned prev = 1;
+			for (unsigned n = 100; n < 140; ++n)
+			{
+				longDetour.addEdge(prev, n, 100.0f);
+				prev = n;
+			}
+			longDetour.addEdge(prev, 2, 100.0f);
+
+			ObservedInfantryEdgeRegistry reg;
+			bool blocked = false;
+			const DetourProofResult capped = reg.TryBlockWithDetourProof(
+				1, 2, 0.0f, 5.0f, makeOpenNeighborEnum(longDetour, reg, 5.0f), &blocked);
+			Expect(!capped.hasDetour && !blocked &&
+				capped.nodesExpanded <= kInfantryDetourMaxNodes &&
+				capped.edgesExamined <= kInfantryDetourMaxEdges,
+				"C2-BUDGET-1 detour beyond 32-node budget is rejected without exceeding search caps");
+
+			// Timed observed block expires and LevelInit reset clears state.
+			TestGraph small;
+			small.addEdge(1, 2, 100.0f);
+			small.addEdge(1, 3, 100.0f);
+			small.addEdge(3, 2, 100.0f);
+			reg.SyncToMeshRevision(9);
+			const DetourProofResult timedProof = reg.TryBlockWithDetourProof(
+				1, 2, 60.0f, 100.0f, makeOpenNeighborEnum(small, reg, 100.0f), &blocked);
+			Expect(timedProof.hasDetour && blocked &&
+				reg.IsActive(1, 2, 130.0f) && !reg.IsActive(1, 2, 161.0f),
+				"C2-TIMED-1 timed observed edge block expires cleanly after duration");
+			reg.ResetForLevel(0);
+			Expect(reg.Empty() && reg.syncedMeshRevision == 0,
+				"C2-RESET-1 ResetForLevel clears observed blocks and resets revision");
+		}
 	}
 
 	if (g_failures != 0)
