@@ -2669,12 +2669,13 @@ void CBotEmpires::tickCommanderEconomy()
 		break; // one assignment per tick
 	}
 
-	// --- Commander Engineer: MG turret at an own refinery in the base zone (user 2026-11-12). ---
-	// Only when no field engineer is available to do it, and on real economy only after a radar
-	// is placed so the commander does not abandon the CV and stall research at match start
-	// (coast 20261128-154057: NF commander left CV at t=20s for a turret, never placed a radar).
-	if (selfBuild && rcbot_empires_engineer_turrets.GetBool() && unfinished == 0 &&
-		freeEngineers.empty() && (researchUnlocked || inventory.count[Radar] > 0) &&
+	// --- Commander Engineer: MG turret at an own refinery in the base zone (user 2026-11-12, TODO 52). ---
+	// Only when no other living field engineer exists on the team AND core base buildings
+	// (Barracks, Radar, unlocked VehicleFactory) are already placed, so the commander never
+	// abandons the CV at t=0 for an optional turret and delays VF placement.
+	if (CanCommanderSelfBuildRefineryTurret(selfBuild, rcbot_empires_engineer_turrets.GetBool(),
+			unfinished, livingEngineers, researchUnlocked, rcbot_empires_vehicles.GetBool(),
+			inventory.count[Barracks], inventory.count[Radar], inventory.count[VehicleFactory]) &&
 		now >= state.nextTurretCheck)
 	{
 		state.nextTurretCheck = now + 5.0f;

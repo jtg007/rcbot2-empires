@@ -142,6 +142,24 @@ inline float ResourcePushScore(float distHome, float distEnemy)
 	return share > 0.55f ? share - 0.55f : 0.55f - share;
 }
 
+// Opening / buildup resource expansion score (lower is better, < 0 = excluded).
+// During buildup each flank expands outward from its base step-by-step: always pick the nearest
+// unrefined resource point outside the home-base start refinery (distHome >= kLaneRefineryMinDist
+// and FrontShare >= kBuildupResourceMinShare) up to kLaneOwnHalfFraction. Once a refinery stands on
+// that point, it becomes taken and the squad naturally advances to the next-nearest free point.
+constexpr float kBuildupResourceMinShare = 0.12f;
+inline float BuildupResourceScore(float distHome, float distEnemy, float axisFraction,
+	float minHomeDist = 2200.0f, float maxAxisFraction = 0.55f)
+{
+	if (distHome < minHomeDist)
+		return -1.0f;
+	if (FrontShare(distHome, distEnemy) < kBuildupResourceMinShare)
+		return -1.0f;
+	if (axisFraction > maxAxisFraction)
+		return -1.0f;
+	return distHome;
+}
+
 // A bot keeps a new role at least this long (palmbay 163951/164001: up to 8 push<->defense swaps per bot,
 // median ~12 s, every front-refinery alert pulled the only pusher back).
 constexpr float kRoleMinSeconds = 40.0f;
@@ -1263,6 +1281,28 @@ inline int SelectGoalForFlank(int botFlank, const int* goalSide, int goalCount,
 		}
 	}
 	return PickLeastPopulatedGoal(goalCounts, goalCount);
+}
+
+// Effective tactical goal for autonomous goal-roam when no commander order is active:
+// - ROLE_PUSH / ROLE_HOLD bots follow their assigned RoleGoal(board, client) directly so squads
+//   split onto their assigned flanks immediately at match start without waiting for a seated
+//   bot commander to issue emp_unit_order (or when a human commander hasn't ordered them yet).
+// - Idle field engineers (ROLE_NONE with an active board.flank[client]) follow their squad's
+//   flank push goal when they have no repair/build assignment, so each squad brings an engineer
+//   along to its flank's nearest unrefined resource point.
+// - ROLE_DEFENSE keeps returning nullptr (handled by base-alert / defend-flag rules).
+inline const Goal* GoalForRoam(const Board& board, int client)
+{
+	if (client < 1 || client >= kMaxClients)
+		return nullptr;
+	if (board.role[client] == ROLE_PUSH || board.role[client] == ROLE_HOLD)
+		return RoleGoal(board, client);
+	if (board.role[client] == ROLE_NONE && board.flanks && board.flank[client] != FLANK_NONE)
+	{
+		const int g = FlankGoal(board.pushSide, board.pushCount, board.flank[client]);
+		return g >= 0 && g < board.pushCount && board.push[g].valid() ? &board.push[g] : nullptr;
+	}
+	return nullptr;
 }
 
 // Infantry opening (rcbot_empires_vehicle_vf_grace): the first time a team owns a finished vehicle

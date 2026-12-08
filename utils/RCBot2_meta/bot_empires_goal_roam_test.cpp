@@ -143,6 +143,22 @@ int main()
 			"gated flag expires after 240 s");
 	}
 
+	// Opening squad split: re-route roam goal when Team Director assigns a different valid flank target.
+	{
+		Expect(ShouldReassignToDirectorGoal(false, 169, 3.5f, 8000.0f, 193, true),
+			"reassigns after >= 3 s when director gives a different valid flank target");
+		Expect(!ShouldReassignToDirectorGoal(false, 169, 1.5f, 8000.0f, 193, true),
+			"does not reassign within < 3 s (prevents quick-drop / oscillation)");
+		Expect(!ShouldReassignToDirectorGoal(false, 169, 5.0f, 450.0f, 193, true),
+			"does not pull bot off a goal it is already within 600 HU of");
+		Expect(!ShouldReassignToDirectorGoal(true, 169, 5.0f, 8000.0f, 193, true),
+			"never interrupts REPAIR or DEFEND goal");
+		Expect(!ShouldReassignToDirectorGoal(false, 193, 5.0f, 8000.0f, 193, true),
+			"does not reassign when already heading to director entity");
+		Expect(!ShouldReassignToDirectorGoal(false, 169, 5.0f, 8000.0f, 193, false),
+			"does not reassign when director entity is invalid/avoided");
+	}
+
 	if (g_failures == 0)
 		std::printf("goal roam tests: PASS\n");
 	return g_failures == 0 ? 0 : 1;

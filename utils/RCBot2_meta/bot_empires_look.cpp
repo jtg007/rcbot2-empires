@@ -740,8 +740,8 @@ namespace
 class CFootFireLineFilter : public CTraceFilter
 {
 public:
-	explicit CFootFireLineFilter(const IHandleEntity* self)
-		: m_self(self)
+	CFootFireLineFilter(const IHandleEntity* self, const Vector& selfOrigin, int selfTeam)
+		: m_self(self), m_selfOrigin(selfOrigin), m_selfTeam(selfTeam)
 	{
 	}
 
@@ -754,10 +754,18 @@ public:
 			IServerUnknown* unk = static_cast<IServerUnknown*>(entity);
 			CBaseEntity* base = unk != nullptr ? unk->GetBaseEntity() : nullptr;
 			edict_t* ed = base != nullptr ? servergameents->BaseEntityToEdict(base) : nullptr;
-			if (ed != nullptr && ed->GetClassName() != nullptr &&
-				std::strstr(ed->GetClassName(), "_physbox") != nullptr)
+			const char* cls = ed != nullptr ? ed->GetClassName() : nullptr;
+			if (cls != nullptr)
 			{
-				return false;
+				if (EmpiresFireLine::ShouldIgnoreEntityClassForFireLine(cls))
+					return false;
+				// Friendly player pressed right beside our eye (< 44 HU) must not trigger
+				// false start-solid blocks (same rule as CSkirmishTraceFilter).
+				if (std::strcmp(cls, "player") == 0 && CClassInterface::getTeam(ed) == m_selfTeam &&
+					(CBotGlobals::entityOrigin(ed) - m_selfOrigin).Length2D() < 44.0f)
+				{
+					return false;
+				}
 			}
 		}
 		return true;
@@ -765,6 +773,8 @@ public:
 
 private:
 	const IHandleEntity* m_self;
+	Vector m_selfOrigin;
+	int m_selfTeam;
 };
 
 } // namespace
@@ -812,7 +822,8 @@ bool CBotEmpires::empiresHasClearFireLine(edict_t* pEnemy, CBotWeapon* pWeapon, 
 		}
 	}
 
-	CFootFireLineFilter filter(m_pEdict != nullptr ? m_pEdict->GetIServerEntity() : nullptr);
+	CFootFireLineFilter filter(m_pEdict != nullptr ? m_pEdict->GetIServerEntity() : nullptr,
+		getOrigin(), getTeam());
 	EmpiresFireLine::LineTraceSample samples[3];
 	int sampleCount = 0;
 
@@ -877,7 +888,8 @@ bool CBotEmpires::empiresGrenadeLineClear(const Vector& targetPos, edict_t* pTar
 	CBaseEntity* targetBase = (pTarget != nullptr && !pTarget->IsFree() && pTarget->GetUnknown() != nullptr) ?
 		pTarget->GetUnknown()->GetBaseEntity() : nullptr;
 
-	CFootFireLineFilter filter(m_pEdict->GetIServerEntity());
+	CFootFireLineFilter filter(m_pEdict->GetIServerEntity(), getOrigin(),
+		CClassInterface::getTeam(m_pEdict));
 	Ray_t ray;
 	trace_t tr;
 	ray.Init(eye, aimPt);

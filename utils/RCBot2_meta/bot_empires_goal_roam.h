@@ -118,6 +118,31 @@ constexpr float kNoPathBaseAvoid = 60.0f;
 constexpr float kNoPathMaxAvoid = 300.0f;
 constexpr float kTeamGatedFlagSeconds = 240.0f;
 constexpr int kTeamGatedFlagThreshold = 2;
+
+// Re-route an active goal-roam walk when the Team Director assigns a different valid flank/push
+// target (e.g. a bot spawned before squads split and picked a single center flag, then 2 s later
+// the director split Squad A -> nearest ref A and Squad B -> nearest ref B).
+// Guards prevent oscillation and quick-drop loops:
+// - Never interrupt REPAIR or DEFEND goals.
+// - Never pull a bot off a point it is already within kDirectorReassignKeepNearDist (600 HU) of.
+// - Require >= kDirectorReassignMinAge (3.0 s) on the old goal (> kQuickDropWindow).
+constexpr float kDirectorReassignMinAge = 3.0f;
+constexpr float kDirectorReassignKeepNearDist = 600.0f;
+
+inline bool ShouldReassignToDirectorGoal(bool isRepairOrDefend, int currentEntity,
+	float secondsSincePick, float distToCurrentGoal, int directorEntity,
+	bool directorEntityValidCandidate)
+{
+	if (isRepairOrDefend)
+		return false;
+	if (directorEntity <= 0 || directorEntity == currentEntity || !directorEntityValidCandidate)
+		return false;
+	if (secondsSincePick < kDirectorReassignMinAge)
+		return false;
+	if (distToCurrentGoal < kDirectorReassignKeepNearDist)
+		return false;
+	return true;
+}
 constexpr int kMaxTeamGatedFlags = 8;
 
 inline float NoPathBackoffSeconds(int consecutiveNoPath)

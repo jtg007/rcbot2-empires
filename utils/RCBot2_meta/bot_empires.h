@@ -169,6 +169,7 @@ void EmpiresVehicleLevelReset();
 void EmpiresCommanderEconomyLevelReset();
 void EmpiresBuildRequestLevelReset(); // bot_empires_build_request.cpp
 void EmpiresObjectiveLevelReset();
+void EmpiresSquadTimersLevelReset(); // bot_empires.cpp
 void EmpiresReleaseDoorButtonClaim(int userId);
 void EmpiresEngibotLevelReset(); // bot_empires_engibot.cpp
 bool EmpiresIsEngibot(const edict_t* player);

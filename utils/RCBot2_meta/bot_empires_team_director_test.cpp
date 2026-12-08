@@ -790,6 +790,57 @@ int main()
 		Check(SelectGoalForFlank(FLANK_A, endgameSides, 1, endgamePop, true) == 0 &&
 			SelectGoalForFlank(FLANK_B, endgameSides, 1, endgamePop, true) == 0,
 			"P1B-11 final endgame enemy-cv target converges both Flank A and Flank B cleanly");
+
+		// Opening expansion: nearest unrefined resource point per flank (emp_coast geometry).
+		{
+			// Base start ref (< 2200 HU or FrontShare < 0.12) is excluded.
+			Check(BuildupResourceScore(1882.0f, 20331.0f, 0.00f) < 0.0f,
+				"P1B-12a NF base start refinery excluded from buildup push");
+			Check(BuildupResourceScore(1463.0f, 20170.0f, 0.01f) < 0.0f,
+				"P1B-12b BE base start refinery excluded from buildup push");
+			// NF Flank A: nearest NW ref (5125) beats mid-north (11539) and NE corner (13841).
+			const float nfNearA = BuildupResourceScore(5125.0f, 20174.0f, 0.04f);
+			const float nfMidA = BuildupResourceScore(11539.0f, 11138.0f, 0.51f);
+			Check(nfNearA > 0.0f && nfMidA > 0.0f && nfNearA < nfMidA,
+				"P1B-12c NF Flank A picks nearest ref (5125) before mid-north (11539)");
+			// NF Flank B: nearest west coast ref (9085) beats mid-south (10222) and enemy-half SW (proj 0.59).
+			const float nfNearB = BuildupResourceScore(9085.0f, 17378.0f, 0.23f);
+			const float nfMidB = BuildupResourceScore(10222.0f, 12407.0f, 0.44f);
+			const float nfFarB = BuildupResourceScore(16062.0f, 13659.0f, 0.59f);
+			Check(nfNearB > 0.0f && nfMidB > 0.0f && nfNearB < nfMidB && nfFarB < 0.0f,
+				"P1B-12d NF Flank B picks nearest west ref (9085) and excludes enemy-half corner");
+			// BE Flank B: nearest SE cliff ref (4944, share=0.19) is included and beats far SW (13659).
+			const float beNearB = BuildupResourceScore(4944.0f, 20813.0f, 0.01f);
+			const float beFarB = BuildupResourceScore(13659.0f, 16062.0f, 0.41f);
+			Check(beNearB > 0.0f && beFarB > 0.0f && beNearB < beFarB,
+				"P1B-12e BE Flank B picks nearest SE ref (4944) before far SW (13659)");
+		}
+
+		// GoalForRoam: combat bots follow RoleGoal, idle field engineers follow their flank push goal.
+		{
+			Board rb;
+			rb.flanks = true;
+			rb.pushCount = 2;
+			rb.push[0].entity = 193;
+			rb.pushSide[0] = FLANK_A;
+			rb.push[1].entity = 202;
+			rb.pushSide[1] = FLANK_B;
+			rb.role[2] = ROLE_PUSH;
+			rb.goal[2] = 0;
+			rb.flank[2] = FLANK_A;
+			rb.role[3] = ROLE_PUSH;
+			rb.goal[3] = 1;
+			rb.flank[3] = FLANK_B;
+			rb.role[4] = ROLE_NONE; // idle field engineer on Flank B
+			rb.goal[4] = -1;
+			rb.flank[4] = FLANK_B;
+			rb.role[5] = ROLE_DEFENSE;
+			rb.base.entity = 236;
+			Check(GoalForRoam(rb, 2) == &rb.push[0], "P1B-13a push bot on Flank A roams to Flank A goal");
+			Check(GoalForRoam(rb, 3) == &rb.push[1], "P1B-13b push bot on Flank B roams to Flank B goal");
+			Check(GoalForRoam(rb, 4) == &rb.push[1], "P1B-13c idle field engineer on Flank B follows Flank B push goal");
+			Check(GoalForRoam(rb, 5) == nullptr, "P1B-13d ROLE_DEFENSE leaves defense handling untouched");
+		}
 	}
 	if (g_failures == 0)
 		std::printf("team director tests PASS\n");

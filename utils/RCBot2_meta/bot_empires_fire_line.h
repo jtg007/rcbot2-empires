@@ -1,6 +1,8 @@
 #ifndef __BOT_EMPIRES_FIRE_LINE_H__
 #define __BOT_EMPIRES_FIRE_LINE_H__
 
+#include <cstring>
+
 // SDK-free sight vs. fire-line contract for Empires infantry & projectiles.
 //
 // Binary & BSP ground truth (verified against server_srv.so & emp_streetsoffire.bsp):
@@ -131,6 +133,30 @@ inline bool ContentsBlockDelivery(unsigned contents, DeliveryMode mode)
 inline bool IsOpticalSightOnlyBarrier(unsigned contents, DeliveryMode mode)
 {
 	return ContentsAllowOpticalSight(contents) && ContentsBlockDelivery(contents, mode);
+}
+
+// Entities that are non-solid volumes or pass-through zones for weapon traces (TODO 50):
+// Maps such as emp_rainbowroad_b4 cover the road with emp_eng_restrict, emp_comm_restrict,
+// and trigger_push brushes; hitting them in a fire-line TraceRay yields false startsolid=1
+// and blocks all infantry shooting. Bullets/rockets/grenades pass freely through these.
+inline bool ShouldIgnoreEntityClassForFireLine(const char* className)
+{
+	if (className == nullptr || className[0] == '\0')
+		return false;
+	if (std::strstr(className, "_physbox") != nullptr)
+		return true;
+	if (std::strncmp(className, "trigger_", 8) == 0)
+		return true;
+	if (std::strcmp(className, "emp_eng_restrict") == 0 ||
+		std::strcmp(className, "emp_comm_restrict") == 0 ||
+		std::strcmp(className, "emp_resource_point") == 0 ||
+		std::strcmp(className, "emp_cap_point") == 0 ||
+		std::strcmp(className, "emp_nf_ammo_crate") == 0 ||
+		std::strcmp(className, "emp_imp_ammo_crate") == 0)
+	{
+		return true;
+	}
+	return false;
 }
 
 inline FireLineVerdict EvaluateSample(const LineTraceSample& sample)

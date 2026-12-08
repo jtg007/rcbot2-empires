@@ -902,6 +902,27 @@ int main()
 			"PLB-15d base EngiBot does not mark distant refinery site Ready");
 	}
 
+	// TODO 52: Commander self-build for optional base refinery MG turret never abandons the CV
+	// before core buildings (Barracks, Radar, unlocked VF) exist or while any field engineer lives.
+	{
+		Require(!CanCommanderSelfBuildRefineryTurret(true, true, 0, 1, true, true, 1, 1, 1),
+			"TODO52-1 living field engineer exists -> commander stays in CV");
+		Require(!CanCommanderSelfBuildRefineryTurret(true, true, 0, 0, true, true, 1, 0, 0),
+			"TODO52-2 researchUnlocked=1 (fast econ, vehicles on) without Radar/VF -> commander stays in CV");
+		Require(!CanCommanderSelfBuildRefineryTurret(true, true, 0, 0, true, true, 1, 1, 0),
+			"TODO52-3 researchUnlocked=1 (vehicles on) with Radar but no VF yet -> commander stays in CV");
+		Require(!CanCommanderSelfBuildRefineryTurret(true, true, 0, 0, false, true, 0, 1, 0),
+			"TODO52-4 missing Barracks -> commander stays in CV");
+		Require(CanCommanderSelfBuildRefineryTurret(true, true, 0, 0, false, true, 1, 1, 0),
+			"TODO52-5 solo commander with Barracks + Radar before VF unlock may build turret");
+		Require(CanCommanderSelfBuildRefineryTurret(true, true, 0, 0, true, true, 1, 1, 1),
+			"TODO52-6 solo commander after Barracks + Radar + VF may build turret");
+		Require(CanCommanderSelfBuildRefineryTurret(true, true, 0, 0, true, false, 1, 0, 0),
+			"TODO52-7 solo commander with vehicles disabled (infantry-only) may build turret");
+		Require(!CanCommanderSelfBuildRefineryTurret(true, true, 1, 0, true, true, 1, 1, 1),
+			"TODO52-8 unfinished own building pending -> no turret detour");
+	}
+
 	std::cout << "PASS commander economy policy\n";
 	return 0;
 }

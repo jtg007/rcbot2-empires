@@ -406,6 +406,7 @@ void CEmpiresMod::mapInit()
 	EmpiresCommanderEconomyLevelReset();
 	EmpiresBuildRequestLevelReset();
 	EmpiresObjectiveLevelReset();
+	EmpiresSquadTimersLevelReset();
 	EmpiresEngibotLevelReset();
 	EmpiresCommanderOrdersLevelReset();
 	EmpiresTeamDirectorLevelReset();

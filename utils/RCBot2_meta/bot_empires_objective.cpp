@@ -38,6 +38,7 @@ extern IServerGameEnts* servergameents;
 int EmpiresVehiclePlayerVehicle(const CBotEmpires* bot, const edict_t* player);
 bool EmpiresVehicleAlive(const CBotEmpires* bot, const edict_t* vehicle);
 bool EmpiresVehicleDamageTotal(const edict_t* e, float& out); // bot_empires_vehicle.cpp
+bool EmpiresCapturePointOnMesh(const CEmpiresMod::CapturePointObservation& point);
 
 namespace
 {
@@ -3840,6 +3841,105 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 				dropReason = "repaired";
 		}
 
+		// Re-route an active roam goal when the Team Director assigns this bot/squad to a
+		// different valid flank target (e.g. bot picked center flag at t=1 s before squads
+		// split onto Flank A/B at t=2 s, or its flank's refinery was built so the squad advances).
+		if (dropReason == nullptr && m_commanderMove.orderType == 0 && !hasActiveHumanCommanderOrder())
+		{
+			const int selfClient = engine->IndexOfEdict(m_pEdict);
+			const EmpiresTeamDirector::Board* board = EmpiresTeamDirectorBoard(team);
+			const EmpiresTeamDirector::Goal* dirGoal = board != nullptr ?
+				EmpiresTeamDirector::GoalForRoam(*board, selfClient) : nullptr;
+			const bool isRepairOrDefend = m_navGoal.type == NAVGOAL_REPAIR || m_navGoal.type == NAVGOAL_DEFEND;
+			if (!isRepairOrDefend && dirGoal != nullptr && dirGoal->entity > 0 &&
+				dirGoal->entity != m_navGoal.entity &&
+				(now - m_navGoal.start) >= EmpiresGoalRoam::kDirectorReassignMinAge)
+			{
+				const Vector curOrigin = getOrigin();
+				const float curDist = empiresNavGoalDistance2D(curOrigin, m_navGoal.origin);
+				if (curDist >= EmpiresGoalRoam::kDirectorReassignKeepNearDist)
+				{
+					const unsigned curBlockGen = RCBotNavMesh::BlockGeneration();
+					bool dirAvoided = false;
+					for (const EmpiresNavGoalAvoid& slot : m_navGoal.avoid)
+					{
+						if (slot.entity == dirGoal->entity && EmpiresGoalRoam::NoPathAvoidStillActive(
+							now, slot.until, slot.resetOnBlockGen, slot.blockGen, curBlockGen))
+						{
+							dirAvoided = true;
+							break;
+						}
+					}
+					bool dirValid = false;
+					edict_t* dirEdict = !dirAvoided ? INDEXENT(dirGoal->entity) : nullptr;
+					const char* dirCls = dirEdict != nullptr && !dirEdict->IsFree() ? dirEdict->GetClassName() : nullptr;
+					const Vector dirPos(dirGoal->pos[0], dirGoal->pos[1], dirGoal->pos[2]);
+					if (dirCls != nullptr && !isInsideEmpiresTurretThreat(dirPos) &&
+						(!RCBotNavMesh::IsLoaded() || RCBotNavMesh::CanReachComponent(curOrigin, dirPos)))
+					{
+						if (std::strcmp(dirCls, "emp_resource_point") == 0)
+						{
+							const Vector resOrg = CBotGlobals::entityOrigin(dirEdict);
+							bool hasOwnRef = false;
+							for (int idx = gpGlobals->maxClients + 1; idx < gpGlobals->maxEntities; ++idx)
+							{
+								edict_t* re = INDEXENT(idx);
+								const char* rcls = re != nullptr && !re->IsFree() ? re->GetClassName() : nullptr;
+								if (rcls == nullptr || std::strstr(rcls, "refinery") == nullptr ||
+									std::strstr(rcls, "physbox") != nullptr || std::strstr(rcls, "panel") != nullptr)
+									continue;
+								int rTeam = -1;
+								if (!readEmpiresEntityIntProperty(re, "m_iTeamNum", rTeam) || rTeam != team)
+									continue;
+								if (empiresNavGoalDistance2D(CBotGlobals::entityOrigin(re), resOrg) < 300.0f)
+								{
+									hasOwnRef = true;
+									break;
+								}
+							}
+							dirValid = !hasOwnRef;
+						}
+						else if (std::strcmp(dirCls, "emp_cap_point") == 0)
+						{
+							if (!EmpiresTeamDirectorIsFlagNoPath(team, dirGoal->entity, curBlockGen))
+							{
+								const CEmpiresMod* pMod = static_cast<const CEmpiresMod*>(CBotGlobals::getCurrentMod());
+								for (const CEmpiresMod::CapturePointObservation& pt : pMod->getCapturePoints())
+								{
+									if (pt.entityIndex != dirGoal->entity)
+										continue;
+									const bool capKnown = team == EMP_TEAM_NF ? pt.nfCappableKnown : pt.beCappableKnown;
+									const int capVal = team == EMP_TEAM_NF ? pt.nfCappable : pt.beCappable;
+									dirValid = (!capKnown || capVal != 0) &&
+										!(pt.teamOwnerKnown && pt.teamOwner == team) &&
+										EmpiresCapturePointOnMesh(pt);
+									break;
+								}
+							}
+						}
+						else if (EmpiresTeamIntelKnows(team, dirEdict))
+						{
+							int bTeam = -1, bHp = 0;
+							if (std::strncmp(dirCls, "emp_building_", 13) == 0 &&
+								readEmpiresEntityIntProperty(dirEdict, "m_iTeamNum", bTeam) && bTeam != team &&
+								readEmpiresEntityIntProperty(dirEdict, "m_iHealth", bHp) && bHp > 0)
+								dirValid = true;
+							else if ((std::strcmp(dirCls, "emp_imp_commander") == 0 ||
+								std::strcmp(dirCls, "emp_nf_commander") == 0) &&
+								EmpiresVehicleAlive(this, dirEdict))
+								dirValid = true;
+						}
+					}
+					if (EmpiresGoalRoam::ShouldReassignToDirectorGoal(
+						isRepairOrDefend, m_navGoal.entity, now - m_navGoal.start, curDist,
+						dirGoal->entity, dirValid))
+					{
+						dropReason = "director-reassigned";
+					}
+				}
+			}
+		}
+
 		if (dropReason != nullptr)
 		{
 			// Dropped right after the pick: the target was never valid; wait before the next pick so no
@@ -4594,34 +4694,83 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 		}
 	}
 
-	int tier = 0;
-	while (tier < NAVGOAL_TYPES && tiers[tier].empty())
-		++tier;
-	// Outside the defender share but nothing to attack (as_escort: NF cannot leave through the BE gate,
-	// the last of five NF bots stood at the spawn): guard the threatened flag like the others.
-	if (tier >= NAVGOAL_TYPES && defendFallback.entity > 0 && rcbot_empires_defend_fallback.GetBool())
+	const int selfIndex = engine->IndexOfEdict(m_pEdict);
+
+	// Team director flank/objective priority: when no commander order is active and no urgent
+	// repair or defend target exists, follow the Team Director's assigned flank goal directly
+	// so squads split onto separate nearest resource/flag targets from second 1 instead of
+	// piling onto a single capture point while waiting for commander orders.
+	bool directorPicked = false;
+	int directorTier = -1;
+	EmpiresNavGoalCandidate directorChoice{};
+	if (m_commanderMove.orderType == 0 && !hasActiveHumanCommanderOrder() &&
+		tiers[NAVGOAL_REPAIR].empty() && tiers[NAVGOAL_DEFEND].empty())
 	{
-		Vector spot;
-		if (pickEmpiresDefendSpot(defendFallback.origin, m_navGoal.picks % 2 == 0, spot))
+		if (const EmpiresTeamDirector::Board* board = EmpiresTeamDirectorBoard(team))
 		{
-			defendFallback.origin = spot;
-			defendFallback.distance = empiresNavGoalDistance2D(origin, spot);
+			const EmpiresTeamDirector::Goal* dirGoal = EmpiresTeamDirector::GoalForRoam(*board, selfIndex);
+			if (dirGoal != nullptr && dirGoal->entity > 0)
+			{
+				static const int kOffensiveTiers[] = {
+					NAVGOAL_CAPTURE, NAVGOAL_RESOURCE, NAVGOAL_BUILDING, NAVGOAL_COMMANDER
+				};
+				for (const int t : kOffensiveTiers)
+				{
+					for (const EmpiresNavGoalCandidate& cand : tiers[t])
+					{
+						if (cand.entity == dirGoal->entity)
+						{
+							directorPicked = true;
+							directorTier = t;
+							directorChoice = cand;
+							break;
+						}
+					}
+					if (directorPicked)
+						break;
+				}
+				if (directorPicked)
+				{
+					const int flank = (selfIndex > 0 && selfIndex < EmpiresTeamDirector::kMaxClients)
+						? board->flank[selfIndex] : EmpiresTeamDirector::FLANK_NONE;
+					RCBOT_DIAG("[RCBOT2] goal-roam director-pick userid=%d team=%d flank=%s type=%s entity=%d dist=%.0f\n",
+						userId, team, EmpiresTeamDirector::FlankName(flank),
+						empiresNavGoalTypeName(directorTier), directorChoice.entity, directorChoice.distance);
+				}
+			}
 		}
-		RCBOT_DIAG("[RCBOT2] goal-roam defend-fallback userid=%d team=%d entity=%d dist=%.0f\n",
-			userId, team, defendFallback.entity, defendFallback.distance);
-		tiers[NAVGOAL_DEFEND].push_back(defendFallback);
-		tier = NAVGOAL_DEFEND;
 	}
-	if (tier >= NAVGOAL_TYPES)
+
+	int tier = directorPicked ? directorTier : 0;
+	if (!directorPicked)
 	{
-		m_navGoal.nextPick = now + kNavGoalNoneRetry;
-		RCBOT_DIAG("[RCBOT2] goal-roam none userid=%d team=%d reason=no-candidates\n", userId, team);
-		return false;
+		while (tier < NAVGOAL_TYPES && tiers[tier].empty())
+			++tier;
+		// Outside the defender share but nothing to attack (as_escort: NF cannot leave through the BE gate,
+		// the last of five NF bots stood at the spawn): guard the threatened flag like the others.
+		if (tier >= NAVGOAL_TYPES && defendFallback.entity > 0 && rcbot_empires_defend_fallback.GetBool())
+		{
+			Vector spot;
+			if (pickEmpiresDefendSpot(defendFallback.origin, m_navGoal.picks % 2 == 0, spot))
+			{
+				defendFallback.origin = spot;
+				defendFallback.distance = empiresNavGoalDistance2D(origin, spot);
+			}
+			RCBOT_DIAG("[RCBOT2] goal-roam defend-fallback userid=%d team=%d entity=%d dist=%.0f\n",
+				userId, team, defendFallback.entity, defendFallback.distance);
+			tiers[NAVGOAL_DEFEND].push_back(defendFallback);
+			tier = NAVGOAL_DEFEND;
+		}
+		if (tier >= NAVGOAL_TYPES)
+		{
+			m_navGoal.nextPick = now + kNavGoalNoneRetry;
+			RCBOT_DIAG("[RCBOT2] goal-roam none userid=%d team=%d reason=no-candidates\n", userId, team);
+			return false;
+		}
 	}
 
 	// Spread teammates: rank of this bot among living team members by index.
 	int rank = 0;
-	const int selfIndex = engine->IndexOfEdict(m_pEdict);
 	for (int client = 1; client < selfIndex && client <= gpGlobals->maxClients; ++client)
 	{
 		edict_t* pClient = INDEXENT(client);
@@ -4631,14 +4780,24 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 			++rank;
 	}
 
-	std::vector<EmpiresNavGoalCandidate>& candidates = tiers[tier];
-	std::sort(candidates.begin(), candidates.end(),
-		[](const EmpiresNavGoalCandidate& a, const EmpiresNavGoalCandidate& b)
-		{
-			return a.distance < b.distance;
-		});
-	const EmpiresNavGoalCandidate& choice =
-		candidates[(static_cast<unsigned>(rank) + m_navGoal.picks) % candidates.size()];
+	EmpiresNavGoalCandidate choice{};
+	int candidateCount = 1;
+	if (directorPicked)
+	{
+		choice = directorChoice;
+		candidateCount = static_cast<int>(tiers[tier].size());
+	}
+	else
+	{
+		std::vector<EmpiresNavGoalCandidate>& candidates = tiers[tier];
+		std::sort(candidates.begin(), candidates.end(),
+			[](const EmpiresNavGoalCandidate& a, const EmpiresNavGoalCandidate& b)
+			{
+				return a.distance < b.distance;
+			});
+		choice = candidates[(static_cast<unsigned>(rank) + m_navGoal.picks) % candidates.size()];
+		candidateCount = static_cast<int>(candidates.size());
+	}
 	++m_navGoal.picks;
 
 	if (!requestNavigation(choice.origin, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY,
@@ -4663,7 +4822,7 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 	RCBOT_DIAG("[RCBOT2] goal-roam pick userid=%d team=%d type=%s entity=%d class=%s pos=(%.0f %.0f %.0f) dist=%.0f rank=%d candidates=%d deadline=%.0f intel_hidden=%d\n",
 		userId, team, empiresNavGoalTypeName(tier), choice.entity, choice.className,
 		choice.origin.x, choice.origin.y, choice.origin.z, choice.distance, rank,
-		static_cast<int>(candidates.size()), m_navGoal.deadline - now, intelHiddenGoals);
+		candidateCount, m_navGoal.deadline - now, intelHiddenGoals);
 	return true;
 }
 

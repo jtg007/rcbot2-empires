@@ -137,6 +137,19 @@ void TestDeliveryClassificationAndStandoff()
 	PlayerProbeOffsets(true, duckZ);
 	Expect(standZ[1] > 44.0f, "standing head probe clears 44 HU railing");
 	Expect(duckZ[1] < standZ[1], "ducking head probe sits lower than standing");
+
+	// TODO 50: non-solid trigger / restrict map volumes (emp_rainbowroad_b4) never block fire-line.
+	Expect(ShouldIgnoreEntityClassForFireLine("emp_eng_restrict"), "ignore emp_eng_restrict");
+	Expect(ShouldIgnoreEntityClassForFireLine("emp_comm_restrict"), "ignore emp_comm_restrict");
+	Expect(ShouldIgnoreEntityClassForFireLine("trigger_push"), "ignore trigger_push");
+	Expect(ShouldIgnoreEntityClassForFireLine("trigger_hurt"), "ignore trigger_hurt");
+	Expect(ShouldIgnoreEntityClassForFireLine("emp_resource_point"), "ignore emp_resource_point");
+	Expect(ShouldIgnoreEntityClassForFireLine("emp_cap_point"), "ignore emp_cap_point");
+	Expect(ShouldIgnoreEntityClassForFireLine("emp_building_vehicle_physbox"), "ignore _physbox");
+	Expect(!ShouldIgnoreEntityClassForFireLine("worldspawn"), "worldspawn still blocks");
+	Expect(!ShouldIgnoreEntityClassForFireLine("emp_building_nf_barracks"), "buildings still block");
+	Expect(!ShouldIgnoreEntityClassForFireLine("emp_vehicle"), "vehicles still block");
+	Expect(!ShouldIgnoreEntityClassForFireLine("player"), "players not unconditionally ignored");
 }
 
 } // namespace

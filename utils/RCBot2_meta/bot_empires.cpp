@@ -13413,6 +13413,8 @@ bool CBotEmpires::handleEmpiresFollowHumanSquadLeader(const bool regroupOnly)
 		tooCloseToHuman;
 	if (needMove)
 	{
+		if (m_squad.humanFollowNextNav > now + 30.0f)
+			m_squad.humanFollowNextNav = 0.0f;
 		const bool idle = m_pSchedules->isEmpty() && !hasActiveNavigationIntent();
 		if (now >= m_squad.humanFollowNextNav &&
 			(idle || (desiredSpot - m_squad.humanFollowGoal).Length2D() > followProfile.repathDist))
@@ -13431,7 +13433,7 @@ bool CBotEmpires::handleEmpiresFollowHumanSquadLeader(const bool regroupOnly)
 				m_pSchedules->addFront(new CBotGotoOriginSched(desiredSpot));
 			}
 		}
-		return true;
+		return !m_pSchedules->isEmpty() || hasActiveNavigationIntent();
 	}
 
 	// Within offset formation of the human squadleader: Engineers repair/build structures right beside the human.
@@ -13518,6 +13520,24 @@ float s_botSquadPowerCooldownUntil[RCBOT_MAXPLAYERS] = {};
 float s_botFollowNextNavAt[RCBOT_MAXPLAYERS] = {};
 Vector s_botFollowLastGoal[RCBOT_MAXPLAYERS] = {};
 
+void ResetEmpiresSquadChatAndFollowStatics()
+{
+	for (auto& r : s_queuedSlRequests)
+		r = QueuedHumanSlRequest{};
+	for (auto& r : s_queuedReviveRequests)
+		r = QueuedHumanReviveRequest{};
+	for (auto& c : s_commVote)
+		c = CommVoteTracker{};
+	for (int i = 0; i < RCBOT_MAXPLAYERS; ++i)
+	{
+		s_botLastCommVoteEpoch[i] = 0;
+		s_botNextSquadPowerAt[i] = 0.0f;
+		s_botSquadPowerCooldownUntil[i] = 0.0f;
+		s_botFollowNextNavAt[i] = 0.0f;
+		s_botFollowLastGoal[i] = Vector(0.0f, 0.0f, 0.0f);
+	}
+}
+
 std::string trimLowerChat(const char* raw)
 {
 	std::string s;
@@ -13537,6 +13557,11 @@ std::string trimLowerChat(const char* raw)
 	return s;
 }
 } // namespace
+
+void EmpiresSquadTimersLevelReset()
+{
+	ResetEmpiresSquadChatAndFollowStatics();
+}
 
 bool EmpiresChatReviveBlocksHumanLeadHandoff(const int team, const int squad, const float now)
 {
@@ -13811,6 +13836,10 @@ bool CBotEmpires::handleEmpiresFollowBotSquadLeader(const bool regroupOnly)
 		return false;
 	if (distToLeader > 340.0f || (desiredSpot - origin).Length2D() > 200.0f)
 	{
+		// Defensive mapchange / curtime rollback guard (TODO 51): never leave a bot frozen
+		// behind a stale future timestamp from a previous map.
+		if (s_botFollowNextNavAt[entIdx] > now + 30.0f)
+			s_botFollowNextNavAt[entIdx] = 0.0f;
 		const bool idle = m_pSchedules->isEmpty() && !hasActiveNavigationIntent();
 		if (now >= s_botFollowNextNavAt[entIdx] &&
 			(idle || (desiredSpot - s_botFollowLastGoal[entIdx]).Length2D() > 260.0f))
@@ -13821,15 +13850,21 @@ bool CBotEmpires::handleEmpiresFollowBotSquadLeader(const bool regroupOnly)
 			m_pSchedules->freeMemory();
 			if (RCBotNavMesh::IsLoaded())
 			{
-				if (!requestNavigation(desiredSpot, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
+				// On narrow bridges/ramps (e.g. emp_rainbowroad_b4), a radial offset can fall off
+				// the walkable mesh; fall back to the leader's own position before giving up.
+				if (!requestNavigation(desiredSpot, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0) &&
+					!requestNavigation(leaderOrigin, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
+				{
 					return false;
+				}
 			}
 			else
 			{
 				m_pSchedules->addFront(new CBotGotoOriginSched(desiredSpot));
 			}
 		}
-		return true;
+		// Never block lower-priority tasks (goal-roam, build, repair) when no follow route is active.
+		return !m_pSchedules->isEmpty() || hasActiveNavigationIntent();
 	}
 	return false;
 }

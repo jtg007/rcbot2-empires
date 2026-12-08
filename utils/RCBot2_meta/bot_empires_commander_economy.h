@@ -1131,6 +1131,35 @@ inline NoSpotReason ClassifyNoSpotRejection(const NoSpotRejectionInput& in)
 	}
 	return NoSpotReason::None;
 }
+
+// Commander Engineer self-build gate for optional base refinery MG turrets (TODO 52):
+// - Never leave the CV when any other living field engineer exists on the team (a busy field
+//   engineer may already be walking to build that exact turret).
+// - Never leave the CV while own buildings are unfinished or Barracks is missing.
+// - For a truly solo commander (0 field engineers): when vehicles are enabled, wait until
+//   core base buildings exist (Radar, plus VehicleFactory if research is already unlocked);
+//   when vehicles are disabled (e.g. infantry-only / dev_turret.sh), allow turret self-build
+//   once research is unlocked or Radar stands.
+inline bool CanCommanderSelfBuildRefineryTurret(bool selfBuildEnabled, bool turretsEnabled,
+	int unfinishedOwnBuildings, int livingFieldEngineers, bool researchUnlocked,
+	bool vehiclesEnabled, int barracksCount, int radarCount, int vehicleFactoryCount)
+{
+	if (!selfBuildEnabled || !turretsEnabled)
+		return false;
+	if (unfinishedOwnBuildings > 0)
+		return false;
+	if (livingFieldEngineers > 0)
+		return false;
+	if (barracksCount < 1)
+		return false;
+	if (!vehiclesEnabled)
+		return researchUnlocked || radarCount >= 1;
+	if (radarCount < 1)
+		return false;
+	if (researchUnlocked && vehicleFactoryCount < 1)
+		return false;
+	return true;
+}
 }
 
 #endif

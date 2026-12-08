@@ -1944,16 +1944,35 @@ void CBotEmpires::tickTeamDirector()
 					taken = true;
 			const float dHome = Dist2D(r.spot, home);
 			const float dEnemy = Dist2D(r.spot, enemyCv);
-			float score = front ? ResourcePushScore(dHome, dEnemy) :
-				(homeKnown ? dHome : 0.0f);
-			// P1-b: on active outer flanks (A/B), allow own-half expansion points with FrontShare >= 0.20
-			// (e.g. emp_coast south lane at 0.34) as lower-ranked fallback so the flank keeps an objective.
-			if (front && score < 0.0f && board.flanks && dHome >= kLaneRefineryMinDist)
+			float score = -1.0f;
+			if (front && board.buildup)
 			{
-				const int rSide = flankOf(r.spot);
-				const float share = FrontShare(dHome, dEnemy);
-				if ((rSide == FLANK_A || rSide == FLANK_B) && share >= kLaneOwnHalfResourceMinShare)
-					score = 1.0f + (0.55f - share);
+				// Opening expansion: each flank takes its nearest unrefined resource point first
+				// (outside the base start refinery) so squads fan out logically right from start
+				// instead of skipping nearby nodes for far mid-map corners.
+				score = BuildupResourceScore(dHome, dEnemy, axisFraction(r.spot),
+					kLaneRefineryMinDist, kLaneOwnHalfFraction);
+				if (score < 0.0f)
+				{
+					const float midScore = ResourcePushScore(dHome, dEnemy);
+					if (midScore >= 0.0f)
+						score = 100000.0f + midScore;
+				}
+			}
+			else
+			{
+				score = front ? ResourcePushScore(dHome, dEnemy) :
+					(homeKnown ? dHome : 0.0f);
+				// P1-b: on active outer flanks (A/B), allow own-half expansion points with
+				// FrontShare >= kBuildupResourceMinShare as lower-ranked fallback so the flank
+				// keeps an objective even after buildup ends.
+				if (front && score < 0.0f && board.flanks && dHome >= kLaneRefineryMinDist)
+				{
+					const int rSide = flankOf(r.spot);
+					const float share = FrontShare(dHome, dEnemy);
+					if ((rSide == FLANK_A || rSide == FLANK_B) && share >= kBuildupResourceMinShare)
+						score = 1.0f + (0.55f - share);
+				}
 			}
 			Vector spot;
 			const float standoff = (std::max)(250.0f, rcbot_empires_ref_standoff.GetFloat());
