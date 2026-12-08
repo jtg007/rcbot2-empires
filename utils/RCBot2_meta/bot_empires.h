@@ -10,9 +10,14 @@
 #include "bot_empires_anti_vehicle.h"
 #include "bot_empires_build_request.h"
 #include "bot_empires_commander_economy.h"
+#include "bot_empires_engineer_surface.h"
 #include "bot_empires_placement_fallback.h"
 #include "bot_empires_vehicle_loadout.h"
 #include "bot_empires_vehicle_context_steer.h"
+#include "bot_empires_vehicle_push_contract.h"
+#include "bot_empires_vehicle_retreat.h"
+#include "bot_empires_vehicle_corridor.h"
+#include "bot_empires_vehicle_quarantine.h"
 #include "bot_empires_human_feel.h"
 #include "bot_empires_combat_relevance.h"
 #include "bot_empires_combat_telemetry.h"
@@ -226,7 +231,6 @@ struct EmpiresVehicleBrain
 	int vehicleIndex = -1;
 	int factoryIndex = -1;
 	bool buyInPlace = false;
-	bool wantJeep = false;
 	bool preserveCustomLoadout = false; // Wave 6: human Guard-assigned empty tank keeps custom weapons/armor/engine
 	int guardDriveAckVeh = -1;          // Wave 6: last vehicle entity index acknowledged with vocal Roger
 	float humanPassengerSince = 0.0f;   // Wave 6: when a human first entered passenger seat 1..7
@@ -483,7 +487,7 @@ struct EmpiresVehicleBrain
 	bool pushHoldKnown = false;
 	// Staged escalation at the hold (no target there): another hold spot, then drop the building for 60 s.
 	edict_t* pushHoldBuilding = nullptr;
-	float pushHoldIdleSince = 0.0f;
+	EmpiresVehiclePushContract::PushHoldEscalationState pushHoldState;
 	int pushHoldFails = 0;
 	Vector pushHoldBad[4] = {};
 	int pushHoldBadCount = 0;
@@ -589,6 +593,9 @@ struct EmpiresVehicleBrain
 	bool padDamageWaitLogged = false;
 	float nextRepairCall = 0.0f;
 	float retreatCooldownUntil = 0.0f;
+	EmpiresVehicleRetreat::ReverseRetreatState retreatCorridor;
+	EmpiresVehicleCorridor::CorridorReverseState corridorReverse;
+	EmpiresVehicleQuarantine::EncounterYieldState encounterYield;
 	// Engineer repairing a team vehicle (REPAIR_ASSIST).
 	MyEHandle assistVehicle;
 	float nextAssistNav = 0.0f;
@@ -669,6 +676,9 @@ public:
 	void tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx);
 	bool tickEmpiresVehicleRoute(EmpiresVehicleTickContext& ctx);
 	bool tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx);
+	EmpiresVehicleQuarantine::EncounterAction evaluateFriendlyVehicleEncounter(
+		const EmpiresVehicleTickContext& ctx, bool stuckFrontPeer,
+		int* outPeerIndex = nullptr, float* outNearestAhead = nullptr);
 	bool tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& ctx);
 	void tickEmpiresVehicleControls(EmpiresVehicleTickContext& ctx);
 	void tickEmpiresVehicleCombatFire(EmpiresVehicleTickContext& ctx);
@@ -914,13 +924,71 @@ public:
 		int escalations = 0;
 		bool requireSpot = false;
 		std::vector<Vector> badSpots;
+		std::uint32_t bannedSectorMask = 0;
+		std::uint8_t bannedFaceMask = 0;
+		int activeFace = -1;
+		int activeSector = -1;
 		float nextLog = 0.0f;
 		Vector kitAim = Vector(0.0f, 0.0f, 0.0f);
+		// Etappe B1 (3/3): Under-fire building shelter state (Barracks interior or leeward backside).
+		struct CoverRelocationState
+		{
+			EmpiresEngineerSurface::CoverShelterKind mode =
+				EmpiresEngineerSurface::CoverShelterKind::None;
+			bool sprintingToShelter = false;
+			bool doorwayPhase = false;
+			Vector doorAnchor = Vector(0.0f, 0.0f, 0.0f);
+			Vector interiorWaypoints[EmpiresEngineerSurface::kMaxInteriorWaypoints]{};
+			int interiorWaypointCount = 0;
+			int interiorWaypointIndex = 0;
+			Vector shelterSpot = Vector(0.0f, 0.0f, 0.0f);
+			Vector shelterAim = Vector(0.0f, 0.0f, 0.0f);
+			Vector threatOrigin = Vector(0.0f, 0.0f, 0.0f);
+			float threatValidUntil = 0.0f;
+			float shelterHoldUntil = 0.0f;
+			float nextEvalAt = 0.0f;
+			float sprintStartedAt = 0.0f;
+			void reset()
+			{
+				mode = EmpiresEngineerSurface::CoverShelterKind::None;
+				sprintingToShelter = false;
+				doorwayPhase = false;
+				doorAnchor = Vector(0.0f, 0.0f, 0.0f);
+				for (int i = 0; i < EmpiresEngineerSurface::kMaxInteriorWaypoints; ++i)
+					interiorWaypoints[i] = Vector(0.0f, 0.0f, 0.0f);
+				interiorWaypointCount = 0;
+				interiorWaypointIndex = 0;
+				shelterSpot = Vector(0.0f, 0.0f, 0.0f);
+				shelterAim = Vector(0.0f, 0.0f, 0.0f);
+				threatOrigin = Vector(0.0f, 0.0f, 0.0f);
+				threatValidUntil = 0.0f;
+				shelterHoldUntil = 0.0f;
+				nextEvalAt = 0.0f;
+				sprintStartedAt = 0.0f;
+			}
+		} cover;
+		void resetSectorState()
+		{
+			badSpots.clear();
+			bannedSectorMask = 0;
+			bannedFaceMask = 0;
+			activeFace = -1;
+			activeSector = -1;
+			cover.reset();
+		}
 	} m_buildAssign;
+	bool isPointShieldedFromThreat(const Vector& eyePos, const Vector& threatPos,
+		edict_t* ignoreThreat = nullptr) const;
+	bool resolveEmpiresBuildingCoverShelter(edict_t* building, const Vector& threatPos,
+		EmpiresEngineerSurface::ShelterResolutionResult& outResult);
+	bool tryStartEmpiresBuildCoverRelocation(edict_t* building, const Vector& threatPos,
+		const char* reason);
 	bool findEmpiresKitAim(edict_t* building, const Vector& eye, Vector& aim, bool keepAim = false,
 		bool insideBarracks = false) const;
 	bool findEmpiresBuildStandSpot(edict_t* building, Vector& spot,
-		const std::vector<Vector>* avoidSpots = nullptr) const;
+		const std::vector<Vector>* avoidSpots = nullptr,
+		std::uint32_t bannedSectorMask = 0, std::uint8_t bannedFaceMask = 0,
+		int* outFace = nullptr, int* outSector = nullptr) const;
 	void collectEmpiresBuildingHelperSpots(int buildingEnt, std::vector<Vector>& out);
 	bool isEmpiresUseBuildingActive(int buildingEnt, float now) const
 	{
@@ -1894,6 +1962,28 @@ private:
 		float approachLast = 0.0f;  // view-ray distance last frame while walking in
 		bool requireFullHealth = false;
 		bool progressLogged = false;
+		// Etappe B1 (2/3): Fire-proof repair contact & clip consumption tracking.
+		float noGainSince = 0.0f;
+		int lastKitClip = -1;
+		int clipDropCount = 0;
+		int directHitFrames = 0;
+		int lowClipHitFrames = 0;
+		int firingFrames = 0;
+		bool buildingTookDamage = false;
+		bool verifiedContact = false;
+		bool lastFailIneffectiveBeam = false;
+		void resetContactTracking(float nowTime = 0.0f)
+		{
+			noGainSince = nowTime;
+			lastKitClip = -1;
+			clipDropCount = 0;
+			directHitFrames = 0;
+			lowClipHitFrames = 0;
+			firingFrames = 0;
+			buildingTookDamage = false;
+			verifiedContact = false;
+			lastFailIneffectiveBeam = false;
+		}
 	} m_engRepairAction;
 	struct EmpiresEngineerBuildAction
 	{

@@ -211,6 +211,28 @@ inline void AssignRoles(const int* prev, int count, const RoleSplit& split, int*
 	AssignRoles(prev, nullptr, count, split, out);
 }
 
+// Apply goal availability and all-defend override to a computed RoleSplit (single source of truth
+// shared by tickTeamDirector and offline unit tests).
+inline RoleSplit ApplyGoalAvailabilityToSplit(RoleSplit split, int pushCount, int holdCount,
+	bool allDefend, int totalFree)
+{
+	if (pushCount == 0)
+	{
+		if (holdCount > 0)
+			split.hold += split.push;
+		else
+			split.defense += split.push;
+		split.push = 0;
+	}
+	if (allDefend)
+	{
+		split.defense = totalFree;
+		split.hold = 0;
+		split.push = 0;
+	}
+	return split;
+}
+
 // Kill-spawn rules (TODO 5.28 / Wave 1 fair-play): living bots never suicide/kill-spawn
 // in the open field (no disappearing into thin air for vf-buyer or base-defense).
 constexpr float kKillSpawnMinSaved = 3800.0f;     // spawn must be this much closer to the goal than the bot
@@ -816,6 +838,9 @@ inline float SectorOrderLeashRadius(int commandType, bool ownBotDirectorOrder, i
 // first). kBuildupMaxSeconds bounds it so a blocked lane never stops the push for good.
 constexpr float kBuildupMaxSeconds = 480.0f;
 constexpr float kLaneOwnHalfFraction = 0.55f; // base-axis share counted as the own half during build-up
+// Controlled frontline / bridgehead rally fraction along home -> enemyBase when buildup filters
+// out all enemy-half goals and no own-half objective remains (Etappe A1 4/4).
+constexpr float kBuildupRallyAxisFraction = 0.48f;
 inline int ForwardBarracksTarget(int laneCount)
 {
 	return laneCount >= 2 ? 2 : 0;
@@ -825,6 +850,94 @@ inline bool BuildupDone(int laneCount, int lanesWithRefinery, int forwardBarrack
 	if (laneCount <= 0 || sinceStart >= kBuildupMaxSeconds)
 		return true;
 	return lanesWithRefinery >= laneCount && forwardBarracks >= ForwardBarracksTarget(laneCount);
+}
+
+inline float AxisFraction2D(const float home[3], const float enemyBase[3], const float spot[3])
+{
+	const float ax = enemyBase[0] - home[0];
+	const float ay = enemyBase[1] - home[1];
+	const float len2 = ax * ax + ay * ay;
+	return len2 < 1.0f ? 0.0f : ((spot[0] - home[0]) * ax + (spot[1] - home[1]) * ay) / len2;
+}
+
+inline bool ComputeBuildupRallyPoint(const float home[3], const float enemyBase[3],
+	float outPos[3], float fraction = kBuildupRallyAxisFraction)
+{
+	const float dx = enemyBase[0] - home[0];
+	const float dy = enemyBase[1] - home[1];
+	const float dz = enemyBase[2] - home[2];
+	if (dx * dx + dy * dy < 250.0f * 250.0f)
+		return false;
+	float t = fraction;
+	if (t < 0.25f)
+		t = 0.25f;
+	else if (t > kLaneOwnHalfFraction)
+		t = kLaneOwnHalfFraction;
+	outPos[0] = home[0] + dx * t;
+	outPos[1] = home[1] + dy * t;
+	outPos[2] = home[2] + dz * t;
+	return true;
+}
+
+struct PushCandidateSummary
+{
+	int entity = -1;
+	float pos[3] = { 0.0f, 0.0f, 0.0f };
+	const char* kind = "";
+	float sortKey = 0.0f;
+};
+
+// Filter push candidates to the own half during buildup; if buildup would empty the push list
+// (e.g. map without flags and without own-half neutral resources, leaving only enemy-base),
+// synthesize one controlled frontline rally target on the own advance axis (<= kLaneOwnHalfFraction)
+// so combat bots stage at the bridgehead instead of collapsing into defense/cv or rushing solo into
+// the enemy main base.
+inline int FilterBuildupPushCandidates(PushCandidateSummary* candidates, int count, int capacity,
+	bool buildup, bool homeKnown, const float home[3], bool enemyKnown, const float enemyBase[3],
+	bool hasSnappedRally = false, const float* snappedRallyPos = nullptr)
+{
+	if (!buildup)
+		return count;
+	int kept = 0;
+	if (homeKnown && enemyKnown)
+	{
+		for (int i = 0; i < count; ++i)
+		{
+			if (AxisFraction2D(home, enemyBase, candidates[i].pos) <= kLaneOwnHalfFraction)
+				candidates[kept++] = candidates[i];
+		}
+	}
+	else
+	{
+		kept = count;
+	}
+	if (kept > 0 || capacity <= 0)
+		return kept;
+
+	float rally[3] = { 0.0f, 0.0f, 0.0f };
+	bool ok = false;
+	if (hasSnappedRally && snappedRallyPos != nullptr)
+	{
+		rally[0] = snappedRallyPos[0];
+		rally[1] = snappedRallyPos[1];
+		rally[2] = snappedRallyPos[2];
+		ok = true;
+	}
+	else if (homeKnown && enemyKnown)
+	{
+		ok = ComputeBuildupRallyPoint(home, enemyBase, rally, kBuildupRallyAxisFraction);
+	}
+	if (!ok)
+		return 0;
+
+	PushCandidateSummary& out = candidates[0];
+	out.entity = -1;
+	out.pos[0] = rally[0];
+	out.pos[1] = rally[1];
+	out.pos[2] = rally[2];
+	out.kind = "buildup-rally";
+	out.sortKey = 0.0f;
+	return 1;
 }
 
 // All-in base defense (user 29.11.): more than one enemy vehicle at the own CV while the CV is being hit, and only

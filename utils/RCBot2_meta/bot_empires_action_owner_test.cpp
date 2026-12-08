@@ -1095,6 +1095,212 @@ static void testMedicSeekWaitAndSquadSpatialMoveOwners()
 	}
 }
 
+static void testStationarySpecialWeaponsVsFootCombatOverlayAndCover()
+{
+	// Playtest 20261207 (Etappe A1): cleanly separate 66-Hz foot-combat overlays
+	// (rpgGuideActive / infantryGrenadeActive) from stationary special-weapon state
+	// machines (mortarActionActive / mineActionActive / turretRocketActive / scoutBinocularActive).
+	{
+		const PreemptionPlan pCover = ComputePreemptionPlan(EmpiresActionOwner::COVER, false, false);
+		assert(pCover.clearStationarySpecialWeapons);
+		assert(!pCover.clearFootCombatOverlays);
+		assert(!pCover.clearCover);
+
+		const PreemptionPlan pCmdMove = ComputePreemptionPlan(EmpiresActionOwner::COMMANDER_MOVE, false, false);
+		assert(pCmdMove.clearStationarySpecialWeapons);
+		assert(!pCmdMove.clearFootCombatOverlays);
+		assert(pCmdMove.clearCover);
+
+		const PreemptionPlan pVeh = ComputePreemptionPlan(EmpiresActionOwner::VEHICLE, false, false);
+		assert(pVeh.clearStationarySpecialWeapons);
+		assert(pVeh.clearFootCombatOverlays);
+
+		const PreemptionPlan pMortar = ComputePreemptionPlan(EmpiresActionOwner::MORTAR_OR_GUIDED_RPG, false, false);
+		assert(!pMortar.clearStationarySpecialWeapons);
+		assert(!pMortar.clearFootCombatOverlays);
+		assert(pMortar.clearCover);
+	}
+
+	// 1) Stationary mortar + hurt/COVER: conflict before preemption, deterministically
+	//    resolved by ClearCompetingEngineerModes(COVER) -> COVER sole owner, mortar aborted.
+	{
+		StateSnapshot s;
+		s.mortarActionActive = true;
+		s.coverScheduleActive = true;
+		const EvaluationResult before = Evaluate(s);
+		assert(before.hasConflict);
+		assert(before.owner == EmpiresActionOwner::MORTAR_OR_GUIDED_RPG);
+		assert(before.secondaryOwner == EmpiresActionOwner::COVER);
+
+		ClearCompetingEngineerModes(s, EmpiresActionOwner::COVER);
+		assert(!s.mortarActionActive);
+		assert(!HasStationarySpecialWeapon(s));
+		assert(s.coverScheduleActive);
+		const EvaluationResult after = Evaluate(s);
+		assert(!after.hasConflict);
+		assert(after.activeCount == 1);
+		assert(after.owner == EmpiresActionOwner::COVER);
+	}
+
+	// 2) All stationary special weapons (mortar, mine, turretRocket, scoutBinocular)
+	//    are deterministically preempted by COVER and COMMANDER_MOVE with 0 residual conflict.
+	for (int kind = 0; kind < 4; ++kind)
+	{
+		for (int targetOwnerIdx = 0; targetOwnerIdx < 2; ++targetOwnerIdx)
+		{
+			const EmpiresActionOwner nextOwner = targetOwnerIdx == 0
+				? EmpiresActionOwner::COVER
+				: EmpiresActionOwner::COMMANDER_MOVE;
+			StateSnapshot s;
+			if (kind == 0) s.mortarActionActive = true;
+			else if (kind == 1) s.mineActionActive = true;
+			else if (kind == 2) s.turretRocketActive = true;
+			else s.scoutBinocularActive = true;
+
+			assert(HasStationarySpecialWeapon(s));
+			assert(BlocksSquadSpatialMove(s));
+
+			ClearCompetingEngineerModes(s, nextOwner);
+			assert(!HasStationarySpecialWeapon(s));
+			if (nextOwner == EmpiresActionOwner::COVER)
+				s.coverScheduleActive = true;
+			else
+				s.commanderMoveActive = true;
+
+			const EvaluationResult r = Evaluate(s);
+			assert(!r.hasConflict);
+			assert(r.activeCount == 1);
+			assert(r.owner == nextOwner);
+		}
+	}
+
+	// 3) 66-Hz RPG / HE grenade overlay + COVER: overlay survives COVER preemption and rides
+	//    cleanly on top of COVER with 0 owner-conflict while any concurrent stationary weapon clears.
+	for (int which = 0; which < 2; ++which)
+	{
+		StateSnapshot s;
+		s.mortarActionActive = true;
+		s.mineActionActive = true;
+		if (which == 0)
+			s.rpgGuideActive = true;
+		else
+			s.infantryGrenadeActive = true;
+
+		ClearCompetingEngineerModes(s, EmpiresActionOwner::COVER);
+		s.coverScheduleActive = true;
+		assert(!HasStationarySpecialWeapon(s));
+		assert(HasFootCombatOverlay(s));
+		const EvaluationResult r = Evaluate(s);
+		assert(!r.hasConflict);
+		assert(r.activeCount == 1);
+		assert(r.owner == EmpiresActionOwner::COVER);
+		assert(r.footCombatOverlayActive);
+		assert(r.capabilities.requiresPrecisionPitch);
+		assert(!r.capabilities.allowsFootWeapons);
+		assert((r.capabilities.allowedButtonsMask & kAttack) != 0u);
+	}
+
+	// 4) Reverse direction: stationary mortar/mine preempting COVER clears coverScheduleActive.
+	{
+		StateSnapshot s;
+		s.coverScheduleActive = true;
+		ClearCompetingEngineerModes(s, EmpiresActionOwner::MORTAR_OR_GUIDED_RPG);
+		s.mortarActionActive = true;
+		assert(!s.coverScheduleActive);
+		const EvaluationResult r = Evaluate(s);
+		assert(!r.hasConflict);
+		assert(r.activeCount == 1);
+		assert(r.owner == EmpiresActionOwner::MORTAR_OR_GUIDED_RPG);
+	}
+}
+
+void testBuildCoverSprintAndShelteredRepairZeroConflictZeroClobber()
+{
+	// Etappe B1 (3/3): Under-fire cover relocation sprint inside BUILD_ASSIGNMENT ->
+	// arrival & continued eng_kit repair in Barracks interior / Leeward shelter.
+	// Must produce 0 owner-conflicts and 0 cmd-clobbers across both phases.
+
+	// 1) Preempting stale COVER / SKIRMISH when starting cover sprint leaves single owner.
+	{
+		StateSnapshot s;
+		s.enemyVisible = true;
+		s.coverScheduleActive = true;
+		s.skirmishPhase = 2;
+		s.engineerRepairActionActive = true;
+
+		ClearCompetingEngineerModes(s, EmpiresActionOwner::BUILD_ASSIGNMENT);
+		s.engineerRepairActionActive = false; // exterior repair pulse stopped cleanly before sprint
+		s.buildAssignStage = 1;
+		s.buildAssignCoverSprint = true;
+		s.combatEngaged = false;
+
+		assert(!s.coverScheduleActive);
+		assert(s.skirmishPhase == 0);
+		const EvaluationResult eval = Evaluate(s);
+		assert(!eval.hasConflict);
+		assert(eval.activeCount == 1);
+		assert(eval.owner == EmpiresActionOwner::BUILD_ASSIGNMENT);
+		assert(!eval.capabilities.allowsFootWeapons);
+		assert((eval.capabilities.allowedButtonsMask & kSpeed) != 0u);
+		assert((eval.capabilities.blockedButtonsMask & kSpeed) == 0u);
+
+		// Outgoing command sprinting forward with IN_SPEED produces 0 cmd-clobber.
+		CmdSnapshot before;
+		before.buttons = kForward | kSpeed;
+		before.forwardmove = 368.0f;
+		CmdSnapshot after = before;
+		after.buttons = ApplyFootSprintButton(
+			after.buttons, eval.capabilities, s.inVehicle, true, false, s.combatEngaged, after.forwardmove);
+		assert((after.buttons & kSpeed) != 0u);
+		const CmdClobberResult clobber = EvaluateCmdClobber(eval, s, before, after);
+		assert(!clobber.detected);
+	}
+
+	// 2) Arrived at shelter: sprint ends cleanly, eng_kit repairs from cover (stage 2 + repair pulse)
+	//    with 0 owner-conflict and 0 cmd-clobber.
+	{
+		StateSnapshot s;
+		s.enemyVisible = false;
+		s.buildAssignStage = 2;
+		s.buildAssignCoverSprint = false;
+		s.engineerRepairActionActive = true;
+
+		const EvaluationResult eval = Evaluate(s);
+		assert(!eval.hasConflict);
+		assert(eval.activeCount == 1);
+		assert(eval.owner == EmpiresActionOwner::BUILD_ASSIGNMENT);
+		assert(!eval.capabilities.allowsFootWeapons);
+		assert(eval.capabilities.requiresPrecisionPitch);
+		assert((eval.capabilities.allowedButtonsMask & kSpeed) == 0u);
+		assert((eval.capabilities.blockedButtonsMask & kSpeed) != 0u);
+		assert((eval.capabilities.allowedButtonsMask & kAttack) != 0u);
+
+		CmdSnapshot before;
+		before.buttons = kAttack;
+		before.forwardmove = 0.0f;
+		CmdSnapshot after = before;
+		after.buttons = ApplyFootSprintButton(
+			after.buttons, eval.capabilities, s.inVehicle, false, false, false, after.forwardmove);
+		assert((after.buttons & kSpeed) == 0u);
+		assert((after.buttons & kAttack) != 0u);
+		const CmdClobberResult clobber = EvaluateCmdClobber(eval, s, before, after);
+		assert(!clobber.detected);
+	}
+
+	// 3) Safety: if COVER ever overlapped with active buildAssignCoverSprint, Evaluate() surfaces
+	//    the conflict rather than masking it (proving our suppression in hurt() is real, not hidden).
+	{
+		StateSnapshot s;
+		s.buildAssignStage = 1;
+		s.buildAssignCoverSprint = true;
+		s.coverScheduleActive = true;
+		const EvaluationResult eval = Evaluate(s);
+		assert(eval.hasConflict);
+		assert(eval.activeCount == 2);
+		assert(eval.owner == EmpiresActionOwner::BUILD_ASSIGNMENT);
+	}
+}
+
 int main()
 {
 	testIdleAndBasicPriority();
@@ -1107,6 +1313,8 @@ int main()
 	testAngleNormalizationStationaryHandoverAndButtonMask();
 	testInfantryGrenadeAndRpgFootCombatOverlay();
 	testMedicSeekWaitAndSquadSpatialMoveOwners();
+	testStationarySpecialWeaponsVsFootCombatOverlayAndCover();
+	testBuildCoverSprintAndShelteredRepairZeroConflictZeroClobber();
 	std::puts("bot_empires_action_owner_test: PASS");
 	return 0;
 }

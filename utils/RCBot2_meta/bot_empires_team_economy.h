@@ -1,5 +1,7 @@
 #pragma once
 
+#include "bot_empires_team_director.h"
+
 // Shared money picture of one team (TODO 5.5a): the Commander publishes what it needs for
 // its next building/research (reserve); bots buying vehicles from the team pool leave that
 // much in it. Purchases paid from the buyer's own wages never touch the pool (RE
@@ -10,6 +12,17 @@ namespace EmpiresTeamEconomy
 constexpr int kTeams = 4;
 constexpr float kReserveLifetime = 15.0f;   // no fresh plan from a Commander = no reserve
 constexpr float kDefaultVehicleCost = 250.0f; // light tank, cannon+MG (runs 15:5x, 192/245)
+constexpr float kOpeningJeepReservationTtl = 30.0f; // short active-purchase TTL for the 1 team opening jeep
+
+// Central per-team opening-jeep purchase reservation (Etappe A1 3/4): replaces the
+// sticky per-bot wantJeep flag. At most 1 bot per team may hold an active claim during
+// its walk+buy window; the reservation expires immediately once any jeep exists or is bought.
+struct OpeningJeepReservation
+{
+	int ownerUserId = -1;
+	float expiresAt = 0.0f;
+	bool fulfilled = false;
+};
 
 struct TeamState
 {
@@ -20,6 +33,7 @@ struct TeamState
 	int pendingUser = -1;
 	float poolBefore = 0.0f;
 	float wagesBefore = 0.0f;
+	OpeningJeepReservation openingJeep;
 };
 
 inline TeamState& Team(int team)
@@ -32,6 +46,87 @@ inline void Reset()
 {
 	for (int i = 0; i < kTeams; ++i)
 		Team(i) = TeamState();
+}
+
+inline bool IsJeepChassis(int chassis)
+{
+	return chassis == 0 || chassis == 8;
+}
+
+inline void ResetOpeningJeepReservations()
+{
+	for (int i = 0; i < kTeams; ++i)
+		Team(i).openingJeep = OpeningJeepReservation();
+}
+
+// Immediately expire any active claim once a jeep already exists in the team.
+inline void InvalidateOpeningJeepIfFulfilled(TeamState& state, bool teamHasJeep)
+{
+	if (!teamHasJeep)
+		return;
+	state.openingJeep.fulfilled = true;
+	state.openingJeep.ownerUserId = -1;
+	state.openingJeep.expiresAt = 0.0f;
+}
+
+// Read-only probe: true if this bot is allowed to claim the single team opening-jeep slot.
+inline bool CanClaimOpeningJeep(const TeamState& state, int userId, float now,
+	bool openingWindowActive, bool teamHasJeep)
+{
+	if (!openingWindowActive || teamHasJeep || state.openingJeep.fulfilled || userId < 0)
+		return false;
+	if (state.openingJeep.ownerUserId < 0 || now >= state.openingJeep.expiresAt)
+		return true;
+	return state.openingJeep.ownerUserId == userId;
+}
+
+// Atomically claim the single team opening-jeep slot with a short active-purchase TTL.
+inline bool TryClaimOpeningJeep(TeamState& state, int userId, float now,
+	bool openingWindowActive, bool teamHasJeep, float ttl = kOpeningJeepReservationTtl)
+{
+	if (teamHasJeep)
+	{
+		InvalidateOpeningJeepIfFulfilled(state, true);
+		return false;
+	}
+	if (!CanClaimOpeningJeep(state, userId, now, openingWindowActive, false))
+		return false;
+	const float clampedTtl = ttl > 0.0f ? ttl : kOpeningJeepReservationTtl;
+	state.openingJeep.ownerUserId = userId;
+	state.openingJeep.expiresAt = now + clampedTtl;
+	return true;
+}
+
+// True only while this bot is the current active claimant, within TTL, and no jeep exists yet.
+inline bool HoldsOpeningJeepReservation(const TeamState& state, int userId, float now, bool teamHasJeep)
+{
+	if (teamHasJeep || state.openingJeep.fulfilled || userId < 0)
+		return false;
+	return state.openingJeep.ownerUserId == userId && now < state.openingJeep.expiresAt;
+}
+
+// Release an unfulfilled claim when the claimant dies, aborts, or resets before buying.
+inline void ReleaseOpeningJeepReservation(TeamState& state, int userId)
+{
+	if (userId >= 0 && state.openingJeep.ownerUserId == userId)
+	{
+		state.openingJeep.ownerUserId = -1;
+		state.openingJeep.expiresAt = 0.0f;
+	}
+}
+
+// Complete a team vehicle purchase: any bought jeep marks the team opening need fulfilled
+// immediately; any other completed buy by the claimant releases its claim.
+inline void CompleteOpeningJeepPurchase(TeamState& state, int userId, int boughtChassis)
+{
+	if (IsJeepChassis(boughtChassis))
+	{
+		state.openingJeep.fulfilled = true;
+		state.openingJeep.ownerUserId = -1;
+		state.openingJeep.expiresAt = 0.0f;
+		return;
+	}
+	ReleaseOpeningJeepReservation(state, userId);
 }
 
 inline void PublishReserve(TeamState& state, float reserve, float now)
@@ -73,6 +168,80 @@ inline bool DeferToRicherBuyer(float wages, float richestOther, float cost, floa
 	if (richestOther < 0.0f || wages >= cost || deferredFor >= maxDefer)
 		return false;
 	return richestOther >= wages + 10.0f;
+}
+
+// Single-source-of-truth eligibility contract for active live vehicle buyers at the VF
+// (Etappe A1): used BOTH for a bot's own purchase admission and for teammate filtering in
+// DeferToRicherBuyer, so an ineligible frontline bot (too far from VF or under enemy
+// sight/combat) can never block an eligible buyer standing at the VF.
+struct LiveVehicleBuyerCandidate
+{
+	bool alive = false;
+	bool freeForBuy = false;             // stage == NONE, no cooldowns, not engineer/commander-duty/in-vehicle/human-order
+	float vfDist = -1.0f;                // 2D distance to own Vehicle Factory
+	bool enemyInSightOrCombat = false;   // visible enemy, recent combat, or world-LOS threat
+	float buyReadyWaitSeconds = 0.0f;    // team wait duration for the 25 s far-buyer fallback
+	bool anotherBuyerOrCloserFree = false;
+	float wages = -1.0f;
+};
+
+inline bool IsLiveVehicleBuyerEligible(const LiveVehicleBuyerCandidate& candidate)
+{
+	if (!candidate.alive || !candidate.freeForBuy)
+		return false;
+	return EmpiresTeamDirector::CanStartLiveVehicleBuy(
+		candidate.vfDist,
+		candidate.enemyInSightOrCombat,
+		candidate.buyReadyWaitSeconds,
+		candidate.anotherBuyerOrCloserFree);
+}
+
+// Highest wages among teammates that satisfy IsLiveVehicleBuyerEligible().
+// Returns -1.0f (outBestIndex = -1) when no teammate is currently an eligible buyer.
+inline float RichestEligibleBuyerWages(const LiveVehicleBuyerCandidate* teammates,
+	int teammateCount, int* outBestIndex = nullptr)
+{
+	if (outBestIndex != nullptr)
+		*outBestIndex = -1;
+	if (teammates == nullptr || teammateCount <= 0)
+		return -1.0f;
+	float richest = -1.0f;
+	int bestIdx = -1;
+	for (int i = 0; i < teammateCount; ++i)
+	{
+		if (!IsLiveVehicleBuyerEligible(teammates[i]))
+			continue;
+		if (teammates[i].wages > richest)
+		{
+			richest = teammates[i].wages;
+			bestIdx = i;
+		}
+	}
+	if (outBestIndex != nullptr)
+		*outBestIndex = bestIdx;
+	return richest;
+}
+
+// Defer only when self is itself an eligible buyer and at least one teammate is ALSO
+// currently eligible under IsLiveVehicleBuyerEligible() with clearly higher wages.
+inline bool ShouldDeferToRicherEligibleBuyer(const LiveVehicleBuyerCandidate& self,
+	const LiveVehicleBuyerCandidate* teammates, int teammateCount,
+	float cost, float deferredFor, float maxDefer,
+	int* outRichestIndex = nullptr, float* outRichestWages = nullptr)
+{
+	if (outRichestIndex != nullptr)
+		*outRichestIndex = -1;
+	if (outRichestWages != nullptr)
+		*outRichestWages = -1.0f;
+	if (!IsLiveVehicleBuyerEligible(self))
+		return false;
+	int bestIdx = -1;
+	const float richest = RichestEligibleBuyerWages(teammates, teammateCount, &bestIdx);
+	if (outRichestIndex != nullptr)
+		*outRichestIndex = bestIdx;
+	if (outRichestWages != nullptr)
+		*outRichestWages = richest;
+	return DeferToRicherBuyer(self.wages, richest, cost, deferredFor, maxDefer);
 }
 
 // Price = what left the pool plus what left the wages. Pool income in between makes it

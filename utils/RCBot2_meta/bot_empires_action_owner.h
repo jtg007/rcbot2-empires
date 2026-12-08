@@ -177,6 +177,7 @@ struct StateSnapshot
 	// Engineer & special actions
 	bool barracksRepairActive = false;
 	int buildAssignStage = 0; // 0 none, 1 walking, >= 2 working on-site
+	bool buildAssignCoverSprint = false; // Etappe B1 (3/3): sprinting into barracks interior / leeward cover
 	bool engineerRepairActionActive = false;
 	int deployStage = 0; // 0 none, 1 walking, >= 2 placing
 	bool engineerBuildActionActive = false;
@@ -228,6 +229,26 @@ inline bool HasFootCombatOverlay(const StateSnapshot& snap)
 	return snap.rpgGuideActive || snap.infantryGrenadeActive;
 }
 
+// Stationary special-weapon state machines (mortar, turret/vehicle RPG lock, mine,
+// scout binoculars) own locomotion and cannot coexist with foot movement/cover modes.
+inline bool HasStationarySpecialWeapon(const StateSnapshot& snap)
+{
+	return snap.mortarActionActive || snap.turretRocketActive ||
+		snap.mineActionActive || snap.scoutBinocularActive;
+}
+
+// Exclusive foot-movement/combat modes on top of which 66-Hz weapon overlays
+// (guided RPG flight, Rifleman HE grenade lob) ride cleanly without conflict.
+inline bool AllowsFootCombatOverlay(EmpiresActionOwner owner)
+{
+	return owner == EmpiresActionOwner::MORTAR_OR_GUIDED_RPG ||
+		owner == EmpiresActionOwner::SQUAD_SPATIAL_MOVE ||
+		owner == EmpiresActionOwner::COMMANDER_MOVE ||
+		owner == EmpiresActionOwner::COVER ||
+		owner == EmpiresActionOwner::SKIRMISH_COMBAT ||
+		owner == EmpiresActionOwner::MEDIC_SEEK_WAIT;
+}
+
 inline bool IsSeatedOrFrozen(EmpiresActionOwner owner, const StateSnapshot& snap)
 {
 	return owner == EmpiresActionOwner::PREGAME_FREEZE ||
@@ -260,13 +281,29 @@ inline EmpiresActionCapabilities EffectiveCapabilities(EmpiresActionOwner owner,
 		}
 		break;
 	case EmpiresActionOwner::BUILD_ASSIGNMENT:
-		if (snap.buildAssignStage == 1 && !snap.engineerRepairActionActive)
+		if (snap.buildAssignCoverSprint && snap.buildAssignStage == 1 && !snap.engineerRepairActionActive)
+		{
+			// Etappe B1 (3/3): Under-fire cover relocation sprint to a verified barracks interior
+			// or leeward building backside. Legitimizes kSpeed and suppresses foot weapons so
+			// IN_SPEED runs cleanly with 0 owner-conflicts and 0 cmd-clobbers.
+			caps.allowsFootWeapons = false;
+			caps.requiresPrecisionPitch = false;
+			caps.allowedButtonsMask = kFootMove | kUse;
+			caps.blockedButtonsMask = kFootFire | kZoom;
+		}
+		else if (snap.buildAssignStage == 1 && !snap.engineerRepairActionActive)
 		{
 			// Walking to the build site: holster kit, return fire normally, no close pitch lock.
 			caps.allowsFootWeapons = true;
 			caps.requiresPrecisionPitch = false;
 			caps.allowedButtonsMask |= kFootFire;
 			caps.blockedButtonsMask &= ~kFootFire;
+		}
+		else if (snap.buildAssignStage >= 2 && snap.engineerRepairActionActive)
+		{
+			// Stationary on-site/sheltered kit repair: sprint ends cleanly once arrived.
+			caps.allowedButtonsMask &= ~kSpeed;
+			caps.blockedButtonsMask |= kSpeed;
 		}
 		break;
 	case EmpiresActionOwner::DEPLOYABLE_PLACE:
@@ -391,8 +428,7 @@ inline EvaluationResult Evaluate(const StateSnapshot& snap)
 	// are 66-Hz aim/trigger overlays applied in beforePlayerCommand() that ride cleanly on
 	// top of foot movement modes (squad_spatial_move, commander_move, cover, skirmish,
 	// medic_seek_wait) when no stationary special-weapon state machine is active.
-	const bool stationarySpecialWeapon = snap.mortarActionActive ||
-		snap.turretRocketActive || snap.mineActionActive || snap.scoutBinocularActive;
+	const bool stationarySpecialWeapon = HasStationarySpecialWeapon(snap);
 	const bool footMoveOverlayOk = snap.squadSpatialMoveActive || snap.commanderMoveActive ||
 		snap.coverScheduleActive || snap.skirmishPhase != 0 ||
 		snap.healPatientWaiting || snap.seekMedicActive;
@@ -401,10 +437,11 @@ inline EvaluationResult Evaluate(const StateSnapshot& snap)
 	if (specialWeaponActive)
 		mask |= OwnerBit(EmpiresActionOwner::MORTAR_OR_GUIDED_RPG);
 
-	// Long-walk hurt cover (stage 1, > 450 HU from build site) intentionally pauses
-	// tickEmpiresBuildAssignment() while SCHED_GOOD_HIDE_SPOT runs; on-site build work (stage >= 2)
-	// must never overlap with cover.
-	if (snap.buildAssignStage > 0 && !(snap.buildAssignStage == 1 && snap.coverScheduleActive))
+	// Long-walk hurt cover (stage 1, > 450 HU from build site, not sprinting to building shelter)
+	// intentionally pauses tickEmpiresBuildAssignment() while SCHED_GOOD_HIDE_SPOT runs; on-site
+	// build work (stage >= 2) and active cover-sprint relocation must never overlap with cover.
+	if (snap.buildAssignStage > 0 &&
+		!(snap.buildAssignStage == 1 && !snap.buildAssignCoverSprint && snap.coverScheduleActive))
 		mask |= OwnerBit(EmpiresActionOwner::BUILD_ASSIGNMENT);
 
 	if (snap.turretRefineryActive)
@@ -654,14 +691,19 @@ inline PreemptionPlan ComputePreemptionPlan(EmpiresActionOwner newOwner,
 	p.clearSquadSpatialMove = (newOwner != EmpiresActionOwner::SQUAD_SPATIAL_MOVE);
 	p.clearCommanderMove = (newOwner == EmpiresActionOwner::SQUAD_SPATIAL_MOVE);
 	p.clearMedicSeekWait = (newOwner != EmpiresActionOwner::MEDIC_SEEK_WAIT);
-	p.clearFootCombatOverlays = (newOwner != EmpiresActionOwner::MORTAR_OR_GUIDED_RPG);
-	p.clearStationarySpecialWeapons = p.clearFootCombatOverlays &&
-		(newOwner == EmpiresActionOwner::VEHICLE ||
-		 newOwner == EmpiresActionOwner::COMMANDER_CV_ENTRY ||
-		 newOwner == EmpiresActionOwner::LAWLIET_RUSH ||
-		 newOwner == EmpiresActionOwner::BARRACKS_REPAIR ||
-		 newOwner == EmpiresActionOwner::COVER ||
-		 newOwner == EmpiresActionOwner::NONE);
+	// Separate 66-Hz foot-combat overlays (guided RPG flight, Rifleman HE lob) from
+	// stationary special-weapon state machines (mortar, mine, turret/vehicle RPG, binoculars):
+	// foot movement/cover modes preserve active 66-Hz overlays while deterministically
+	// preempting stationary special weapons.
+	p.clearFootCombatOverlays = !AllowsFootCombatOverlay(newOwner);
+	p.clearStationarySpecialWeapons =
+		newOwner == EmpiresActionOwner::VEHICLE ||
+		newOwner == EmpiresActionOwner::COMMANDER_CV_ENTRY ||
+		newOwner == EmpiresActionOwner::LAWLIET_RUSH ||
+		newOwner == EmpiresActionOwner::BARRACKS_REPAIR ||
+		newOwner == EmpiresActionOwner::COMMANDER_MOVE ||
+		newOwner == EmpiresActionOwner::COVER ||
+		newOwner == EmpiresActionOwner::NONE;
 	p.clearSkirmish =
 		newOwner == EmpiresActionOwner::VEHICLE ||
 		newOwner == EmpiresActionOwner::COMMANDER_CV_ENTRY ||
@@ -723,7 +765,10 @@ inline void ClearCompetingEngineerModes(StateSnapshot& snap, EmpiresActionOwner 
 		snap.deconstructAttacking = false;
 	}
 	if (p.clearBuildAssignment)
+	{
 		snap.buildAssignStage = 0;
+		snap.buildAssignCoverSprint = false;
+	}
 	if (p.clearEngineerRepairAction)
 		snap.engineerRepairActionActive = false;
 	if (p.clearObjectiveAttack)
@@ -747,6 +792,7 @@ inline void ClearCompetingEngineerModes(StateSnapshot& snap, EmpiresActionOwner 
 	{
 		snap.mortarActionActive = false;
 		snap.turretRocketActive = false;
+		snap.mineActionActive = false;
 		snap.scoutBinocularActive = false;
 	}
 	if (p.clearSkirmish)
@@ -781,6 +827,11 @@ inline bool BlocksSquadSpatialMove(const StateSnapshot& snap)
 	StateSnapshot probe = snap;
 	probe.squadSpatialMoveActive = false;
 	ClearCompetingEngineerModes(probe, EmpiresActionOwner::SQUAD_SPATIAL_MOVE);
+	if (AllowsFootCombatOverlay(EmpiresActionOwner::SQUAD_SPATIAL_MOVE))
+	{
+		probe.rpgGuideActive = false;
+		probe.infantryGrenadeActive = false;
+	}
 	return Evaluate(probe).owner != EmpiresActionOwner::NONE;
 }
 

@@ -538,8 +538,9 @@ bool CBotEmpires::findEmpiresEngineerNearbySupportTarget(
 				continue;
 			const Vector collisionOrigin = pCollision->GetCollisionOrigin();
 			const Vector mins = pCollision->OBBMins();
-			const float floorDelta = getOrigin().z - (collisionOrigin.z + mins.z);
-			if (floorDelta > 100.0f || floorDelta < -100.0f)
+			const float floorDelta = getOrigin().z - collisionOrigin.z;
+			if (floorDelta > EmpiresEngineerSurface::kMaxStandSpotRise ||
+				floorDelta < -EmpiresEngineerSurface::kMaxStandSpotDrop)
 				continue;
 			const matrix3x4_t& toWorld = pCollision->CollisionToWorldTransform();
 			Vector localEye, closest;
@@ -591,9 +592,11 @@ bool CBotEmpires::findEmpiresEngineerNearbySupportTarget(
 		const Vector collisionOrigin = pCollision->GetCollisionOrigin();
 		const Vector mins = pCollision->OBBMins();
 		// Only from the building's own floor: the repair walks straight in, which
-		// fails from a storey above (as_escort turret 292 from z -24, base -255).
-		const float floorDelta = getOrigin().z - (collisionOrigin.z + mins.z);
-		if (floorDelta > 100.0f || floorDelta < -100.0f)
+		// fails from a storey above or a +80 HU roof/strut ledge (as_escort turret 292,
+		// Rainbowroad BE-Rax #195 z=336).
+		const float floorDelta = getOrigin().z - collisionOrigin.z;
+		if (floorDelta > EmpiresEngineerSurface::kMaxStandSpotRise ||
+			floorDelta < -EmpiresEngineerSurface::kMaxStandSpotDrop)
 			continue;
 		// Distance to the building's box, not its centre: a radar is up to 384 wide, so an engineer at its wall
 		// stood 460-570 from the centre and never took over (Canyon 15v15 29.11.: NF engineers arrived at the
@@ -2653,11 +2656,26 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 	const bool topShotParentKnown = topShotHit != nullptr &&
 		readEmpiresWeaponHandleProperty(topShotHit, "m_hParent",
 			topShotParent);
-	const ICollideable* barracksCollision = pBuilding == m_engRepairAction.barracks.get() ?
+	const bool insideTargetBarracks =
+		(pBuilding == m_engRepairAction.barracks.get()) ||
+		(m_buildAssign.stage > 0 && m_buildAssign.building.get() == pBuilding &&
+		 m_buildAssign.cover.mode == EmpiresEngineerSurface::CoverShelterKind::BarracksInterior &&
+		 !m_buildAssign.cover.sprintingToShelter) ||
+		(EmpiresBuildingExit::IsBarracksClassName(pBuilding->GetClassName()) &&
+		 pBuilding->GetCollideable() != nullptr &&
+		 InsideBarracks(*pBuilding->GetCollideable(), getOrigin()));
+	const ICollideable* barracksCollision = insideTargetBarracks ?
 		pBuilding->GetCollideable() : nullptr;
 	Vector kitAim = m_buildAssign.kitAim;
+	if (m_engRepairAction.frames <= 1 && insideTargetBarracks &&
+		m_buildAssign.stage > 0 && m_buildAssign.building.get() == pBuilding &&
+		m_buildAssign.cover.shelterAim.LengthSqr() > 1.0f)
+	{
+		kitAim = m_buildAssign.cover.shelterAim;
+	}
 	const bool kitAimFound = findEmpiresKitAim(pBuilding, eye, kitAim,
-		m_engRepairAction.frames > 1, barracksCollision != nullptr);
+		m_engRepairAction.frames > 1 || (insideTargetBarracks && kitAim.LengthSqr() > 1.0f),
+		barracksCollision != nullptr);
 	m_buildAssign.kitAim = kitAim;
 	if (kitAimFound)
 	{
@@ -2930,6 +2948,8 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 	{
 		m_engRepairAction.state =
 			EmpiresEngineerRepairActionState::REPAIRING;
+		m_engRepairAction.noGainSince = now;
+		m_engRepairAction.lastKitClip = kitClipKnown ? kitClip : -1;
 		if (logger != nullptr)
 		{
 			logger->Log(LogLevel::INFO,
@@ -3000,8 +3020,14 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 		return;
 	}
 
-	if (barracksCollision != nullptr && health < m_engRepairAction.healthLast)
+	// Track enemy damage against ANY repaired building (not just barracks) so
+	// repairing back up after incoming fire is recognized as live progress.
+	if (health < m_engRepairAction.healthLast)
+	{
+		m_engRepairAction.buildingTookDamage = true;
 		m_engRepairAction.healthLast = health;
+	}
+	bool healthIncreasedNow = false;
 	if (health > m_engRepairAction.healthLast)
 	{
 		if (logger != nullptr)
@@ -3012,6 +3038,13 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 				health - m_engRepairAction.healthLast);
 		m_engRepairAction.healthLast = health;
 		m_engRepairAction.progressLogged = true;
+		m_engRepairAction.noGainSince = now;
+		m_engRepairAction.clipDropCount = 0;
+		m_engRepairAction.directHitFrames = 0;
+		m_engRepairAction.lowClipHitFrames = 0;
+		m_engRepairAction.firingFrames = 0;
+		m_engRepairAction.verifiedContact = true;
+		healthIncreasedNow = true;
 		// Building to full health takes longer than one window; progress keeps it open.
 		if (m_engRepairAction.requireFullHealth)
 		{
@@ -3019,9 +3052,11 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 			const float scale = rate < 0.99f ? (1.0f / (std::max)(0.2f, rate)) : 1.0f;
 			m_engRepairAction.deadline = now + 12.0f * scale;
 		}
+		if (m_buildAssign.stage > 0 && m_buildAssign.building.get() == pBuilding)
+			m_buildAssign.progressAt = engine->Time();
 	}
 
-	if (health > m_engRepairAction.healthBefore &&
+	if ((health > m_engRepairAction.healthBefore || health >= maxHealth) &&
 		(!m_engRepairAction.requireFullHealth || health >= maxHealth))
 	{
 		m_pButtons->letGo(IN_ATTACK);
@@ -3036,12 +3071,6 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 		m_engRepairAction.state =
 			EmpiresEngineerRepairActionState::COMPLETE;
 		m_engRepairAction.requireFullHealth = false;
-		return;
-	}
-
-	if (now >= m_engRepairAction.deadline)
-	{
-		failEmpiresEngineerRepairAction("repair-health-did-not-increase");
 		return;
 	}
 
@@ -3060,14 +3089,87 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 			RCBOT_DIAG("[RCBOT2] engineer-repair deselect userid=%d item=%d building=%d\n",
 				engine->GetPlayerUserId(m_pEdict), selectedItem, m_engRepairAction.buildingIndex);
 		}
+		if (now >= m_engRepairAction.deadline)
+		{
+			m_engRepairAction.lastFailIneffectiveBeam = true;
+			failEmpiresEngineerRepairAction("repair-health-did-not-increase");
+		}
 		return;
 	}
 
 	// The kit's normal primary path is a held attack; the engine controls the
 	// actual repair cadence and resource consumption. Wave 3 (Task 6): EngiBots
 	// duty-cycle PrimaryAttack according to rcbot_empires_engibot_build_rate.
-	if (EmpiresIsEngibot(m_pEdict) &&
-		!EmpiresTeamDirector::EngibotBuildDutyActive(now, rcbot_empires_engibot_build_rate.GetFloat()))
+	const bool engibotDutyOff = EmpiresIsEngibot(m_pEdict) &&
+		!EmpiresTeamDirector::EngibotBuildDutyActive(now, rcbot_empires_engibot_build_rate.GetFloat());
+	if (!engibotDutyOff)
+	{
+		const bool isMapObj = EmpiresEngineerSurface::ClassifyBuildingSurfaceKind(
+			pBuilding->GetClassName()) == EmpiresEngineerSurface::BuildingSurfaceKind::MapObject;
+		const bool currentRayHitsBuilding =
+			((viewRayHit == pBuilding) || (isMapObj && kitAimFound)) &&
+			viewRayFraction >= 0.0f &&
+			viewHitDistance <= EmpiresEngineerSurface::kKitHitMaxDist;
+
+		++m_engRepairAction.firingFrames;
+		if (currentRayHitsBuilding)
+			++m_engRepairAction.directHitFrames;
+		if (kitClipKnown)
+		{
+			if (m_engRepairAction.lastKitClip >= 0 && kitClip < m_engRepairAction.lastKitClip)
+				++m_engRepairAction.clipDropCount;
+			if (currentRayHitsBuilding && kitClip <= 2)
+				++m_engRepairAction.lowClipHitFrames;
+			m_engRepairAction.lastKitClip = kitClip;
+		}
+
+		EmpiresEngineerSurface::RepairContactObservation obs;
+		obs.healthIncreased = healthIncreasedNow;
+		obs.buildingTookDamage = m_engRepairAction.buildingTookDamage;
+		obs.currentRayHitsBuilding = currentRayHitsBuilding;
+		obs.firingFrames = m_engRepairAction.firingFrames;
+		obs.directHitFrames = m_engRepairAction.directHitFrames;
+		obs.clipDropCount = m_engRepairAction.clipDropCount;
+		obs.lowClipHitFrames = m_engRepairAction.lowClipHitFrames;
+		obs.currentClip = kitClipKnown ? kitClip : -1;
+		obs.deadlineReached = (now >= m_engRepairAction.deadline);
+		obs.elapsedNoGainSeconds = m_engRepairAction.approachLast > 0.0f ? 0.0f :
+			(std::max)(0.0f, now - m_engRepairAction.noGainSince);
+
+		const EmpiresEngineerSurface::RepairProgressVerdict verdict =
+			EmpiresEngineerSurface::EvaluateRepairContact(obs);
+		if (verdict == EmpiresEngineerSurface::RepairProgressVerdict::ActiveRepairUnderFire)
+		{
+			const float rate = EmpiresIsEngibot(m_pEdict) ? rcbot_empires_engibot_build_rate.GetFloat() : 1.0f;
+			const float scale = rate < 0.99f ? (1.0f / (std::max)(0.2f, rate)) : 1.0f;
+			m_engRepairAction.deadline = (std::max)(m_engRepairAction.deadline, now + 8.0f * scale);
+			m_engRepairAction.noGainSince = now;
+			m_engRepairAction.clipDropCount = 0;
+			m_engRepairAction.directHitFrames = 0;
+			m_engRepairAction.lowClipHitFrames = 0;
+			m_engRepairAction.firingFrames = 0;
+			m_engRepairAction.verifiedContact = true;
+			if (m_buildAssign.stage > 0 && m_buildAssign.building.get() == pBuilding)
+				m_buildAssign.progressAt = engine->Time();
+			RCBOT_DIAG("[RCBOT2] engineer-repair active-under-fire userid=%d building=%d health=%d/%d clip=%d\n",
+				engine->GetPlayerUserId(m_pEdict), m_engRepairAction.buildingIndex,
+				health, maxHealth, kitClipKnown ? kitClip : -1);
+		}
+		else if (verdict == EmpiresEngineerSurface::RepairProgressVerdict::IneffectiveBeamStall)
+		{
+			m_engRepairAction.lastFailIneffectiveBeam = true;
+			failEmpiresEngineerRepairAction("repair-health-did-not-increase");
+			return;
+		}
+	}
+	else if (now >= m_engRepairAction.deadline)
+	{
+		m_engRepairAction.lastFailIneffectiveBeam = true;
+		failEmpiresEngineerRepairAction("repair-health-did-not-increase");
+		return;
+	}
+
+	if (engibotDutyOff)
 	{
 		m_pButtons->letGo(IN_ATTACK);
 		m_iButtons &= ~IN_ATTACK;

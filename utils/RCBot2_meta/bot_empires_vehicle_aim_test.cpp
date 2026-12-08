@@ -1,5 +1,7 @@
-// Offline unit tests for bot_empires_vehicle_aim.h (TODO 3.21 / 3.21a / 3.10f).
+// Offline unit tests for bot_empires_vehicle_aim.h (TODO 3.21 / 3.21a / 3.10f)
+// and bot_empires_vehicle_push_contract.h (Etappe A3).
 #include "bot_empires_vehicle_aim.h"
+#include "bot_empires_vehicle_push_contract.h"
 
 #include <cmath>
 #include <cstdio>
@@ -381,6 +383,474 @@ int main()
 			"AP5-2 minimum APC clearance half clamps to 80 HU");
 		Expect(Near(ApcParkClearanceHalf(320.0f), 140.0f, 0.5f),
 			"AP5-3 maximum APC clearance half clamps to 140 HU");
+	}
+
+	// Etappe A3 (1/2): Shared multi-point building sight & 3D aimpoint contract (Befund 2).
+	{
+		// Exact 3D segment-vs-AABB slab intersection simulating prop_static rock/cliff occluders.
+		auto segmentHitsAabb = [](const AimPoint3D& a, const AimPoint3D& b,
+			const AimPoint3D& bmin, const AimPoint3D& bmax) -> bool {
+			const float aCoord[3] = { a.x, a.y, a.z };
+			const float bCoord[3] = { b.x, b.y, b.z };
+			const float mn[3] = { bmin.x, bmin.y, bmin.z };
+			const float mx[3] = { bmax.x, bmax.y, bmax.z };
+			float tMin = 0.0f;
+			float tMax = 1.0f;
+			for (int axis = 0; axis < 3; ++axis)
+			{
+				const float d = bCoord[axis] - aCoord[axis];
+				if (std::fabs(d) < 1e-6f)
+				{
+					if (aCoord[axis] < mn[axis] || aCoord[axis] > mx[axis])
+						return false;
+				}
+				else
+				{
+					float t1 = (mn[axis] - aCoord[axis]) / d;
+					float t2 = (mx[axis] - aCoord[axis]) / d;
+					if (t1 > t2)
+						std::swap(t1, t2);
+					tMin = (std::max)(tMin, t1);
+					tMax = (std::min)(tMax, t2);
+					if (tMin > tMax)
+						return false;
+				}
+			}
+			return tMax >= 0.0f && tMin <= 1.0f;
+		};
+
+		Expect(IsMultiPointBuildingClass("emp_building_imp_barracks") &&
+			IsMultiPointBuildingClass("emp_building_barracks") &&
+			IsMultiPointBuildingClass("emp_building_vehiclefactory"),
+			"A3-1 real building classes use multi-point OBB sight contract");
+		Expect(!IsMultiPointBuildingClass("emp_building_vehicle_physbox") &&
+			!IsMultiPointBuildingClass("emp_building_vehiclefactory_panel") &&
+			!IsMultiPointBuildingClass("emp_vehicle"),
+			"A3-1 physbox, panel, and vehicle classes excluded from building multi-point OBB");
+
+		// BE Barracks #703 footprint ([-560..+560] x [-378..+378] x [0..272]) on emp_crossroads.
+		BuildingAimObb rax;
+		rax.className = "emp_building_imp_barracks";
+		rax.originX = 2775.0f;
+		rax.originY = -2110.0f;
+		rax.originZ = -220.0f;
+		rax.yawDeg = 0.0f;
+		rax.obbMinX = -560.0f; rax.obbMaxX = 560.0f;
+		rax.obbMinY = -378.0f; rax.obbMaxY = 378.0f;
+		rax.obbMinZ = 0.0f;    rax.obbMaxZ = 272.0f;
+		rax.primaryCenter = { 2775.0f, -2110.0f, BuildingAimZ(rax.className, -220.0f, -220.0f, 52.0f) }; // z=-84
+		rax.hasPrimaryCenter = true;
+		rax.worldMinZ = -220.0f;
+		rax.worldMaxZ = 52.0f;
+		rax.hasWorldBounds = true;
+
+		const AimPoint3D cannonEye = { 2775.0f, -3110.0f, -80.0f }; // NF Heavy cannon height (~+140 HU)
+
+		// 1. Open line of sight -> Candidate 0 (EntityCenter) is always preferred.
+		AimPoint3D aimOut{};
+		int sectorOut = -1;
+		const bool openOk = SelectVisibleBuildingAimPoint(rax,
+			[](const AimPoint3D&) { return true; }, aimOut, &sectorOut);
+		Expect(openOk && sectorOut == BUILDING_AIM_CENTER &&
+			Near(aimOut.x, rax.primaryCenter.x) && Near(aimOut.y, rax.primaryCenter.y) &&
+			Near(aimOut.z, rax.primaryCenter.z),
+			"A3-2 open building prefers exact EntityCenter");
+
+		// 2. Low rock / prop_static blocks EntityCenter (z=-84), upper hull (z=-4) is free.
+		const AimPoint3D lowRockMin = { 2200.0f, -2700.0f, -220.0f };
+		const AimPoint3D lowRockMax = { 3350.0f, -2520.0f, -55.0f };
+		Expect(segmentHitsAabb(cannonEye, rax.primaryCenter, lowRockMin, lowRockMax),
+			"A3-3 setup sanity: low rock actually blocks EntityCenter");
+		const bool upperOk = SelectVisibleBuildingAimPoint(rax,
+			[&](const AimPoint3D& pt) { return !segmentHitsAabb(cannonEye, pt, lowRockMin, lowRockMax); },
+			aimOut, &sectorOut);
+		Expect(upperOk && sectorOut == BUILDING_AIM_UPPER_CENTER,
+			"A3-3 occluded EntityCenter with free upper hull acquires BUILDING_AIM_UPPER_CENTER");
+		Expect(!segmentHitsAabb(cannonEye, aimOut, lowRockMin, lowRockMax) &&
+			aimOut.z > rax.primaryCenter.z + 20.0f && aimOut.z <= rax.worldMaxZ - 16.0f,
+			"A3-3 returned aim point clears the rock and stays inset below roof edge");
+
+		// 3. Tall prop_static pillar (200 HU wide halfway -> ~488 HU shadow on barracks) blocks both
+		//    EntityCenter and upper center, while the lateral halves remain exposed.
+		const AimPoint3D pillarMin = { 2675.0f, -2700.0f, -220.0f };
+		const AimPoint3D pillarMax = { 2875.0f, -2520.0f, 300.0f };
+		Expect(segmentHitsAabb(cannonEye, rax.primaryCenter, pillarMin, pillarMax),
+			"A3-4 setup sanity: tall pillar blocks EntityCenter");
+		const bool sideOk = SelectVisibleBuildingAimPoint(rax,
+			[&](const AimPoint3D& pt) { return !segmentHitsAabb(cannonEye, pt, pillarMin, pillarMax); },
+			aimOut, &sectorOut);
+		Expect(sideOk && (sectorOut == BUILDING_AIM_MID_POS_X || sectorOut == BUILDING_AIM_MID_NEG_X),
+			"A3-4 tall center pillar falls back to visible inward-inset side OBB sector");
+		const float localAimX = aimOut.x - rax.originX;
+		const float localAimY = aimOut.y - rax.originY;
+		Expect(!segmentHitsAabb(cannonEye, aimOut, pillarMin, pillarMax) &&
+			std::fabs(localAimX) >= 40.0f && std::fabs(localAimX) <= (rax.obbMaxX - 48.0f) &&
+			std::fabs(localAimY) <= (rax.obbMaxY - 48.0f),
+			"A3-4 side aim point clears pillar and stays >= 48 HU inside building OBB wall");
+
+		// 4. Completely occluded building behind wide/tall prop_static wall -> rejected for BOTH
+		//    inSight and push-hold placement (same contract).
+		const AimPoint3D cliffMin = { 1800.0f, -2700.0f, -260.0f };
+		const AimPoint3D cliffMax = { 3800.0f, -2520.0f, 350.0f };
+		auto sightWithCliff = [&](const AimPoint3D& pt) {
+			return !segmentHitsAabb(cannonEye, pt, cliffMin, cliffMax);
+		};
+		const bool inSightBehindCliff = SelectVisibleBuildingAimPoint(rax, sightWithCliff, aimOut, &sectorOut);
+		const bool pushHoldBehindCliff = SelectVisibleBuildingAimPoint(rax, sightWithCliff, aimOut, &sectorOut);
+		Expect(!inSightBehindCliff && !pushHoldBehindCliff,
+			"A3-5 building fully occluded by prop_static is rejected by both inSight and push-hold");
+
+		// 5. Rotated 45-deg building OBB: every generated candidate lies strictly inside the rotated OBB
+		//    with inward safety margin (>= 48 HU from X/Y walls, >= 16 HU below roof).
+		BuildingAimObb rotRax = rax;
+		rotRax.yawDeg = 45.0f;
+		rotRax.hasPrimaryCenter = false;
+		BuildingAimCandidate rotCands[kMaxBuildingAimCandidates];
+		const int rotCount = BuildBuildingAimCandidates(rotRax, rotCands, kMaxBuildingAimCandidates);
+		Expect(rotCount == 10, "A3-6 full barracks OBB generates all 10 deterministic candidates");
+		const float cs = std::cos(45.0f * (3.14159265f / 180.0f));
+		const float sn = std::sin(45.0f * (3.14159265f / 180.0f));
+		bool allInsideRotated = true;
+		for (int i = 0; i < rotCount; ++i)
+		{
+			const float dx = rotCands[i].point.x - rotRax.originX;
+			const float dy = rotCands[i].point.y - rotRax.originY;
+			const float lx = dx * cs + dy * sn;
+			const float ly = -dx * sn + dy * cs;
+			const float lz = rotCands[i].point.z - rotRax.originZ;
+			if (lx < rotRax.obbMinX + 48.0f || lx > rotRax.obbMaxX - 48.0f ||
+				ly < rotRax.obbMinY + 48.0f || ly > rotRax.obbMaxY - 48.0f ||
+				lz < 0.0f || lz > rotRax.obbMaxZ - 16.0f)
+				allInsideRotated = false;
+		}
+		Expect(allInsideRotated, "A3-6 every rotated OBB candidate stays strictly inset inside building hull");
+
+		// 6. Repair pad stays on flat platform Z (never aims in empty air above crane arm), and
+		//    map refinery with deep below-ground bounds stays strictly above originZ and below roof.
+		BuildingAimObb pad;
+		pad.className = "emp_building_repairstation";
+		pad.originZ = 30.0f;
+		pad.obbMinX = -495.0f; pad.obbMaxX = 495.0f;
+		pad.obbMinY = -850.0f; pad.obbMaxY = 850.0f;
+		pad.obbMinZ = -2.0f;   pad.obbMaxZ = 304.0f;
+		BuildingAimCandidate padCands[kMaxBuildingAimCandidates];
+		const int padCount = BuildBuildingAimCandidates(pad, padCands, kMaxBuildingAimCandidates);
+		bool padAllLow = padCount == 5; // center + 4 horizontal platform sectors, no crane-arm sky points
+		for (int i = 0; i < padCount; ++i)
+			if (!Near(padCands[i].point.z, 58.0f, 0.5f))
+				padAllLow = false;
+		Expect(padAllLow, "A3-7 repair pad generates flat platform candidates without aiming at crane-arm air");
+
+		BuildingAimObb mapRef;
+		mapRef.className = "emp_building_refinery";
+		mapRef.originZ = -190.0f;
+		mapRef.obbMinX = -220.0f; mapRef.obbMaxX = 220.0f;
+		mapRef.obbMinY = -220.0f; mapRef.obbMaxY = 220.0f;
+		mapRef.obbMinZ = -136.0f; mapRef.obbMaxZ = 222.0f;
+		mapRef.worldMinZ = -326.0f; mapRef.worldMaxZ = 32.0f;
+		mapRef.hasWorldBounds = true;
+		BuildingAimCandidate refCands[kMaxBuildingAimCandidates];
+		const int refCount = BuildBuildingAimCandidates(mapRef, refCands, kMaxBuildingAimCandidates);
+		bool refAllValidZ = refCount == 10;
+		for (int i = 0; i < refCount; ++i)
+			if (refCands[i].point.z < mapRef.originZ || refCands[i].point.z > mapRef.worldMaxZ - 16.0f)
+				refAllValidZ = false;
+		Expect(refAllValidZ, "A3-8 below-ground map refinery keeps all aim candidates above ground and below roof");
+	}
+
+	// Etappe A3 (2/2): Unified push-hold arrival, handbrake & no-LoS escalation contract
+	// + 3-tank crowded push-spread anti-pingpong tests (Crossroads BE-Barracks #703 regression).
+	{
+		using namespace EmpiresVehiclePushContract;
+
+		// 1. Unified arrival radius contract: goalKind == 3 with verified pushHold matches goalKind == 2 (250 HU).
+		Expect(Near(StrategicGoalArriveRadius(2, false), kStandArriveRadius),
+			"A3-P2-1 front support arrive radius is 250 HU");
+		Expect(Near(StrategicGoalArriveRadius(3, true), kStandArriveRadius),
+			"A3-P2-1 pushHold arrive radius is 250 HU (not 600 HU)");
+		Expect(Near(StrategicGoalArriveRadius(3, false), kDefaultGoalArriveRadius),
+			"A3-P2-1 push without hold slot keeps 600 HU building standoff");
+		Expect(Near(StrategicGoalArriveRadius(4, false), kDefaultGoalArriveRadius),
+			"A3-P2-1 CV goal keeps 600 HU arrive radius");
+
+		// 2. Crossroads BE-Barracks #703 regression: 391 HU and 492 HU before (2775, -3110) must NOT
+		//    pull holdBrake while target == -1; and at EVERY distance in [0..900], holdBrake => escalation!
+		auto evalPush = [](bool pushHoldKnown, float dist, bool hasTarget, bool hasLoS, bool holdBrakeOn) {
+			PushHoldStateInput in;
+			in.goalKind = 3;
+			in.goalValid = true;
+			in.pushHoldKnown = pushHoldKnown;
+			in.holdBrakeEnabled = holdBrakeOn;
+			in.escalateEnabled = true;
+			in.hasTarget = hasTarget;
+			in.hasPushTargetLoS = hasLoS;
+			in.distToHoldGoal = dist;
+			return EvaluatePushHoldState(in);
+		};
+
+		const PushHoldStateResult at391 = evalPush(true, 391.0f, false, false, true);
+		const PushHoldStateResult at492 = evalPush(true, 492.0f, false, false, true);
+		Expect(!at391.holdBrake && !at492.holdBrake,
+			"A3-P2-2 Crossroads #703: tank at 391-492 HU before pushHold does NOT pull handbrake behind cover");
+
+		const PushHoldStateResult at240 = evalPush(true, 240.0f, false, false, true);
+		Expect(at240.holdBrake && at240.countNoLoSEscalation,
+			"A3-P2-2 arrived at pushHold (<250 HU) with noLoS engages holdBrake AND advances escalation");
+
+		bool deadCorridorFound = false;
+		for (int known = 0; known <= 1; ++known)
+		{
+			for (int d = 0; d <= 900; ++d)
+			{
+				const PushHoldStateResult r = evalPush(known != 0, static_cast<float>(d), false, false, true);
+				if (r.holdBrake && !r.countNoLoSEscalation)
+					deadCorridorFound = true;
+			}
+		}
+		Expect(!deadCorridorFound,
+			"A3-P2-3 zero dead corridor across 0..900 HU: whenever holdBrake engages at goalKind==3 with noLoS, escalation counts");
+
+		// Early stop with clear LoS / active target must NOT trigger no-LoS escalation.
+		const PushHoldStateResult shootingAt200 = evalPush(true, 200.0f, true, true, true);
+		Expect(!shootingAt200.holdBrake && !shootingAt200.countNoLoSEscalation,
+			"A3-P2-4 live target with clear LoS does not trigger push-hold no-LoS escalation");
+
+		// Even if holdBrake cvar is disabled, arriving inside pushHold radius with noLoS still escalates.
+		const PushHoldStateResult noBrakeAt200 = evalPush(true, 200.0f, false, false, false);
+		Expect(!noBrakeAt200.holdBrake && noBrakeAt200.countNoLoSEscalation,
+			"A3-P2-5 arrival inside pushHold radius with holdBrake cvar off still counts no-LoS escalation");
+
+		// Escalated search plan rotates closer and shifts sight sector deterministically.
+		const PushHoldSearchPlan plan0 = BuildPushHoldSearchPlan(5, 0);
+		const PushHoldSearchPlan plan1 = BuildPushHoldSearchPlan(5, 1);
+		Expect(plan1.ranges[0] < plan0.ranges[0] && plan1.minBuildingDist < plan0.minBuildingDist &&
+			plan1.startAngleIndex != plan0.startAngleIndex,
+			"A3-P2-6 stage-1 escalation rotates search plan closer and shifts angular sight sector");
+
+		// 3. Strict total order on PushSlotClaim (antisymmetry & transitivity).
+		{
+			PushSlotClaim primaryHolding{ 2, 103, 0, 0, 0, 10.0f, 5.0f, true, false };
+			PushSlotClaim primaryApproach{ 2, 101, 0, 0, 0, 10.0f, 1.0f, false, false };
+			PushSlotClaim crowdedFollower{ 2, 100, 0, 0, 0, 10.0f, 0.5f, true, true };
+			Expect(ClaimHasPriorityOver(primaryHolding, primaryApproach) &&
+				!ClaimHasPriorityOver(primaryApproach, primaryHolding),
+				"A3-P2-7 holding primary slot owner outranks approaching vehicle");
+			Expect(ClaimHasPriorityOver(primaryApproach, crowdedFollower) &&
+				!ClaimHasPriorityOver(crowdedFollower, primaryApproach),
+				"A3-P2-7 primary slot owner always outranks crowded fallback follower");
+			Expect(ClaimHasPriorityOver(primaryHolding, crowdedFollower),
+				"A3-P2-7 priority order is transitive across 3 claims");
+		}
+
+		// 4. 3-Tank Siege Test A: 3 open angular lanes, simultaneous arrival -> zero ping-pong!
+		{
+			struct SimTank
+			{
+				int vehicle = 0;
+				int slot = 0;
+				float x = 0.0f, y = 0.0f;
+				PushHoldEscalationState state;
+				int yields = 0;
+			};
+			const float slots[3][2] = {
+				{ 2775.0f, -3110.0f }, // S0 (0 deg)
+				{ 3350.0f, -2930.0f }, // S1 (+35 deg, > 500 HU from S0)
+				{ 2200.0f, -2930.0f }  // S2 (-35 deg, > 500 HU from S0 & S1)
+			};
+			PushSlotRegistry reg;
+			SimTank tanks[3];
+			for (int i = 0; i < 3; ++i)
+			{
+				tanks[i].vehicle = 101 + i;
+				tanks[i].slot = 0; // simultaneous initial collision on S0
+				tanks[i].x = slots[0][0];
+				tanks[i].y = slots[0][1];
+				tanks[i].state.RecordSpreadOrFallback(10.0f, false, true, false);
+				reg.Claim(2, tanks[i].vehicle, tanks[i].x, tanks[i].y, 0.0f, 10.0f, false, false, &tanks[i].state.claimedAt);
+			}
+			// Tick every 0.5 s for 20 s.
+			for (int step = 1; step <= 40; ++step)
+			{
+				const float now = 10.0f + step * 0.5f;
+				for (int i = 0; i < 3; ++i)
+				{
+					SimTank& tk = tanks[i];
+					const bool outranked = reg.HasHigherPriorityConflict(2, tk.vehicle, tk.x, tk.y,
+						false, tk.state.crowdedFallback, tk.state.claimedAt, now);
+					if (ShouldYieldForPushSpread(outranked, now, tk.state.spreadCooldownUntil))
+					{
+						++tk.yields;
+						reg.Release(tk.vehicle);
+						int picked = -1;
+						for (int s = 0; s < 3; ++s)
+						{
+							if (!reg.IsTakenForNewCandidate(2, tk.vehicle, slots[s][0], slots[s][1], now))
+							{
+								picked = s;
+								break;
+							}
+						}
+						if (picked >= 0)
+						{
+							tk.slot = picked;
+							tk.x = slots[picked][0];
+							tk.y = slots[picked][1];
+							tk.state.RecordSpreadOrFallback(now, false, true, true);
+						}
+					}
+					reg.Claim(2, tk.vehicle, tk.x, tk.y, 0.0f, now, false, tk.state.crowdedFallback, &tk.state.claimedAt);
+				}
+			}
+			Expect(tanks[0].slot == 0 && tanks[0].yields == 0,
+				"A3-P2-8 3-tank open siege: tie-break winner keeps S0 with 0 yields");
+			Expect(tanks[1].slot != tanks[0].slot && tanks[2].slot != tanks[0].slot &&
+				tanks[1].slot != tanks[2].slot && tanks[1].yields == 1 && tanks[2].yields == 1,
+				"A3-P2-8 3-tank open siege: neighbors spread once to distinct slots with zero ping-pong over 20 s");
+		}
+
+		// 5. 3-Tank Siege Test B (Crossroads narrow corridor): ONLY 1 initial slot (2775, -3110) exists
+		//    -> Tank 2 & Tank 3 land in fallback=crowded, NO LoS on Barracks #703.
+		//    Verify: zero eviction of Tank 1, no 0.5 s ping-pong, escalation timer NOT reset by crowded
+		//    re-checks, and ALL 3 tanks reach Stage 1 (~8-9 s) and Stage 2 give-up-building (~16-18 s).
+		{
+			struct SiegeTank
+			{
+				int vehicle = 0;
+				float holdX = 2775.0f;
+				float holdY = -3110.0f;
+				float distToHold = 0.0f;
+				float speed = 0.0f;
+				int fails = 0;
+				int stage1AtStep = -1;
+				int stage2AtStep = -1;
+				int spreadEvents = 0;
+				PushHoldEscalationState state;
+			};
+			PushSlotRegistry reg;
+			SiegeTank tanks[3];
+			tanks[0].vehicle = 101; tanks[0].distToHold = 180.0f; tanks[0].speed = 0.0f;  // Primary on S0
+			tanks[1].vehicle = 102; tanks[1].distToHold = 380.0f; tanks[1].speed = 10.0f; // Queued behind Tank 1
+			tanks[2].vehicle = 103; tanks[2].distToHold = 520.0f; tanks[2].speed = 12.0f; // Queued behind Tank 2
+
+			// Initial assignment at t = 10.0 s: Tank 0 claims S0 primary, Tank 1 & 2 get fallback=crowded.
+			tanks[0].state.RecordSpreadOrFallback(10.0f, false, true, false);
+			reg.Claim(2, tanks[0].vehicle, tanks[0].holdX, tanks[0].holdY, 0.0f, 10.0f, true, false,
+				&tanks[0].state.claimedAt);
+			for (int i = 1; i < 3; ++i)
+			{
+				Expect(reg.IsTakenForNewCandidate(2, tanks[i].vehicle, tanks[i].holdX, tanks[i].holdY, 10.0f),
+					"A3-P2-9 setup: S0 is claimed by Tank 1 so followers enter fallback=crowded");
+				tanks[i].state.RecordSpreadOrFallback(10.0f, true, true, false);
+				reg.Claim(2, tanks[i].vehicle, tanks[i].holdX, tanks[i].holdY, 0.0f, 10.0f, false, true,
+					&tanks[i].state.claimedAt);
+			}
+
+			bool timerResetOnCrowdedRetry = false;
+			for (int step = 0; step <= 44; ++step) // t = 10.0 .. 32.0 s in 0.5 s ticks
+			{
+				const float now = 10.0f + step * 0.5f;
+				for (int i = 0; i < 3; ++i)
+				{
+					SiegeTank& tk = tanks[i];
+					if (tk.stage2AtStep >= 0)
+						continue; // already gave up building
+
+					// If tank is primary holder and not yet inside arrive radius, it drives in cleanly.
+					if (!tk.state.crowdedFallback && tk.distToHold > 180.0f)
+					{
+						tk.distToHold = (std::max)(180.0f, tk.distToHold - 120.0f);
+						tk.speed = tk.distToHold > 180.0f ? 240.0f : 0.0f;
+					}
+
+					// Push-spread evaluation (runs every 0.5 s target pick).
+					const bool holding = tk.distToHold < kStandArriveRadius;
+					if (!tk.state.crowdedFallback)
+					{
+						const bool outranked = reg.HasHigherPriorityConflict(2, tk.vehicle, tk.holdX, tk.holdY,
+							holding, tk.state.crowdedFallback, tk.state.claimedAt, now);
+						if (ShouldYieldForPushSpread(outranked, now, tk.state.spreadCooldownUntil))
+						{
+							++tk.spreadEvents;
+							reg.Release(tk.vehicle);
+							tk.state.RecordSpreadOrFallback(now, true, false, true);
+						}
+					}
+					else if (ShouldRetryCrowdedFallback(tk.state.crowdedFallback, now, tk.state.spreadCooldownUntil))
+					{
+						const float beforeRetry = tk.state.noLoSSeconds;
+						++tk.spreadEvents;
+						const bool stillTaken = reg.IsTakenForNewCandidate(2, tk.vehicle, tk.holdX, tk.holdY, now);
+						tk.state.RecordSpreadOrFallback(now, stillTaken, false, true);
+						if (tk.state.noLoSSeconds < beforeRetry)
+							timerResetOnCrowdedRetry = true;
+					}
+					reg.Claim(2, tk.vehicle, tk.holdX, tk.holdY, 0.0f, now, holding, tk.state.crowdedFallback,
+						&tk.state.claimedAt);
+
+					// Unified hold & escalation evaluation (runs in CombatFire).
+					PushHoldStateInput ein;
+					ein.goalKind = 3;
+					ein.goalValid = true;
+					ein.pushHoldKnown = true;
+					ein.holdBrakeEnabled = true;
+					ein.escalateEnabled = true;
+					ein.hasTarget = false;
+					ein.hasPushTargetLoS = false;
+					ein.crowdedFallback = tk.state.crowdedFallback;
+					ein.speed = tk.speed;
+					ein.distToHoldGoal = tk.distToHold;
+					const PushHoldStateResult eres = EvaluatePushHoldState(ein);
+					const int stage = tk.state.AdvanceNoLoS(now, eres.countNoLoSEscalation, tk.fails);
+					if (stage == 1)
+					{
+						if (tk.stage1AtStep < 0)
+							tk.stage1AtStep = step;
+						// Escalated slot moves to a distinct closer/rotated sector (> 500 HU away).
+						reg.Release(tk.vehicle);
+						tk.holdX = 2775.0f + (i + 1) * 600.0f;
+						tk.holdY = -2750.0f;
+						tk.distToHold = 180.0f;
+						tk.speed = 0.0f;
+						tk.state.RecordSpreadOrFallback(now, false, true, false);
+					}
+					else if (stage == 2)
+					{
+						tk.stage2AtStep = step;
+						reg.Release(tk.vehicle);
+					}
+				}
+			}
+
+			Expect(tanks[0].spreadEvents == 0,
+				"A3-P2-9 3-tank crowded siege: primary holder Tank 1 is NEVER evicted by crowded followers");
+			Expect(tanks[1].spreadEvents <= 3 && tanks[2].spreadEvents <= 3,
+				"A3-P2-9 3-tank crowded siege: hysteresis prevents 0.5 s fallback=crowded ping-pong");
+			Expect(!timerResetOnCrowdedRetry,
+				"A3-P2-9 3-tank crowded siege: crowded re-spread NEVER resets noLoSSeconds progress");
+			Expect(tanks[0].stage1AtStep > 0 && tanks[0].stage1AtStep <= 20 &&
+				tanks[1].stage1AtStep > 0 && tanks[1].stage1AtStep <= 20 &&
+				tanks[2].stage1AtStep > 0 && tanks[2].stage1AtStep <= 20,
+				"A3-P2-9 3-tank crowded siege: ALL 3 tanks guarantee Stage 1 escalation (~8-10 s)");
+			Expect(tanks[0].stage2AtStep > tanks[0].stage1AtStep && tanks[0].stage2AtStep <= 38 &&
+				tanks[1].stage2AtStep > tanks[1].stage1AtStep && tanks[1].stage2AtStep <= 38 &&
+				tanks[2].stage2AtStep > tanks[2].stage1AtStep && tanks[2].stage2AtStep <= 38,
+				"A3-P2-9 3-tank crowded siege: ALL 3 tanks guarantee Stage 2 give-up-building (~16-19 s)");
+		}
+
+		// 6. Leader release/death promotion: once Tank 1 leaves S0, Tank 2 promotes to primary cleanly
+		//    and Tank 3 does not evict Tank 2.
+		{
+			PushSlotRegistry reg;
+			float c1 = -1.0f, c2 = -1.0f;
+			reg.Claim(2, 101, 2775.0f, -3110.0f, 0.0f, 10.0f, true, false, &c1);
+			reg.Release(101);
+			Expect(!reg.IsTakenForNewCandidate(2, 102, 2775.0f, -3110.0f, 10.5f),
+				"A3-P2-10 releasing dead leader frees S0 immediately");
+			reg.Claim(2, 102, 2775.0f, -3110.0f, 0.0f, 10.5f, false, false, &c2);
+			Expect(reg.IsTakenForNewCandidate(2, 103, 2775.0f, -3110.0f, 10.5f) &&
+				!reg.HasHigherPriorityConflict(2, 102, 2775.0f, -3110.0f, false, false, c2, 10.5f),
+				"A3-P2-10 promoted Tank 2 owns S0 without ping-pong with Tank 3");
+		}
 	}
 
 	if (g_failures != 0)

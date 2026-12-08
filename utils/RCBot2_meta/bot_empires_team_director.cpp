@@ -1725,9 +1725,10 @@ void CBotEmpires::tickTeamDirector()
 	};
 	auto axisFraction = [&](const Vector& spot)
 	{
-		const float ax = enemyCv.x - home.x, ay = enemyCv.y - home.y;
-		const float len2 = ax * ax + ay * ay;
-		return len2 < 1.0f ? 0.0f : ((spot.x - home.x) * ax + (spot.y - home.y) * ay) / len2;
+		const float h[3] = { home.x, home.y, home.z };
+		const float en[3] = { enemyCv.x, enemyCv.y, enemyCv.z };
+		const float p[3] = { spot.x, spot.y, spot.z };
+		return AxisFraction2D(h, en, p);
 	};
 	// TODO 32 (user 29.11.): lanes from the map on every map, one lane per bot squad (2 or 3).
 	const bool mapLanes = rcbot_empires_lane_map.GetBool() && rcbot_empires_squad_flanks.GetBool() &&
@@ -1884,10 +1885,83 @@ void CBotEmpires::tickTeamDirector()
 		if (ApproachSpot(enemyCv, homeKnown, home, 450.0f, spot) && reachable(spot))
 			push.push_back({ enemyCvEntity, spot, enemyCvFromAnchor ? "enemy-base" : "enemy-cv", 0.0f });
 	}
-	// TODO 32 build-up: squads secure their lane on the own half; the enemy half waits until it is done.
+	// TODO 32 / Etappe A1 (4/4) build-up: squads secure their lane on the own half; if the
+	// own-half filter would leave push empty (e.g. map without flags or own-half neutral
+	// resources), stage at a controlled frontline rally point on the advance axis instead of
+	// emptying push and collapsing every combat bot into defense/cv.
 	if (board.buildup)
-		push.erase(std::remove_if(push.begin(), push.end(),
-			[&](const Candidate& c) { return axisFraction(c.spot) > kLaneOwnHalfFraction; }), push.end());
+	{
+		const float hArr[3] = { home.x, home.y, home.z };
+		const float eArr[3] = { enemyCv.x, enemyCv.y, enemyCv.z };
+		bool hasOwnHalf = false;
+		for (const Candidate& c : push)
+		{
+			if (!homeKnown || !enemyCvKnown || axisFraction(c.spot) <= kLaneOwnHalfFraction)
+			{
+				hasOwnHalf = true;
+				break;
+			}
+		}
+		bool hasSnappedRally = false;
+		float snappedRally[3] = { 0.0f, 0.0f, 0.0f };
+		if (!hasOwnHalf && homeKnown && enemyCvKnown)
+		{
+			const Vector axis(enemyCv.x - home.x, enemyCv.y - home.y, 0.0f);
+			const float axisLen = axis.Length2D();
+			const Vector perp = axisLen > 1.0f
+				? Vector(-axis.y / axisLen, axis.x / axisLen, 0.0f)
+				: Vector(0.0f, 0.0f, 0.0f);
+			static const float kFractions[] = {
+				kBuildupRallyAxisFraction, 0.52f, 0.42f, 0.36f, kLaneOwnHalfFraction, 0.30f
+			};
+			static const float kLateralOffsets[] = { 0.0f, 500.0f, -500.0f, 1000.0f, -1000.0f };
+			for (float snapRadius : { 600.0f, 1500.0f })
+			{
+				for (float frac : kFractions)
+				{
+					float raw[3] = {};
+					if (!ComputeBuildupRallyPoint(hArr, eArr, raw, frac))
+						continue;
+					for (float lat : kLateralOffsets)
+					{
+						const Vector probe(raw[0] + perp.x * lat, raw[1] + perp.y * lat, raw[2]);
+						Vector onMesh;
+						if (!SnapToMesh(probe, snapRadius, onMesh) || !reachable(onMesh))
+							continue;
+						const float onFrac = axisFraction(onMesh);
+						if (onFrac < 0.20f || onFrac > kLaneOwnHalfFraction)
+							continue;
+						snappedRally[0] = onMesh.x;
+						snappedRally[1] = onMesh.y;
+						snappedRally[2] = onMesh.z;
+						hasSnappedRally = true;
+						break;
+					}
+					if (hasSnappedRally)
+						break;
+				}
+				if (hasSnappedRally)
+					break;
+			}
+		}
+		std::vector<PushCandidateSummary> summaries;
+		summaries.reserve(push.size() + 1);
+		for (const Candidate& c : push)
+			summaries.push_back({ c.entity, { c.spot.x, c.spot.y, c.spot.z }, c.kind, c.sortKey });
+		const int initialCount = static_cast<int>(summaries.size());
+		if (summaries.empty())
+			summaries.push_back(PushCandidateSummary());
+		const int kept = FilterBuildupPushCandidates(
+			summaries.data(), initialCount, static_cast<int>(summaries.size()),
+			board.buildup, homeKnown, hArr, enemyCvKnown, eArr,
+			hasSnappedRally, hasSnappedRally ? snappedRally : nullptr);
+		push.clear();
+		for (int idx = 0; idx < kept; ++idx)
+		{
+			const PushCandidateSummary& s = summaries[idx];
+			push.push_back({ s.entity, Vector(s.pos[0], s.pos[1], s.pos[2]), s.kind, s.sortKey });
+		}
+	}
 	std::sort(push.begin(), push.end(), [](const Candidate& a, const Candidate& b) { return a.sortKey < b.sortKey; });
 	{
 		std::vector<int> sides;
@@ -1958,21 +2032,7 @@ void CBotEmpires::tickTeamDirector()
 	else
 		alertHold = -1;
 	const int alertOverride = board.split.defense - calm.defense;
-	if (board.pushCount == 0)
-	{
-		// Nothing to push: pushers hold, or defend without hold goals.
-		if (board.holdCount > 0)
-			board.split.hold += board.split.push;
-		else
-			board.split.defense += board.split.push;
-		board.split.push = 0;
-	}
-	if (board.allDefend)
-	{
-		board.split.defense = count;
-		board.split.hold = 0;
-		board.split.push = 0;
-	}
+	board.split = ApplyGoalAvailabilityToSplit(board.split, board.pushCount, board.holdCount, board.allDefend, count);
 	int roles[kMaxClients];
 	AssignRoles(prev, locked, count, board.split, roles);
 	// TODO 39: Precompute each bot's lane via dense bot-squad rank so human-led Alpha or sparse

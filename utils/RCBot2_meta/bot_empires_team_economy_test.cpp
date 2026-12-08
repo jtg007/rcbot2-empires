@@ -1,4 +1,5 @@
 #include "bot_empires_team_economy.h"
+#include "bot_empires_vehicle_loadout.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -62,6 +63,83 @@ int main()
 	Check(!DeferToRicherBuyer(0.0f, 50.0f, 222.0f, 30.0f, 30.0f), "defer bounded");
 	Check(!DeferToRicherBuyer(0.0f, -1.0f, 222.0f, 0.0f, 30.0f), "nobody else");
 
+	// Etappe A1 (2/4): Shared live vehicle-buyer eligibility contract for DeferToRicherBuyer.
+	{
+		LiveVehicleBuyerCandidate selfAtVf;
+		selfAtVf.alive = true;
+		selfAtVf.freeForBuy = true;
+		selfAtVf.vfDist = 450.0f;
+		selfAtVf.enemyInSightOrCombat = false;
+		selfAtVf.buyReadyWaitSeconds = 0.0f;
+		selfAtVf.anotherBuyerOrCloserFree = false;
+		selfAtVf.wages = 0.0f;
+		Check(IsLiveVehicleBuyerEligible(selfAtVf), "buyer standing at VF out of combat is eligible");
+
+		// Playtest 20261207 bug: richer frontline bot at 10,000 HU (even out of combat) MUST NOT block VF buyer.
+		LiveVehicleBuyerCandidate richFrontline = selfAtVf;
+		richFrontline.vfDist = 10000.0f;
+		richFrontline.wages = 22.0f;
+		Check(!IsLiveVehicleBuyerEligible(richFrontline), "frontline bot at 10,000 HU is NOT eligible");
+
+		// Even if buyWait >= 25 s, a far bot with a closer free candidate (selfAtVf) is NOT eligible.
+		LiveVehicleBuyerCandidate richFrontlineFallbackBlocked = richFrontline;
+		richFrontlineFallbackBlocked.buyReadyWaitSeconds = 35.0f;
+		richFrontlineFallbackBlocked.anotherBuyerOrCloserFree = true;
+		Check(!IsLiveVehicleBuyerEligible(richFrontlineFallbackBlocked),
+			"far frontline bot blocked by closer VF candidate even after 25 s wait");
+
+		// Richer bot near VF but currently under enemy sight/combat MUST NOT block VF buyer.
+		LiveVehicleBuyerCandidate richInCombatAtVf = selfAtVf;
+		richInCombatAtVf.vfDist = 700.0f;
+		richInCombatAtVf.enemyInSightOrCombat = true;
+		richInCombatAtVf.wages = 80.0f;
+		Check(!IsLiveVehicleBuyerEligible(richInCombatAtVf), "bot in combat at VF is NOT eligible");
+
+		const LiveVehicleBuyerCandidate ineligiblePeers[3] = {
+			richFrontline, richFrontlineFallbackBlocked, richInCombatAtVf
+		};
+		int bestIdx = 99;
+		float bestWages = 99.0f;
+		Check(!ShouldDeferToRicherEligibleBuyer(
+			selfAtVf, ineligiblePeers, 3, 250.0f, 0.0f, 30.0f, &bestIdx, &bestWages),
+			"VF buyer does NOT defer to far frontline or in-combat richer teammates");
+		Check(bestIdx == -1 && bestWages < 0.0f, "no eligible richer teammate selected");
+
+		// Richer eligible teammate standing near VF out of combat DOES have priority.
+		LiveVehicleBuyerCandidate richEligibleAtVf = selfAtVf;
+		richEligibleAtVf.vfDist = 900.0f;
+		richEligibleAtVf.wages = 35.0f;
+		Check(IsLiveVehicleBuyerEligible(richEligibleAtVf), "richer bot near VF out of combat is eligible");
+
+		const LiveVehicleBuyerCandidate mixedPeers[3] = {
+			richFrontline, richInCombatAtVf, richEligibleAtVf
+		};
+		Check(ShouldDeferToRicherEligibleBuyer(
+			selfAtVf, mixedPeers, 3, 250.0f, 0.0f, 30.0f, &bestIdx, &bestWages),
+			"VF buyer DOES defer to richer eligible teammate at VF");
+		Check(bestIdx == 2 && bestWages == 35.0f, "selects the eligible VF teammate, ignoring richer in-combat peer");
+
+		// Symmetry: the richer eligible teammate itself does NOT defer to the poorer VF bot.
+		const LiveVehicleBuyerCandidate poorerPeers[1] = { selfAtVf };
+		Check(!ShouldDeferToRicherEligibleBuyer(
+			richEligibleAtVf, poorerPeers, 1, 250.0f, 0.0f, 30.0f, &bestIdx, &bestWages),
+			"richer eligible buyer proceeds instead of deferring to poorer peer");
+
+		// Far-buyer fallback: two equally-far out-of-combat bots after >= 25 s wait both pass eligibility
+		// and defer cleanly to the richer one.
+		LiveVehicleBuyerCandidate farSelf = selfAtVf;
+		farSelf.vfDist = 5000.0f;
+		farSelf.buyReadyWaitSeconds = 30.0f;
+		farSelf.wages = 5.0f;
+		LiveVehicleBuyerCandidate farRich = farSelf;
+		farRich.vfDist = 5100.0f;
+		farRich.wages = 45.0f;
+		Check(IsLiveVehicleBuyerEligible(farSelf) && IsLiveVehicleBuyerEligible(farRich),
+			"equally far candidates both eligible under 25 s far-buyer fallback");
+		Check(ShouldDeferToRicherEligibleBuyer(farSelf, &farRich, 1, 250.0f, 0.0f, 30.0f),
+			"far fallback defers to equally-far richer eligible peer");
+	}
+
 	Check(VehicleDriverLimit(11, 3, 5000.0f) == 3, "explicit driver limit respected");
 	// Wave 4b: ~30% default ratio, >= 50% infantry floor, higher wealth thresholds (1800 / 2800).
 	Check(VehicleDriverLimit(3, -1, 800.0f) == 1, "3-player team normal pool -> 1 driver (67% infantry)");
@@ -90,6 +168,90 @@ int main()
 	Team(2).reserve = 7.0f;
 	Reset();
 	Check(Team(2).reserve == 0.0f && &Team(99) == &Team(0), "reset and range");
+
+	// Etappe A1 (3/4): Central team opening-jeep reservation (12 parallel bots at round start).
+	{
+		TeamState team;
+		constexpr int kBots = 12;
+		int claimCount = 0;
+		int winnerUserId = -1;
+		int jeepLoadouts = 0;
+		int combatOrApcLoadouts = 0;
+		bool researchAll[EmpiresCommanderEconomy::kResearchItemCount] = {};
+		researchAll[EmpiresCommanderEconomy::kResearchMediumTank] = true;
+		researchAll[EmpiresCommanderEconomy::kResearchHeavyTank] = true;
+		researchAll[EmpiresCommanderEconomy::kResearchApcSpawn] = true;
+
+		// 12 teammates simultaneously ask for the opening jeep at t = 30.0 s.
+		for (int i = 0; i < kBots; ++i)
+		{
+			const int uid = 101 + i;
+			const bool canClaim = CanClaimOpeningJeep(team, uid, 30.0f, true, false);
+			const bool claimed = TryClaimOpeningJeep(team, uid, 30.0f, true, false);
+			Check(canClaim == claimed, "CanClaimOpeningJeep matches TryClaimOpeningJeep");
+			if (claimed)
+			{
+				++claimCount;
+				winnerUserId = uid;
+			}
+		}
+		Check(claimCount == 1 && winnerUserId == 101,
+			"12 parallel bots at round start produce exactly 1 opening-jeep reservation");
+
+		// All 12 proceed to purchase loadout selection at t = 35.0 s: ONLY the 1 claimant buys a Jeep,
+		// while the other 11 choose regular combat tanks or APCs.
+		for (int i = 0; i < kBots; ++i)
+		{
+			const int uid = 101 + i;
+			const bool holds = HoldsOpeningJeepReservation(team, uid, 35.0f, false);
+			const bool wantApc = !holds && i == 1;
+			const EmpiresVehicleLoadout::Loadout lo = EmpiresVehicleLoadout::ChoosePurchaseLoadout(
+				/*nf=*/true, /*wantJeep=*/holds, researchAll, /*budget=*/5000.0f,
+				/*wantApc=*/wantApc, /*allowMissiles=*/true, /*allowHeavyTier=*/true,
+				/*maxChassisTier=*/3, /*blockedChassisMask=*/0u);
+			if (IsJeepChassis(lo.chassis))
+				++jeepLoadouts;
+			else
+				++combatOrApcLoadouts;
+		}
+		Check(jeepLoadouts == 1 && combatOrApcLoadouts == kBots - 1,
+			"exactly 1 bot buys a Jeep while all other 11 bots choose regular tanks/APCs");
+
+		// Once the winner completes the Jeep purchase, the team reservation is permanently fulfilled:
+		// subsequent queries (even if the jeep later dies so teamHasJeep == false) buy 0 more jeeps.
+		CompleteOpeningJeepPurchase(team, winnerUserId, /*nf_jeep=*/0);
+		Check(!HoldsOpeningJeepReservation(team, winnerUserId, 36.0f, false),
+			"winner no longer holds opening-jeep claim after completing purchase");
+		for (int i = 0; i < kBots; ++i)
+		{
+			const int uid = 101 + i;
+			Check(!TryClaimOpeningJeep(team, uid, 40.0f, true, false),
+				"no second opening jeep can be claimed after team already bought one");
+		}
+
+		// Aborting/resetting before purchase releases the claim immediately for another teammate.
+		TeamState teamAbort;
+		Check(TryClaimOpeningJeep(teamAbort, 201, 20.0f, true, false), "bot 201 claims opening jeep");
+		Check(!TryClaimOpeningJeep(teamAbort, 202, 21.0f, true, false), "bot 202 blocked while 201 holds claim");
+		ReleaseOpeningJeepReservation(teamAbort, 201);
+		Check(!HoldsOpeningJeepReservation(teamAbort, 201, 22.0f, false),
+			"reset/abort immediately clears bot 201 reservation (non-sticky)");
+		Check(TryClaimOpeningJeep(teamAbort, 202, 22.0f, true, false),
+			"bot 202 can claim once bot 201 aborted before buying");
+
+		// Short TTL expiry if claimant stalls without releasing.
+		Check(!TryClaimOpeningJeep(teamAbort, 203, 22.0f + kOpeningJeepReservationTtl - 1.0f, true, false),
+			"claim stays exclusive before TTL expires");
+		Check(TryClaimOpeningJeep(teamAbort, 203, 22.0f + kOpeningJeepReservationTtl, true, false),
+			"expired TTL allows another eligible bot to claim");
+
+		// Immediate invalidation when an external/human jeep already exists on the team.
+		Check(!HoldsOpeningJeepReservation(teamAbort, 203, 25.0f + kOpeningJeepReservationTtl, true),
+			"existing team jeep immediately invalidates active reservation");
+		InvalidateOpeningJeepIfFulfilled(teamAbort, true);
+		Check(!TryClaimOpeningJeep(teamAbort, 204, 26.0f + kOpeningJeepReservationTtl, true, false),
+			"invalidated reservation stays fulfilled even after human jeep later dies");
+	}
 
 	if (failures == 0)
 		std::printf("team economy tests passed\n");

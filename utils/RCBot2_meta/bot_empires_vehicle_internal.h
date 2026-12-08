@@ -104,6 +104,8 @@ struct EmpiresVehicleTickContext
 	edict_t* target = nullptr;
 	bool targetIsVehicle = false;
 	Vector targetAt = Vector(0, 0, 0);
+	Vector targetAimPoint = Vector(0, 0, 0);
+	bool targetAimPointValid = false;
 
 	// Tactical drive goal & Lawliet override (DriveGoal)
 	Vector driveTo = Vector(0, 0, 0);
@@ -166,6 +168,10 @@ struct EmpiresVehicleTickContext
 	bool friendlyAheadClose = false;
 	bool gateQueueYielding = false;
 	bool retreatReversing = false;
+	bool ammoWaiting = false;
+	bool inTightCorridorNow = false;
+	float sideClearLeft = 360.0f;
+	float sideClearRight = 360.0f;
 
 	// Controls & turret output (Controls, CombatFire, DrivingFinalize)
 	int buttons = 0;
@@ -216,8 +222,8 @@ constexpr float kEnterDistance = 170.0f;
 constexpr float kRoadProbeUp = 80.0f;
 constexpr float kRoadProbeDown = 360.0f;    // deeper than this below the vehicle = a fall
 constexpr float kVehicleMgInfantryRange = 1200.0f; // MG round 1000 u/s (vehicle_weapons.txt)
-constexpr float kWaitSpotSpacing = 500.0f;
-constexpr float kWaitSpotHold = 3.0f;
+constexpr float kWaitSpotSpacing = EmpiresVehiclePushContract::kPushHoldClaimSpacing;
+constexpr float kWaitSpotHold = EmpiresVehiclePushContract::kWaitSpotHoldSeconds;
 
 // SendPropArray3 arrays are datatables whose numbered children have relative offsets.
 template <typename T, std::size_t N>
@@ -286,8 +292,9 @@ struct DriveWaterDepthScope
 class CVehicleSightFilter : public CTraceFilter
 {
 public:
-	explicit CVehicleSightFilter(const edict_t* ignored = nullptr, bool entitiesOnly = false)
-		: m_ignored(ignored), m_entitiesOnly(entitiesOnly) {}
+	explicit CVehicleSightFilter(const edict_t* ignored = nullptr, bool entitiesOnly = false,
+		bool forWeaponSight = false)
+		: m_ignored(ignored), m_entitiesOnly(entitiesOnly), m_forWeaponSight(forWeaponSight) {}
 
 	TraceType_t GetTraceType() const override { return m_entitiesOnly ? TRACE_ENTITIES_ONLY : TRACE_EVERYTHING; }
 
@@ -314,6 +321,24 @@ public:
 		}
 		if (std::strcmp(cls, "emp_eng_map_model") == 0)
 			return RCBotNavMesh::IsBuiltEmpiresMapObject(e);
+		if (m_forWeaponSight)
+		{
+			if (EmpiresVehicleIsWreck(e))
+				return true;
+			if (std::strcmp(cls, "emp_eng_walls") == 0)
+			{
+				ICollideable* col = e->GetCollideable();
+				return col != nullptr && col->GetSolid() != SOLID_NONE &&
+					(col->GetSolidFlags() & (FSOLID_NOT_SOLID | FSOLID_TRIGGER)) == 0;
+			}
+			if (std::strncmp(cls, "emp_building_", 13) == 0)
+			{
+				if (std::strstr(cls, "physbox") != nullptr || std::strstr(cls, "panel") != nullptr)
+					return false;
+				return true;
+			}
+			return std::strcmp(cls, "emp_nf_commander") == 0 || std::strcmp(cls, "emp_imp_commander") == 0;
+		}
 		if (m_ignored != nullptr && rcbot_empires_nav_wreck_detour.GetBool() && EmpiresVehicleIsWreck(e))
 			return true;
 		if (std::strcmp(cls, "emp_eng_walls") == 0)
@@ -325,6 +350,7 @@ public:
 private:
 	const edict_t* m_ignored;
 	bool m_entitiesOnly;
+	bool m_forWeaponSight;
 };
 
 class CTraceFilterNoPlayers : public CTraceFilter
@@ -476,6 +502,8 @@ float CtxWallFraction(const trace_t& hit);
 float VehicleTraceLift(const edict_t* vehicle);
 bool DriveLineClear(const Vector& from, const Vector& to, float halfWidth, const edict_t* drivenCV = nullptr,
 	trace_t* blockedBy = nullptr, bool buildingsOnly = false);
+void MeasureVehicleSideClearance(const edict_t* vehicle, const Vector& origin, float headingDeg,
+	float maxProbe, float& outLeftClear, float& outRightClear);
 VehicleTurnModel TurnModel(int chassis);
 float TurnRadius(int chassis, float speed);
 float RouteCurveSpeed(const Vector& origin, const std::vector<Vector>& route, std::size_t first, int chassis,
@@ -489,11 +517,15 @@ bool VehicleCarriesMissile(edict_t* turret);
 bool IsArtilleryChassis(int chassis);
 TeamVehicleSaturation ScanTeamVehicleSaturation(const CBotEmpires* bot, int team, int fallbackTeamBots);
 void TraceShells(int userId, edict_t* target);
+bool VehicleSightLineClear(const edict_t* vehicle, const Vector& from, const Vector& to);
+bool ResolveVehicleTargetSightPoint(const edict_t* vehicle, const Vector& eye, edict_t* target,
+	Vector& outAim, int* outSector = nullptr);
 bool HasClearFireLine(edict_t* self, edict_t* vehicle, const Vector& eye, edict_t* target,
 	const char** why = nullptr, float* fraction = nullptr, int* blocker = nullptr, Vector* end = nullptr,
-	bool projectileCollision = false);
+	bool projectileCollision = false, const Vector* aimPointOverride = nullptr);
 const char* LogFactoryExitHull(int userId, edict_t* driver, edict_t* vehicle, const Vector& origin, float heading, float look,
-	const char* label = "factory-exit", float* outNormalZ = nullptr, bool* outDidHit = nullptr);
+	const char* label = "factory-exit", float* outNormalZ = nullptr, bool* outDidHit = nullptr,
+	Vector* outHitNormal = nullptr, Vector* outHitPos = nullptr);
 int ExitBlockSurround(edict_t* vehicle);
 void ObstacleTestTick(EmpiresVehicleBrain& v, int userId, edict_t* vehicle, int chassis, const Vector& origin,
 	float speed, float forwardSpeed, float now);
@@ -508,8 +540,11 @@ bool IsNearFactoryBay(edict_t* factory, const Vector& pos, float radius = 350.0f
 bool InFactoryBounds(edict_t* factory, const Vector& point, float pad = 0.0f);
 bool HasNearbyHumanPlayer(int team, const Vector& pos, float radius);
 float UpdateVehicleEmptyTime(edict_t* e, int idx, int driver, float now);
-void RecordBotVehicleAbandon(edict_t* e, int idx, int userId, const Vector& pos, float now);
+void RecordBotVehicleAbandon(edict_t* e, int idx, int userId, const Vector& pos, float now,
+	float halfWidth = 100.0f, bool inOwnFactoryBay = false);
 void ClearBotVehicleAbandonIfMoved(edict_t* e, int idx, const Vector& pos);
+bool IsVehicleQuarantinedForAdoption(edict_t* e, int idx, int candidateUserId,
+	bool clearingOwnFactoryBay, float now);
 std::vector<Vector> FactoryRoute(edict_t* factory, const Vector& from);
 std::vector<Vector> RepairPadEntrances(edict_t* station, float z, char* why, size_t whySize);
 edict_t* GameFactoryTraceHit(const Vector& at, bool* startSolid = nullptr, float* fraction = nullptr);
@@ -517,8 +552,12 @@ edict_t* GameFactoryRoofHit(const Vector& at);
 bool StandingInFactory(edict_t* player, edict_t* factory);
 bool FindFactoryStandSpot(edict_t* factory, const Vector& near, Vector& spot, int& candidates,
 	char* why = nullptr, size_t whySize = 0);
-void ClaimWaitSpot(int team, int vehicle, const Vector& spot, float now);
+void ClaimWaitSpot(int team, int vehicle, const Vector& spot, float now,
+	bool holding = false, bool crowdedFallback = false, float* outClaimedAt = nullptr);
+void ReleaseWaitSpot(int vehicle);
 bool WaitSpotTaken(int team, int vehicle, const Vector& spot, float now);
+bool WaitSpotOutranked(int team, int vehicle, const Vector& spot,
+	bool holding, bool crowdedFallback, float claimedAt, float now);
 bool VehicleSpotFree(const Vector& spot);
 bool ApcParkSpotFree(const Vector& spot, float vehicleWidth);
 bool EnemyCommanderOrigin(int enemyTeam, Vector& out);
@@ -535,5 +574,8 @@ bool HasDamagedCombatVehicleInLeash(const CBotEmpires* bot, int team, const edic
 edict_t* FindBaseVehicleForEngibotRepair(CBotEmpires* bot, int team, int& worstSide, bool& armorDamaged);
 
 } // namespace EmpiresVehicleInternal
+
+const EmpiresVehicleQuarantine::QuarantinedVehicleRegistry& EmpiresGetVehicleQuarantineRegistry();
+void EmpiresRefreshVehicleQuarantineLive(float now);
 
 #endif // BOT_EMPIRES_VEHICLE_INTERNAL_H

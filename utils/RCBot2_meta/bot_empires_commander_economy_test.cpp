@@ -1,5 +1,7 @@
-// Unit tests for the automatic Commander build policy (bot_empires_commander_economy.h).
+// Unit tests for the automatic Commander build policy (bot_empires_commander_economy.h)
+// and shared directed building exit contract (bot_empires_building_exit.h).
 #include "bot_empires_commander_economy.h"
+#include "bot_empires_building_exit.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -420,6 +422,363 @@ int main()
 		// AP 4: CV clearance gap protects both turrets and buildings from boxing in the CV.
 		Require(RequiredCvBoxGap(true) >= 250.0f && RequiredCvBoxGap(false) >= 300.0f,
 			"CVGAP-1 turret and building CV clearance gaps keep CV drive-out lane open");
+	}
+
+	// Etappe A2 (Teil-Commit 1): Shared Building Exit Contract & Map-Independent FrontYaw.
+	{
+		using namespace EmpiresBuildingExit;
+
+		struct SynthBox
+		{
+			float minX, minY, minZ;
+			float maxX, maxY, maxZ;
+			bool isWorld;
+			bool isClientPlayer;
+			const char* className;
+			bool isSolid;
+			bool isTriggerOrNotSolid;
+			bool isBuiltMapObj;
+		};
+
+		auto sweepAgainstBoxes = [](float x0, float y0, float z0, float x1, float y1, float z1,
+			float boxHalf, float hullBotZ, float hullTopZ, bool forVehicle,
+			const SynthBox* boxes, std::size_t count) -> HullSweepResult
+		{
+			HullSweepResult best;
+			for (std::size_t bi = 0; bi < count; ++bi)
+			{
+				const SynthBox& b = boxes[bi];
+				if (!ShouldHitExitObstacle(b.isWorld, b.isClientPlayer, b.className,
+					b.isSolid, b.isTriggerOrNotSolid, forVehicle, b.isBuiltMapObj))
+					continue;
+				// Slab intersection of point ray (x0,y0,z0)->(x1,y1,z1) against Minkowski-expanded box.
+				const float lo[3] = { b.minX - boxHalf, b.minY - boxHalf, b.minZ - hullTopZ };
+				const float hi[3] = { b.maxX + boxHalf, b.maxY + boxHalf, b.maxZ - hullBotZ };
+				const float p0[3] = { x0, y0, z0 };
+				const float dp[3] = { x1 - x0, y1 - y0, z1 - z0 };
+				if (p0[0] >= lo[0] && p0[0] <= hi[0] && p0[1] >= lo[1] && p0[1] <= hi[1] &&
+					p0[2] >= lo[2] && p0[2] <= hi[2])
+				{
+					best.startSolid = true;
+					best.fraction = 0.0f;
+					best.blockerClass = b.className;
+					return best;
+				}
+				float tMin = 0.0f, tMax = 1.0f;
+				bool hit = true;
+				for (int axis = 0; axis < 3; ++axis)
+				{
+					if (std::fabs(dp[axis]) < 1e-5f)
+					{
+						if (p0[axis] < lo[axis] || p0[axis] > hi[axis])
+						{
+							hit = false;
+							break;
+						}
+						continue;
+					}
+					float t0 = (lo[axis] - p0[axis]) / dp[axis];
+					float t1 = (hi[axis] - p0[axis]) / dp[axis];
+					if (t0 > t1) std::swap(t0, t1);
+					tMin = (std::max)(tMin, t0);
+					tMax = (std::min)(tMax, t1);
+					if (tMin > tMax)
+					{
+						hit = false;
+						break;
+					}
+				}
+				if (hit && tMin < best.fraction)
+				{
+					best.fraction = tMin;
+					best.blockerClass = b.className;
+				}
+			}
+			return best;
+		};
+
+		auto flatGround = [](float /*px*/, float /*py*/, float refZ, float /*waterH*/) -> GroundSampleResult
+		{
+			GroundSampleResult gp;
+			gp.hit = true;
+			gp.groundZ = refZ;
+			gp.normalZ = 1.0f;
+			return gp;
+		};
+
+		// 1. Crossroads BE-VF #584 regression:
+		//    pos=(3062.5, 12318.8, -226.4), yaw=0 faces prop_static rock at x=3907..4043 (~845..981 HU ahead).
+		{
+			const BuildingExitSpec beVf = SpecForDirectedBuilding(VehicleFactory, 3);
+			Require(beVf.valid && beVf.forVehicle && beVf.exitCount == 1 && beVf.exits[0].runoutDist >= 1200.0f,
+				"EXIT-VF-SPEC BE VF spec covers ramp + vehicle clearance");
+			const BuildingExitSpec nfVf = SpecForDirectedBuilding(VehicleFactory, 2);
+			Require(nfVf.valid && nfVf.forVehicle && nfVf.exits[0].runoutDist >= 1050.0f,
+				"EXIT-VF-SPEC NF VF spec covers ramp + vehicle clearance");
+
+			const SynthBox rock[] = {
+				{ 3907.0f, 12220.0f, -230.0f, 4043.0f, 12420.0f, -110.0f, true, false, "prop_static", true, false, true }
+			};
+			auto sweepRock = [&](float x0, float y0, float z0, float x1, float y1, float z1,
+				float boxHalf, float hb, float ht) {
+				return sweepAgainstBoxes(x0, y0, z0, x1, y1, z1, boxHalf, hb, ht, true, rock, 1);
+			};
+
+			const ExitDirectionEval yaw0 = EvaluateExitDirection(
+				beVf, beVf.exits[0], 3062.5f, 12318.8f, -226.4f, 0.0f, flatGround, sweepRock);
+			Require(!yaw0.clear && yaw0.reason == ExitRejectReason::ObstacleBlocked &&
+				yaw0.clearDistance < 900.0f && yaw0.blockerClass != nullptr &&
+				std::strcmp(yaw0.blockerClass, "prop_static") == 0,
+				"EXIT-CR-1 Crossroads prop_static rock at 845..981 HU rejects yaw=0");
+
+			const ExitYawSelection sel = SelectBestExitYaw(
+				beVf, 3062.5f, 12318.8f, -226.4f, 0.0f, flatGround, sweepRock);
+			Require(sel.hasClearYaw && std::fabs(sel.chosenYawDeg) > 1.0f,
+				"EXIT-CR-2 blocked yaw=0 rotates automatically to a clear yaw");
+
+			// All 8 yaws blocked by rocks -> site MUST be rejected (no silent no-clear-lane).
+			auto allRocksSweep = [](float, float, float, float, float, float, float, float, float) {
+				HullSweepResult r;
+				r.fraction = 0.4f;
+				r.blockerClass = "prop_static";
+				return r;
+			};
+			const ExitYawSelection allBlocked = SelectBestExitYaw(
+				beVf, 3062.5f, 12318.8f, -226.4f, 0.0f, flatGround, allRocksSweep);
+			Require(!allBlocked.hasClearYaw && allBlocked.rejectReason == ExitRejectReason::ObstacleBlocked,
+				"EXIT-CR-3 all yaws blocked rejects candidate site instead of silent no-clear-lane");
+
+			// Void / abyss drop in every direction -> site MUST be rejected.
+			auto abyssGround = [](float px, float py, float refZ, float) -> GroundSampleResult {
+				GroundSampleResult gp;
+				const float dx = px - 3062.5f, dy = py - 12318.8f;
+				if (dx * dx + dy * dy > 500.0f * 500.0f)
+				{
+					gp.hit = false;
+					return gp;
+				}
+				gp.hit = true;
+				gp.groundZ = refZ;
+				gp.normalZ = 1.0f;
+				return gp;
+			};
+			auto clearSweep = [](float, float, float, float, float, float, float, float, float) {
+				return HullSweepResult{};
+			};
+			const ExitYawSelection allVoid = SelectBestExitYaw(
+				beVf, 3062.5f, 12318.8f, -226.4f, 0.0f, abyssGround, clearSweep);
+			Require(!allVoid.hasClearYaw && allVoid.rejectReason == ExitRejectReason::NoGroundOrVoid,
+				"EXIT-CR-4 abyss/void in all exit directions rejects candidate site");
+
+			// Water in every direction -> site MUST be rejected.
+			auto waterGround = [](float px, float py, float refZ, float) -> GroundSampleResult {
+				GroundSampleResult gp;
+				gp.hit = true;
+				gp.groundZ = refZ;
+				gp.normalZ = 1.0f;
+				const float dx = px - 3062.5f, dy = py - 12318.8f;
+				gp.inWater = (dx * dx + dy * dy > 500.0f * 500.0f);
+				return gp;
+			};
+			const ExitYawSelection allWater = SelectBestExitYaw(
+				beVf, 3062.5f, 12318.8f, -226.4f, 0.0f, waterGround, clearSweep);
+			Require(!allWater.hasClearYaw && allWater.rejectReason == ExitRejectReason::WaterBlocked,
+				"EXIT-CR-5 water in all exit directions rejects candidate site");
+		}
+
+		// 2. Passing infantry soldier & small debris do NOT reject a good build site; solid obstacles DO.
+		{
+			const BuildingExitSpec nfVf = SpecForDirectedBuilding(VehicleFactory, 2);
+			const SynthBox transientItems[] = {
+				// Infantry bot walking directly across the VF exit lane at +550 HU
+				{ 534.0f, -16.0f, 0.0f, 566.0f, 16.0f, 72.0f, false, true, "player", true, false, true },
+				// Engineer ammo crate in the lane
+				{ 700.0f, -20.0f, 0.0f, 740.0f, 20.0f, 40.0f, false, false, "emp_eng_crate", true, false, true },
+				// Physics debris prop in the lane
+				{ 800.0f, -20.0f, 0.0f, 840.0f, 20.0f, 40.0f, false, false, "prop_physics_multiplayer", true, false, true }
+			};
+			auto sweepTransient = [&](float x0, float y0, float z0, float x1, float y1, float z1,
+				float boxHalf, float hb, float ht) {
+				return sweepAgainstBoxes(x0, y0, z0, x1, y1, z1, boxHalf, hb, ht, true, transientItems, 3);
+			};
+			const ExitYawSelection sel = SelectBestExitYaw(nfVf, 0.0f, 0.0f, 0.0f, 0.0f, flatGround, sweepTransient);
+			Require(sel.hasClearYaw && std::fabs(sel.chosenYawDeg) < 0.1f,
+				"EXIT-INF-1 passing infantry player, emp_eng_crate, and prop_physics_multiplayer do NOT reject site");
+
+			Require(!ShouldHitExitObstacle(false, true, "player", true, false, true),
+				"EXIT-INF-2 client player ignored for vehicle exit");
+			Require(!ShouldHitExitObstacle(false, true, "player", true, false, false),
+				"EXIT-INF-3 client player ignored for infantry exit");
+			Require(ShouldHitExitObstacle(true, false, "worldspawn", true, false, true),
+				"EXIT-INF-4 worldspawn/prop_static blocks exit");
+			Require(ShouldHitExitObstacle(false, false, "prop_dynamic", true, false, true),
+				"EXIT-INF-5 prop_dynamic blocks exit");
+			Require(ShouldHitExitObstacle(false, false, "emp_building_radar", true, false, true),
+				"EXIT-INF-6 neighboring building blocks exit");
+			Require(ShouldHitExitObstacle(false, false, "emp_eng_walls", true, false, true),
+				"EXIT-INF-7 solid engineer wall blocks exit");
+			Require(ShouldHitExitObstacle(false, false, "func_vehicleclip", true, false, true) &&
+				!ShouldHitExitObstacle(false, false, "func_vehicleclip", true, false, false),
+				"EXIT-INF-8 func_vehicleclip blocks vehicles but not infantry barracks");
+		}
+
+		// 3. Map-independent FrontYaw fallback (no rainbowroad special case).
+		{
+			float yaw = 0.0f;
+			const char* src = nullptr;
+			// Crossroads BE VF (3062.5, 12318.8) -> NF CV (0, -12300) without VehicleFieldLeg:
+			Require(ResolveFrontYawFallback(3062.5f, 12318.8f, false, 0.0f, nullptr,
+				true, 0.0f, -12300.0f, true, 0.0f, 0.0f, yaw, src),
+				"FRONTYAW-1 non-rainbowroad fallback without VehicleFieldLeg succeeds");
+			Require(src != nullptr && std::strcmp(src, "enemy-cv") == 0 && yaw < -80.0f && yaw > -110.0f,
+				"FRONTYAW-2 points south toward enemy CV (~-97 deg) instead of blind 0 deg");
+
+			// No enemy CV known -> falls back to map center (0, 0).
+			Require(ResolveFrontYawFallback(3062.5f, 12318.8f, false, 0.0f, nullptr,
+				false, 0.0f, 0.0f, true, 0.0f, 0.0f, yaw, src),
+				"FRONTYAW-3 map-center fallback succeeds without enemy CV");
+			Require(src != nullptr && std::strcmp(src, "map-center") == 0 && yaw < -95.0f && yaw > -115.0f,
+				"FRONTYAW-4 map-center fallback points toward origin instead of blind 0 deg");
+
+			// Nav field direction wins when available.
+			Require(ResolveFrontYawFallback(3062.5f, 12318.8f, true, -135.0f, "field",
+				true, 0.0f, -12300.0f, true, 0.0f, 0.0f, yaw, src),
+				"FRONTYAW-5 nav field succeeds when present");
+			Require(src != nullptr && std::strcmp(src, "field") == 0 && std::fabs(yaw + 135.0f) < 0.1f,
+				"FRONTYAW-6 nav field takes precedence over enemy-cv");
+		}
+
+		// 4. Barracks (+/-X NF, +/-X/+/-Y BE) and Repair Pad (+/-Y drive-through) contracts.
+		{
+			const BuildingExitSpec nfRax = SpecForDirectedBuilding(Barracks, 2);
+			const BuildingExitSpec beRax = SpecForDirectedBuilding(Barracks, 3);
+			const BuildingExitSpec bePad = SpecForDirectedBuilding(Repair, 3);
+			Require(nfRax.valid && nfRax.exitCount == 2 && beRax.valid && beRax.exitCount == 4,
+				"EXIT-RAX-1 NF barracks has 2 (+/-X) doors and BE barracks has 4 (+/-X, +/-Y) doors");
+			Require(bePad.valid && bePad.exitCount == 2 && std::fabs(bePad.preferredBuildingYawOffsetDeg + 90.0f) < 0.1f,
+				"EXIT-PAD-1 repair pad drive-through aligns local +/-Y with frontYaw via -90 deg offset");
+
+			// Continuous E/W canyon walls at x=+/-420 block yaw=0 and +/-45 -> rotates to yaw=90 (both doors along N/S).
+			const SynthBox eastWestWalls[] = {
+				{ 420.0f, -650.0f, 0.0f, 480.0f, 650.0f, 120.0f, false, false, "emp_eng_walls", true, false, true },
+				{ -480.0f, -650.0f, 0.0f, -420.0f, 650.0f, 120.0f, false, false, "emp_eng_walls", true, false, true }
+			};
+			auto sweepEw = [&](float x0, float y0, float z0, float x1, float y1, float z1,
+				float boxHalf, float hb, float ht) {
+				return sweepAgainstBoxes(x0, y0, z0, x1, y1, z1, boxHalf, hb, ht, false, eastWestWalls, 2);
+			};
+			const ExitYawSelection raxSel = SelectBestExitYaw(nfRax, 0.0f, 0.0f, 0.0f, 0.0f, flatGround, sweepEw);
+			Require(raxSel.hasClearYaw && raxSel.allExitsClear && std::fabs(std::fabs(raxSel.chosenYawDeg) - 90.0f) < 0.1f,
+				"EXIT-RAX-2 NF barracks rotates away from E/W walls to open both doors along N/S");
+
+			// Repair pad: wall at +600 HU along +X clips pad footprint (< 900 HU) when frontYaw=0 -> rotates off 0.
+			const SynthBox padWall[] = {
+				{ 600.0f, -200.0f, 0.0f, 680.0f, 200.0f, 120.0f, false, false, "prop_dynamic", true, false, true }
+			};
+			auto sweepPad = [&](float x0, float y0, float z0, float x1, float y1, float z1,
+				float boxHalf, float hb, float ht) {
+				return sweepAgainstBoxes(x0, y0, z0, x1, y1, z1, boxHalf, hb, ht, true, padWall, 1);
+			};
+			const ExitYawSelection padSel = SelectBestExitYaw(bePad, 0.0f, 0.0f, 0.0f, 0.0f, flatGround, sweepPad);
+			Require(padSel.hasClearYaw && padSel.allExitsClear && std::fabs(padSel.chosenTurnDeg) > 1.0f,
+				"EXIT-PAD-2 repair pad rotates away from obstacle clipping its drive-through ramp");
+		}
+	}
+
+	// Etappe B1 (Teil-Commit 1): Honest NO_SPOT rejection diagnosis.
+	{
+		// 1. Empty spatial search -> SearchEmpty, NEVER NoClearExit when exitSkipped == 0.
+		{
+			NoSpotRejectionInput in;
+			in.directedBuilding = true;
+			in.haveFirst = false;
+			in.haveExitValid = false;
+			in.exitSkipped = 0;
+			Require(ClassifyNoSpotRejection(in) == NoSpotReason::SearchEmpty,
+				"NOSPOT-1 empty search reports SearchEmpty instead of no-clear-exit with exit_skipped=0");
+		}
+		// 2. Repair pad candidates rejected by rough building-gap + drive-lane before exit check (A/B regression).
+		{
+			NoSpotRejectionInput in;
+			in.directedBuilding = true;
+			in.haveFirst = true;
+			in.haveExitValid = false;
+			in.fallbackBlocksLane = true;
+			in.gapSkipped = 6;
+			in.laneSkipped = 6;
+			in.exitSkipped = 0;
+			Require(ClassifyNoSpotRejection(in) == NoSpotReason::DriveLane,
+				"NOSPOT-2 drive-lane + gap rejection with exit_skipped=0 preserves DriveLane");
+		}
+		// 3. Pure building-gap rejection before exit check (exit_skipped == 0, no lane block).
+		{
+			NoSpotRejectionInput in;
+			in.directedBuilding = true;
+			in.haveFirst = true;
+			in.haveExitValid = false;
+			in.gapSkipped = 4;
+			in.laneSkipped = 0;
+			in.exitSkipped = 0;
+			Require(ClassifyNoSpotRejection(in) == NoSpotReason::BuildingGap,
+				"NOSPOT-3 pure building-gap rejection with exit_skipped=0 preserves BuildingGap");
+		}
+		// 4. Factory-reserve rejection before exit check (exit_skipped == 0).
+		{
+			NoSpotRejectionInput in;
+			in.directedBuilding = true;
+			in.haveFirst = true;
+			in.haveExitValid = false;
+			in.fallbackInReserve = true;
+			in.reserveSkipped = 5;
+			in.exitSkipped = 0;
+			Require(ClassifyNoSpotRejection(in) == NoSpotReason::FactoryReserve,
+				"NOSPOT-4 factory-reserve rejection with exit_skipped=0 preserves FactoryReserve");
+		}
+		// 5. Genuine no-clear-exit ONLY when exitSkipped > 0 and zero candidates had a valid exit.
+		{
+			NoSpotRejectionInput in;
+			in.directedBuilding = true;
+			in.haveFirst = true;
+			in.haveExitValid = false;
+			in.gapSkipped = 2;
+			in.exitSkipped = 3;
+			Require(ClassifyNoSpotRejection(in) == NoSpotReason::NoClearExit,
+				"NOSPOT-5 genuine no-clear-exit reported when exitSkipped > 0 and !haveExitValid");
+		}
+		// 6. If at least one candidate had a clear exit, never report NoClearExit even if others failed exit check.
+		{
+			NoSpotRejectionInput in;
+			in.directedBuilding = true;
+			in.haveFirst = true;
+			in.haveExitValid = true;
+			in.fallbackBlocksLane = true;
+			in.laneSkipped = 1;
+			in.exitSkipped = 4;
+			Require(ClassifyNoSpotRejection(in) == NoSpotReason::DriveLane,
+				"NOSPOT-6 valid exit blocked by drive lane reports DriveLane, not NoClearExit");
+		}
+		// 7. When a lane-free spot was chosen, ClassifyNoSpotRejection returns None.
+		{
+			NoSpotRejectionInput in;
+			in.directedBuilding = true;
+			in.laneFree = true;
+			in.haveFirst = true;
+			in.haveExitValid = true;
+			in.exitSkipped = 2;
+			Require(ClassifyNoSpotRejection(in) == NoSpotReason::None,
+				"NOSPOT-7 accepted lane-free spot yields NoSpotReason::None");
+		}
+		// 8. Non-directed building never emits NoClearExit.
+		{
+			NoSpotRejectionInput in;
+			in.directedBuilding = false;
+			in.haveFirst = true;
+			in.haveExitValid = false;
+			in.fallbackBlocksLane = true;
+			in.exitSkipped = 0;
+			Require(ClassifyNoSpotRejection(in) == NoSpotReason::DriveLane,
+				"NOSPOT-8 non-directed building preserves DriveLane");
+		}
 	}
 
 	std::cout << "PASS commander economy policy\n";

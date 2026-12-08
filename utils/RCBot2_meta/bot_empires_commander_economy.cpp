@@ -13,6 +13,7 @@
 #include "bot_globals.h"
 #include "bot_schedule.h"
 #include "bot_empires_native_placement.h"
+#include "bot_empires_building_exit.h"
 
 #include <chrono>
 #include <cmath>
@@ -40,7 +41,6 @@ int EmpiresVehiclePlayerVehicle(const CBotEmpires* bot, const edict_t* player);
 EmpiresBuildRequest::Queue& EmpiresBuildRequests(int team); // bot_empires_build_request.cpp
 void EmpiresBuildRequestReply(edict_t* commander, const EmpiresBuildRequest::Request& request, const char* result,
 	const char* text); // bot_empires_build_request.cpp
-bool CGameRulesShouldCollide(int collisionGroup0, int collisionGroup1);
 
 namespace
 {
@@ -177,39 +177,113 @@ int BuildingType(const char* className)
 	return -1;
 }
 
-// Vehicle factory exit: vehicles leave along the building's local +X (ramp
-// side; reverse-engineering/notes/vehicle-driving.md section 9), so the yaw of
-// emp_build is the world direction to the enemy command vehicle. The game checks
-// an unrotated box only; the ramp side reaches 920 (NF) / 1200 (BE), so the exit
-// lane must have ground and no wall, else turn in 45-degree steps.
-bool ExitLaneClear(const Vector& at, float yaw)
+// Shared obstacle trace filter for directed base building exits (VF, Barracks, Repair Pad).
+// Uses TRACE_EVERYTHING (CTraceFilter default) so world brushes, prop_static (rocks/cliffs/trees),
+// prop_dynamic, buildings, and walls are all detected, while players and transient debris
+// (emp_eng_crate, prop_physics_multiplayer) are ignored via EmpiresBuildingExit::ShouldHitExitObstacle.
+class CExitLaneTraceFilter : public CTraceFilter
 {
+public:
+	explicit CExitLaneTraceFilter(bool forVehicle) : m_forVehicle(forVehicle) {}
+
+	bool ShouldHitEntity(IHandleEntity* handle, int) override
+	{
+		if (handle == nullptr)
+			return true;
+		IServerUnknown* unknown = static_cast<IServerUnknown*>(handle);
+		IServerNetworkable* networkable = unknown != nullptr ? unknown->GetNetworkable() : nullptr;
+		edict_t* edict = networkable != nullptr ? networkable->GetEdict() : nullptr;
+		if (edict == nullptr || edict->IsFree())
+			return false;
+		const int idx = engine != nullptr ? engine->IndexOfEdict(edict) : 0;
+		const bool isWorld = (idx == 0);
+		const bool isClient = (gpGlobals != nullptr && idx > 0 && idx <= gpGlobals->maxClients);
+		const char* cls = edict->GetClassName();
+		const ICollideable* col = edict->GetCollideable();
+		const bool isSolid = col == nullptr || col->GetSolid() != SOLID_NONE;
+		const bool isTriggerOrNotSolid = col != nullptr &&
+			(col->GetSolidFlags() & (FSOLID_NOT_SOLID | FSOLID_TRIGGER)) != 0;
+		const bool isBuiltMapObj = (cls != nullptr &&
+			(std::strcmp(cls, "emp_eng_map_brush") == 0 || std::strcmp(cls, "emp_eng_map_model") == 0)) ?
+			RCBotNavMesh::IsBuiltEmpiresMapObject(edict) : true;
+		return EmpiresBuildingExit::ShouldHitExitObstacle(
+			isWorld, isClient, cls, isSolid, isTriggerOrNotSolid, m_forVehicle, isBuiltMapObj);
+	}
+
+private:
+	bool m_forVehicle = true;
+};
+
+const char* ClassifyExitTraceBlocker(const trace_t& hit)
+{
+	if (hit.m_pEnt == nullptr || servergameents == nullptr)
+		return (hit.surface.name != nullptr && std::strcmp(hit.surface.name, "**studio**") == 0) ?
+			"prop_static" : "worldspawn";
+	edict_t* e = servergameents->BaseEntityToEdict(hit.m_pEnt);
+	if (e == nullptr || e->IsFree())
+		return "worldspawn";
+	const int idx = engine != nullptr ? engine->IndexOfEdict(e) : 0;
+	if (idx == 0)
+		return (hit.surface.name != nullptr && std::strcmp(hit.surface.name, "**studio**") == 0) ?
+			"prop_static" : "worldspawn";
+	return e->GetClassName() != nullptr ? e->GetClassName() : "entity";
+}
+
+EmpiresBuildingExit::ExitYawSelection SelectBuildingExitYawAtFront(int buildType, int team, const Vector& at,
+	float frontYaw)
+{
+	const EmpiresBuildingExit::BuildingExitSpec spec = EmpiresBuildingExit::SpecForDirectedBuilding(buildType, team);
+	if (!spec.valid)
+		return {};
 	if (enginetrace == nullptr)
-		return true;
-	const float r = yaw * 3.14159265f / 180.0f;
-	const Vector dir(std::cos(r), std::sin(r), 0.0f);
-	const Vector side(-dir.y, dir.x, 0.0f);
-	CTraceFilterWorldOnly filter;
-	trace_t hit;
-	Ray_t ray;
-	// A clear centre ray can still leave an AFV's outer edge against the wall.
-	for (const float offset : {0.0f, -80.0f, 80.0f})
 	{
-		const Vector start = at + side * offset + Vector(0, 0, 60);
-		ray.Init(start, start + dir * 1500.0f);
-		enginetrace->TraceRay(ray, MASK_PLAYERSOLID_BRUSHONLY, &filter, &hit);
-		if (hit.fraction < 1.0f)
-			return false;
+		EmpiresBuildingExit::ExitYawSelection fallback;
+		fallback.hasClearYaw = true;
+		fallback.allExitsClear = true;
+		fallback.frontExitClear = true;
+		fallback.clearExits = spec.exitCount;
+		fallback.totalExits = spec.exitCount;
+		fallback.chosenYawDeg = EmpiresBuildingExit::NormalizeAngleDeg(frontYaw + spec.preferredBuildingYawOffsetDeg);
+		fallback.chosenTurnDeg = 0.0f;
+		fallback.minClearDistance = spec.exitCount > 0 ? spec.exits[0].runoutDist : 0.0f;
+		return fallback;
 	}
-	for (float d = 600.0f; d <= 1500.0f; d += 300.0f)
+	CExitLaneTraceFilter filter(spec.forVehicle);
+	const unsigned int traceMask = spec.forVehicle ? MASK_SOLID : MASK_PLAYERSOLID;
+	const auto sampleGround = [&](float px, float py, float refZ, float waterCheckH) -> EmpiresBuildingExit::GroundSampleResult
 	{
-		const Vector p = at + dir * d;
-		ray.Init(p + Vector(0, 0, 80), p - Vector(0, 0, 300));
-		enginetrace->TraceRay(ray, MASK_PLAYERSOLID_BRUSHONLY, &filter, &hit);
-		if (hit.fraction >= 1.0f)
-			return false;
-	}
-	return true;
+		EmpiresBuildingExit::GroundSampleResult res;
+		Ray_t ray;
+		trace_t hit;
+		ray.Init(Vector(px, py, refZ + 140.0f), Vector(px, py, refZ - 260.0f));
+		enginetrace->TraceRay(ray, traceMask, &filter, &hit);
+		res.startSolid = hit.startsolid || hit.allsolid;
+		res.hit = !res.startSolid && hit.fraction < 1.0f;
+		res.hitSky = hit.DidHit() && ((hit.surface.flags & SURF_SKY) != 0);
+		res.groundZ = hit.endpos.z;
+		res.normalZ = hit.plane.normal.z;
+		const float checkZ = res.hit ? res.groundZ : refZ;
+		res.inWater =
+			((enginetrace->GetPointContents(Vector(px, py, checkZ + 8.0f)) & MASK_WATER) != 0) ||
+			((enginetrace->GetPointContents(Vector(px, py, checkZ + waterCheckH)) & MASK_WATER) != 0);
+		return res;
+	};
+	const auto sweepHull = [&](float x0, float y0, float z0, float x1, float y1, float z1,
+		float boxHalf, float hullBottomZ, float hullTopZ) -> EmpiresBuildingExit::HullSweepResult
+	{
+		EmpiresBuildingExit::HullSweepResult res;
+		Ray_t ray;
+		trace_t hit;
+		ray.Init(Vector(x0, y0, z0), Vector(x1, y1, z1),
+			Vector(-boxHalf, -boxHalf, hullBottomZ), Vector(boxHalf, boxHalf, hullTopZ));
+		enginetrace->TraceRay(ray, traceMask, &filter, &hit);
+		res.startSolid = hit.startsolid || hit.allsolid;
+		res.fraction = hit.fraction;
+		if (res.startSolid || hit.fraction < 1.0f)
+			res.blockerClass = ClassifyExitTraceBlocker(hit);
+		return res;
+	};
+	return EmpiresBuildingExit::SelectBestExitYaw(spec, at.x, at.y, at.z, frontYaw, sampleGround, sweepHull);
 }
 
 int CountWalls(const Vector& at)
@@ -235,45 +309,6 @@ float GroundAt(const float x, const float y, const float z)
 	ray.Init(Vector(x, y, z + 120.0f), Vector(x, y, z - 300.0f));
 	enginetrace->TraceRay(ray, MASK_PLAYERSOLID_BRUSHONLY, &filter, &hit);
 	return !hit.startsolid && hit.fraction < 1.0f ? hit.endpos.z : z;
-}
-
-class FactoryLaneBuildingFilter : public CTraceFilter
-{
-public:
-	TraceType_t GetTraceType() const override { return TRACE_ENTITIES_ONLY; }
-
-	bool ShouldHitEntity(IHandleEntity* handle, int) override
-	{
-		IServerUnknown* unknown = static_cast<IServerUnknown*>(handle);
-		IServerNetworkable* networkable = unknown != nullptr ? unknown->GetNetworkable() : nullptr;
-		edict_t* entity = networkable != nullptr ? networkable->GetEdict() : nullptr;
-		if (!IsClassPrefix(entity, "emp_building_"))
-			return false;
-		const ICollideable* collide = entity->GetCollideable();
-		return collide != nullptr && collide->GetSolid() != SOLID_NONE &&
-			(collide->GetSolidFlags() & (FSOLID_NOT_SOLID | FSOLID_TRIGGER)) == 0 &&
-			CGameRulesShouldCollide(COLLISION_GROUP_VEHICLE, collide->GetCollisionGroup());
-	}
-};
-
-// The native factory placement and the world-only lane rays can accept a
-// heading that sends the tank into a neighboring building (Crossroads radar).
-const char* FactoryLaneBuilding(const Vector& at, float yaw)
-{
-	if (enginetrace == nullptr || servergameents == nullptr)
-		return nullptr;
-	const float r = yaw * 3.14159265f / 180.0f;
-	const Vector dir(std::cos(r), std::sin(r), 0.0f);
-	const float extent = 80.0f / (std::fabs(dir.x) + std::fabs(dir.y));
-	Ray_t ray;
-	ray.Init(at, at + dir * 1500.0f, Vector(-extent, -extent, 20), Vector(extent, extent, 110));
-	FactoryLaneBuildingFilter filter;
-	trace_t hit;
-	enginetrace->TraceRay(ray, MASK_SOLID, &filter, &hit);
-	if (!hit.DidHit())
-		return nullptr;
-	edict_t* entity = hit.m_pEnt != nullptr ? servergameents->BaseEntityToEdict(hit.m_pEnt) : nullptr;
-	return entity != nullptr ? entity->GetClassName() : "building";
 }
 
 // Fallback search centres for a building whose spot is not free near the CV (emp_palmbay NF: the
@@ -317,7 +352,7 @@ std::vector<Vector> TeammateSearchCenters(int team, const Vector& cv, const edic
 // base can have one exact free spot (RE buildings.md: BE (-7444 -9281)) that the nav-area candidates and the
 // coarse remote grid miss, and the first radar/barracks then covers it. Fine ground grid around the CV; the
 // native check is exact, so a single free point that is reachable and has an exit lane is enough.
-bool FindNearFactorySite(const EmpiresNativePlacement::ContextIdentity& context, const Vector& cv,
+bool FindNearFactorySite(const EmpiresNativePlacement::ContextIdentity& context, int team, const Vector& cv,
 	const std::vector<Vector>& excluded, Vector& site,
 	const EmpiresPlacementFallback::RejectedSpotCache* rejectedSpots = nullptr, float now = 0.0f)
 {
@@ -357,10 +392,7 @@ bool FindNearFactorySite(const EmpiresNativePlacement::ContextIdentity& context,
 				++unreachable; // Palmbay BE: the rock plateau south of the base (-4600 -11900, z -2079)
 				continue;
 			}
-			bool lane = false;
-			for (float yaw = 0.0f; yaw < 360.0f && !lane; yaw += 45.0f)
-				lane = ExitLaneClear(at, yaw);
-			if (!lane)
+			if (!SelectBuildingExitYawAtFront(VehicleFactory, team, at, 0.0f).hasClearYaw)
 			{
 				++noLane;
 				continue;
@@ -384,6 +416,7 @@ struct RemoteFactoryScan
 	bool active = false;
 	bool ready = false;
 	bool found = false;
+	int team = 0;
 	EmpiresNativePlacement::ContextIdentity context;
 	Vector cv = Vector(0, 0, 0);
 	Vector enemyCv = Vector(0, 0, 0);
@@ -413,10 +446,11 @@ constexpr float kRemoteScanRadius = 11500.0f, kRemoteScanStep = 350.0f;
 constexpr int kRemoteScanSide = static_cast<int>(2.0f * kRemoteScanRadius / kRemoteScanStep) + 1;
 
 void StartRemoteFactoryScan(RemoteFactoryScan& scan, const EmpiresNativePlacement::ContextIdentity& context,
-	const Vector& cv, const Vector& enemyCv, const std::vector<Vector>& excluded, float now)
+	int team, const Vector& cv, const Vector& enemyCv, const std::vector<Vector>& excluded, float now)
 {
 	scan = RemoteFactoryScan();
 	scan.active = true;
+	scan.team = team;
 	scan.context = context;
 	scan.cv = cv;
 	scan.enemyCv = enemyCv;
@@ -503,12 +537,13 @@ bool StepRemoteFactoryScan(RemoteFactoryScan& scan, long long budgetUs)
 			if (neighbours < minNeighbours)
 				continue;
 			const float d = (candidate - cv).Length2D();
-			if (!found || d < bestDistance)
-			{
-				scan.site = candidate;
-				bestDistance = d;
-				found = true;
-			}
+			if (found && d >= bestDistance)
+				continue;
+			if (!SelectBuildingExitYawAtFront(VehicleFactory, scan.team, candidate, 0.0f).hasClearYaw)
+				continue;
+			scan.site = candidate;
+			bestDistance = d;
+			found = true;
 		}
 		if (found)
 			break;
@@ -639,20 +674,30 @@ static bool EnemyKnownNear(int team, edict_t* enemy, const Vector& to, float ran
 	return (flat ? (at - to).Length2D() : (at - to).Length()) < range;
 }
 
-Vector EnemyCommanderOrigin(const Vector& at, int team)
+Vector EnemyCommanderOrigin(const Vector& at, int team, bool* outFound = nullptr)
 {
 	// 3.20: the enemy base as the team knows it (live sighting, last sighting, else round-start spawn).
 	Vector known;
 	bool live = false;
 	if (EmpiresFairIntelEnabled(team) && EmpiresTeamIntelEnemyBase(team, known, live))
+	{
+		if (outFound != nullptr)
+			*outFound = true;
 		return known;
+	}
 	const char* enemyClass = team == 2 ? "emp_imp_commander" : "emp_nf_commander";
 	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 	{
 		edict_t* e = engine->PEntityOfEntIndex(i);
 		if (IsClassPrefix(e, enemyClass))
+		{
+			if (outFound != nullptr)
+				*outFound = true;
 			return CBotGlobals::entityOrigin(e);
+		}
 	}
+	if (outFound != nullptr)
+		*outFound = false;
 	return at + Vector(1, 0, 0);
 }
 
@@ -687,18 +732,22 @@ bool FrontYaw(const Vector& at, int team, float& yaw, const char*& source)
 
 bool FrontYawUncached(const Vector& at, int team, float& yaw, const char*& source)
 {
-	const Vector enemy = EnemyCommanderOrigin(at, team);
-	if (RCBotNavMesh::IsLoaded() && rcbot_empires_front_field.GetBool())
+	bool hasEnemy = false;
+	const Vector enemy = EnemyCommanderOrigin(at, team, &hasEnemy);
+	bool hasNavDir = false;
+	float navYaw = 0.0f;
+	const char* navSource = "none";
+	if (hasEnemy && RCBotNavMesh::IsLoaded() && rcbot_empires_front_field.GetBool())
 	{
 		Vector aim;
 		if (RCBotNavMesh::VehicleFieldLeg(team, enemy, at, 1500.0f, 150.0f, 60.0f, aim) && (aim - at).Length2D() > 100.0f)
 		{
-			yaw = std::atan2(aim.y - at.y, aim.x - at.x) * 180.0f / 3.14159265f;
-			source = "field";
-			return true;
+			navYaw = std::atan2(aim.y - at.y, aim.x - at.x) * 180.0f / 3.14159265f;
+			navSource = "field";
+			hasNavDir = true;
 		}
 	}
-	else if (RCBotNavMesh::IsLoaded())
+	else if (hasEnemy && RCBotNavMesh::IsLoaded())
 	{
 		RCBotNavMesh::Path route;
 		if (RCBotNavMesh::BuildVehiclePath(at, enemy, route, 150.0f) == RCBotNavMesh::PathResult::SUCCESS &&
@@ -718,20 +767,60 @@ bool FrontYawUncached(const Vector& at, int team, float& yaw, const char*& sourc
 			}
 			if ((aim - at).Length2D() > 100.0f)
 			{
-				yaw = std::atan2(aim.y - at.y, aim.x - at.x) * 180.0f / 3.14159265f;
-				source = "route";
-				return true;
+				navYaw = std::atan2(aim.y - at.y, aim.x - at.x) * 180.0f / 3.14159265f;
+				navSource = "route";
+				hasNavDir = true;
 			}
 		}
 	}
-	const char* map = gpGlobals != nullptr ? STRING(gpGlobals->mapname) : nullptr;
-	if (map != nullptr && std::strstr(map, "rainbowroad") != nullptr)
+	return EmpiresBuildingExit::ResolveFrontYawFallback(
+		at.x, at.y,
+		hasNavDir, navYaw, navSource,
+		hasEnemy, enemy.x, enemy.y,
+		true, 0.0f, 0.0f,
+		yaw, source);
+}
+
+EmpiresBuildingExit::ExitYawSelection SelectBuildingExitYawLive(int buildType, int team, const Vector& at,
+	bool quiet, float* outFrontYaw = nullptr, const char** outFrontSource = nullptr)
+{
+	float toFront = 0.0f;
+	const char* source = "none";
+	FrontYaw(at, team, toFront, source);
+	if (outFrontYaw != nullptr)
+		*outFrontYaw = toFront;
+	if (outFrontSource != nullptr)
+		*outFrontSource = source;
+	const EmpiresBuildingExit::ExitYawSelection sel = SelectBuildingExitYawAtFront(buildType, team, at, toFront);
+	if (!quiet)
 	{
-		yaw = std::atan2(enemy.y - at.y, enemy.x - at.x) * 180.0f / 3.14159265f;
-		source = "enemy-cv";
-		return true;
+		if (buildType == VehicleFactory)
+		{
+			RCBOT_DIAG("[RCBOT2] commander-econ factory-yaw front=%.0f src=%s yaw=%.0f lane=%s min_dist=%.0f reason=%s first_blocker=%s\n",
+				toFront, source, sel.hasClearYaw ? sel.chosenYawDeg : toFront,
+				sel.hasClearYaw ? "clear" : "no-clear-lane", sel.minClearDistance,
+				EmpiresBuildingExit::Name(sel.rejectReason),
+				sel.firstBlockerClass != nullptr ? sel.firstBlockerClass : "none");
+		}
+		else if (buildType == Repair)
+		{
+			const float axis = sel.hasClearYaw ? EmpiresBuildingExit::NormalizeAngleDeg(sel.chosenYawDeg + 90.0f) : toFront;
+			RCBOT_DIAG("[RCBOT2] commander-econ pad-yaw front=%.0f src=%s axis=%.0f yaw=%.0f free=%.0f clear=%d/%d reason=%s blocker=%s\n",
+				toFront, source, axis, sel.hasClearYaw ? sel.chosenYawDeg : (toFront - 90.0f),
+				sel.minClearDistance, sel.clearExits, sel.totalExits,
+				EmpiresBuildingExit::Name(sel.rejectReason),
+				sel.firstBlockerClass != nullptr ? sel.firstBlockerClass : "none");
+		}
+		else if (buildType == Barracks)
+		{
+			RCBOT_DIAG("[RCBOT2] commander-econ barracks-yaw front=%.0f src=%s yaw=%.0f clear=%d/%d min_dist=%.0f reason=%s blocker=%s\n",
+				toFront, source, sel.hasClearYaw ? sel.chosenYawDeg : toFront,
+				sel.clearExits, sel.totalExits, sel.minClearDistance,
+				EmpiresBuildingExit::Name(sel.rejectReason),
+				sel.firstBlockerClass != nullptr ? sel.firstBlockerClass : "none");
+		}
 	}
-	return false;
+	return sel;
 }
 
 } // namespace
@@ -739,113 +828,13 @@ bool FrontYawUncached(const Vector& at, int team, float& yaw, const char*& sourc
 float EmpiresFactoryExitYaw(const Vector& at, int team, bool quiet)
 {
 	float toFront = 0.0f;
-	const char* source = "none";
-	FrontYaw(at, team, toFront, source);
-	static const float kTurns[] = {0, 45, -45, 90, -90, 135, -135, 180};
-	float fallbackYaw = toFront;
-	const char* firstBuilding = nullptr;
-	for (const float turn : kTurns)
-	{
-		const float yaw = toFront + turn;
-		if (!ExitLaneClear(at, yaw))
-			continue;
-		const char* building = FactoryLaneBuilding(at, yaw);
-		if (building == nullptr)
-		{
-			if (!quiet)
-				RCBOT_DIAG("[RCBOT2] commander-econ factory-yaw front=%.0f src=%s yaw=%.0f lane=clear first_building=%s\n",
-					toFront, source, yaw, firstBuilding != nullptr ? firstBuilding : "none");
-			return yaw;
-		}
-		if (firstBuilding == nullptr)
-		{
-			firstBuilding = building;
-			fallbackYaw = yaw;
-		}
-	}
-	if (!quiet)
-		RCBOT_DIAG("[RCBOT2] commander-econ factory-yaw front=%.0f src=%s yaw=%.0f no-clear-lane first_building=%s\n",
-			toFront, source, fallbackYaw, firstBuilding != nullptr ? firstBuilding : "none");
-	return fallbackYaw;
+	const EmpiresBuildingExit::ExitYawSelection sel =
+		SelectBuildingExitYawLive(VehicleFactory, team, at, quiet, &toFront, nullptr);
+	return sel.hasClearYaw ? sel.chosenYawDeg : toFront;
 }
 
 namespace
 {
-// Repair pad: drive-through along its local Y (both ends open, half length 850,
-// run 20261112-120808 side1/side3). Free length of the axis: a vehicle hull from
-// the centre out to 1150 on both ends (world and buildings), the shorter end
-// counts, 0 without ground under an end. 1150 on both = fully clear.
-class PadTraceFilter : public CTraceFilter
-{
-public:
-	bool ShouldHitEntity(IHandleEntity* handle, int) override
-	{
-		IServerUnknown* unknown = static_cast<IServerUnknown*>(handle);
-		IServerNetworkable* networkable = unknown != nullptr ? unknown->GetNetworkable() : nullptr;
-		edict_t* edict = networkable != nullptr ? networkable->GetEdict() : nullptr;
-		if (edict == nullptr || gpGlobals == nullptr)
-			return true;
-		const int index = engine->IndexOfEdict(edict);
-		return index <= 0 || index > gpGlobals->maxClients;
-	}
-};
-
-float PadAxisFree(const Vector& at, float axisYaw)
-{
-	if (enginetrace == nullptr)
-		return 1150.0f;
-	const float r = axisYaw * 3.14159265f / 180.0f;
-	const Vector dir(std::cos(r), std::sin(r), 0.0f);
-	PadTraceFilter filter;
-	trace_t hit;
-	Ray_t ray;
-	float free = 1150.0f;
-	for (int end = -1; end <= 1; end += 2)
-	{
-		const Vector outside = at + dir * (1150.0f * end) + Vector(0, 0, 40);
-		ray.Init(at + Vector(0, 0, 40), outside, Vector(-60, -60, 0), Vector(60, 60, 60));
-		enginetrace->TraceRay(ray, MASK_SOLID, &filter, &hit);
-		if (hit.startsolid)
-			return 0.0f;
-		free = (std::min)(free, 1150.0f * hit.fraction);
-		ray.Init(outside + Vector(0, 0, 40), outside - Vector(0, 0, 300));
-		enginetrace->TraceRay(ray, MASK_PLAYERSOLID_BRUSHONLY, &filter, &hit);
-		if (hit.fraction >= 1.0f)
-			free = (std::min)(free, 600.0f);
-	}
-	return free;
-}
-
-float RepairPadYaw(const Vector& at, int team, bool quiet = false, float* outTurn = nullptr,
-	float* outFree = nullptr)
-{
-	float toFront = 0.0f;
-	const char* source = "none";
-	FrontYaw(at, team, toFront, source);
-	// The axis is symmetric, so turns up to 90 cover all directions; first fully
-	// clear turn wins, else the one with the longest free axis.
-	static const float kTurns[] = {0, 30, -30, 60, -60, 90};
-	float bestTurn = 0.0f, bestFree = -1.0f;
-	for (const float turn : kTurns)
-	{
-		const float free = PadAxisFree(at, toFront + turn);
-		if (free > bestFree + 1.0f)
-		{
-			bestFree = free;
-			bestTurn = turn;
-		}
-		if (free >= 1150.0f)
-			break;
-	}
-	if (outTurn != nullptr)
-		*outTurn = bestTurn;
-	if (outFree != nullptr)
-		*outFree = bestFree;
-	if (!quiet)
-		RCBOT_DIAG("[RCBOT2] commander-econ pad-yaw front=%.0f src=%s axis=%.0f yaw=%.0f free=%.0f\n", toFront, source,
-		toFront + bestTurn, toFront + bestTurn - 90.0f, bestFree);
-	return toFront + bestTurn - 90.0f;
-}
 
 // Drive lanes of own and enemy pads/factories on the whole map: both ends of each
 // repair pad (local +-Y, 600 beyond the pad) and the exit lane of each vehicle
@@ -961,7 +950,21 @@ void Footprint(int type, int team, Vector& mins, Vector& maxs)
 			return;
 		}
 	}
-	const float h = type == Barracks ? 400.0f : 250.0f;
+	if (type == Barracks)
+	{
+		if (team == 3)
+		{
+			mins = Vector(-560.0f, -378.0f, 0.0f);
+			maxs = Vector(560.0f, 378.0f, 0.0f);
+		}
+		else
+		{
+			mins = Vector(-496.0f, -357.0f, 0.0f);
+			maxs = Vector(496.0f, 357.0f, 0.0f);
+		}
+		return;
+	}
+	const float h = 250.0f;
 	mins = Vector(-h, -h, 0);
 	maxs = Vector(h, h, 0);
 }
@@ -3573,7 +3576,7 @@ void CBotEmpires::tickCommanderEconomy()
 		{
 			state.nearSiteTried = true;
 			Vector reserved;
-			if (FindNearFactorySite(context, vehicleOrigin, state.siteExcluded, reserved, &state.rejectedSpots, now))
+			if (FindNearFactorySite(context, team, vehicleOrigin, state.siteExcluded, reserved, &state.rejectedSpots, now))
 			{
 				state.site = reserved;
 				state.siteValid = true;
@@ -3587,6 +3590,11 @@ void CBotEmpires::tickCommanderEconomy()
 		};
 		int reserveSkipped = 0;
 		int gapSkipped = 0;
+		int laneSkipped = 0;
+		int exitSkipped = 0;
+		const bool directedBuilding = EmpiresBuildingExit::IsDirectedBuildingType(int(type));
+		bool haveExitValid = false;
+		EmpiresSpatial::Point firstExitValid{};
 		bool haveGapFallback = false;
 		EmpiresSpatial::Point gapFallback{};
 		float gapFallbackGap = -1.0f;
@@ -3602,8 +3610,12 @@ void CBotEmpires::tickCommanderEconomy()
 			return false;
 		};
 		auto yawAt = [&](const Vector& spot, bool quiet) {
-			return type == VehicleFactory ? EmpiresFactoryExitYaw(spot, team, quiet) :
-				(type == Repair ? RepairPadYaw(spot, team, quiet) : 0.0f);
+			if (EmpiresBuildingExit::IsDirectedBuildingType(int(type)))
+			{
+				const auto sel = SelectBuildingExitYawLive(int(type), team, spot, quiet);
+				return sel.hasClearYaw ? sel.chosenYawDeg : 0.0f;
+			}
+			return 0.0f;
 		};
 		EmpiresSpatial::SearchResult search, first;
 		bool haveFirst = false, laneFree = false;
@@ -3638,7 +3650,7 @@ void CBotEmpires::tickCommanderEconomy()
 		std::vector<Vector> teammateCenters;
 		bool teammateStage = false;
 		auto extendToTeammates = [&]() {
-			if (wished || teammateStage || haveFirst || (type != VehicleFactory && type != Repair))
+			if (wished || teammateStage || (directedBuilding ? haveExitValid : haveFirst) || (type != VehicleFactory && type != Repair))
 				return false;
 			teammateStage = true;
 			if (type == Repair)
@@ -3719,6 +3731,7 @@ void CBotEmpires::tickCommanderEconomy()
 			// TODO 41: Forward barracks check perpendicular vehicle bypass width so
 			// they tuck to the corridor edge instead of plugging narrow vehicle lanes.
 			size_t padChecked = 0;
+			size_t raxChecked = 0;
 			size_t fwdRaxChecked = 0;
 			bool haveFwdRaxBest = false;
 			EmpiresSpatial::Point fwdRaxBest{};
@@ -3737,29 +3750,74 @@ void CBotEmpires::tickCommanderEconomy()
 				if (forwardBarracks && type == Barracks && enemyAtBarracksSpot(spot) != nullptr)
 					continue;
 				float turn = 0.0f, free = 0.0f;
-				// RepairPadYaw plans vehicle routes (~25 ms per spot): with the vehicle-wide building gap more spots fail
-				// the gap test, and one pad placement checked 40 spots in a 1-s frame (Canyon 192506). A spot clearly short
-				// of the gap at the cheap yaw (rotation moves a pad edge by less than 150) skips the route planning.
+				bool allExitsClear = true;
+				int clearExitCount = 0;
+				bool frontExitClear = true;
+				// Cheap rough-gap pre-filter for Repair Pads before full 6-turn exit traces.
 				if (type == Repair)
 				{
-					const float roughGap = BuildingGapMargin(int(type), team, spot, yawAt(spot, true), vehicleOrigin, buildings);
+					float roughFront = 0.0f;
+					const char* roughSrc = nullptr;
+					FrontYaw(spot, team, roughFront, roughSrc);
+					const float roughYaw = EmpiresBuildingExit::NormalizeAngleDeg(roughFront - 90.0f);
+					const float roughGap = BuildingGapMargin(int(type), team, spot, roughYaw, vehicleOrigin, buildings);
 					if (roughGap < -150.0f)
 					{
 						++gapSkipped;
 						// Not across a factory exit: BE's second pad stood on it and BE bought no vehicle (20-bot match 20261204-134708).
-						if ((!haveGapFallback || roughGap > gapFallbackGap) && !padBlocksLane(spot))
+						if (padBlocksLane(spot))
 						{
-							gapFallback = candidate.origin;
-							gapFallbackGap = roughGap;
-							gapFallbackRing = ring;
-							haveGapFallback = true;
+							++laneSkipped;
+						}
+						else if (!haveGapFallback || roughGap > gapFallbackGap)
+						{
+							const auto padExit = SelectBuildingExitYawLive(Repair, team, spot, true);
+							if (padExit.hasClearYaw)
+							{
+								if (!haveExitValid)
+								{
+									firstExitValid = candidate.origin;
+									haveExitValid = true;
+								}
+								gapFallback = candidate.origin;
+								gapFallbackGap = roughGap;
+								gapFallbackRing = ring;
+								haveGapFallback = true;
+							}
+							else
+							{
+								++exitSkipped;
+							}
 						}
 						continue;
 					}
 				}
-				const float yaw = type == Repair ? RepairPadYaw(spot, team, true, &turn, &free) : yawAt(spot, true);
+				float yaw = 0.0f;
+				if (directedBuilding)
+				{
+					const auto exitSel = SelectBuildingExitYawLive(int(type), team, spot, true);
+					if (!exitSel.hasClearYaw)
+					{
+						++exitSkipped;
+						continue;
+					}
+					if (!haveExitValid)
+					{
+						firstExitValid = candidate.origin;
+						haveExitValid = true;
+					}
+					yaw = exitSel.chosenYawDeg;
+					turn = exitSel.chosenTurnDeg;
+					free = exitSel.minClearDistance;
+					allExitsClear = exitSel.allExitsClear;
+					clearExitCount = exitSel.clearExits;
+					frontExitClear = exitSel.frontExitClear;
+				}
 				if (!lanes.empty() && BlocksLane(spot, yaw, boxMins, boxMaxs, lanes))
+				{
+					++laneSkipped;
 					continue;
+				}
 				// Room between the building, the CV, other buildings, and props (engineers walk around it, vehicles leave it).
 				const float gapMargin = BuildingGapMargin(int(type), team, spot, yaw, vehicleOrigin, buildings);
 				if (gapMargin < 0.0f)
@@ -3780,23 +3838,24 @@ void CBotEmpires::tickCommanderEconomy()
 					MeasureCorridorBypassClearance(spot, yaw, boxMins, boxMaxs, fwdCorridorDir, clearL, clearR);
 					const float anchorDist = (spot - forwardCenter).Length2D();
 					const ForwardBarracksClearanceResult clr = ScoreForwardBarracksClearance(clearL, clearR, anchorDist);
+					const float exitBonus = allExitsClear ? 120.0f : 0.0f;
 					if (!clr.blocksCorridor)
 					{
-						if (!haveFwdRaxBest || clr.score > fwdRaxBestScore)
+						if (!haveFwdRaxBest || clr.score + exitBonus > fwdRaxBestScore)
 						{
 							fwdRaxBest = candidate.origin;
-							fwdRaxBestScore = clr.score;
+							fwdRaxBestScore = clr.score + exitBonus;
 							fwdRaxBestClearL = clearL;
 							fwdRaxBestClearR = clearR;
 							haveFwdRaxBest = true;
 						}
-						if (clr.bestSide >= kForwardBarracksIdealBypass && clr.minSide <= 220.0f && anchorDist <= 700.0f)
+						if (allExitsClear && clr.bestSide >= kForwardBarracksIdealBypass && clr.minSide <= 220.0f && anchorDist <= 700.0f)
 							break;
 					}
-					else if (!haveFallback || clr.score > fallbackScore)
+					else if (!haveFallback || clr.score + exitBonus > fallbackScore)
 					{
 						fallback = candidate.origin;
-						fallbackScore = clr.score;
+						fallbackScore = clr.score + exitBonus;
 						fallbackRing = ring;
 						haveFallback = true;
 					}
@@ -3804,14 +3863,35 @@ void CBotEmpires::tickCommanderEconomy()
 						break;
 					continue;
 				}
+				if (type == Barracks)
+				{
+					if (allExitsClear)
+					{
+						at = candidate.origin;
+						laneFree = true;
+						break;
+					}
+					const float score = static_cast<float>(clearExitCount) * 1000.0f +
+						(frontExitClear ? 200.0f : 0.0f) + free - std::fabs(turn) * 2.0f;
+					if (!haveFallback || score > fallbackScore)
+					{
+						fallback = candidate.origin;
+						fallbackScore = score;
+						fallbackRing = ring;
+						haveFallback = true;
+					}
+					if (++raxChecked >= 16)
+						break;
+					continue;
+				}
 				const bool behind = type == Repair && (enemyCv - spot).Length2D() > cvToEnemy + 300.0f;
-				if (type != Repair || (std::fabs(turn) <= 30.0f && free >= 1150.0f && !behind))
+				if (type != Repair || (allExitsClear && std::fabs(turn) <= 30.0f && !behind))
 				{
 					at = candidate.origin;
 					laneFree = true;
 					break;
 				}
-				const float score = free - (behind ? 800.0f : 0.0f) - std::fabs(turn) * 2.0f;
+				const float score = (allExitsClear ? 600.0f : 0.0f) + free - (behind ? 800.0f : 0.0f) - std::fabs(turn) * 2.0f;
 				if (!haveFallback || score > fallbackScore)
 				{
 					fallback = candidate.origin;
@@ -3850,23 +3930,83 @@ void CBotEmpires::tickCommanderEconomy()
 				team, int(type), gapSkipped, (haveGapFallback && usedRing == gapFallbackRing &&
 				at.x == gapFallback.x && at.y == gapFallback.y) ? 1 : 0, haveGapFallback ? gapFallbackGap : -1.0f,
 				rcbot_empires_factory_gap.GetFloat());
-		if (wished && (!haveFirst || (!laneFree && (inReserve(first.selected.origin) ||
-			(type == Repair && padBlocksLane(Vector(first.selected.origin.x, first.selected.origin.y, first.selected.origin.z)))))))
+		if (exitSkipped > 0)
+			RCBOT_DIAG("[RCBOT2] commander-econ building-exit-skip team=%d type=%d skipped=%d have_exit_valid=%d\n",
+				team, int(type), exitSkipped, haveExitValid ? 1 : 0);
+		bool vfDroppedForNoClearExit = false;
+		const auto evalNoSpotReason = [&](const EmpiresSpatial::Point& fb) {
+			EmpiresCommanderEconomy::NoSpotRejectionInput rej;
+			rej.directedBuilding = directedBuilding;
+			rej.laneFree = laneFree;
+			rej.haveFirst = haveFirst;
+			rej.haveExitValid = haveExitValid;
+			rej.reserveSkipped = reserveSkipped;
+			rej.gapSkipped = gapSkipped;
+			rej.laneSkipped = laneSkipped;
+			rej.exitSkipped = exitSkipped;
+			if (haveFirst && !laneFree)
+			{
+				rej.fallbackInReserve = inReserve(fb);
+				if (!lanes.empty())
+				{
+					const Vector firstSpot(fb.x, fb.y, fb.z);
+					rej.fallbackBlocksLane = type == Repair ? padBlocksLane(firstSpot) :
+						BlocksLane(firstSpot, yawAt(firstSpot, true), boxMins, boxMaxs, lanes);
+				}
+			}
+			return EmpiresCommanderEconomy::ClassifyNoSpotRejection(rej);
+		};
+		if (directedBuilding && !laneFree && !haveExitValid && exitSkipped > 0)
 		{
-			RCBOT_DIAG("[RCBOT2] build-request no-spot type=%d search=%s queries=%u invalid=%u reserve=%d gap=%d\n", int(type),
-				EmpiresSpatial::Name(search.status), search.nativeQueries, search.invalid, reserveSkipped, gapSkipped);
-			refuseWish("no-spot", "no room near you, or enemies too close");
-			return;
+			if (wished)
+			{
+				RCBOT_DIAG("[RCBOT2] build-request no-clear-exit type=%d search=%s queries=%u exit_skipped=%d\n",
+					int(type), EmpiresSpatial::Name(search.status), search.nativeQueries, exitSkipped);
+				refuseWish("no-clear-exit", "no spot with a clear exit nearby");
+				return;
+			}
+			// For Vehicle Factory, drop haveFirst so the reserved/remote factory site scan still runs;
+			// for Barracks/Repair Pad, reject the blocked candidates instead of silently building into obstacles.
+			if (type == VehicleFactory)
+			{
+				haveFirst = false;
+				vfDroppedForNoClearExit = true;
+			}
+			else
+			{
+				const int failures = ++state.failures[type];
+				state.blockedUntil[type] = now + BackoffSeconds(failures);
+				RCBOT_DIAG("[RCBOT2] commander-econ result=NO_SPOT type=%d reason=no-clear-exit exit_skipped=%d failures=%d\n",
+					int(type), exitSkipped, failures);
+				return;
+			}
+		}
+		if (wished)
+		{
+			const EmpiresSpatial::Point& wishFallback = (directedBuilding && haveExitValid) ? firstExitValid : first.selected.origin;
+			const auto wishReject = evalNoSpotReason(wishFallback);
+			if (wishReject != EmpiresCommanderEconomy::NoSpotReason::None)
+			{
+				RCBOT_DIAG("[RCBOT2] build-request no-spot type=%d reason=%s search=%s queries=%u invalid=%u reserve=%d gap=%d lane=%d\n",
+					int(type), EmpiresCommanderEconomy::NoSpotReasonName(wishReject),
+					EmpiresSpatial::Name(search.status), search.nativeQueries, search.invalid,
+					reserveSkipped, gapSkipped, laneSkipped);
+				refuseWish("no-spot", "no room near you, or enemies too close");
+				return;
+			}
 		}
 		if (!haveFirst && type == VehicleFactory && state.siteValid &&
 			(state.site - vehicleOrigin).Length2D() <= 3800.0f &&
 			!state.rejectedSpots.IsBlocked(int(type), state.site.x, state.site.y, state.site.z, now) &&
-			EmpiresPlacementFallback::CanPlaceWithFallback(context, state.site, int(type)).result == EmpiresNativePlacement::Result::Valid)
+			EmpiresPlacementFallback::CanPlaceWithFallback(context, state.site, int(type)).result == EmpiresNativePlacement::Result::Valid &&
+			SelectBuildingExitYawLive(VehicleFactory, team, state.site, true).hasClearYaw)
 		{
 			// FindRemoteFactorySite already proved this exact ground point clear; nav-area
 			// candidate search (128 areas, truncated) can miss it on large maps like Palmbay.
 			at = {state.site.x, state.site.y, state.site.z};
 			haveFirst = true;
+			haveExitValid = true;
+			firstExitValid = at;
 			laneFree = true;
 			usedRing = 99;
 		}
@@ -3897,7 +4037,7 @@ void CBotEmpires::tickCommanderEconomy()
 					now - scan.startedAt < 10.0f && scan.SameInputs(state.siteScanOrigin, enemyCv, state.siteExcluded);
 				if (!haveResult)
 				{
-					StartRemoteFactoryScan(scan, context, state.siteScanOrigin, enemyCv, state.siteExcluded, now);
+					StartRemoteFactoryScan(scan, context, team, state.siteScanOrigin, enemyCv, state.siteExcluded, now);
 					StepRemoteFactoryScan(scan, scanBudget);
 					if (!scan.ready)
 						return; // resumed at the top of tickCommanderEconomy, one step per server frame
@@ -4070,36 +4210,46 @@ void CBotEmpires::tickCommanderEconomy()
 		{
 			const int failures = ++state.failures[type];
 			state.blockedUntil[type] = now + BackoffSeconds(failures);
-			RCBOT_DIAG("[RCBOT2] commander-econ result=NO_SPOT type=%d search=%s areas=%u queries=%u invalid=%u failures=%d\n",
-				int(type), EmpiresSpatial::Name(search.status), search.areasInspected, search.nativeQueries,
-				search.invalid, failures);
+			if (vfDroppedForNoClearExit && exitSkipped > 0)
+				RCBOT_DIAG("[RCBOT2] commander-econ result=NO_SPOT type=%d reason=no-clear-exit exit_skipped=%d failures=%d\n",
+					int(type), exitSkipped, failures);
+			else
+				RCBOT_DIAG("[RCBOT2] commander-econ result=NO_SPOT type=%d search=%s areas=%u queries=%u invalid=%u failures=%d\n",
+					int(type), EmpiresSpatial::Name(search.status), search.areasInspected, search.nativeQueries,
+					search.invalid, failures);
 			return;
 		}
-		if (!laneFree && inReserve(first.selected.origin))
+		const EmpiresSpatial::Point& fallbackFirst = (directedBuilding && haveExitValid) ? firstExitValid : first.selected.origin;
+		if (!laneFree)
 		{
-			// Only spots on the reserved factory site: wait until the factory stands.
-			const int failures = ++state.failures[type];
-			state.blockedUntil[type] = now + BackoffSeconds(failures);
-			RCBOT_DIAG("[RCBOT2] commander-econ result=NO_SPOT type=%d reason=factory-reserve skipped=%d site=(%.0f %.0f %.0f) failures=%d\n",
-				int(type), reserveSkipped, state.site.x, state.site.y, state.site.z, failures);
-			return;
-		}
-		if (!laneFree && !lanes.empty())
-		{
-			const Vector firstSpot(first.selected.origin.x, first.selected.origin.y, first.selected.origin.z);
-			const bool blocksAnyLane = type == Repair ? padBlocksLane(firstSpot) :
-				BlocksLane(firstSpot, yawAt(firstSpot, true), boxMins, boxMaxs, lanes);
-			if (blocksAnyLane)
+			const auto noSpotReason = evalNoSpotReason(fallbackFirst);
+			if (noSpotReason == EmpiresCommanderEconomy::NoSpotReason::FactoryReserve)
+			{
+				// Only spots on the reserved factory site: wait until the factory stands.
+				const int failures = ++state.failures[type];
+				state.blockedUntil[type] = now + BackoffSeconds(failures);
+				RCBOT_DIAG("[RCBOT2] commander-econ result=NO_SPOT type=%d reason=factory-reserve skipped=%d site=(%.0f %.0f %.0f) failures=%d\n",
+					int(type), reserveSkipped, state.site.x, state.site.y, state.site.z, failures);
+				return;
+			}
+			if (noSpotReason == EmpiresCommanderEconomy::NoSpotReason::DriveLane)
 			{
 				const int failures = ++state.failures[type];
 				state.blockedUntil[type] = now + BackoffSeconds(failures);
-				RCBOT_DIAG("[RCBOT2] commander-econ result=NO_SPOT type=%d reason=drive-lane gap_skipped=%d failures=%d\n",
+				RCBOT_DIAG("[RCBOT2] commander-econ result=NO_SPOT type=%d reason=drive-lane gap_skipped=%d lane_skipped=%d failures=%d\n",
+					int(type), gapSkipped, laneSkipped, failures);
+				return;
+			}
+			if (noSpotReason == EmpiresCommanderEconomy::NoSpotReason::BuildingGap)
+			{
+				const int failures = ++state.failures[type];
+				state.blockedUntil[type] = now + BackoffSeconds(failures);
+				RCBOT_DIAG("[RCBOT2] commander-econ result=NO_SPOT type=%d reason=building-gap gap_skipped=%d failures=%d\n",
 					int(type), gapSkipped, failures);
 				return;
 			}
+			at = fallbackFirst;
 		}
-		if (!laneFree)
-			at = first.selected.origin;
 		if (forwardBarracks && type == Barracks)
 		{
 			const Vector spot(at.x, at.y, at.z);
@@ -4177,6 +4327,8 @@ void CBotEmpires::tickCommanderEconomy()
 					}
 					if (enemyAtBarracksSpot(c) != nullptr)
 						continue;
+					if (!SelectBuildingExitYawLive(Barracks, team, c, true).hasClearYaw)
+						continue;
 					if (len < bestLen)
 					{
 						bestLen = len;
@@ -4198,7 +4350,26 @@ void CBotEmpires::tickCommanderEconomy()
 		if (!lanes.empty() || type == Repair)
 			RCBOT_DIAG("[RCBOT2] commander-econ lane-check type=%d lanes=%zu checked=%zu ring=%d%s\n", int(type),
 				lanes.size(), checked, usedRing, laneFree ? "" : " all-block");
-		const float yaw = yawAt(Vector(at.x, at.y, at.z), false);
+		float yaw = 0.0f;
+		if (EmpiresBuildingExit::IsDirectedBuildingType(int(type)))
+		{
+			const auto finalExit = SelectBuildingExitYawLive(int(type), team, Vector(at.x, at.y, at.z), false);
+			if (!finalExit.hasClearYaw)
+			{
+				if (wished)
+				{
+					refuseWish("no-clear-exit", "no spot with a clear exit nearby");
+					return;
+				}
+				++exitSkipped;
+				const int failures = ++state.failures[type];
+				state.blockedUntil[type] = now + BackoffSeconds(failures);
+				RCBOT_DIAG("[RCBOT2] commander-econ result=NO_SPOT type=%d reason=no-clear-exit-final exit_skipped=%d failures=%d\n",
+					int(type), exitSkipped, failures);
+				return;
+			}
+			yaw = finalExit.chosenYawDeg;
+		}
 		// Human test 26.11. (rainbowroad, flat ground 256): requested at the ground z, our buildings landed
 		// with their origin below it, turrets 14 (world_mins 241.8 against the user's own 255.8) and all
 		// other types 10 (origin 246); the user saw every bot building too deep. Lift the request so they

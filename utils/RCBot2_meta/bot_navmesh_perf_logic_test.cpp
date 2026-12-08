@@ -41,6 +41,11 @@ void TestDetourGeometryAndQuantization()
 	assert(RCBotNavPerf::DetourLocalCeiling(-200.0f, -120.0f, false, false, true, true) == -120.0f);
 	assert(RCBotNavPerf::DetourLocalCeiling(-200.0f, -120.0f, false, false, true, false) == -168.0f);
 	assert(RCBotNavPerf::DetourLocalCeiling(-200.0f, -200.0f, false, true, false, false) == -136.0f);
+
+	// Inside doorway lintel fallback step: 32-HU span (e.g. NF barracks floor 268..ceil 300) steps by 8 HU
+	// so the open doorway band (272..292) is probed instead of skipped.
+	assert(RCBotNavPerf::DetourInsideFallbackStep(268.0f, 300.0f) == 8.0f);
+	assert(RCBotNavPerf::DetourInsideFallbackStep(268.0f, 364.0f) == 16.0f);
 }
 
 void TestTargetInBoxEarlyStop()

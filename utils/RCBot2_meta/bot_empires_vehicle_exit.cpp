@@ -102,7 +102,11 @@ bool CBotEmpires::tickEmpiresVehicleExitStages(EmpiresVehicleTickContext& ctx)
 				userId, v.exitStep, inVehicle, mySeat, freeSeat, driverFree ? 1 : 0, tried, at.x, at.y, at.z);
 			if (v.exitStep > 3 || std::strcmp(tried, "none") == 0)
 			{
-				// Give up for now: stay seated; the passenger path retries after the cooldown.
+				// Keep quarantine active on driver give-up exit-blocked so acquire never loops
+				// back into DRIVING every 15 s while wedged.
+				if (!v.passengerExit && exitVehicle != nullptr && inVehicle > 0)
+					RecordBotVehicleAbandon(exitVehicle, inVehicle, userId, at, now, v.width * 0.5f, false);
+				// Give up for now: stay seated; the quarantine-exit-retry path retries after cooldown.
 				resetEmpiresVehicle("exit-blocked", 15.0f);
 				return true;
 			}
@@ -317,8 +321,34 @@ bool CBotEmpires::tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& c
 		pivotStalled = v.pivotWatch.update(pivots && forward == 0.0f && std::fabs(side) > 0.9f * kMaxMove && speed < 40.0f &&
 			!holdBrake && !lawlietHold && !retreatReversing && now >= v.reverseUntil && now >= v.pushUntil, heading, now);
 		if (pivotStalled)
+		{
 			RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle stage=1 reason=pivot-blocked userid=%d veh=%d pos=(%.0f %.0f %.0f) err=%.0f\n",
 				userId, v.vehicleIndex, origin.x, origin.y, origin.z, err);
+			// Etappe B2 (V1): When pivoting in a tight corridor while retreating fails, immediately
+			// break out via controlled Reverse-Retreat along the retreat corridor instead of parking
+			// inside the gate throat or looping pivot-blocked <-> retreat-park.
+			if (v.retreating && !v.commanderCV && !v.padInside && !v.parkValid && !v.retreatCorridor.active)
+			{
+				const bool rearLineClearNow = rearSafe &&
+					DriveLineClear(origin, origin + YawDir(heading + 180.0f) * 180.0f, v.width * 0.45f, vehicle);
+				if (EmpiresVehicleRetreat::ShouldStartReverseRetreat(v.retreatCorridor, now, v.retreating,
+					v.commanderCV, v.padInside, v.parkValid, true, ctx.inTightCorridorNow,
+					err, rearSafe, rearLineClearNow))
+				{
+					EmpiresVehicleRetreat::StartReverseRetreat(v.retreatCorridor, now, origin.x, origin.y, true);
+					ctx.retreatReversing = true;
+					v.slowSince = 0.0f;
+					v.reverseUntil = 0.0f;
+					v.pushUntil = 0.0f;
+					forward = forwardSpeed < -EmpiresVehicleRetreat::kReverseRetreatMaxSpeed ? 0.0f : -kMaxMove;
+					side = 0.0f;
+					RCBOT_DIAG("[RCBOT2] vehicle reverse-retreat start userid=%d veh=%d trigger=pivot-blocked "
+						"pos=(%.0f %.0f) err=%.0f blocks=%d\n",
+						userId, v.vehicleIndex, origin.x, origin.y, err, v.retreatCorridor.corridorPivotBlocks);
+					return false;
+				}
+			}
+		}
 	}
 
 	// Stuck while throttling: back off with the wheels turned the other way.
@@ -348,21 +378,47 @@ bool CBotEmpires::tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& c
 	}
 	else if (!applyManeuver && now < v.reverseUntil)
 	{
-		if (pushFree && v.reverseAt > 0.0f && Dist2D(origin, v.reverseOrigin) >= EmpiresContextSteer::kReverseFreeDist)
-		{
-			v.reverseUntil = now; // enough room for another line
-			v.reverseAt = 0.0f;
-		}
 		if (precisionBraking)
 			v.ctxHasPrev = false;
 		if (rearSafe)
 		{
 			forward = -kMaxMove;
-			side = v.reverseSide;
+			if (v.corridorReverse.active)
+			{
+				EmpiresVehicleCorridor::CorridorReverseStepInput cIn;
+				cIn.posX = origin.x;
+				cIn.posY = origin.y;
+				cIn.headingDeg = heading;
+				cIn.forwardSpeed = forwardSpeed;
+				cIn.maxMove = kMaxMove;
+				cIn.leftClear = ctx.sideClearLeft;
+				cIn.rightClear = ctx.sideClearRight;
+				cIn.halfWidth = v.width * 0.5f;
+				const EmpiresVehicleCorridor::CorridorReverseStepResult cRes =
+					EmpiresVehicleCorridor::StepCorridorReverse(v.corridorReverse, cIn);
+				side = cRes.sideMove;
+				if (pushFree && v.reverseAt > 0.0f && cRes.readyToAdvance)
+				{
+					v.reverseUntil = now;
+					v.reverseAt = 0.0f;
+					v.corridorReverse.active = false;
+					v.corridorReverse.postReverseAlignUntil = now + EmpiresVehicleCorridor::kPostReverseAlignSeconds;
+				}
+			}
+			else
+			{
+				if (pushFree && v.reverseAt > 0.0f && Dist2D(origin, v.reverseOrigin) >= EmpiresContextSteer::kReverseFreeDist)
+				{
+					v.reverseUntil = now; // enough room for another line
+					v.reverseAt = 0.0f;
+				}
+				side = v.reverseSide;
+			}
 		}
 		else
 		{
 			v.reverseUntil = 0.0f; // no ground behind: stop instead
+			v.corridorReverse.active = false;
 			forward = 0.0f;
 		}
 	}
@@ -381,13 +437,63 @@ bool CBotEmpires::tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& c
 			++v.stuckReverses;
 			if (v.retreating && !v.parkValid && v.stuckReverses >= 4)
 			{
-				v.parkValid = true;
-				v.park = origin;
-				v.parkSince = now;
-				++v.parkCount;
+				const bool rearLineClearNow = rearSafe &&
+					DriveLineClear(origin, origin + YawDir(heading + 180.0f) * 180.0f, v.width * 0.45f, vehicle);
+				EmpiresVehicleRetreat::RetreatParkEntryInput peIn;
+				peIn.now = now;
+				peIn.posX = origin.x;
+				peIn.posY = origin.y;
+				peIn.parkCount = v.parkCount;
+				peIn.inTightCorridor = ctx.inTightCorridorNow;
+				peIn.rearSafe = rearSafe;
+				peIn.rearLineClear = rearLineClearNow;
+				peIn.pivotStalled = pivotStalled;
+				const EmpiresVehicleRetreat::RetreatParkEntryAction peAction =
+					EmpiresVehicleRetreat::EvaluateRetreatParkEntry(v.retreatCorridor, peIn);
+				if (peAction == EmpiresVehicleRetreat::RetreatParkEntryAction::ALLOW_PARK)
+				{
+					v.parkValid = true;
+					v.park = origin;
+					v.parkSince = now;
+					++v.parkCount;
+					v.stuckReverses = 0;
+					v.reverseUntil = 0.0f;
+					v.pushUntil = 0.0f;
+					RCBOT_DIAG("[RCBOT2] vehicle retreat-park userid=%d veh=%d pos=(%.0f %.0f %.0f) parks=%d\n",
+						userId, v.vehicleIndex, origin.x, origin.y, origin.z, v.parkCount);
+					return false;
+				}
+				if (peAction == EmpiresVehicleRetreat::RetreatParkEntryAction::START_REVERSE_RETREAT)
+				{
+					EmpiresVehicleRetreat::StartReverseRetreat(v.retreatCorridor, now, origin.x, origin.y, pivotStalled);
+					ctx.retreatReversing = true;
+					v.stuckReverses = 0;
+					v.reverseUntil = 0.0f;
+					v.pushUntil = 0.0f;
+					forward = forwardSpeed < -EmpiresVehicleRetreat::kReverseRetreatMaxSpeed ? 0.0f : -kMaxMove;
+					side = 0.0f;
+					RCBOT_DIAG("[RCBOT2] vehicle reverse-retreat start userid=%d veh=%d trigger=corridor-stall "
+						"pos=(%.0f %.0f) tight=%d\n",
+						userId, v.vehicleIndex, origin.x, origin.y, ctx.inTightCorridorNow ? 1 : 0);
+					return false;
+				}
+				// Deterministic anti-pingpong / tight-throat abort: never cork a gate throat.
+				v.retreating = false;
+				v.parkValid = false;
+				v.homeParkValid = false;
+				v.retreatReverseUntil = 0.0f;
+				v.retreatCorridor.active = false;
+				v.retreatCooldownUntil = now + 60.0f;
 				v.stuckReverses = 0;
-				RCBOT_DIAG("[RCBOT2] vehicle retreat-park userid=%d veh=%d pos=(%.0f %.0f %.0f)\n", userId,
-					v.vehicleIndex, origin.x, origin.y, origin.z);
+				v.nextReplan = 0.0f;
+				RCBOT_DIAG("[RCBOT2] vehicle retreat-abort userid=%d veh=%d reason=corridor-no-park "
+					"pos=(%.0f %.0f %.0f) tight=%d\n",
+					userId, v.vehicleIndex, origin.x, origin.y, origin.z, ctx.inTightCorridorNow ? 1 : 0);
+				RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle stage=2 reason=retreat-corridor-blocked "
+					"userid=%d veh=%d pos=(%.0f %.0f %.0f) tight=%d blocks=%d\n",
+					userId, v.vehicleIndex, origin.x, origin.y, origin.z,
+					ctx.inTightCorridorNow ? 1 : 0, v.retreatCorridor.corridorPivotBlocks);
+				return false;
 			}
 			bool clearedForExit = false;
 			if (v.stuckReverses > 4 && v.commanderCV)
@@ -433,7 +539,7 @@ bool CBotEmpires::tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& c
 						userId, v.vehicleIndex, origin.x, origin.y, origin.z, v.stuckReverses - 1, inBay ? 1 : 0);
 					RCBOT_DIAG("[RCBOT2] vehicle give-up userid=%d veh=%d pos=(%.0f %.0f %.0f) reverses=%d\n", userId,
 						v.vehicleIndex, origin.x, origin.y, origin.z, v.stuckReverses - 1);
-					RecordBotVehicleAbandon(vehicle, v.vehicleIndex, userId, origin, now);
+					RecordBotVehicleAbandon(vehicle, v.vehicleIndex, userId, origin, now, v.width * 0.5f, inBay);
 					v.abandonedVehicle = v.vehicleIndex;
 					v.abandonedUntil = now + 120.0f;
 					v.nextAction = now;
@@ -492,18 +598,93 @@ bool CBotEmpires::tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& c
 				// The first try with more throttle says nothing about the route yet.
 				float aheadNormalZ = 1.0f;
 				bool aheadHit = false;
+				Vector aheadHitNormal(0, 0, 0);
+				Vector aheadHitPos(0, 0, 0);
 				const char* ahead = pushFree ? LogFactoryExitHull(userId, m_pEdict, vehicle, origin, heading, 80.0f,
-					"stuck-front", &aheadNormalZ, &aheadHit) : "";
+					"stuck-front", &aheadNormalZ, &aheadHit, &aheadHitNormal, &aheadHitPos) : "";
 				// TODO 44: Never push forward into vertical walls (normal_z < 0.5), buildings/physboxes,
 				// prop_dynamic pillars, or other vehicles — immediately reverse free instead of grinding.
 				const bool aheadIsVehicle = std::strcmp(ahead, "emp_vehicle") == 0;
+				// Etappe B2 (V3): When stuck-front hits a friendly occupied emp_vehicle, apply the
+				// strict asymmetric total order (1 winner proceeds/waits without burning stuckReverses
+				// or poisoning edges, 1 yielder reverses laterally aside) instead of mutual stuck-reverse.
+				if (aheadIsVehicle && !v.commanderCV && !v.billNye)
+				{
+					int peerIdx = -1;
+					const EmpiresVehicleQuarantine::EncounterAction encAct =
+						evaluateFriendlyVehicleEncounter(ctx, true, &peerIdx, nullptr);
+					if (peerIdx > 0 && encAct.suppressEdgeBlock)
+					{
+						if (v.stuckReverses > 0)
+							--v.stuckReverses;
+						ctx.gateQueueYielding = true;
+						if (encAct.overrideControls)
+						{
+							forward = encAct.forwardMove;
+							side = encAct.sideMove;
+						}
+						else if (encAct.speedCap > 0.0f && forward > 0.0f && forwardSpeed > encAct.speedCap)
+						{
+							forward = 0.0f;
+						}
+						RCBOT_DIAG("[RCBOT2] vehicle encounter-yield userid=%d veh=%d peer=%d kind=%d fwd=%.0f side=%.0f\n",
+							userId, v.vehicleIndex, peerIdx, static_cast<int>(encAct.kind), forward, side);
+						return false;
+					}
+				}
 				const bool aheadIsSolidBuilding = std::strncmp(ahead, "emp_building_", 13) == 0 ||
 					std::strcmp(ahead, "prop_dynamic") == 0;
+				const bool aheadIsWorldOrPillar = aheadHit &&
+					(std::strcmp(ahead, "worldspawn") == 0 || std::strcmp(ahead, "geometry") == 0 ||
+					 std::strcmp(ahead, "prop_dynamic") == 0);
 				const bool pushUseful = EmpiresContextSteer::IsPushFreeUseful(
 					pushFree, padStalled, v.padInside, aheadHit, aheadNormalZ, aheadIsVehicle, aheadIsSolidBuilding);
 				const EmpiresContextSteer::FreeMove freeMove = !pushFree ? EmpiresContextSteer::FreeMove::NONE :
 					EmpiresContextSteer::ChooseFreeMove(v.stuckReverses, pushUseful, headingSafe && found, rearSafe);
-				if (onRoute && !(freeMove == EmpiresContextSteer::FreeMove::PUSH && v.stuckReverses == 1))
+				// Determine forward corridor tangent & centerline for S-curve alignment and edge-block deferral.
+				float corridorAxisDeg = ctx.chosen;
+				Vector laneCenter = origin;
+				if (v.ctxNarrow && Dist2D(origin, v.ctxGatePoint) < 900.0f)
+				{
+					corridorAxisDeg = v.ctxAxis;
+					laneCenter = v.ctxGatePoint;
+				}
+				else if (onRoute && v.routeIndex < v.route.size())
+				{
+					const Vector segFrom = v.routeIndex > 0 ? v.route[v.routeIndex - 1] : origin;
+					const Vector segTo = v.route[v.routeIndex];
+					if (Dist2D(segFrom, segTo) > 20.0f)
+						corridorAxisDeg = YawTo(segFrom, segTo);
+					laneCenter = segTo;
+				}
+				const bool willReverse = (freeMove == EmpiresContextSteer::FreeMove::REVERSE) ||
+					(freeMove == EmpiresContextSteer::FreeMove::NONE && !backTurnStalled && rearSafe);
+				if (willReverse)
+				{
+					EmpiresVehicleCorridor::BeginCorridorReverseInput cBegin;
+					cBegin.now = now;
+					cBegin.posX = origin.x;
+					cBegin.posY = origin.y;
+					cBegin.corridorAxisDeg = corridorAxisDeg;
+					cBegin.laneCenterX = laneCenter.x;
+					cBegin.laneCenterY = laneCenter.y;
+					cBegin.hasWallNormal = aheadHit && (aheadHitNormal.x * aheadHitNormal.x + aheadHitNormal.y * aheadHitNormal.y) > 0.04f;
+					cBegin.wallNormalX = aheadHitNormal.x;
+					cBegin.wallNormalY = aheadHitNormal.y;
+					cBegin.leftClear = ctx.sideClearLeft;
+					cBegin.rightClear = ctx.sideClearRight;
+					cBegin.halfWidth = v.width * 0.5f;
+					EmpiresVehicleCorridor::BeginCorridorReverse(v.corridorReverse, cBegin);
+				}
+				else
+				{
+					v.corridorReverse.active = false;
+				}
+				const bool deferEdgeBlock = willReverse &&
+					EmpiresVehicleCorridor::ShouldDeferEdgeBlockOnPillarHit(
+						v.corridorReverse.attempt, ctx.inTightCorridorNow || v.ctxNarrow,
+						std::fabs(NormalizeYaw(corridorAxisDeg - heading)), aheadIsWorldOrPillar);
+				if (onRoute && !(freeMove == EmpiresContextSteer::FreeMove::PUSH && v.stuckReverses == 1) && !deferEdgeBlock)
 				{
 					const int edge = RCBotNavMesh::BlockVehicleEdgeAt(origin, v.routeAreas, 90.0f);
 					RCBOT_DIAG("[RCBOT2] vehicle route-block userid=%d pos=(%.0f %.0f %.0f) edge=%d areas=%zu\n", userId,
@@ -531,8 +712,11 @@ bool CBotEmpires::tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& c
 						v.ctxHasPrev = false;
 					if (v.fightMove)
 						v.fightSwitch = now;
-					RCBOT_DIAG("[RCBOT2] vehicle stuck-reverse userid=%d pos=(%.0f %.0f %.0f) n=%d tick=%d\n", userId,
-						origin.x, origin.y, origin.z, v.stuckReverses, gpGlobals->tickcount);
+					RCBOT_DIAG("[RCBOT2] vehicle stuck-reverse userid=%d pos=(%.0f %.0f %.0f) n=%d tick=%d "
+						"axis=%.0f lat=%.0f attempt=%d defer_block=%d\n", userId,
+						origin.x, origin.y, origin.z, v.stuckReverses, gpGlobals->tickcount,
+						v.corridorReverse.corridorAxisDeg, v.corridorReverse.lateralOffset,
+						v.corridorReverse.attempt, deferEdgeBlock ? 1 : 0);
 				}
 				else if (backTurnStalled)
 					RCBOT_DIAG("[RCBOT2] vehicle stuck-back-turn userid=%d pos=(%.0f %.0f %.0f) n=%d\n", userId,
@@ -558,7 +742,23 @@ bool CBotEmpires::tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& c
 	}
 	else
 		v.slowSince = 0.0f;
-	// Free driving for 5 s clears the stuck count.
+	// When a corridor reverse times out cleanly, arm the post-reverse alignment window so
+	// neutral-turn tanks align parallel to the corridor axis before accelerating forward.
+	if (v.corridorReverse.active && now >= v.reverseUntil)
+	{
+		v.corridorReverse.active = false;
+		v.corridorReverse.postReverseAlignUntil = now + EmpiresVehicleCorridor::kPostReverseAlignSeconds;
+	}
+	// Free driving for 5 s (or clearing > 550 HU away from the last pillar even at throttled gate speed)
+	// resets the stuck count.
+	if (v.stuckReverses > 0 && v.corridorReverse.lastPillarAt > 0.0f &&
+		EmpiresVehicleCorridor::Dist2DXY(origin.x, origin.y, v.corridorReverse.lastPillarX, v.corridorReverse.lastPillarY) > 550.0f)
+	{
+		v.stuckReverses = 0;
+		v.clearBeforeExit = false;
+		v.corridorReverse.attempt = 0;
+		ClearBotVehicleAbandonIfMoved(vehicle, v.vehicleIndex, origin);
+	}
 	if (speed > 200.0f)
 	{
 		if (v.movingSince == 0.0f)
@@ -567,6 +767,7 @@ bool CBotEmpires::tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& c
 		{
 			v.stuckReverses = 0;
 			v.clearBeforeExit = false;
+			v.corridorReverse.attempt = 0;
 			ClearBotVehicleAbandonIfMoved(vehicle, v.vehicleIndex, origin);
 		}
 	}

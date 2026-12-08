@@ -279,12 +279,13 @@ struct InfantrySprintInput
 {
 	bool enabled = false;
 	bool currentlySprinting = false;
-	bool forced = false;            // e.g. Scout Stun closing on a moving vehicle
-	bool catchingUpToHuman = false; // following human SL or guarding moving human player
+	bool forced = false;                // e.g. Scout Stun closing on a moving vehicle
+	bool coverRelocationSprint = false; // Etappe B1 (3/3): engineer sprinting to building cover under fire
+	bool catchingUpToHuman = false;     // following human SL or guarding moving human player
 	bool enemyInView = false;
 	bool recentEnemy = false;
-	bool combatBlocking = false;    // firing, aiming/iron-sighting, reloading, or ducking
-	bool movingForward = false;     // forwardmove > 50 and absSpeed > 15 (or m_vVelocity > 60)
+	bool combatBlocking = false;        // firing, aiming/iron-sighting, reloading, or ducking
+	bool movingForward = false;         // forwardmove > 50 and absSpeed > 15 (or m_vVelocity > 60)
 	float stamina = 0.0f;
 	float goalDist = 0.0f;
 	float minWalkDist = 1200.0f;
@@ -292,15 +293,18 @@ struct InfantrySprintInput
 
 inline bool DecideInfantrySprint(const InfantrySprintInput& in)
 {
-	if (!in.enabled || !in.movingForward || in.enemyInView || in.combatBlocking)
+	if (!in.enabled || !in.movingForward || in.combatBlocking)
 		return false;
-	const bool wantDistance = in.forced ||
+	if (in.enemyInView && !in.coverRelocationSprint)
+		return false;
+	const bool urgent = in.forced || in.coverRelocationSprint;
+	const bool wantDistance = urgent ||
 		(!in.recentEnemy && in.goalDist > in.minWalkDist) ||
 		(!in.recentEnemy && in.catchingUpToHuman && in.goalDist > kSprintHumanCatchupDist);
 	if (!wantDistance)
 		return false;
-	const float startAt = in.forced ? kSprintForcedStartStamina : kSprintStartStamina;
-	const float stopAt = in.forced ? kSprintForcedStopStamina : kSprintStopStamina;
+	const float startAt = urgent ? kSprintForcedStartStamina : kSprintStartStamina;
+	const float stopAt = urgent ? kSprintForcedStopStamina : kSprintStopStamina;
 	return in.currentlySprinting ? (in.stamina > stopAt) : (in.stamina >= startAt);
 }
 } // namespace EmpiresPriority

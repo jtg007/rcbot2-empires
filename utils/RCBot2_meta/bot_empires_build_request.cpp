@@ -190,6 +190,7 @@ const char* ContactName(edict_t* e, const EmpiresTeamIntel::ContactKind kind)
 const char* GoalName(const char* kind)
 {
 	return std::strcmp(kind, "flag") == 0 ? "take the flag" : std::strcmp(kind, "resource") == 0 ? "secure the resource point" :
+		std::strcmp(kind, "buildup-rally") == 0 ? "rally at the frontline" :
 		std::strcmp(kind, "refinery") == 0 ? "attack the enemy refinery" : std::strcmp(kind, "barracks") == 0 ?
 		"attack the enemy barracks" : std::strcmp(kind, "enemy-cv") == 0 || std::strcmp(kind, "enemy-base") == 0 ?
 		"attack the enemy base" : "attack the marked position";

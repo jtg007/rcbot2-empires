@@ -3,6 +3,25 @@
 
 using namespace EmpiresVehicleInternal;
 
+namespace
+{
+bool TeamHasLivingJeep(const CBotEmpires* bot, int team)
+{
+	if (bot == nullptr || engine == nullptr || gpGlobals == nullptr)
+		return false;
+	for (int ji = gpGlobals->maxClients + 1; ji < gpGlobals->maxEntities; ++ji)
+	{
+		edict_t* je = engine->PEntityOfEntIndex(ji);
+		if (!IsClass(je, "emp_vehicle") || EmpiresVehicleReadInt(bot, je, "m_iTeamNum", -1) != team ||
+			!EmpiresVehicleAlive(bot, je))
+			continue;
+		if (EmpiresTeamEconomy::IsJeepChassis(EmpiresVehicleReadInt(bot, je, "m_iChassis", -1)))
+			return true;
+	}
+	return false;
+}
+} // namespace
+
 bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 {
 	EmpiresVehicleBrain& v = ctx.v;
@@ -179,6 +198,7 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 			(!rcbot_empires_vehicles.GetBool() && !EmpiresIsEngibot(m_pEdict) && !isEmpiresEngineerClass()))
 			return true;
 		v.nextDecision = now + (isEmpiresEngineerClass() ? 0.5f : 2.0f * getEmpiresPersonalityWeights().vehicleBuyDelayScale);
+		EmpiresRefreshVehicleQuarantineLive(now);
 		const char* skip = nullptr;
 		if (team != 2 && team != 3)
 			skip = "team";
@@ -186,7 +206,8 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 		{
 			// Driver of an own fighting vehicle without a running stage (run 20261112-182815:
 			// spawned into another vehicle than expected, reset "vehicle-changed", then sat
-			// idle with "skip in-vehicle"): take it over and drive.
+			// idle with "skip in-vehicle"): take it over and drive, unless quarantined after
+			// exit-blocked give-up (in which case retry exiting instead of looping DRIVING).
 			edict_t* seat = engine->PEntityOfEntIndex(inVehicle);
 			int driver = -1;
 			if (m_buildAssign.stage == 0 && (client <= 0 || !EmpiresLawlietBlocksVehicleEntry(team, client)) &&
@@ -198,6 +219,15 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 				readEmpiresEntityHandleProperty(seat, "m_hPassengers", 0, driver) &&
 				driver == engine->IndexOfEdict(m_pEdict))
 			{
+				if (IsVehicleQuarantinedForAdoption(seat, inVehicle, userId, false, now))
+				{
+					v.vehicle = seat;
+					v.vehicleIndex = inVehicle;
+					v.nextAction = now;
+					RCBOT_DIAG("[RCBOT2] vehicle quarantine-exit-retry userid=%d vehicle=%d\n", userId, inVehicle);
+					setEmpiresVehicleStage(EmpiresVehicleStage::GIVE_UP_EXIT, 3.0f);
+					return true;
+				}
 				v.vehicle = seat;
 				v.vehicleIndex = inVehicle;
 				v.billNye = isEmpiresBillNye();
@@ -276,6 +306,7 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 					!IsCommanderChassis(gChassis) && !IsArtilleryChassis(gChassis) &&
 					EmpiresVehicleAlive(this, guardVeh) &&
 					!EmpiresVehicleHandoverIgnored(hOrderEnt, now) &&
+					!IsVehicleQuarantinedForAdoption(guardVeh, hOrderEnt, userId, false, now) &&
 					readEmpiresEntityHandleProperty(guardVeh, "m_hPassengers", 0, gDriver) && gDriver < 0)
 				{
 					float gHull = 1.0f, gMaxHull = 1.0f;
@@ -628,6 +659,11 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 			for (const Vector& p : basePoints)
 				baseDistance = (std::min)(baseDistance, (p - at).Length2D());
 			const bool inOwnBay = ownFactory != nullptr && IsNearFactoryBay(ownFactory, at);
+			// Etappe B2 (V3): Team-wide quarantine after give-up blocks adopt-abandoned AND
+			// baseEligible (< 1500 HU near buildings) so bots never walk across the map into
+			// a wedged tank (only own VF bay allows a single clearing attempt by another bot).
+			if (IsVehicleQuarantinedForAdoption(e, i, userId, inOwnBay, now))
+				continue;
 			const BotAbandonRecord& rec = g_botAbandon[i];
 			const bool botAbandoned = rec.serial == e->m_NetworkSerialNumber && rec.abandonedAt > 0.0f &&
 				(now - rec.abandonedAt) < 180.0f && rec.abandonCount == 1;
@@ -703,36 +739,24 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 		}
 		if (hasFactory)
 		{
-			// TODO 3.11a: On emp_rainbowroad early in the match, buy an opening squad jeep so
-			// infantry can board and rush the lane instead of walking 10k HU on foot.
+			// TODO 3.11a / Etappe A1 (3/4): Early opening squad jeep is coordinated through a
+			// central per-team reservation (max 1 active claimant with short TTL, invalidated as
+			// soon as any jeep exists or is bought) rather than a sticky per-bot flag.
 			const char* mapName = gpGlobals != nullptr ? STRING(gpGlobals->mapname) : nullptr;
-			if (!lawlietBuyer && !billNye && !v.wantJeep && rcbot_empires_squad_ride_along.GetBool() &&
+			const bool openingJeepWindow = !lawlietBuyer && !billNye && rcbot_empires_squad_ride_along.GetBool() &&
 				mapName != nullptr && std::strstr(mapName, "rainbowroad") != nullptr &&
-				now < 120.0f && team >= 0 && team < 4 && s_teamVehiclesBought[team] < 2)
-			{
-				bool teamHasJeep = false;
-				for (int ji = gpGlobals->maxClients + 1; ji < gpGlobals->maxEntities && !teamHasJeep; ++ji)
-				{
-					edict_t* je = engine->PEntityOfEntIndex(ji);
-					if (!IsClass(je, "emp_vehicle") || EmpiresVehicleReadInt(this, je, "m_iTeamNum", -1) != team ||
-						!EmpiresVehicleAlive(this, je))
-						continue;
-					const int jch = EmpiresVehicleReadInt(this, je, "m_iChassis", -1);
-					if (jch == 0 || jch == 8)
-						teamHasJeep = true;
-				}
-				if (!teamHasJeep)
-				{
-					v.wantJeep = true;
-					RCBOT_DIAG("[RCBOT2] squad-ride rainbowroad-early-jeep userid=%d team=%d\n", userId, team);
-				}
-			}
+				now < 120.0f && team >= 0 && team < 4 && s_teamVehiclesBought[team] < 2;
+			const bool teamHasJeep = openingJeepWindow ? TeamHasLivingJeep(this, team) : false;
+			EmpiresTeamEconomy::TeamState& money = EmpiresTeamEconomy::Team(team);
+			if (teamHasJeep)
+				EmpiresTeamEconomy::InvalidateOpeningJeepIfFulfilled(money, true);
+			const bool openingJeepCandidate = openingJeepWindow &&
+				EmpiresTeamEconomy::CanClaimOpeningJeep(money, userId, now, openingJeepWindow, teamHasJeep);
 			// TODO 5.5a: a purchase the buyer's wages do not cover comes from the team pool;
 			// leave the Commander's reserve for its next building/research in it.
 			float pool = -1.0f;
 			EmpiresTeamResources(team, pool);
 			const float wages = EmpiresPlayerWages(m_pEdict);
-			const EmpiresTeamEconomy::TeamState& money = EmpiresTeamEconomy::Team(team);
 			const float reserve = EmpiresTeamEconomy::ActiveReserve(money, gpGlobals->curtime);
 			if (!lawlietBuyer && !EmpiresTeamEconomy::PurchaseAllowed(wages, pool, money.vehicleCost, reserve))
 			{
@@ -752,7 +776,7 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 					rcbot_empires_vehicle_min_res.GetFloat(),
 					rcbot_empires_vehicle_heavy_min_res.GetFloat(),
 					sat.humanCommander, baseAlert, sat.needFirstApc);
-			if (!lawlietBuyer && !v.billNye && !v.wantJeep &&
+			if (!lawlietBuyer && !v.billNye && !openingJeepCandidate &&
 				!tierEval.allowCombatTank && !tierEval.apcOnlyException)
 			{
 				EmpiresTeamDirectorVehicleBuyWait(team, false, true);
@@ -767,7 +791,7 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 			// Wave 3 (Task 4) + Wave 4b deadlock guard: When Medium or Heavy tank is researched and
 			// funds are moderately close, save briefly instead of immediately buying a Light/AFV
 			// (disabled during base alert OR when Medium/Heavy are locked by heavy_min_res).
-			if (!lawlietBuyer && !v.billNye && !v.wantJeep && rcbot_empires_vehicle_save_tier.GetBool() && pool >= 0.0f)
+			if (!lawlietBuyer && !v.billNye && !openingJeepCandidate && rcbot_empires_vehicle_save_tier.GetBool() && pool >= 0.0f)
 			{
 				static float s_tierSaveSince[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
 				bool researchDone[EmpiresCommanderEconomy::kResearchItemCount] = {};
@@ -807,56 +831,58 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 				}
 				return true;
 			}
-			// Buyer with the highest wages first: a free, alive teammate (no stage, not in a
-			// vehicle, not an engineer, not cooling down) with more wages buys instead.
-			float richest = -1.0f;
-			int richestUser = -1;
-			for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
-			{
-				CBot* bot = CBots::getBot(slot);
-				if (bot == nullptr || bot == this || !bot->inUse() || bot->getEdict() == nullptr || !bot->isAlive() ||
-					CClassInterface::getTeam(bot->getEdict()) != team)
-					continue;
-				CBotEmpires* other = static_cast<CBotEmpires*>(bot);
-				// Only bots that reached this decision themselves in the last seconds (run
-				// 20261114: the richer bot sat in a commander stage and never bought).
-				if (other->m_vehicle.stage != EmpiresVehicleStage::NONE || now < other->m_vehicle.cooldownUntil ||
-					now < other->m_vehicle.buyRollCooldownUntil ||
-					other->m_vehicle.nextDecision < now - 1.0f || other->commanderDutyBlocksSideTasks() ||
-					other->isEmpiresEngineerClass() || EmpiresVehiclePlayerVehicle(other, other->getEdict()) >= 0)
-					continue;
-				const float w = EmpiresPlayerWages(other->getEdict());
-				if (w > richest)
-				{
-					richest = w;
-					richestUser = engine->GetPlayerUserId(other->getEdict());
-				}
-			}
-			if (v.deferredSince <= 0.0f || now - v.deferredSince > 60.0f) // stale wait from an earlier try
-				v.deferredSince = now;
-			if (!lawlietBuyer &&
-				EmpiresTeamEconomy::DeferToRicherBuyer(wages, richest, money.vehicleCost, now - v.deferredSince, 30.0f))
-			{
-				if (now >= v.nextLog)
-				{
-					v.nextLog = now + 20.0f;
-					RCBOT_DIAG("[RCBOT2] vehicle skip userid=%d reason=richer-buyer wages=%.0f other=%d other_wages=%.0f\n",
-						userId, wages, richestUser, richest);
-				}
-				return true;
-			}
-			// Fair-play buyer rule (Wave 1): a living bot only walks to the VF to buy if it is
-			// already near the base/VF (< 1800 HU) and out of enemy sight/combat; otherwise leave
-			// the slot for the next naturally killed bot spawning at the base/VF.
-			const float vfDist = Dist2D(getOrigin(), factoryOrigin);
+			// Etappe A1 (2/4): Single-source-of-truth live buyer eligibility contract used BOTH for
+			// own purchase admission AND for teammate filtering in DeferToRicherBuyer, so a richer
+			// frontline bot far from the VF or in combat never blocks an eligible buyer at the VF.
 			const float realNow = engine->Time();
-			const float lastCombat = (std::max)(m_fLastHurtTime, m_fLastSeeEnemy);
-			bool enemyInSight = hasSomeConditions(CONDITION_SEE_CUR_ENEMY) ||
-				(lastCombat > 0.0f && realNow - lastCombat < EmpiresTeamDirector::kKillSpawnNoCombat);
-			if (!enemyInSight && enginetrace != nullptr)
+			const int enemyTeamCheck = team == EMP_TEAM_NF ? EMP_TEAM_BE : EMP_TEAM_NF;
+			const bool explicitTestForcing = debugBuy ||
+				rcbot_empires_vehicle_debug_team.GetInt() > 0 ||
+				rcbot_empires_commander_first.GetInt() == 5;
+			const int boughtCount = (team >= 0 && team < 4) ? s_teamVehiclesBought[team] : 0;
+			const bool bypassBuyRollCooldown = sat.needFirstApc || explicitTestForcing || boughtCount <= 0;
+
+			struct TeamBuyerSnap
 			{
-				const Vector myEye = getEyePosition();
-				const int enemyTeamCheck = team == EMP_TEAM_NF ? EMP_TEAM_BE : EMP_TEAM_NF;
+				CBotEmpires* bot = nullptr;
+				bool freeForBuy = false;
+				float vfDist = -1.0f;
+				bool quickEnemyCombat = false;
+			};
+			TeamBuyerSnap teamSnaps[RCBOT_MAXPLAYERS];
+			int teamSnapCount = 0;
+			int selfSnapIndex = -1;
+			bool anotherBuyerActive = false;
+
+			auto evalFreeForBuy = [&](CBotEmpires* b) -> bool {
+				if (b == nullptr || b->getEdict() == nullptr || !b->isAlive())
+					return false;
+				const int bClient = engine->IndexOfEdict(b->getEdict());
+				const bool onBuyRollCd = !bypassBuyRollCooldown && !b->m_vehicle.billNye &&
+					!(b == this && openingJeepCandidate) &&
+					now < b->m_vehicle.buyRollCooldownUntil;
+				if (b->m_vehicle.stage != EmpiresVehicleStage::NONE ||
+					now < b->m_vehicle.cooldownUntil ||
+					onBuyRollCd ||
+					b->m_vehicle.nextDecision < now - 1.0f ||
+					b->commanderDutyBlocksSideTasks() ||
+					b->isEmpiresEngineerClass() ||
+					b->hasActiveHumanCommanderOrder() ||
+					b->m_doorButton.button >= 0 ||
+					(bClient > 0 && EmpiresLawlietBlocksVehicleEntry(team, bClient)) ||
+					EmpiresVehiclePlayerVehicle(b, b->getEdict()) >= 0)
+					return false;
+				return true;
+			};
+			auto evalQuickEnemyCombat = [&](const CBotEmpires* b) -> bool {
+				const float lastCombat = (std::max)(b->m_fLastHurtTime, b->m_fLastSeeEnemy);
+				return b->hasSomeConditions(CONDITION_SEE_CUR_ENEMY) ||
+					(lastCombat > 0.0f && realNow - lastCombat < EmpiresTeamDirector::kKillSpawnNoCombat);
+			};
+			auto evalEnemyWorldLos = [&](CBotEmpires* b) -> bool {
+				if (enginetrace == nullptr)
+					return false;
+				const Vector eye = b->getEyePosition();
 				for (int ei = 1; ei <= gpGlobals->maxClients; ++ei)
 				{
 					edict_t* ep = engine->PEntityOfEntIndex(ei);
@@ -864,80 +890,142 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 						!CBotGlobals::entityIsAlive(ep))
 						continue;
 					const Vector enemyEye = CBotGlobals::entityOrigin(ep) + Vector(0.0f, 0.0f, 56.0f);
-					if ((enemyEye - myEye).Length2D() > 2600.0f)
+					if ((enemyEye - eye).Length2D() > 2600.0f)
 						continue;
 					CTraceFilterWorldOnly filter;
 					trace_t hit;
 					Ray_t ray;
-					ray.Init(myEye, enemyEye);
+					ray.Init(eye, enemyEye);
 					enginetrace->TraceRay(ray, MASK_SOLID_BRUSHONLY, &filter, &hit);
 					if (!hit.startsolid && hit.fraction >= 0.98f)
-					{
-						enemyInSight = true;
-						break;
-					}
+						return true;
 				}
-			}
-			// Wave 3 (Task 4): 25s foot-walk fallback for CanStartLiveVehicleBuy.
-			// If a vehicle buy stays ready >= 25 s without any dead teammate spawning near the VF
-			// or any bot < 1800 HU taking it, allow exactly ONE free non-engineer outside combat/sight
-			// to walk regularly to the VF on foot (GOTO_FACTORY, NO kill-spawn!).
-			bool anotherBuyerActive = false;
-			bool closerFreeCandidate = false;
+				return false;
+			};
+
 			for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
 			{
 				CBot* bot = CBots::getBot(slot);
-				if (bot == nullptr || bot == this || !bot->inUse() || bot->getEdict() == nullptr ||
+				if (bot == nullptr || !bot->inUse() || bot->getEdict() == nullptr ||
 					!bot->isAlive() || CClassInterface::getTeam(bot->getEdict()) != team)
 					continue;
-				CBotEmpires* other = static_cast<CBotEmpires*>(bot);
-				if (other->m_vehicle.stage == EmpiresVehicleStage::GOTO_FACTORY ||
-					other->m_vehicle.stage == EmpiresVehicleStage::BUYING ||
-					other->m_vehicle.stage == EmpiresVehicleStage::WAIT_SPAWN)
+				CBotEmpires* member = static_cast<CBotEmpires*>(bot);
+				if (member != this &&
+					(member->m_vehicle.stage == EmpiresVehicleStage::GOTO_FACTORY ||
+					 member->m_vehicle.stage == EmpiresVehicleStage::BUYING ||
+					 member->m_vehicle.stage == EmpiresVehicleStage::WAIT_SPAWN))
 				{
 					anotherBuyerActive = true;
-					break;
 				}
-				if (vfDist >= EmpiresTeamDirector::kLiveVehicleBuyMaxBaseDist &&
-					other->m_vehicle.stage == EmpiresVehicleStage::NONE &&
-					now >= other->m_vehicle.cooldownUntil &&
-					now >= other->m_vehicle.buyRollCooldownUntil &&
-					!other->commanderDutyBlocksSideTasks() &&
-					!other->isEmpiresEngineerClass() &&
-					!other->hasActiveHumanCommanderOrder() &&
-					EmpiresVehiclePlayerVehicle(other, other->getEdict()) < 0 &&
-					!other->hasSomeConditions(CONDITION_SEE_CUR_ENEMY))
+				if (teamSnapCount < RCBOT_MAXPLAYERS)
 				{
-					const float otherDist = Dist2D(other->getOrigin(), factoryOrigin);
-					if (otherDist + 250.0f < vfDist)
-						closerFreeCandidate = true;
+					if (member == this)
+						selfSnapIndex = teamSnapCount;
+					TeamBuyerSnap& s = teamSnaps[teamSnapCount++];
+					s.bot = member;
+					s.freeForBuy = evalFreeForBuy(member);
+					s.vfDist = Dist2D(member->getOrigin(), factoryOrigin);
+					s.quickEnemyCombat = evalQuickEnemyCombat(member);
 				}
 			}
+
 			const float buyWait = anotherBuyerActive
 				? EmpiresTeamDirectorVehicleBuyWait(team, false, true)
 				: EmpiresTeamDirectorVehicleBuyWait(team, true, false);
-			if (!lawlietBuyer && !EmpiresTeamDirector::CanStartLiveVehicleBuy(
-				vfDist, enemyInSight, buyWait, anotherBuyerActive || closerFreeCandidate))
-			{
-				if (now >= v.nextLog)
+
+			auto buildBuyerCandidate = [&](const TeamBuyerSnap& s) -> EmpiresTeamEconomy::LiveVehicleBuyerCandidate {
+				EmpiresTeamEconomy::LiveVehicleBuyerCandidate c;
+				c.alive = s.bot != nullptr && s.bot->isAlive();
+				c.freeForBuy = s.freeForBuy;
+				c.vfDist = s.vfDist;
+				c.buyReadyWaitSeconds = buyWait;
+				c.wages = s.bot != nullptr ? EmpiresPlayerWages(s.bot->getEdict()) : -1.0f;
+
+				bool closerFree = false;
+				if (s.vfDist >= EmpiresTeamDirector::kLiveVehicleBuyMaxBaseDist)
 				{
-					v.nextLog = now + 20.0f;
-					RCBOT_DIAG("[RCBOT2] vehicle skip userid=%d reason=%s vf_dist=%.0f buy_wait=%.0f\n",
-						userId, enemyInSight ? "enemy-sight" : "far-from-base", vfDist, buyWait);
+					for (int i = 0; i < teamSnapCount; ++i)
+					{
+						if (teamSnaps[i].bot == s.bot || !teamSnaps[i].freeForBuy || teamSnaps[i].quickEnemyCombat)
+							continue;
+						if (teamSnaps[i].vfDist + 250.0f < s.vfDist)
+						{
+							closerFree = true;
+							break;
+						}
+					}
 				}
-				return true;
+				c.anotherBuyerOrCloserFree = anotherBuyerActive || closerFree;
+				c.enemyInSightOrCombat = s.quickEnemyCombat;
+				if (!c.enemyInSightOrCombat && EmpiresTeamEconomy::IsLiveVehicleBuyerEligible(c))
+					c.enemyInSightOrCombat = evalEnemyWorldLos(s.bot);
+				return c;
+			};
+
+			if (!lawlietBuyer)
+			{
+				TeamBuyerSnap selfSnap;
+				if (selfSnapIndex >= 0)
+				{
+					selfSnap = teamSnaps[selfSnapIndex];
+				}
+				else
+				{
+					selfSnap.bot = this;
+					selfSnap.freeForBuy = evalFreeForBuy(this);
+					selfSnap.vfDist = Dist2D(getOrigin(), factoryOrigin);
+					selfSnap.quickEnemyCombat = evalQuickEnemyCombat(this);
+				}
+				const EmpiresTeamEconomy::LiveVehicleBuyerCandidate selfCand = buildBuyerCandidate(selfSnap);
+				if (!EmpiresTeamEconomy::IsLiveVehicleBuyerEligible(selfCand))
+				{
+					if (selfCand.freeForBuy && now >= v.nextLog)
+					{
+						v.nextLog = now + 20.0f;
+						RCBOT_DIAG("[RCBOT2] vehicle skip userid=%d reason=%s vf_dist=%.0f buy_wait=%.0f\n",
+							userId, selfCand.enemyInSightOrCombat ? "enemy-sight" : "far-from-base",
+							selfCand.vfDist, buyWait);
+					}
+					return true;
+				}
+
+				EmpiresTeamEconomy::LiveVehicleBuyerCandidate teammateCands[RCBOT_MAXPLAYERS];
+				int teammateUserIds[RCBOT_MAXPLAYERS];
+				int teammateCount = 0;
+				for (int i = 0; i < teamSnapCount; ++i)
+				{
+					if (teamSnaps[i].bot == this)
+						continue;
+					teammateCands[teammateCount] = buildBuyerCandidate(teamSnaps[i]);
+					teammateUserIds[teammateCount] = engine->GetPlayerUserId(teamSnaps[i].bot->getEdict());
+					++teammateCount;
+				}
+				if (v.deferredSince <= 0.0f || now - v.deferredSince > 60.0f) // stale wait from an earlier try
+					v.deferredSince = now;
+				int richestIdx = -1;
+				float richestWages = -1.0f;
+				if (EmpiresTeamEconomy::ShouldDeferToRicherEligibleBuyer(
+						selfCand, teammateCands, teammateCount,
+						money.vehicleCost, now - v.deferredSince, 30.0f,
+						&richestIdx, &richestWages))
+				{
+					const int richestUser = richestIdx >= 0 ? teammateUserIds[richestIdx] : -1;
+					if (now >= v.nextLog)
+					{
+						v.nextLog = now + 20.0f;
+						RCBOT_DIAG("[RCBOT2] vehicle skip userid=%d reason=richer-buyer wages=%.0f other=%d other_wages=%.0f\n",
+							userId, wages, richestUser, richestWages);
+					}
+					return true;
+				}
+				if (selfCand.vfDist >= EmpiresTeamDirector::kLiveVehicleBuyMaxBaseDist)
+					RCBOT_DIAG("[RCBOT2] vehicle far-buyer-fallback userid=%d team=%d vf_dist=%.0f waited=%.1fs\n",
+						userId, team, selfCand.vfDist, buyWait);
 			}
-			if (!lawlietBuyer && vfDist >= EmpiresTeamDirector::kLiveVehicleBuyMaxBaseDist)
-				RCBOT_DIAG("[RCBOT2] vehicle far-buyer-fallback userid=%d team=%d vf_dist=%.0f waited=%.1fs\n",
-					userId, team, vfDist, buyWait);
 			// Wave 4b: Weighted per-bot purchase decision by personality & team pool, with 45-60 s
 			// skip_infantry cooldown (bypassed for 1st Spawn-APC, explicit test forcing, or 0 bought).
-			if (!lawlietBuyer && !v.billNye && !v.wantJeep)
+			if (!lawlietBuyer && !v.billNye && !openingJeepCandidate)
 			{
-				const bool explicitTestForcing = debugBuy ||
-					rcbot_empires_vehicle_debug_team.GetInt() > 0 ||
-					rcbot_empires_commander_first.GetInt() == 5;
-				const int boughtCount = (team >= 0 && team < 4) ? s_teamVehiclesBought[team] : 0;
 				const EmpiresHumanFeel::Personality personality = getEmpiresPersonality();
 				const EmpiresHumanFeel::VehicleBuyRollResult rollRes = EmpiresHumanFeel::EvaluateVehicleBuyRoll(
 					now, v.buyRollCooldownUntil, personality,
@@ -961,6 +1049,11 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 			{
 				v.nextDecision = now; // retry next server tick (+15 ms) without burning buy decision
 				return true;
+			}
+			if (openingJeepCandidate &&
+				EmpiresTeamEconomy::TryClaimOpeningJeep(money, userId, now, openingJeepWindow, teamHasJeep))
+			{
+				RCBOT_DIAG("[RCBOT2] squad-ride rainbowroad-early-jeep userid=%d team=%d\n", userId, team);
 			}
 			EmpiresTeamDirectorVehicleBuyWait(team, false, true);
 			v.deferredSince = 0.0f;
@@ -1121,7 +1214,7 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 		// walk/pathing error (GOTO_FACTORY walk-timeout / corner-unreachable); only fall back to
 		// jeep when the actual vehicle purchase/spawn failed repeatedly.
 		const bool purchaseFailure = v.stage == EmpiresVehicleStage::BUYING || v.stage == EmpiresVehicleStage::WAIT_SPAWN;
-		if (purchaseFailure && !v.buyInPlace && !v.wantJeep &&
+		if (purchaseFailure && !v.buyInPlace && !EmpiresTeamEconomy::IsJeepChassis(v.purchaseLoadout.chassis) &&
 			v.purchaseLoadout.chassis >= 0 && v.purchaseLoadout.chassis < 16 &&
 			team >= 0 && team < 4)
 		{
@@ -1136,10 +1229,6 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 					userId, team, v.purchaseLoadout.chassis);
 			}
 		}
-		if (purchaseFailure && v.failures >= 3 && !v.billNye &&
-			!(client > 0 && EmpiresLawlietWantsApcBuy(team, client)) &&
-			rcbot_empires_max_chassis_tier.GetInt() <= 0)
-			v.wantJeep = true;
 		if (v.stage == EmpiresVehicleStage::GOTO_FACTORY)
 			RCBOT_DIAG("[RCBOT2] vehicle walk-timeout userid=%d pos=(%.0f %.0f %.0f) goal=(%.0f %.0f) step=%d route=%zu/%zu "
 				"moved30=%.0f elapsed=%.0f sched_empty=%d requests=%d enemy=%d\n", userId, getOrigin().x, getOrigin().y, getOrigin().z, v.goal.x,
@@ -1184,7 +1273,8 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 					if (!readEmpiresEntityHandleProperty(e, "m_hPassengers", 0, driver))
 						continue;
 					const float emptyFor = UpdateVehicleEmptyTime(e, i, driver, now);
-					if (driver >= 0 || emptyFor < 5.0f || HasNearbyHumanPlayer(team, at, 250.0f))
+					if (driver >= 0 || emptyFor < 5.0f || HasNearbyHumanPlayer(team, at, 250.0f) ||
+						IsVehicleQuarantinedForAdoption(e, i, userId, true, now))
 						continue;
 					bool claimed = false;
 					for (int slot = 0; slot < RCBOT_MAXPLAYERS && !claimed; ++slot)
@@ -1351,7 +1441,14 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 			return true;
 		v.nextAction = now + 0.15f;
 		const bool lawlietBuyer = client > 0 && EmpiresLawlietWantsApcBuy(team, client);
-		const bool jeep = !lawlietBuyer && (v.billNye || v.wantJeep);
+		EmpiresTeamEconomy::TeamState& buyTeamState = EmpiresTeamEconomy::Team(team);
+		const bool teamHasJeepNow = buyTeamState.openingJeep.ownerUserId == userId
+			? TeamHasLivingJeep(this, team) : false;
+		if (teamHasJeepNow)
+			EmpiresTeamEconomy::InvalidateOpeningJeepIfFulfilled(buyTeamState, true);
+		const bool holdsOpeningJeep = !lawlietBuyer && !v.billNye &&
+			EmpiresTeamEconomy::HoldsOpeningJeepReservation(buyTeamState, userId, now, teamHasJeepNow);
+		const bool jeep = !lawlietBuyer && (v.billNye || holdsOpeningJeep);
 		const bool nf = team == 2;
 		char command[96] = {};
 		switch (v.purchaseStep)
@@ -1513,14 +1610,16 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 			v.vehicle = seated;
 			v.vehicleIndex = inVehicle;
 			v.failures = 0;
-			v.wantJeep = false;
+			const int boughtChassis = EmpiresVehicleReadInt(this, seated, "m_iChassis", -1);
+			if (team >= 0 && team < EmpiresTeamEconomy::kTeams)
+				EmpiresTeamEconomy::CompleteOpeningJeepPurchase(EmpiresTeamEconomy::Team(team), userId, boughtChassis);
 			const Vector at = CBotGlobals::entityOrigin(seated);
 			LogEmpiresVehicleEcon("after", userId, getTeam(), m_pEdict);
 			v.loadoutVerify = true; // log the bought loadout once (3.10f)
 			if (team >= 0 && team < 4)
 				++s_teamVehiclesBought[team];
 			RCBOT_DIAG("[RCBOT2] vehicle bought userid=%d vehicle=%d chassis=%d pos=(%.0f %.0f %.0f) seated=1\n",
-				userId, inVehicle, EmpiresVehicleReadInt(this, seated, "m_iChassis", -1), at.x, at.y, at.z);
+				userId, inVehicle, boughtChassis, at.x, at.y, at.z);
 			v.lastVehicleOrigin = at;
 			v.lastSampleTime = now;
 			setEmpiresVehicleStage(EmpiresVehicleStage::DRIVING, 0.0f);
@@ -1581,13 +1680,16 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 		v.vehicle = found;
 		v.vehicleIndex = engine->IndexOfEdict(found);
 		v.failures = 0;
+		const int boughtChassis = EmpiresVehicleReadInt(this, found, "m_iChassis", -1);
+		if (team >= 0 && team < EmpiresTeamEconomy::kTeams)
+			EmpiresTeamEconomy::CompleteOpeningJeepPurchase(EmpiresTeamEconomy::Team(team), userId, boughtChassis);
 		const Vector at = CBotGlobals::entityOrigin(found);
 		LogEmpiresVehicleEcon("after", userId, getTeam(), m_pEdict);
 		v.loadoutVerify = true; // log the bought loadout once (3.10f)
 		if (team >= 0 && team < 4)
 			++s_teamVehiclesBought[team];
 		RCBOT_DIAG("[RCBOT2] vehicle bought userid=%d vehicle=%d chassis=%d pos=(%.0f %.0f %.0f) dist=%.0f\n",
-			userId, v.vehicleIndex, EmpiresVehicleReadInt(this, found, "m_iChassis", -1), at.x, at.y, at.z, bestDistance);
+			userId, v.vehicleIndex, boughtChassis, at.x, at.y, at.z, bestDistance);
 		setEmpiresVehicleStage(EmpiresVehicleStage::APPROACH, 40.0f);
 		return true;
 	}

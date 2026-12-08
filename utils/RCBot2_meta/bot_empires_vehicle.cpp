@@ -866,6 +866,31 @@ bool DriveLineClear(const Vector& from, const Vector& to, float halfWidth, const
 	return true;
 }
 
+void MeasureVehicleSideClearance(const edict_t* vehicle, const Vector& origin, float headingDeg,
+	float maxProbe, float& outLeftClear, float& outRightClear)
+{
+	outLeftClear = maxProbe;
+	outRightClear = maxProbe;
+	if (enginetrace == nullptr || maxProbe <= 1.0f)
+		return;
+	const float lift = VehicleTraceLift(vehicle);
+	const Vector start = origin + Vector(0, 0, lift);
+	const Vector fwd = YawDir(headingDeg);
+	const Vector left(-fwd.y, fwd.x, 0.0f);
+	CVehicleSightFilter solids(vehicle);
+	auto probeDir = [&](const Vector& dir) {
+		Ray_t ray;
+		ray.Init(start, start + dir * maxProbe);
+		trace_t hit;
+		enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &solids, &hit);
+		if (hit.startsolid)
+			return 0.0f;
+		return hit.fraction * maxProbe;
+	};
+	outLeftClear = probeDir(left);
+	outRightClear = probeDir(-left);
+}
+
 // Full-lock turn response from the turn-test samples (20261119-103539/-103623, 1x,
 // full side input for 0.5 s): yaw starts after ~0.25 s and peaks at ~85 deg/s at
 // ~680 HU/s (NF Light) and ~67 deg/s at ~725 HU/s (BE AFV), i.e. about 1000 and
@@ -1425,6 +1450,10 @@ public:
 	FireLineFilter(edict_t* self, edict_t* vehicle, edict_t* target) : m_self(self), m_vehicle(vehicle), m_target(target) {}
 	bool ShouldHitEntity(IHandleEntity* handle, int) override
 	{
+		if (handle == nullptr)
+			return false;
+		if (staticpropmgr != nullptr && staticpropmgr->IsStaticProp(handle))
+			return true;
 		IServerUnknown* unknown = static_cast<IServerUnknown*>(handle);
 		IServerNetworkable* networkable = unknown != nullptr ? unknown->GetNetworkable() : nullptr;
 		edict_t* edict = networkable != nullptr ? networkable->GetEdict() : nullptr;
@@ -1536,15 +1565,121 @@ void TraceShells(int userId, edict_t* target)
 	}
 }
 
+namespace
+{
+bool BuildBuildingAimObbFromEdict(edict_t* e, EmpiresVehicleAim::BuildingAimObb& out)
+{
+	if (e == nullptr || e->IsFree())
+		return false;
+	const char* cls = e->GetClassName();
+	if (!EmpiresVehicleAim::IsMultiPointBuildingClass(cls))
+		return false;
+	ICollideable* col = e->GetCollideable();
+	if (col == nullptr)
+		return false;
+	const Vector colOrigin = col->GetCollisionOrigin();
+	const QAngle colAngles = col->GetCollisionAngles();
+	const Vector obbMins = col->OBBMins();
+	const Vector obbMaxs = col->OBBMaxs();
+	if (!(obbMaxs.x > obbMins.x) || !(obbMaxs.y > obbMins.y) || !(obbMaxs.z > obbMins.z))
+		return false;
+	Vector wMins(0, 0, 0), wMaxs(0, 0, 0);
+	col->WorldSpaceSurroundingBounds(&wMins, &wMaxs);
+	const Vector center = EntityCenter(e);
+	out.className = cls;
+	out.originX = colOrigin.x;
+	out.originY = colOrigin.y;
+	out.originZ = colOrigin.z;
+	out.pitchDeg = colAngles.x;
+	out.yawDeg = colAngles.y;
+	out.rollDeg = colAngles.z;
+	out.obbMinX = obbMins.x;
+	out.obbMinY = obbMins.y;
+	out.obbMinZ = obbMins.z;
+	out.obbMaxX = obbMaxs.x;
+	out.obbMaxY = obbMaxs.y;
+	out.obbMaxZ = obbMaxs.z;
+	out.primaryCenter = { center.x, center.y, center.z };
+	out.hasPrimaryCenter = true;
+	out.worldMinZ = wMins.z;
+	out.worldMaxZ = wMaxs.z;
+	out.hasWorldBounds = (wMaxs.z > wMins.z);
+	return true;
+}
+} // namespace
+
+// Shared sight-line check honoring world brushes, prop_static (rocks/trees/crates), prop_dynamic,
+// built map models, wrecks, solid engineer walls, and buildings (excluding vehicle physboxes/panels).
+bool VehicleSightLineClear(const edict_t* vehicle, const Vector& from, const Vector& to)
+{
+	if (enginetrace == nullptr)
+		return false;
+	constexpr int kSightMask = MASK_SHOT | CONTENTS_GRATE;
+	trace_t hit;
+	Ray_t ray;
+	ray.Init(from, to);
+	CVehicleSightFilter filter(vehicle, false, true);
+	enginetrace->TraceRay(ray, kSightMask, &filter, &hit);
+	return !hit.startsolid && !hit.allsolid && hit.fraction > 0.97f;
+}
+
+// Single shared target sight & 3D aimpoint resolution contract for push-hold validation, target
+// acquisition (inSight), fire-line validation, and cannon aiming.
+// For buildings (emp_building_*), evaluates deterministic inward-inset OBB candidates (EntityCenter
+// first) via CVehicleSightFilter so an occluded center never hides an exposed upper/side hull, and
+// returns the exact visible 3D aimpoint so weapons never fire at the occluded center.
+bool ResolveVehicleTargetSightPoint(const edict_t* vehicle, const Vector& eye, edict_t* target,
+	Vector& outAim, int* outSector)
+{
+	if (enginetrace == nullptr || target == nullptr || target->IsFree())
+		return false;
+	constexpr int kSightMask = MASK_SHOT | CONTENTS_GRATE;
+	CBaseEntity* targetBase = target->GetUnknown() != nullptr ? target->GetUnknown()->GetBaseEntity() : nullptr;
+	CVehicleSightFilter filter(vehicle, false, true);
+	auto pointClear = [&](const Vector& pt) -> bool {
+		trace_t hit;
+		Ray_t ray;
+		ray.Init(eye, pt);
+		enginetrace->TraceRay(ray, kSightMask, &filter, &hit);
+		if (hit.startsolid || hit.allsolid)
+			return false;
+		return hit.fraction > 0.97f ||
+			(hit.m_pEnt != nullptr && targetBase != nullptr && hit.m_pEnt == targetBase);
+	};
+
+	EmpiresVehicleAim::BuildingAimObb obb;
+	if (BuildBuildingAimObbFromEdict(target, obb))
+	{
+		EmpiresVehicleAim::AimPoint3D chosen;
+		if (EmpiresVehicleAim::SelectVisibleBuildingAimPoint(
+				obb,
+				[&](const EmpiresVehicleAim::AimPoint3D& p) { return pointClear(Vector(p.x, p.y, p.z)); },
+				chosen, outSector))
+		{
+			outAim = Vector(chosen.x, chosen.y, chosen.z);
+			return true;
+		}
+		return false;
+	}
+
+	const Vector center = EntityCenter(target);
+	if (!pointClear(center))
+		return false;
+	outAim = center;
+	if (outSector != nullptr)
+		*outSector = EmpiresVehicleAim::BUILDING_AIM_CENTER;
+	return true;
+}
+
 bool HasClearFireLine(edict_t* self, edict_t* vehicle, const Vector& eye, edict_t* target,
 	const char** why, float* fraction, int* blocker, Vector* end,
-	bool projectileCollision)
+	bool projectileCollision, const Vector* aimPointOverride)
 {
 	if (enginetrace == nullptr || target == nullptr || target->IsFree())
 		return false;
 	trace_t hit;
 	Ray_t ray;
-	const Vector centre = EntityCenter(target);
+	const Vector centre = aimPointOverride != nullptr ? *aimPointOverride : EntityCenter(target);
 	if (end != nullptr)
 		*end = centre;
 	ray.Init(eye, centre);
@@ -1555,7 +1690,7 @@ bool HasClearFireLine(edict_t* self, edict_t* vehicle, const Vector& eye, edict_
 	const int traceMask = MASK_SHOT | CONTENTS_GRATE;
 	CTraceFilterWorldOnly worldFilter;
 	enginetrace->TraceRay(ray, traceMask, &worldFilter, &hit);
-	if (hit.fraction <= 0.97f)
+	if (hit.startsolid || hit.allsolid || hit.fraction <= 0.97f)
 	{
 		if (why != nullptr)
 			*why = "world";
@@ -1565,8 +1700,8 @@ bool HasClearFireLine(edict_t* self, edict_t* vehicle, const Vector& eye, edict_
 	}
 	FireLineFilter entities(self, vehicle, target);
 	enginetrace->TraceRay(ray, traceMask, &entities, &hit);
-	const bool clear = hit.fraction > 0.97f ||
-		(target->GetUnknown() != nullptr && hit.m_pEnt == target->GetUnknown()->GetBaseEntity());
+	const bool clear = !hit.startsolid && !hit.allsolid && (hit.fraction > 0.97f ||
+		(target->GetUnknown() != nullptr && hit.m_pEnt == target->GetUnknown()->GetBaseEntity()));
 	if (!clear)
 	{
 		if (why != nullptr)
@@ -1647,12 +1782,16 @@ private:
 // normal exit checks only ground and world clearance and keeps its controls.
 // Returns the class of what the hull touches ahead ("" = nothing).
 const char* LogFactoryExitHull(int userId, edict_t* driver, edict_t* vehicle, const Vector& origin, float heading, float look,
-	const char* label, float* outNormalZ, bool* outDidHit)
+	const char* label, float* outNormalZ, bool* outDidHit, Vector* outHitNormal, Vector* outHitPos)
 {
 	if (outNormalZ != nullptr)
 		*outNormalZ = 1.0f;
 	if (outDidHit != nullptr)
 		*outDidHit = false;
+	if (outHitNormal != nullptr)
+		*outHitNormal = Vector(0, 0, 0);
+	if (outHitPos != nullptr)
+		*outHitPos = Vector(0, 0, 0);
 	const ICollideable* hull = vehicle->GetCollideable();
 	if (hull == nullptr || enginetrace == nullptr || servergameents == nullptr)
 		return "";
@@ -1682,6 +1821,10 @@ const char* LogFactoryExitHull(int userId, edict_t* driver, edict_t* vehicle, co
 		*outDidHit = hit.startsolid || hit.fraction < 1.0f;
 	if (outNormalZ != nullptr && (hit.startsolid || hit.fraction < 1.0f))
 		*outNormalZ = hit.startsolid ? 0.0f : hit.plane.normal.z;
+	if (outHitNormal != nullptr && (hit.startsolid || hit.fraction < 1.0f))
+		*outHitNormal = hit.startsolid ? Vector(0, 0, 0) : hit.plane.normal;
+	if (outHitPos != nullptr && (hit.startsolid || hit.fraction < 1.0f))
+		*outHitPos = hit.endpos;
 	edict_t* blocker = hit.m_pEnt != nullptr ? servergameents->BaseEntityToEdict(hit.m_pEnt) : nullptr;
 	const bool hitWorld = blocker == nullptr || engine->IndexOfEdict(blocker) == 0;
 	const Vector at = hitWorld ? hit.endpos : CBotGlobals::entityOrigin(blocker); // worldspawn origin is 0 0 0
@@ -2341,6 +2484,7 @@ struct VehicleEmptyTrack
 
 VehicleEmptyTrack g_vehicleEmpty[MAX_EDICTS];
 BotAbandonRecord g_botAbandon[MAX_EDICTS];
+EmpiresVehicleQuarantine::QuarantinedVehicleRegistry g_vehicleQuarantine;
 
 float UpdateVehicleEmptyTime(edict_t* e, const int idx, const int driver, const float now)
 {
@@ -2364,13 +2508,14 @@ float UpdateVehicleEmptyTime(edict_t* e, const int idx, const int driver, const 
 	return now - tr.emptySince;
 }
 
-void RecordBotVehicleAbandon(edict_t* e, const int idx, const int userId, const Vector& pos, const float now)
+void RecordBotVehicleAbandon(edict_t* e, const int idx, const int userId, const Vector& pos, const float now,
+	const float halfWidth, const bool inOwnFactoryBay)
 {
 	if (e == nullptr || idx < 0 || idx >= MAX_EDICTS)
 		return;
 	BotAbandonRecord& rec = g_botAbandon[idx];
 	const int serial = e->m_NetworkSerialNumber;
-	if (rec.serial == serial && Dist2D(pos, rec.abandonedPos) < 400.0f)
+	if (rec.serial == serial)
 		++rec.abandonCount;
 	else
 		rec.abandonCount = 1;
@@ -2378,19 +2523,36 @@ void RecordBotVehicleAbandon(edict_t* e, const int idx, const int userId, const 
 	rec.lastDriverUserId = userId;
 	rec.abandonedAt = now;
 	rec.abandonedPos = pos;
+	const int vehTeam = CClassInterface::getTeam(e);
+	g_vehicleQuarantine.RecordGiveUp(idx, serial, vehTeam, userId, pos.x, pos.y, pos.z,
+		halfWidth > 1.0f ? halfWidth : 100.0f, inOwnFactoryBay, now);
 }
 
 void ClearBotVehicleAbandonIfMoved(edict_t* e, const int idx, const Vector& pos)
 {
 	if (e == nullptr || idx < 0 || idx >= MAX_EDICTS)
 		return;
+	const int serial = e->m_NetworkSerialNumber;
+	const float now = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
+	g_vehicleQuarantine.ObserveLiveVehicle(idx, serial, EmpiresVehicleAlive(nullptr, e), pos.x, pos.y, now);
 	BotAbandonRecord& rec = g_botAbandon[idx];
-	if (rec.serial == e->m_NetworkSerialNumber && rec.abandonCount > 0 &&
-		Dist2D(pos, rec.abandonedPos) > 400.0f)
+	if (rec.serial == serial && rec.abandonCount > 0 &&
+		Dist2D(pos, rec.abandonedPos) > EmpiresVehicleQuarantine::kQuarantineInvalidateMoveDist)
 	{
 		rec.abandonCount = 0;
 		rec.abandonedAt = 0.0f;
 	}
+}
+
+bool IsVehicleQuarantinedForAdoption(edict_t* e, const int idx, const int candidateUserId,
+	const bool clearingOwnFactoryBay, const float now)
+{
+	if (e == nullptr || e->IsFree() || idx < 0 || idx >= MAX_EDICTS)
+		return false;
+	const int serial = e->m_NetworkSerialNumber;
+	const Vector pos = CBotGlobals::entityOrigin(e);
+	g_vehicleQuarantine.ObserveLiveVehicle(idx, serial, EmpiresVehicleAlive(nullptr, e), pos.x, pos.y, now);
+	return g_vehicleQuarantine.IsQuarantinedForAdoption(idx, serial, candidateUserId, clearingOwnFactoryBay, now);
 }
 
 // Way around the factory to its ramp: the mesh still has areas under a
@@ -2721,53 +2883,38 @@ bool FindFactoryStandSpot(edict_t* factory, const Vector& near, Vector& spot, in
 	return candidates > 0;
 }
 
-// Waiting spots claimed by the vehicles of a team (front support, APC park, staging). A claim lasts
-// 3 s and is renewed by every goal pick (0.5 s) while the vehicle keeps that goal, so it lapses
-// when the vehicle dies or takes another goal.
-struct WaitSpotClaim
-{
-	int team = 0;
-	int vehicle = 0;
-	Vector spot = Vector(0, 0, 0);
-	float until = 0.0f;
-};
-WaitSpotClaim g_waitSpotClaims[64];
+// Waiting spots claimed by the vehicles of a team (front support, APC park, staging, push-hold).
+// Backed by the shared PushSlotRegistry contract (bot_empires_vehicle_push_contract.h) for
+// deterministic slot priority and anti-pingpong ownership.
+EmpiresVehiclePushContract::PushSlotRegistry g_waitSpotRegistry;
 
-void ClaimWaitSpot(int team, int vehicle, const Vector& spot, float now)
+void ClaimWaitSpot(int team, int vehicle, const Vector& spot, float now,
+	bool holding, bool crowdedFallback, float* outClaimedAt)
 {
 	if (!rcbot_empires_vehicle_spread_wait.GetBool() || vehicle <= 0)
 		return;
-	WaitSpotClaim* slot = nullptr;
-	for (WaitSpotClaim& claim : g_waitSpotClaims)
-		if (claim.vehicle == vehicle)
-		{
-			slot = &claim;
-			break;
-		}
-	if (slot == nullptr)
-		for (WaitSpotClaim& claim : g_waitSpotClaims)
-			if (claim.until <= now || claim.until > now + 60.0f) // expired, or left from a previous map
-			{
-				slot = &claim;
-				break;
-			}
-	if (slot == nullptr)
-		return;
-	slot->team = team;
-	slot->vehicle = vehicle;
-	slot->spot = spot;
-	slot->until = now + kWaitSpotHold;
+	g_waitSpotRegistry.Claim(team, vehicle, spot.x, spot.y, spot.z, now, holding, crowdedFallback, outClaimedAt);
+}
+
+void ReleaseWaitSpot(int vehicle)
+{
+	g_waitSpotRegistry.Release(vehicle);
 }
 
 bool WaitSpotTaken(int team, int vehicle, const Vector& spot, float now)
 {
 	if (!rcbot_empires_vehicle_spread_wait.GetBool())
 		return false;
-	for (const WaitSpotClaim& claim : g_waitSpotClaims)
-		if (claim.team == team && claim.vehicle != vehicle && claim.until > now && claim.until <= now + 60.0f &&
-			Dist2D(claim.spot, spot) < kWaitSpotSpacing)
-			return true;
-	return false;
+	return g_waitSpotRegistry.IsTakenForNewCandidate(team, vehicle, spot.x, spot.y, now, kWaitSpotSpacing);
+}
+
+bool WaitSpotOutranked(int team, int vehicle, const Vector& spot,
+	bool holding, bool crowdedFallback, float claimedAt, float now)
+{
+	if (!rcbot_empires_vehicle_spread_wait.GetBool())
+		return false;
+	return g_waitSpotRegistry.HasHigherPriorityConflict(
+		team, vehicle, spot.x, spot.y, holding, crowdedFallback, claimedAt, now, kWaitSpotSpacing);
 }
 
 // Open flat ground for a vehicle: road under centre and corners, no solid in
@@ -2949,16 +3096,23 @@ void CBotEmpires::resetEmpiresVehicle(const char* reason, float cooldown)
 			gpGlobals->curtime - g_obstacleTest.placedAt);
 		g_obstacleTest.active = false;
 	}
+	if (m_pEdict != nullptr && !m_pEdict->IsFree() && engine != nullptr)
+	{
+		const int resetTeam = getTeam();
+		if (resetTeam >= 0 && resetTeam < EmpiresTeamEconomy::kTeams)
+			EmpiresTeamEconomy::ReleaseOpeningJeepReservation(
+				EmpiresTeamEconomy::Team(resetTeam), engine->GetPlayerUserId(m_pEdict));
+	}
+	if (m_vehicle.vehicleIndex > 0)
+		ReleaseWaitSpot(m_vehicle.vehicleIndex);
 	const float now = gpGlobals->curtime;
 	const int failures = m_vehicle.failures;
-	const bool wantJeep = m_vehicle.wantJeep;
 	const int abandonedVehicle = m_vehicle.abandonedVehicle;
 	const float abandonedUntil = m_vehicle.abandonedUntil;
 	const float buyRollCooldownUntil = m_vehicle.buyRollCooldownUntil;
 	const float squadRideCooldownUntil = m_vehicle.squadRideCooldownUntil;
 	m_vehicle = EmpiresVehicleBrain();
 	m_vehicle.failures = failures;
-	m_vehicle.wantJeep = wantJeep;
 	m_vehicle.abandonedVehicle = abandonedVehicle;
 	m_vehicle.abandonedUntil = abandonedUntil;
 	m_vehicle.buyRollCooldownUntil = buyRollCooldownUntil;
@@ -2972,14 +3126,14 @@ bool CBotEmpires::applyEmpiresVehicleCommand(CBotCmd& command)
 	switch (m_vehicle.stage)
 	{
 	case EmpiresVehicleStage::BUYING:
-	case EmpiresVehicleStage::DRIVING:
 	case EmpiresVehicleStage::ENTERING:
 	case EmpiresVehicleStage::STUN_THROW:
 		break;
+	case EmpiresVehicleStage::DRIVING:
 	case EmpiresVehicleStage::STUN_EXIT:
 	case EmpiresVehicleStage::GIVE_UP_EXIT:
-		// Once the bot has left the vehicle, do not slam stale driving view/buttons onto
-		// the on-foot player before tickEmpiresVehicle() transitions out of the exit stage.
+		// Once the bot has left or respawned out of the vehicle (e.g. instant respawn on foot
+		// between 33 Hz modThink ticks), never slam stale driving move/view/buttons onto the foot cmd.
 		if (EmpiresVehiclePlayerVehicle(this, m_pEdict) < 0)
 			return false;
 		break;
@@ -2996,7 +3150,10 @@ bool CBotEmpires::applyEmpiresVehicleCommand(CBotCmd& command)
 	command.sidemove = m_vehicle.side;
 	command.upmove = 0.0f;
 	command.buttons = m_vehicle.buttons;
-	command.viewangles = m_vehicle.view;
+	// In BUYING (on-foot console commands inside the VF), acquire already drives look smoothly
+	// via setLookVector/LOOK_VECTOR; do not clobber the smoothed foot viewangles with m_vehicle.view.
+	if (m_vehicle.stage != EmpiresVehicleStage::BUYING)
+		command.viewangles = m_vehicle.view;
 	if (m_vehicle.stage == EmpiresVehicleStage::STUN_THROW ||
 		m_vehicle.stage == EmpiresVehicleStage::REPAIR_ASSIST)
 		command.weaponselect = m_iSelectWeapon;
@@ -4440,6 +4597,7 @@ void EmpiresVehicleLevelReset()
 {
 	for (int& bought : s_teamVehiclesBought)
 		bought = 0;
+	EmpiresTeamEconomy::ResetOpeningJeepReservations();
 	for (VehicleHandoverRecord& hr : s_vehicleHandover)
 		hr = VehicleHandoverRecord();
 	for (auto& teamArr : s_chassisPrivilegeBlockedUntil)
@@ -4452,6 +4610,12 @@ void EmpiresVehicleLevelReset()
 	for (auto& team : s_ammoRequest)
 		for (EmpiresAmmoRequest& r : team)
 			r = EmpiresAmmoRequest();
+	g_waitSpotRegistry.Clear();
+	g_vehicleQuarantine.Clear();
+	for (VehicleEmptyTrack& tr : g_vehicleEmpty)
+		tr = VehicleEmptyTrack();
+	for (BotAbandonRecord& ab : g_botAbandon)
+		ab = BotAbandonRecord();
 	g_pushZones.clear();
 	g_pushZonesAt = -1.0f;
 	g_obstacleTest = VehicleObstacleTest();
@@ -4462,6 +4626,213 @@ void EmpiresVehicleLevelReset()
 		c = EmpiresPerf::RepairAimCacheEntry();
 	for (auto& c : s_realSurfaceCache)
 		c = EmpiresPerf::RepairAimCacheEntry();
+}
+
+const EmpiresVehicleQuarantine::QuarantinedVehicleRegistry& EmpiresGetVehicleQuarantineRegistry()
+{
+	return EmpiresVehicleInternal::g_vehicleQuarantine;
+}
+
+EmpiresVehicleQuarantine::EncounterAction CBotEmpires::evaluateFriendlyVehicleEncounter(
+	const EmpiresVehicleTickContext& ctx, const bool stuckFrontPeer,
+	int* outPeerIndex, float* outNearestAhead)
+{
+	using namespace EmpiresVehicleInternal;
+	if (outPeerIndex != nullptr)
+		*outPeerIndex = -1;
+	if (outNearestAhead != nullptr)
+		*outNearestAhead = 1.0e9f;
+
+	EmpiresVehicleBrain& v = ctx.v;
+	const Vector fwdDir = YawDir(ctx.heading);
+	const Vector leftDir(-fwdDir.y, fwdDir.x, 0.0f);
+
+	edict_t* ownVf = nullptr;
+	Vector ownVfOrigin;
+	int ownVfTeam = -1;
+	const bool haveOwnVf = findEmpiresVehicleFactory(ctx.team, ownVf, ownVfOrigin, ownVfTeam);
+	const bool selfInVfOrPadExit = v.exitUntil > 0.0f || v.padExitUntil > 0.0f ||
+		(haveOwnVf && IsNearFactoryBay(ownVf, ctx.origin, 450.0f));
+	const float selfGateDist = v.ctxNarrow ? Dist2D(ctx.origin, v.ctxGatePoint) : 9999.0f;
+
+	int bestPeerIdx = -1;
+	edict_t* bestPeer = nullptr;
+	float bestScore = 1.0e9f;
+	float bestDist = 9999.0f;
+	float bestFwdDot = 0.0f;
+	float bestAlignDot = 0.0f;
+	float bestLateral = 0.0f;
+	float bestOtherSpeed = 0.0f;
+	bool bestHasDriver = false;
+	bool bestIsHuman = false;
+	bool bestIsCv = false;
+	bool bestOtherExiting = false;
+	int bestOtherChassis = 0;
+	bool bestOtherCombat = false;
+	bool bestOtherReversing = false;
+	bool bestOtherParked = false;
+	bool bestSelfGateThroatAdvantage = false;
+
+	const float scanMaxDist = stuckFrontPeer ? 360.0f : 520.0f;
+	for (int oi = gpGlobals->maxClients + 1; oi < gpGlobals->maxEntities; ++oi)
+	{
+		if (oi == v.vehicleIndex)
+			continue;
+		edict_t* oe = engine->PEntityOfEntIndex(oi);
+		if (!IsClass(oe, "emp_vehicle") ||
+			EmpiresVehicleReadInt(this, oe, "m_iTeamNum", -1) != ctx.team ||
+			!EmpiresVehicleAlive(this, oe))
+			continue;
+		const Vector oOrigin = CBotGlobals::entityOrigin(oe);
+		Vector rel = oOrigin - ctx.origin;
+		rel.z = 0.0f;
+		const float d = rel.Length2D();
+		if (d < 1.0f || d >= scanMaxDist)
+			continue;
+		const float fwdDot = (rel.x * fwdDir.x + rel.y * fwdDir.y) / d;
+		if (fwdDot > 0.85f && outNearestAhead != nullptr && d < *outNearestAhead)
+			*outNearestAhead = d;
+		const float minDot = stuckFrontPeer ? 0.35f : 0.45f;
+		if (fwdDot < minDot)
+			continue;
+
+		int oDriverIdx = -1;
+		const bool readDrv = readEmpiresEntityHandleProperty(oe, "m_hPassengers", 0, oDriverIdx);
+		edict_t* oDrvEdict = (readDrv && oDriverIdx >= 1 && oDriverIdx <= gpGlobals->maxClients)
+			? engine->PEntityOfEntIndex(oDriverIdx) : nullptr;
+		const bool oHasDriver = oDrvEdict != nullptr && !oDrvEdict->IsFree();
+		if (!oHasDriver)
+			continue;
+
+		const CBotEmpires* otherBot = static_cast<const CBotEmpires*>(CBots::getBotPointer(oDrvEdict));
+		bool oIsHuman = false;
+		if (otherBot == nullptr && playerinfomanager != nullptr)
+		{
+			IPlayerInfo* pInfo = playerinfomanager->GetPlayerInfo(oDrvEdict);
+			oIsHuman = pInfo == nullptr || !pInfo->IsFakeClient();
+		}
+
+		Vector oVel(0, 0, 0);
+		CClassInterface::getVelocity(oe, &oVel);
+		const float oSpeed = oVel.Length2D();
+		QAngle oAng(0, 0, 0);
+		if (oe->GetCollideable() != nullptr)
+			oAng = oe->GetCollideable()->GetCollisionAngles();
+		const Vector oFwd = YawDir(NormalizeYaw(oAng.y + 90.0f));
+		const float alignDot = oFwd.x * fwdDir.x + oFwd.y * fwdDir.y;
+		const float oFwdSpeed = oVel.x * oFwd.x + oVel.y * oFwd.y;
+		const int oChassis = EmpiresVehicleReadInt(this, oe, "m_iChassis", 0);
+		const bool oIsCv = IsCommanderChassis(oChassis);
+
+		bool oReversing = oFwdSpeed < -35.0f;
+		bool oParked = false;
+		bool oExiting = haveOwnVf && IsNearFactoryBay(ownVf, oOrigin, 450.0f);
+		bool oCombat = !oIsCv;
+		bool selfThroatAdv = false;
+		if (otherBot != nullptr)
+		{
+			const EmpiresVehicleBrain& ov = otherBot->m_vehicle;
+			oReversing = oReversing || ctx.now < ov.reverseUntil || ov.cvBackUntil > 0.0f || ov.retreatCorridor.active;
+			oParked = ov.parkValid || ov.cvArrived;
+			oExiting = oExiting || ov.exitUntil > 0.0f || ov.padExitUntil > 0.0f;
+			oCombat = !ov.retreating && (ov.goalValid || ov.goalKind == 0 || ov.goalKind == 3 || ov.goalKind == 4);
+			const float oGateDist = ov.ctxNarrow ? Dist2D(oOrigin, ov.ctxGatePoint) : 9999.0f;
+			if (selfGateDist < 240.0f && oGateDist >= 280.0f)
+				selfThroatAdv = true;
+			else if (oGateDist < 240.0f && selfGateDist >= 280.0f)
+				oExiting = true;
+		}
+		else if (selfGateDist < 240.0f && v.ctxNarrow && Dist2D(oOrigin, v.ctxGatePoint) >= 280.0f)
+		{
+			selfThroatAdv = true;
+		}
+
+		const float score = (oi == v.encounterYield.peerVehicle && ctx.now < v.encounterYield.latchUntil)
+			? (d * 0.5f) : d;
+		if (score < bestScore)
+		{
+			bestScore = score;
+			bestPeerIdx = oi;
+			bestPeer = oe;
+			bestDist = d;
+			bestFwdDot = fwdDot;
+			bestAlignDot = alignDot;
+			bestLateral = rel.x * leftDir.x + rel.y * leftDir.y;
+			bestOtherSpeed = oSpeed;
+			bestHasDriver = oHasDriver;
+			bestIsHuman = oIsHuman;
+			bestIsCv = oIsCv;
+			bestOtherExiting = oExiting;
+			bestOtherChassis = oChassis;
+			bestOtherCombat = oCombat;
+			bestOtherReversing = oReversing;
+			bestOtherParked = oParked;
+			bestSelfGateThroatAdvantage = selfThroatAdv;
+		}
+	}
+
+	EmpiresVehicleQuarantine::EncounterEvalInput in;
+	in.now = ctx.now;
+	in.maxMove = kMaxMove;
+	in.forwardSpeed = ctx.forwardSpeed;
+	in.self.vehicleIndex = v.vehicleIndex;
+	in.self.hasDriver = true;
+	in.self.isHumanDriver = false;
+	in.self.isCommanderCV = v.commanderCV || IsCommanderChassis(ctx.chassis);
+	in.self.exitingFactoryOrGateThroat = selfInVfOrPadExit || bestSelfGateThroatAdvantage;
+	in.self.chassis = ctx.chassis;
+	in.self.hasCombatAssignment = !v.retreating && (v.goalValid || v.goalKind == 0 || v.goalKind == 3 || v.goalKind == 4);
+	in.hasPeer = (bestPeer != nullptr);
+	in.stuckFrontPeer = stuckFrontPeer && (bestPeer != nullptr);
+	in.atPassageNow = ctx.atPassageNow;
+	in.rearSafe = ctx.rearSafe;
+	in.selfLeftClear = ctx.sideClearLeft;
+	in.selfRightClear = ctx.sideClearRight;
+	if (bestPeer != nullptr)
+	{
+		in.other.vehicleIndex = bestPeerIdx;
+		in.other.hasDriver = bestHasDriver;
+		in.other.isHumanDriver = bestIsHuman;
+		in.other.isCommanderCV = bestIsCv;
+		in.other.exitingFactoryOrGateThroat = bestOtherExiting;
+		in.other.chassis = bestOtherChassis;
+		in.other.hasCombatAssignment = bestOtherCombat;
+		in.dist = bestDist;
+		in.fwdDot = bestFwdDot;
+		in.headingAlignDot = bestAlignDot;
+		in.otherSpeed = bestOtherSpeed;
+		in.otherReversing = bestOtherReversing;
+		in.otherParkedOrHeld = bestOtherParked;
+		in.peerLateralOffset = bestLateral;
+		if (outPeerIndex != nullptr)
+			*outPeerIndex = bestPeerIdx;
+	}
+	return EmpiresVehicleQuarantine::EvaluateVehicleEncounter(v.encounterYield, in);
+}
+
+void EmpiresRefreshVehicleQuarantineLive(const float now)
+{
+	if (engine == nullptr || gpGlobals == nullptr)
+		return;
+	auto& reg = EmpiresVehicleInternal::g_vehicleQuarantine;
+	reg.PruneExpired(now);
+	for (std::size_t i = 0; i < EmpiresVehicleQuarantine::kMaxQuarantinedVehicles; ++i)
+	{
+		const EmpiresVehicleQuarantine::QuarantineEntry e = reg.entries[i];
+		if (!e.active)
+			continue;
+		if (e.entIndex <= gpGlobals->maxClients || e.entIndex >= gpGlobals->maxEntities)
+		{
+			reg.Invalidate(e.entIndex);
+			continue;
+		}
+		edict_t* ed = engine->PEntityOfEntIndex(e.entIndex);
+		const bool validVeh = ed != nullptr && !ed->IsFree() && ed->GetClassName() != nullptr &&
+			std::strcmp(ed->GetClassName(), "emp_vehicle") == 0 && EmpiresVehicleAlive(nullptr, ed);
+		const int serial = validVeh ? ed->m_NetworkSerialNumber : -1;
+		const Vector pos = validVeh ? CBotGlobals::entityOrigin(ed) : Vector(0, 0, 0);
+		reg.ObserveLiveVehicle(e.entIndex, serial, validVeh, pos.x, pos.y, now);
+	}
 }
 
 // Test-only: arm an obstacle for the next NF Light/BE AFV driver (see VehicleObstacleTest).

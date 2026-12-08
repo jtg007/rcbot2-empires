@@ -87,40 +87,42 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 	}
 
 	// -------- target choice
+	bool pickedTargetThisTick = false;
+	edict_t* pickedAimTarget = nullptr;
+	Vector pickedAimPoint(0, 0, 0);
+	bool pickedAimValid = false;
 	if (now >= v.nextTargetPick)
 	{
+		pickedTargetThisTick = true;
 		v.nextTargetPick = now + 0.5f;
 		edict_t* best = nullptr;
 		float bestScore = 1.0e9f;
+		Vector bestAimPoint(0, 0, 0);
+		bool bestAimValid = false;
 		// Only what a driver could see (rainbowroad 11 vs 11: tanks shot for minutes at an
 		// empty jeep and through cover, user: "shoot at enemies that are not there").
 		// The current target stays while seen within the last 3 s.
+		// Uses the shared CVehicleSightFilter + building OBB multi-point resolver so an occluded
+		// EntityCenter behind a rock/prop/wreck still acquires an exposed building sector AND
+		// passes that exact visible 3D point to fire-line checks and turret aim.
 		const Vector eye = cannonEye;
-		auto inSight = [&](edict_t* e) {
+		auto inSight = [&](edict_t* e, Vector& outAim, bool& outAimValid) -> bool {
+			outAimValid = false;
 			if (e != nullptr && engine->IndexOfEdict(e) == v.fireBlockedSkipTarget && now < v.fireBlockedSkipUntil)
 				return false;
+			if (ResolveVehicleTargetSightPoint(vehicle, eye, e, outAim))
+			{
+				outAimValid = true;
+				return true;
+			}
 			if (e == v.target.get() && now - v.fightSight < 3.0f)
 				return true;
-			const int eIdx = e != nullptr ? engine->IndexOfEdict(e) : -1;
-			const bool isInfantry = eIdx >= 1 && eIdx <= gpGlobals->maxClients;
-			// Binary verified (server_srv.so): shells (0x3aafc0), missiles (0x615110), and bullets
-			// (0x38832d, mask 0x4600400b) all collide with grates/fences (CONTENTS_GRATE).
-			(void)isInfantry;
-			const int sightMask = MASK_SHOT | CONTENTS_GRATE;
-			trace_t hit;
-			Ray_t ray;
-			ray.Init(eye, EntityCenter(e));
-			CTraceFilterWorldOnly worldOnly; // also static props (rocks, crates)
-			enginetrace->TraceRay(ray, sightMask, &worldOnly, &hit);
-			if (hit.fraction <= 0.97f)
-				return false;
-			CVehicleSightFilter filter;
-			enginetrace->TraceRay(ray, sightMask, &filter, &hit);
-			return hit.fraction > 0.97f ||
-				(hit.m_pEnt != nullptr && e->GetUnknown() != nullptr && hit.m_pEnt == e->GetUnknown()->GetBaseEntity());
+			return false;
 		};
 		edict_t* bestEmpty = nullptr;
 		float bestEmptyScore = 1500.0f; // empty enemy vehicles only close by, after everything else
+		Vector bestEmptyAimPoint(0, 0, 0);
+		bool bestEmptyAimValid = false;
 		// Enemy vehicles: Bill Nye pushes them, armed vehicles shoot them.
 		// Anti-APC priority #1 (5.27): enemy APCs (NF chassis=1, BE chassis=9) are mobile spawn points
 		// and get top priority even when parked/empty, unless own CV is immediately threatened.
@@ -190,13 +192,15 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 				const bool isApc = !v.billNye && IsApcChassis(eChassis);
 				float score = dist;
 				float assetDist = 1.0e9f;
+				Vector candAim(0, 0, 0);
+				bool candAimValid = false;
 				if (!v.billNye && !enemyCommander)
 				{
 					int driver = -1;
 					const bool empty = !readEmpiresEntityHandleProperty(e, "m_hPassengers", 0, driver) || driver < 0;
 					// Enemy armour first, but only within cannon range (user: tanks first when in
 					// range, then infantry).
-					if (dist >= 3500.0f || !inSight(e))
+					if (dist >= 3500.0f || !inSight(e, candAim, candAimValid))
 						continue;
 					if (empty && !isApc)
 					{
@@ -204,6 +208,8 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 						{
 							bestEmptyScore = dist;
 							bestEmpty = e;
+							bestEmptyAimPoint = candAim;
+							bestEmptyAimValid = candAimValid;
 						}
 						continue;
 					}
@@ -224,6 +230,8 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 				{
 					bestScore = score;
 					best = e;
+					bestAimPoint = candAim;
+					bestAimValid = candAimValid;
 					bestIsApc = isApc;
 					bestApcChassis = eChassis;
 					bestApcDist = dist;
@@ -253,7 +261,9 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 				if (std::fabs(at.z - origin.z) > 160.0f)
 					continue;
 				const float dist = Dist2D(origin, at);
-				if (dist >= maxInfRange || !inSight(e))
+				Vector candAim(0, 0, 0);
+				bool candAimValid = false;
+				if (dist >= maxInfRange || !inSight(e, candAim, candAimValid))
 					continue;
 				const float score = EmpiresVehicleAim::ScoreInfantryTargetForVehicle(
 					dist, e == v.target.get(), info->GetHealth(), info->GetMaxHealth());
@@ -261,6 +271,8 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 				{
 					bestScore = score;
 					best = e;
+					bestAimPoint = candAim;
+					bestAimValid = candAimValid;
 				}
 			}
 		}
@@ -268,6 +280,8 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 		{
 			best = bestEmpty;
 			bestScore = bestEmptyScore;
+			bestAimPoint = bestEmptyAimPoint;
+			bestAimValid = bestEmptyAimValid;
 		}
 		// Armed vehicles shell the enemy command vehicle, base buildings, and blocking/ordered enemy walls.
 		if (best == nullptr && armed && canDamageArmour)
@@ -315,10 +329,14 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 					(isOrdered ? -2000.0f : (isCv ? 0.0f : 500.0f));
 				// Last resort only (vehicles and infantry come first, user 20.11.), and only what the
 				// driver can see: no shelling through hills and other buildings.
-				if ((isOrdered || score < 4000.0f) && score < bestScore && inSight(e))
+				Vector candAim(0, 0, 0);
+				bool candAimValid = false;
+				if ((isOrdered || score < 4000.0f) && score < bestScore && inSight(e, candAim, candAimValid))
 				{
 					bestScore = score;
 					best = e;
+					bestAimPoint = candAim;
+					bestAimValid = candAimValid;
 				}
 			}
 		}
@@ -332,6 +350,9 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 			v.ramming = false;
 		}
 		v.target = best;
+		pickedAimTarget = best;
+		pickedAimPoint = bestAimPoint;
+		pickedAimValid = bestAimValid;
 
 		// Strategic goal when no target is in sight (TODO 3.24):
 		// 1) Defend own base/CV from enemy vehicles within 3000 HU
@@ -1002,32 +1023,79 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 						v.pushHoldBuilding = e;
 					}
 				}
-				// Hold about 1000 HU before the building on the own side instead of driving into its box.
-				// TODO 21: spread pushing tanks across distinct angular firing lanes >= 420 HU apart and
-				// claim the hold spot via ClaimWaitSpot so 3-4 tanks do not clump onto one point.
+				// Hold before the building on the own side instead of driving into its box.
+				// Etappe A3 (2/2): deterministic slot priority + minimum hold hysteresis prevent
+				// 0.5 s fallback=crowded ping-pong, and escalated retries rotate closer & to new sectors.
 				if (goalKind == 3)
 				{
 					const Vector building = v.goal;
 					const bool spreadPush = rcbot_empires_vehicle_spread_push.GetBool();
-					if (spreadPush && v.pushHoldKnown && Dist2D(v.pushHoldFor, building) <= 50.0f &&
-						WaitSpotTaken(team, v.vehicleIndex, v.pushHold, now))
-					{
-						RCBOT_DIAG("[RCBOT2] vehicle push-spread userid=%d reason=taken spot=(%.0f %.0f %.0f)\n",
-							userId, v.pushHold.x, v.pushHold.y, v.pushHold.z);
-						v.pushHoldKnown = false;
-						v.pushHoldUntil = 0.0f;
-					}
-					if (!v.pushHoldKnown || Dist2D(v.pushHoldFor, building) > 50.0f || now >= v.pushHoldUntil)
-					{
-						if (Dist2D(v.pushHoldFor, building) > 50.0f)
+					const float holdEyeDz = (std::max)(90.0f, cannonEye.z - origin.z);
+					auto holdCanSeeBuilding = [&](const Vector& mesh) -> bool {
+						const Vector holdEye = mesh + Vector(0, 0, holdEyeDz);
+						if (v.pushHoldBuilding != nullptr && !v.pushHoldBuilding->IsFree())
 						{
-							v.pushHoldFails = 0;
-							v.pushHoldBadCount = 0;
-							v.pushHoldIdleSince = 0.0f;
+							Vector holdAim;
+							return ResolveVehicleTargetSightPoint(vehicle, holdEye, v.pushHoldBuilding, holdAim);
 						}
+						return VehicleSightLineClear(vehicle, holdEye, building + Vector(0, 0, 64));
+					};
+
+					const bool sameBuilding = Dist2D(v.pushHoldFor, building) <= 50.0f;
+					if (!sameBuilding)
+					{
+						v.pushHoldFails = 0;
+						v.pushHoldBadCount = 0;
+						v.pushHoldState.ResetForNewBuilding();
+						v.pushHoldKnown = false;
+						ReleaseWaitSpot(v.vehicleIndex);
+					}
+
+					bool needSearch = !v.pushHoldKnown;
+					bool spreadYielded = false;
+					const bool hadPrevHold = v.pushHoldKnown;
+					const Vector prevHold = v.pushHold;
+
+					if (v.pushHoldKnown && sameBuilding)
+					{
+						const bool holdingCurrent = Dist2D(origin, v.pushHold) <
+							EmpiresVehiclePushContract::kStandArriveRadius;
+						if (spreadPush && !v.pushHoldState.crowdedFallback)
+						{
+							const bool outranked = WaitSpotOutranked(team, v.vehicleIndex, v.pushHold,
+								holdingCurrent, v.pushHoldState.crowdedFallback, v.pushHoldState.claimedAt, now);
+							if (EmpiresVehiclePushContract::ShouldYieldForPushSpread(
+									outranked, now, v.pushHoldState.spreadCooldownUntil))
+							{
+								RCBOT_DIAG("[RCBOT2] vehicle push-spread userid=%d reason=taken spot=(%.0f %.0f %.0f)\n",
+									userId, v.pushHold.x, v.pushHold.y, v.pushHold.z);
+								needSearch = true;
+								spreadYielded = true;
+								ReleaseWaitSpot(v.vehicleIndex);
+							}
+						}
+						else if (spreadPush && v.pushHoldState.crowdedFallback &&
+							EmpiresVehiclePushContract::ShouldRetryCrowdedFallback(
+								v.pushHoldState.crowdedFallback, now, v.pushHoldState.spreadCooldownUntil))
+						{
+							needSearch = true;
+							spreadYielded = true;
+						}
+
+						if (!needSearch && now >= v.pushHoldUntil)
+						{
+							v.pushHoldUntil = now + 10.0f;
+							if (!holdCanSeeBuilding(v.pushHold))
+								needSearch = true;
+						}
+					}
+
+					if (needSearch)
+					{
 						v.pushHoldFor = building;
 						v.pushHoldUntil = now + 10.0f;
 						v.pushHoldKnown = false;
+						bool pickedCrowdedFallback = false;
 						Vector home = (ownCvKnown ? ownCvOrigin : origin) - building;
 						home.z = 0.0f;
 						if (home.Length2D() < 1.0f)
@@ -1053,41 +1121,38 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 									otherOwnVehicles.push_back(CBotGlobals::entityOrigin(oe));
 								}
 							}
+							const EmpiresVehiclePushContract::PushHoldSearchPlan searchPlan =
+								EmpiresVehiclePushContract::BuildPushHoldSearchPlan(userId, v.pushHoldFails);
 							Vector takenFallback(0, 0, 0);
 							bool takenFallbackKnown = false;
 							int tried = 0;
 							if (spreadPush)
 							{
 								static const float kAngles[] = {0.0f, 35.0f, -35.0f, 70.0f, -70.0f, 105.0f, -105.0f};
-								const int first = (userId > 0 ? userId : 0) % 7;
-								for (float range : {1000.0f, 1350.0f, 800.0f, 1700.0f})
+								for (int ri = 0; ri < searchPlan.rangeCount && !v.pushHoldKnown; ++ri)
 								{
+									const float range = searchPlan.ranges[ri];
 									for (int k = 0; k < 7 && !v.pushHoldKnown; ++k)
 									{
-										const float angle = kAngles[(first + k) % 7];
+										const float angle = kAngles[(searchPlan.startAngleIndex + k) % 7];
 										Vector mesh;
 										++tried;
 										if (!RCBotNavMesh::ClosestPointOnMesh(building + YawDir(homeYaw + angle) * range, 300.0f, mesh) ||
-											Dist2D(mesh, building) < 700.0f || !VehicleSpotFree(mesh))
+											Dist2D(mesh, building) < searchPlan.minBuildingDist || !VehicleSpotFree(mesh))
 											continue;
 										if (enginetrace != nullptr &&
 											(enginetrace->GetPointContents(mesh + Vector(0, 0, (std::max)(1.0f, v.waterDepth))) & MASK_WATER) != 0)
 											continue;
 										bool bad = false;
 										for (int b = 0; b < v.pushHoldBadCount && !bad; ++b)
-											bad = Dist2D(mesh, v.pushHoldBad[b]) < 250.0f;
+											bad = Dist2D(mesh, v.pushHoldBad[b]) < EmpiresVehiclePushContract::kPushHoldBadSpotRadius;
 										if (bad)
 											continue;
-										const Vector holdEye = mesh + Vector(0, 0, (std::max)(90.0f, cannonEye.z - origin.z));
-										const Vector aimAt = rcbot_empires_vehicle_push_hold_escalate.GetBool() &&
-											v.pushHoldBuilding != nullptr && !v.pushHoldBuilding->IsFree() ?
-											EntityCenter(v.pushHoldBuilding) : building + Vector(0, 0, 64);
-										if (!worldClear(rcbot_empires_vehicle_push_hold_escalate.GetBool() ? holdEye :
-											mesh + Vector(0, 0, 90), aimAt))
+										if (!holdCanSeeBuilding(mesh))
 											continue;
 										bool crowded = WaitSpotTaken(team, v.vehicleIndex, mesh, now);
 										for (const Vector& ov : otherOwnVehicles)
-											if (!crowded && Dist2D(mesh, ov) < 420.0f)
+											if (!crowded && Dist2D(mesh, ov) < EmpiresVehiclePushContract::kPushHoldVehicleSpacing)
 												crowded = true;
 										if (crowded)
 										{
@@ -1103,13 +1168,12 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 										RCBOT_DIAG("[RCBOT2] vehicle push-hold userid=%d building=(%.0f %.0f) hold=(%.0f %.0f %.0f) range=%.0f angle=%.0f tried=%d\n",
 											userId, building.x, building.y, mesh.x, mesh.y, mesh.z, range, angle, tried);
 									}
-									if (v.pushHoldKnown)
-										break;
 								}
 								if (!v.pushHoldKnown && takenFallbackKnown)
 								{
 									v.pushHold = takenFallback;
 									v.pushHoldKnown = true;
+									pickedCrowdedFallback = true;
 									RCBOT_DIAG("[RCBOT2] vehicle push-hold userid=%d building=(%.0f %.0f) hold=(%.0f %.0f %.0f) fallback=crowded tried=%d\n",
 										userId, building.x, building.y, takenFallback.x, takenFallback.y, takenFallback.z, tried);
 								}
@@ -1117,51 +1181,60 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 							else
 							{
 								static const float kLaterals[] = {0.0f, 300.0f, -300.0f};
-								const int first = (userId > 0 ? userId : 0) % 3;
-								for (float range : {1000.0f, 1300.0f, 800.0f})
+								for (int ri = 0; ri < searchPlan.rangeCount && !v.pushHoldKnown; ++ri)
 								{
+									const float range = searchPlan.ranges[ri];
 									for (int k = 0; k < 3 && !v.pushHoldKnown; ++k)
 									{
-										const float lateral = kLaterals[(first + k) % 3];
+										const float lateral = kLaterals[(searchPlan.startLateralIndex + k) % 3];
 										Vector mesh;
 										++tried;
 										if (!RCBotNavMesh::ClosestPointOnMesh(building + home * range + side * lateral, 300.0f, mesh) ||
-											Dist2D(mesh, building) < 700.0f || !VehicleSpotFree(mesh))
+											Dist2D(mesh, building) < searchPlan.minBuildingDist || !VehicleSpotFree(mesh))
 											continue;
 										if (enginetrace != nullptr &&
 											(enginetrace->GetPointContents(mesh + Vector(0, 0, (std::max)(1.0f, v.waterDepth))) & MASK_WATER) != 0)
 											continue;
 										bool bad = false;
 										for (int b = 0; b < v.pushHoldBadCount && !bad; ++b)
-											bad = Dist2D(mesh, v.pushHoldBad[b]) < 250.0f;
+											bad = Dist2D(mesh, v.pushHoldBad[b]) < EmpiresVehiclePushContract::kPushHoldBadSpotRadius;
 										if (bad)
 											continue;
-										const Vector holdEye = mesh + Vector(0, 0, (std::max)(90.0f, cannonEye.z - origin.z));
-										const Vector aimAt = rcbot_empires_vehicle_push_hold_escalate.GetBool() &&
-											v.pushHoldBuilding != nullptr && !v.pushHoldBuilding->IsFree() ?
-											EntityCenter(v.pushHoldBuilding) : building + Vector(0, 0, 64);
-										if (!worldClear(rcbot_empires_vehicle_push_hold_escalate.GetBool() ? holdEye :
-											mesh + Vector(0, 0, 90), aimAt))
+										if (!holdCanSeeBuilding(mesh))
 											continue;
 										v.pushHold = mesh;
 										v.pushHoldKnown = true;
 										RCBOT_DIAG("[RCBOT2] vehicle push-hold userid=%d building=(%.0f %.0f) hold=(%.0f %.0f %.0f) range=%.0f lateral=%.0f tried=%d\n",
 											userId, building.x, building.y, mesh.x, mesh.y, mesh.z, range, lateral, tried);
 									}
-									if (v.pushHoldKnown)
-										break;
 								}
 							}
 							if (!v.pushHoldKnown)
 								RCBOT_DIAG("[RCBOT2] vehicle push-hold userid=%d building=(%.0f %.0f) none tried=%d\n",
 									userId, building.x, building.y, tried);
 						}
+						if (v.pushHoldKnown)
+						{
+							const bool spotChanged = !hadPrevHold || Dist2D(v.pushHold, prevHold) > 50.0f;
+							// Preserves noLoSSeconds across crowded/taken re-spreads for the same building.
+							v.pushHoldState.RecordSpreadOrFallback(now, pickedCrowdedFallback, spotChanged, spreadYielded);
+						}
+						else
+						{
+							v.pushHoldState.crowdedFallback = false;
+							ReleaseWaitSpot(v.vehicleIndex);
+						}
 					}
 					if (v.pushHoldKnown)
 					{
 						v.goal = v.pushHold;
 						if (spreadPush)
-							ClaimWaitSpot(team, v.vehicleIndex, v.pushHold, now);
+						{
+							const bool nowHolding = Dist2D(origin, v.pushHold) <
+								EmpiresVehiclePushContract::kStandArriveRadius;
+							ClaimWaitSpot(team, v.vehicleIndex, v.pushHold, now, nowHolding,
+								v.pushHoldState.crowdedFallback, &v.pushHoldState.claimedAt);
+						}
 					}
 				}
 			}
@@ -1294,37 +1367,32 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 			v.ramTargetIndex, origin.x, origin.y, origin.z);
 		v.ramTargetIndex = -1;
 	}
-	// At the push hold with nothing to shoot: like a human, try another spot, then another goal.
-	if (rcbot_empires_vehicle_push_hold_escalate.GetBool() && v.goalKind == 3 && v.pushHoldKnown &&
-		target == nullptr && !v.retreating && Dist2D(origin, v.pushHold) < 300.0f)
-	{
-		if (v.pushHoldIdleSince <= 0.0f)
-			v.pushHoldIdleSince = now;
-		else if (now - v.pushHoldIdleSince > 8.0f)
-		{
-			v.pushHoldIdleSince = 0.0f;
-			++v.pushHoldFails;
-			if (v.pushHoldBadCount < 4)
-				v.pushHoldBad[v.pushHoldBadCount++] = v.pushHold;
-			v.pushHoldKnown = false;
-			v.pushHoldUntil = now;
-			if (v.pushHoldFails >= 2)
-			{
-				v.pushAvoidFor = v.pushHoldFor;
-				v.pushAvoidUntil = now + 60.0f;
-				v.goalValid = false;
-			}
-			RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle-push-hold userid=%d stage=%d reason=%s building=(%.0f %.0f) hold=(%.0f %.0f)\n",
-				userId, v.pushHoldFails >= 2 ? 2 : 1, v.pushHoldFails >= 2 ? "give-up-building" : "no-target-at-hold",
-				v.pushHoldFor.x, v.pushHoldFor.y, v.pushHold.x, v.pushHold.y);
-		}
-	}
-	else
-		v.pushHoldIdleSince = 0.0f;
+	// Push-hold no-LoS escalation runs in Phase 3b (tickEmpiresVehicleCombatFire) after
+	// DriveGoal, RepairRetreat, Route, and Steering have finalized ctx.holdGoal / ctx.holdBrake
+	// so arrival, handbrake, and escalation share the exact same contract state.
 
 	targetIsVehicle = target != nullptr && (IsClass(target, "emp_vehicle") ||
 		IsClass(target, "emp_nf_commander") || IsClass(target, "emp_imp_commander"));
 	targetAt = target != nullptr ? CBotGlobals::entityOrigin(target) : Vector(0, 0, 0);
+	ctx.targetAimPoint = Vector(0, 0, 0);
+	ctx.targetAimPointValid = false;
+	if (target != nullptr)
+	{
+		if (pickedTargetThisTick && target == pickedAimTarget && pickedAimValid)
+		{
+			ctx.targetAimPoint = pickedAimPoint;
+			ctx.targetAimPointValid = true;
+		}
+		else if (ResolveVehicleTargetSightPoint(vehicle, cannonEye, target, ctx.targetAimPoint))
+		{
+			ctx.targetAimPointValid = true;
+		}
+		else
+		{
+			ctx.targetAimPoint = EntityCenter(target);
+			ctx.targetAimPointValid = false;
+		}
+	}
 
 
 }
@@ -1370,9 +1438,15 @@ void CBotEmpires::tickEmpiresVehicleCombatFire(EmpiresVehicleTickContext& ctx)
 		out.z = 0.0f;
 		return out;
 	};
-	view = hullView(YawDir(chosen)); // no target: turret along the driving direction
+	// No target: turret along driving direction, except while reversing in retreat where the
+	// turret keeps covering the forward threat/front arc instead of spinning 180 deg backward.
+	const float idleTurretYaw = ctx.retreatReversing
+		? (v.retreatThreatValid ? YawTo(origin, v.retreatThreatPos) : heading)
+		: chosen;
+	view = hullView(YawDir(idleTurretYaw));
 	if (rcbot_empires_vehicle_shell_trace.GetBool())
 		TraceShells(userId, target);
+	bool targetLineClearThisTick = false;
 	if (target != nullptr)
 	{
 		// 3.21a: every turret weapon converges on the point the cannon axis hits
@@ -1385,8 +1459,9 @@ void CBotEmpires::tickEmpiresVehicleCombatFire(EmpiresVehicleTickContext& ctx)
 		edict_t* const aimCannon = cannonEdict;
 		const int targetIndex = engine->IndexOfEdict(target);
 		const bool infantry = targetIndex >= 1 && targetIndex <= gpGlobals->maxClients;
-		// Lead: target velocity from its last positions (smoothed).
-		Vector centre = EntityCenter(target);
+		// Shared visible 3D aim point resolved in Phase 3a (EntityCenter when open, otherwise best
+		// visible inward-inset OBB sector — never aim through an occluder at a hidden EntityCenter).
+		Vector centre = ctx.targetAimPointValid ? ctx.targetAimPoint : EntityCenter(target);
 		const Vector normalCentre = centre;
 		bool mgLowAimActive = false;
 		// Human test 26.11.: a soldier revived lying keeps a standing-height box, the MG aimed at its
@@ -1425,6 +1500,13 @@ void CBotEmpires::tickEmpiresVehicleCombatFire(EmpiresVehicleTickContext& ctx)
 			v.aimLastPos = normalCentre;
 			v.aimLastTime = now;
 			v.aimDriftNextAt = 0.0f;
+		}
+		else if (!infantry && !targetIsVehicle)
+		{
+			// Stationary buildings never move: prevent OBB sector shifts from inducing phantom lead.
+			v.aimVel = Vector(0, 0, 0);
+			v.aimLastPos = normalCentre;
+			v.aimLastTime = now;
 		}
 		else if (now - v.aimLastTime >= 0.2f)
 		{
@@ -1572,7 +1654,9 @@ void CBotEmpires::tickEmpiresVehicleCombatFire(EmpiresVehicleTickContext& ctx)
 			int blockIndex = -1;
 			Vector blockEnd(0, 0, 0);
 			const bool lineClear = HasClearFireLine(m_pEdict, vehicle, eye, target, &blockWhy, &blockFrac,
-				&blockIndex, &blockEnd, !infantry);
+				&blockIndex, &blockEnd, !infantry,
+				ctx.targetAimPointValid ? &ctx.targetAimPoint : nullptr);
+			targetLineClearThisTick = lineClear;
 			if (lineClear)
 			{
 				v.fightSight = now;
@@ -1990,5 +2074,65 @@ void CBotEmpires::tickEmpiresVehicleCombatFire(EmpiresVehicleTickContext& ctx)
 		}
 	}
 
+	// Unified push-hold no-LoS escalation contract (Etappe A3 2/2, bot_empires_vehicle_push_contract.h):
+	// Coupled directly to the same arrival & holdBrake contract as vehicle_drive so a dead radius
+	// corridor between holdBrake and escalation is impossible. Only a real clear shot, leaving
+	// goalKind == 3, retreating, or switching buildings resets noLoSSeconds; push-spread/crowded
+	// re-evaluations preserve progress.
+	if (v.goalKind != 3 || !v.goalValid || v.retreating || v.commanderCV || v.billNye)
+	{
+		v.pushHoldState.ResetOnGoalLeft();
+	}
+	else if (target != nullptr && targetLineClearThisTick)
+	{
+		v.pushHoldState.ResetOnClearShot();
+	}
+	else
+	{
+		const Vector pushGoalPos = v.pushHoldKnown ? v.pushHold : v.goal;
+		const bool drivingToPushStand = Dist2D(ctx.holdGoal, pushGoalPos) <= 50.0f;
+		EmpiresVehiclePushContract::PushHoldStateInput escIn;
+		escIn.goalKind = v.goalKind;
+		escIn.goalValid = v.goalValid && drivingToPushStand;
+		escIn.pushHoldKnown = v.pushHoldKnown;
+		escIn.holdBrakeEnabled = rcbot_empires_vehicle_hold_brake.GetBool();
+		escIn.escalateEnabled = rcbot_empires_vehicle_push_hold_escalate.GetBool();
+		escIn.hasTarget = (target != nullptr);
+		escIn.hasPushTargetLoS = targetLineClearThisTick;
+		escIn.commanderCV = v.commanderCV;
+		escIn.retreating = v.retreating;
+		escIn.padInside = v.padInside;
+		escIn.lawlietHold = ctx.lawlietHold;
+		escIn.billNye = v.billNye;
+		escIn.applyManeuver = ctx.applyManeuver;
+		escIn.crowdedFallback = v.pushHoldState.crowdedFallback;
+		escIn.speed = speed;
+		escIn.distToHoldGoal = Dist2D(origin, pushGoalPos);
+		const EmpiresVehiclePushContract::PushHoldStateResult escRes =
+			EmpiresVehiclePushContract::EvaluatePushHoldState(escIn);
+		const bool countEsc = escRes.countNoLoSEscalation ||
+			(rcbot_empires_vehicle_push_hold_escalate.GetBool() && drivingToPushStand &&
+				ctx.holdBrake && target == nullptr && !targetLineClearThisTick);
+		const int escStage = v.pushHoldState.AdvanceNoLoS(now, countEsc, v.pushHoldFails);
+		if (escStage > 0)
+		{
+			const Vector failedHold = v.pushHoldKnown ? v.pushHold : pushGoalPos;
+			if (v.pushHoldKnown && v.pushHoldBadCount < 4)
+				v.pushHoldBad[v.pushHoldBadCount++] = v.pushHold;
+			ReleaseWaitSpot(v.vehicleIndex);
+			v.pushHoldKnown = false;
+			v.pushHoldUntil = now;
+			v.nextTargetPick = now;
+			if (escStage >= 2)
+			{
+				v.pushAvoidFor = v.pushHoldFor;
+				v.pushAvoidUntil = now + EmpiresVehiclePushContract::kPushHoldGiveUpSeconds;
+				v.goalValid = false;
+			}
+			RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle-push-hold userid=%d stage=%d reason=%s building=(%.0f %.0f) hold=(%.0f %.0f)\n",
+				userId, escStage >= 2 ? 2 : 1, escStage >= 2 ? "give-up-building" : "no-target-at-hold",
+				v.pushHoldFor.x, v.pushHoldFor.y, failedHold.x, failedHold.y);
+		}
+	}
 
 }

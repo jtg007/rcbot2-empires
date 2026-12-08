@@ -6,7 +6,13 @@
 #include "bot_navmesh_api.h"
 #include "bot_navmesh_perf_logic.h"
 #include "bot_navmesh_stuck_block.h"
+#include "bot_empires_building_exit.h"
 #include "bot_empires_vehicle_context_steer.h"
+#include "bot_empires_vehicle_corridor.h"
+#include "bot_empires_vehicle_quarantine.h"
+
+extern const EmpiresVehicleQuarantine::QuarantinedVehicleRegistry& EmpiresGetVehicleQuarantineRegistry();
+extern void EmpiresRefreshVehicleQuarantineLive(float now);
 
 #include <algorithm>
 #include <chrono>
@@ -811,6 +817,8 @@ int BlockDropsUnderFloor(const Vector &floorPoint, const float radius)
 // bot.h cannot be included next to the navmesh headers; bot_navmesh_provider.cpp defines it.
 int ObserverTeam(CBot* bot);
 int ObserverUserId(const CBot* bot);
+bool ObserverIsOnFoot(const CBot* bot);
+IHandleEntity* ObserverHandle(const CBot* bot);
 
 struct DangerCircle
 {
@@ -2485,7 +2493,8 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 			}
 			else
 			{
-				for (float coarse = localFloorZ + coarseStep; coarse < localCeil - 0.1f; coarse += coarseStep)
+				const float midStep = RCBotNavPerf::DetourInsideFallbackStep(localFloorZ, localCeil);
+				for (float coarse = localFloorZ + midStep; coarse < localCeil - 0.1f; coarse += midStep)
 				{
 					bool stepBld = false;
 					if (!testAt(coarse, stepBld))
@@ -2496,7 +2505,7 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 				}
 				if (clearZ > -1.0e8f)
 				{
-					for (float z = clearZ - coarseStep + fineStep; z < clearZ; z += fineStep)
+					for (float z = clearZ - midStep + fineStep; z < clearZ; z += fineStep)
 					{
 						bool refineBld = false;
 						if (z >= localFloorZ && !testAt(z, refineBld))
@@ -3340,6 +3349,227 @@ void RememberUnreachable(const CNavArea* start, const bool hitTimedBlock)
 		region.permanent ? 1 : 0, s_unreachableRegions.size() + 1, static_cast<unsigned long long>(s_unreachableHits));
 	s_unreachableRegions.push_back(std::move(region));
 }
+
+// Trace filter for friendly barracks egress verification: hits world geometry, prop_static,
+// prop_dynamic, walls, AND all solid buildings (including the barracks' own walls/baffles),
+// while ignoring self, players, triggers, vehicle-only clips/physboxes, and transient debris.
+class CBarracksEgressFilter : public CTraceFilter
+{
+public:
+	explicit CBarracksEgressFilter(const IHandleEntity* self) : m_self(self) {}
+
+	bool ShouldHitEntity(IHandleEntity* entity, int) override
+	{
+		if (entity == nullptr)
+			return true;
+		if (entity == m_self)
+			return false;
+		IServerUnknown* unknown = static_cast<IServerUnknown*>(entity);
+		IServerNetworkable* net = unknown != nullptr ? unknown->GetNetworkable() : nullptr;
+		edict_t* e = net != nullptr ? net->GetEdict() : nullptr;
+		if (e == nullptr || e->IsFree())
+			return false;
+		const int idx = engine != nullptr ? engine->IndexOfEdict(e) : 0;
+		const bool isWorld = (idx == 0);
+		const bool isClient = (gpGlobals != nullptr && idx > 0 && idx <= gpGlobals->maxClients);
+		const char* cls = e->GetClassName();
+		const ICollideable* col = e->GetCollideable();
+		const bool isSolid = col == nullptr || col->GetSolid() != SOLID_NONE;
+		const bool isTriggerOrNotSolid = col != nullptr &&
+			(col->GetSolidFlags() & (FSOLID_NOT_SOLID | FSOLID_TRIGGER)) != 0;
+		const bool isBuiltMapObj = (cls != nullptr &&
+			(std::strcmp(cls, "emp_eng_map_brush") == 0 || std::strcmp(cls, "emp_eng_map_model") == 0)) ?
+			IsBuiltEmpiresMapObject(e) : true;
+		return EmpiresBuildingExit::ShouldHitExitObstacle(
+			isWorld, isClient, cls, isSolid, isTriggerOrNotSolid, false, isBuiltMapObj);
+	}
+
+private:
+	const IHandleEntity* m_self = nullptr;
+};
+
+bool FindContainingFriendlyBarracks(const Vector& from, int botTeam, EmpiresBuildingExit::BarracksObb& outObb)
+{
+	if ((botTeam != 2 && botTeam != 3) || engine == nullptr || gpGlobals == nullptr)
+		return false;
+	auto tryBuilding = [&](edict_t* e, const char* cls, int bTeam, int entIndex) -> bool
+	{
+		if (e == nullptr || e->IsFree() || bTeam != botTeam || !EmpiresBuildingExit::IsBarracksClassName(cls))
+			return false;
+		ICollideable* col = e->GetCollideable();
+		if (col == nullptr || col->GetSolid() == SOLID_NONE)
+			return false;
+		const Vector org = col->GetCollisionOrigin();
+		const Vector mins = col->OBBMins();
+		const Vector maxs = col->OBBMaxs();
+		EmpiresBuildingExit::BarracksObb obb;
+		obb.originX = org.x;
+		obb.originY = org.y;
+		obb.originZ = org.z;
+		obb.yawDeg = col->GetCollisionAngles().y;
+		obb.minX = mins.x;
+		obb.minY = mins.y;
+		obb.minZ = mins.z;
+		obb.maxX = maxs.x;
+		obb.maxY = maxs.y;
+		obb.maxZ = maxs.z;
+		obb.team = bTeam;
+		obb.entIndex = entIndex;
+		if (!EmpiresBuildingExit::IsInsideFriendlyBarracksObb(obb, botTeam, from.x, from.y, from.z))
+			return false;
+		outObb = obb;
+		return true;
+	};
+	if (rcbot_empires_world_snapshot_cache.GetBool())
+	{
+		const EmpiresWorldSnapshot& snap = GetEmpiresWorldSnapshot();
+		for (const EmpiresSnapshotBuilding& b : snap.buildings)
+		{
+			if (b.isBarracks && tryBuilding(b.edict, b.className, b.team, b.entIndex))
+				return true;
+		}
+		return false;
+	}
+	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+	{
+		edict_t* e = engine->PEntityOfEntIndex(i);
+		if (e == nullptr || e->IsFree())
+			continue;
+		const char* cls = e->GetClassName();
+		if (!EmpiresBuildingExit::IsBarracksClassName(cls))
+			continue;
+		int bTeam = -1;
+		EmpiresPropCache::ReadEntityInt(e, "m_iTeamNum", bTeam);
+		if (tryBuilding(e, cls, bTeam, i))
+			return true;
+	}
+	return false;
+}
+
+// Etappe A2 (Befund 6): When an on-foot infantry bot starts inside the OBB of its own barracks,
+// deterministically resolve a verified external NavMesh start anchor outside the OBB (hull-traced,
+// solid non-water non-cliff ground, strictly outside the OBB) so path/detour planning never fails
+// with nav-detour-fail no-start / no-exit. Enemy barracks remain completely untouched.
+bool ResolveOwnBarracksEgress(const Vector& from, const Vector& to, CBot* observer,
+	std::vector<Vector>& outWaypoints, Vector& outExternalAnchor)
+{
+	outWaypoints.clear();
+	if (observer == nullptr || enginetrace == nullptr || engine == nullptr || gpGlobals == nullptr ||
+		!IsLoaded() || !ObserverIsOnFoot(observer))
+		return false;
+	const int botTeam = ObserverTeam(observer);
+	EmpiresBuildingExit::BarracksObb obb;
+	if (!FindContainingFriendlyBarracks(from, botTeam, obb))
+		return false;
+	// If the destination itself is inside the same friendly barracks, let normal planning handle it.
+	if (EmpiresBuildingExit::IsPointInsideBarracksObb(obb, to.x, to.y, to.z, 16.0f))
+		return false;
+
+	CBarracksEgressFilter filter(ObserverHandle(observer));
+
+	// Drop start Z to solid floor underneath the bot (handles tick-0 mid-air spawn at z=+68 above origin).
+	float botFloorZ = from.z;
+	{
+		Ray_t downRay;
+		trace_t downHit;
+		downRay.Init(Vector(from.x, from.y, from.z + 2.0f), Vector(from.x, from.y, from.z - 96.0f),
+			Vector(-16.0f, -16.0f, 0.0f), Vector(16.0f, 16.0f, 2.0f));
+		enginetrace->TraceRay(downRay, MASK_PLAYERSOLID, &filter, &downHit);
+		if (!downHit.startsolid && !downHit.allsolid && downHit.fraction < 1.0f)
+			botFloorZ = downHit.endpos.z;
+	}
+
+	const auto standHullClearAt = [&](float x, float y, float groundZ) -> bool
+	{
+		Ray_t standRay;
+		trace_t stHit;
+		standRay.Init(Vector(x, y, groundZ + 2.0f), Vector(x, y, groundZ + 2.0f),
+			Vector(-16.0f, -16.0f, 0.0f), Vector(16.0f, 16.0f, 72.0f));
+		enginetrace->TraceRay(standRay, MASK_PLAYERSOLID, &filter, &stHit);
+		return !stHit.startsolid && !stHit.allsolid && stHit.fraction >= 1.0f;
+	};
+
+	const auto probeAnchor = [&](float ax, float ay, float refZ) -> EmpiresBuildingExit::BarracksEgressAnchorProbe
+	{
+		EmpiresBuildingExit::BarracksEgressAnchorProbe ap;
+		Ray_t downRay;
+		trace_t hit;
+		downRay.Init(Vector(ax, ay, refZ + 64.0f), Vector(ax, ay, refZ - 160.0f));
+		enginetrace->TraceRay(downRay, MASK_PLAYERSOLID, &filter, &hit);
+		ap.groundStartSolid = hit.startsolid || hit.allsolid;
+		ap.groundHit = !ap.groundStartSolid && hit.fraction < 1.0f;
+		ap.groundHitSky = hit.DidHit() && ((hit.surface.flags & SURF_SKY) != 0);
+		ap.groundZ = hit.endpos.z;
+		ap.normalZ = hit.plane.normal.z;
+		const float checkZ = ap.groundHit ? ap.groundZ : refZ;
+		ap.inWater =
+			((enginetrace->GetPointContents(Vector(ax, ay, checkZ + 8.0f)) & MASK_WATER) != 0) ||
+			((enginetrace->GetPointContents(Vector(ax, ay, checkZ + 24.0f)) & MASK_WATER) != 0);
+		if (!ap.groundHit || ap.groundHitSky || ap.inWater)
+			return ap;
+		if (!standHullClearAt(ax, ay, ap.groundZ))
+			return ap;
+		Vector meshPt;
+		if (!ClosestPointOnMesh(Vector(ax, ay, ap.groundZ), 128.0f, meshPt))
+			return ap;
+		if ((meshPt - Vector(ax, ay, ap.groundZ)).Length2D() > 16.0f && !standHullClearAt(meshPt.x, meshPt.y, meshPt.z))
+			return ap;
+		ap.standClear = true;
+		ap.hasNavMesh = true;
+		ap.navAnchor = { meshPt.x, meshPt.y, meshPt.z };
+		ap.navCanReachGoal = CanReachComponent(meshPt, to);
+		return ap;
+	};
+
+	const auto traceHullLeg = [&](float x0, float y0, float z0, float x1, float y1, float z1) -> bool
+	{
+		const float zSweep = (std::max)(z0, z1) + 2.0f;
+		Ray_t ray;
+		trace_t hit;
+		ray.Init(Vector(x0, y0, zSweep), Vector(x1, y1, zSweep),
+			Vector(-16.0f, -16.0f, 0.0f), Vector(16.0f, 16.0f, 72.0f));
+		enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &filter, &hit);
+		bool horizClear = !hit.startsolid && !hit.allsolid && hit.fraction >= 1.0f;
+		if (!horizClear && !hit.startsolid && !hit.allsolid && hit.fraction > 0.0f)
+		{
+			// Allow stepping over a <= 18 HU doorstep/ramp lip while still rejecting full walls/baffles.
+			Ray_t stepRay;
+			trace_t stepHit;
+			stepRay.Init(Vector(x0, y0, zSweep + 16.0f), Vector(x1, y1, zSweep + 16.0f),
+				Vector(-16.0f, -16.0f, 0.0f), Vector(16.0f, 16.0f, 56.0f));
+			enginetrace->TraceRay(stepRay, MASK_PLAYERSOLID, &filter, &stepHit);
+			horizClear = !stepHit.startsolid && !stepHit.allsolid && stepHit.fraction >= 1.0f;
+		}
+		if (!horizClear)
+			return false;
+		if (zSweep > z1 + 4.0f)
+		{
+			Ray_t dropRay;
+			trace_t dropHit;
+			dropRay.Init(Vector(x1, y1, zSweep), Vector(x1, y1, z1 + 2.0f),
+				Vector(-16.0f, -16.0f, 0.0f), Vector(16.0f, 16.0f, 72.0f));
+			enginetrace->TraceRay(dropRay, MASK_PLAYERSOLID, &filter, &dropHit);
+			if (dropHit.startsolid || dropHit.allsolid || dropHit.fraction < 1.0f)
+				return false;
+		}
+		return true;
+	};
+
+	const EmpiresBuildingExit::BarracksEgressResult res =
+		EmpiresBuildingExit::SelectBestBarracksEgress(
+			obb, from.x, from.y, botFloorZ, true, to.x, to.y, probeAnchor, traceHullLeg);
+	if (!res.found || res.waypointCount <= 0)
+		return false;
+
+	outWaypoints.reserve(static_cast<std::size_t>(res.waypointCount));
+	for (int i = 0; i < res.waypointCount; ++i)
+		outWaypoints.emplace_back(res.waypoints[i].x, res.waypoints[i].y, res.waypoints[i].z);
+	outExternalAnchor = Vector(res.externalAnchor.x, res.externalAnchor.y, res.externalAnchor.z);
+	RCBOT_DIAG("[RCBOT2] nav-barracks-egress userid=%d barracks=%d side=%d dogleg=%d wps=%d from=(%.0f %.0f %.0f) anchor=(%.0f %.0f %.0f) dist=%.0f\n",
+		ObserverUserId(observer), obb.entIndex, res.sideIndex, res.isDogleg ? 1 : 0, res.waypointCount,
+		from.x, from.y, from.z, outExternalAnchor.x, outExternalAnchor.y, outExternalAnchor.z, res.totalPathDist);
+	return true;
+}
 }
 
 PathResult BuildPath(const Vector &from, const Vector &to, Path &path,
@@ -3391,10 +3621,15 @@ PathResult BuildPath(const Vector &from, const Vector &to, Path &path,
 	if (!IsLoaded())
 		return PathResult::NAVMESH_NOT_LOADED;
 
-	CNavArea *startArea = TheNavMesh->GetNearestNavArea(from);
+	// Etappe A2 (Befund 6): Resolve verified external start anchor when starting inside own barracks OBB.
+	std::vector<Vector> egressWaypoints;
+	Vector planFrom = from;
+	const bool hasBarracksEgress = ResolveOwnBarracksEgress(from, to, observer, egressWaypoints, planFrom);
+
+	CNavArea *startArea = TheNavMesh->GetNearestNavArea(planFrom);
 	// A bot standing on a prop or in the air fails the ground probe too.
 	if (startArea == nullptr)
-		startArea = TheNavMesh->GetNearestNavArea(from, 10000.0f, false, false);
+		startArea = TheNavMesh->GetNearestNavArea(planFrom, 10000.0f, false, false);
 	if (startArea == nullptr)
 		return PathResult::START_AREA_NOT_FOUND;
 	path.startAreaId = static_cast<int>(startArea->GetID());
@@ -3423,9 +3658,9 @@ PathResult BuildPath(const Vector &from, const Vector &to, Path &path,
 			path.goalAreaId = static_cast<int>(goalArea->GetID());
 			path.goalComponent = ComponentOf(goalArea);
 		}
-		else if (CNavArea* snappedStart = NearestAreaInComponent(from, goalComponent, 300.0f, 100.0f, gap))
+		else if (CNavArea* snappedStart = NearestAreaInComponent(planFrom, goalComponent, 300.0f, 100.0f, gap))
 		{
-			LogIslandSnap("start", startArea, snappedStart, gap, from);
+			LogIslandSnap("start", startArea, snappedStart, gap, planFrom);
 			startArea = snappedStart;
 			path.startAreaId = static_cast<int>(startArea->GetID());
 			path.startComponent = ComponentOf(startArea);
@@ -3453,9 +3688,9 @@ PathResult BuildPath(const Vector &from, const Vector &to, Path &path,
 			}
 			else if (goalIdx >= 0 && s_directedReach.canReachMain[goalIdx])
 			{
-				if (CNavArea* snappedStart = NearestAreaInDirectedMask(from, s_directedReach.canReachMain, 300.0f, 100.0f, gap))
+				if (CNavArea* snappedStart = NearestAreaInDirectedMask(planFrom, s_directedReach.canReachMain, 300.0f, 100.0f, gap))
 				{
-					LogIslandSnap("start-directed", startArea, snappedStart, gap, from);
+					LogIslandSnap("start-directed", startArea, snappedStart, gap, planFrom);
 					startArea = snappedStart;
 					path.startAreaId = static_cast<int>(startArea->GetID());
 				}
@@ -3503,8 +3738,8 @@ PathResult BuildPath(const Vector &from, const Vector &to, Path &path,
 	for (CNavArea *area : areaPath)
 		path.areaIds.push_back(area->GetID());
 
-	AppendPoint(path, from);
-	Vector previous = from;
+	AppendPoint(path, planFrom);
+	Vector previous = planFrom;
 	for (std::size_t i = 0; i + 1 < areaPath.size(); ++i)
 	{
 		CNavArea *current = areaPath[i];
@@ -3595,6 +3830,24 @@ PathResult BuildPath(const Vector &from, const Vector &to, Path &path,
 		const long long beforeDetour = slowLog.Since();
 		ApplyBuildingDetours(path, false, nullptr, observer);
 		slowLog.detourUs = slowLog.Since() - beforeDetour;
+	}
+	if (hasBarracksEgress && !path.points.empty())
+	{
+		// Prepend verified interior egress legs [from, ...interiorWaypoints...] ahead of
+		// path.points[0] (which is already planFrom == externalAnchor) so the bot walks straight
+		// out the verified doorway onto the detoured NavMesh route without self-blocking.
+		std::vector<Vector> prefix;
+		prefix.reserve(egressWaypoints.size() + 1);
+		prefix.push_back(from);
+		for (std::size_t wi = 0; wi + 1 < egressWaypoints.size(); ++wi)
+		{
+			if ((egressWaypoints[wi] - prefix.back()).LengthSqr() > 4.0f)
+				prefix.push_back(egressWaypoints[wi]);
+		}
+		if (!prefix.empty() && (prefix.back() - path.points.front()).LengthSqr() <= 4.0f)
+			prefix.pop_back();
+		if (!prefix.empty())
+			path.points.insert(path.points.begin(), prefix.begin(), prefix.end());
 	}
 	slowLog.result = 0;
 
@@ -4383,6 +4636,22 @@ std::unordered_set<unsigned> StartExitsThroughBuildings(const edict_t* drivenVeh
 		return blocked;
 	const float margin = width * 0.5f + 16.0f;
 	g_detourHalf = (std::max)(16.0f, width * 0.5f);
+	// Etappe B2 (V2): Guard against startOverlaps (a hull already grazing a padded box at 'from'
+	// must not false-block all 8 exits of startArea) and sample multiple shifted lanes across
+	// each portal so a single tree/turret/corner on the clamped direct line does not discard a
+	// clear parallel lane on the same portal.
+	const float startPlaneZ = startArea->GetZ(from) + kDetourFloorClearance;
+	const Vector fromAtStartZ(from.x, from.y, startPlaneZ);
+	std::vector<char> startOverlaps(boxes.size(), 0);
+	for (std::size_t bi = 0; bi < boxes.size(); ++bi)
+	{
+		if (RCBotNavStuckBlock::HullSharesBoxHeight(startPlaneZ, boxes[bi].mins.z, boxes[bi].maxs.z) &&
+			InPaddedBox(from, boxes[bi], g_detourHalf + 8.0f) &&
+			!HullClearOfBuilding(fromAtStartZ, fromAtStartZ, boxes[bi]))
+		{
+			startOverlaps[bi] = 1;
+		}
+	}
 	for (int dir = 0; dir < NUM_DIRECTIONS; ++dir)
 		for (int k = 0; k < startArea->GetAdjacentCount(static_cast<NavDirType>(dir)); ++k)
 		{
@@ -4392,24 +4661,45 @@ std::unordered_set<unsigned> StartExitsThroughBuildings(const edict_t* drivenVeh
 			Vector center;
 			float halfWidth = 0.0f;
 			startArea->ComputePortal(next, static_cast<NavDirType>(dir), &center, &halfWidth);
-			Vector point = center;
 			const float room = (std::max)(0.0f, halfWidth - margin);
-			if (dir == NORTH || dir == SOUTH)
-				point.x = (std::max)(center.x - room, (std::min)(center.x + room, from.x));
-			else
-				point.y = (std::max)(center.y - room, (std::min)(center.y + room, from.y));
-			const float planeZ = startArea->GetZ(point) + kDetourFloorClearance;
-			for (const BuildingBox& box : boxes)
+			const float clampedOffset = (dir == NORTH || dir == SOUTH)
+				? (std::max)(-room, (std::min)(room, from.x - center.x))
+				: (std::max)(-room, (std::min)(room, from.y - center.y));
+			float laneOffsets[7];
+			const std::size_t laneCount =
+				EmpiresVehicleCorridor::BuildPortalLaneOffsets(clampedOffset, room, laneOffsets);
+			bool anyClearLane = false;
+			for (std::size_t li = 0; li < laneCount; ++li)
 			{
-				if (!RCBotNavStuckBlock::HullSharesBoxHeight(planeZ, box.mins.z, box.maxs.z) ||
-					!SegmentHitsBox(from, point, box, g_detourHalf))
-					continue;
-				if (!HullClearOfBuilding(Vector(from.x, from.y, planeZ), Vector(point.x, point.y, planeZ), box))
+				Vector point = center;
+				if (dir == NORTH || dir == SOUTH)
+					point.x = center.x + laneOffsets[li];
+				else
+					point.y = center.y + laneOffsets[li];
+				const float planeZ = startArea->GetZ(point) + kDetourFloorClearance;
+				bool laneBlocked = false;
+				for (std::size_t bi = 0; bi < boxes.size(); ++bi)
 				{
-					blocked.insert(next->GetID());
+					if (startOverlaps[bi] != 0)
+						continue;
+					const BuildingBox& box = boxes[bi];
+					if (!RCBotNavStuckBlock::HullSharesBoxHeight(planeZ, box.mins.z, box.maxs.z) ||
+						!SegmentHitsBox(from, point, box, g_detourHalf))
+						continue;
+					if (!HullClearOfBuilding(Vector(from.x, from.y, planeZ), Vector(point.x, point.y, planeZ), box))
+					{
+						laneBlocked = true;
+						break;
+					}
+				}
+				if (!laneBlocked)
+				{
+					anyClearLane = true;
 					break;
 				}
 			}
+			if (!anyClearLane)
+				blocked.insert(next->GetID());
 		}
 	g_detourHalf = 16.0f;
 	return blocked;
@@ -4423,159 +4713,266 @@ const std::vector<StaticObstacle>& StaticPropObstacles()
 {
 	static std::vector<StaticObstacle> props;
 	static std::string loadedMap;
+	static bool scannedDynamicProps = false;
 	if (gpGlobals == nullptr || engine == nullptr)
 		return props;
 	const char* map = STRING(gpGlobals->mapname);
-	if (map == nullptr || loadedMap == map)
+	if (map == nullptr)
 		return props;
-	loadedMap = map;
-	props.clear();
-	char gameDir[512] = {};
-	engine->GetGameDir(gameDir, sizeof(gameDir));
-	const std::string pathName = std::string(gameDir) + "/maps/" + map + ".bsp";
-	FILE* file = std::fopen(pathName.c_str(), "rb");
-	if (file == nullptr)
+	const bool mapChanged = loadedMap != map;
+	if (!mapChanged && scannedDynamicProps)
 		return props;
-	const auto readAt = [&](long offset, void* out, std::size_t size)
+	if (mapChanged)
 	{
-		return std::fseek(file, offset, SEEK_SET) == 0 && std::fread(out, 1, size, file) == size;
-	};
-	struct RawProp { Vector pos; float floorZ; bool isThinTree; };
-	std::vector<RawProp> rawProps;
-	struct Lump { int32_t offset, length, version, ident; };
-	Lump gameLump{};
-	if (readAt(8 + 16 * 35, &gameLump, sizeof(gameLump)) && gameLump.length > 4)
-	{
-		int32_t count = 0;
-		readAt(gameLump.offset, &count, 4);
-		struct Entry { char id[4]; uint16_t flags, version; int32_t offset, length; };
-		for (int32_t i = 0; i < count && i < 64; ++i)
+		loadedMap = map;
+		scannedDynamicProps = false;
+		props.clear();
+		char gameDir[512] = {};
+		engine->GetGameDir(gameDir, sizeof(gameDir));
+		const std::string pathName = std::string(gameDir) + "/maps/" + map + ".bsp";
+		FILE* file = std::fopen(pathName.c_str(), "rb");
+		if (file != nullptr)
 		{
-			Entry entry{};
-			if (!readAt(gameLump.offset + 4 + 16 * i, &entry, sizeof(entry)) ||
-				std::memcmp(entry.id, "prps", 4) != 0 || (entry.flags & 1) != 0 || entry.length <= 12)
-				continue;
-			std::vector<char> data(static_cast<std::size_t>(entry.length));
-			if (!readAt(entry.offset, data.data(), data.size()))
-				break;
-			std::size_t p = 0;
-			const auto readInt = [&](int32_t& value)
+			const auto readAt = [&](long offset, void* out, std::size_t size)
 			{
-				if (p + 4 > data.size())
-					return false;
-				std::memcpy(&value, &data[p], 4);
-				p += 4;
-				return true;
+				return std::fseek(file, offset, SEEK_SET) == 0 && std::fread(out, 1, size, file) == size;
 			};
-			int32_t dictCount = 0, leafCount = 0, propCount = 0;
-			if (!readInt(dictCount) || dictCount < 0 || p + 128u * dictCount > data.size())
-				break;
-			std::vector<bool> thin(static_cast<std::size_t>(dictCount));
-			for (int32_t k = 0; k < dictCount; ++k)
+			struct RawProp { Vector pos; float floorZ; bool isThinTree; };
+			std::vector<RawProp> rawProps;
+			struct Lump { int32_t offset, length, version, ident; };
+			Lump gameLump{};
+			if (readAt(8 + 16 * 35, &gameLump, sizeof(gameLump)) && gameLump.length > 4)
 			{
-				const std::string model(&data[p + 128u * k], strnlen(&data[p + 128u * k], 128));
-				thin[k] = model.find("palm") != std::string::npos || model.find("trees/") != std::string::npos ||
-					model.find("polecluster") != std::string::npos;
-			}
-			p += 128u * dictCount;
-			if (!readInt(leafCount) || leafCount < 0)
-				break;
-			p += 2u * leafCount;
-			if (!readInt(propCount) || propCount <= 0)
-				break;
-			const std::size_t stride = (data.size() - p) / static_cast<std::size_t>(propCount);
-			if (stride < 32)
-				break;
-			for (int32_t k = 0; k < propCount; ++k)
-			{
-				const char* e = &data[p + stride * k];
-				float origin[3];
-				uint16_t type;
-				std::memcpy(origin, e, 12);
-				std::memcpy(&type, e + 24, 2);
-				const uint8_t solid = static_cast<uint8_t>(e[30]);
-				if (solid < 2 || type >= thin.size())
-					continue;
-				const Vector pos(origin[0], origin[1], origin[2]);
-				const bool isTree = thin[type];
-				float floorZ = pos.z;
-				if (!isTree && TheNavMesh != nullptr)
+				int32_t count = 0;
+				readAt(gameLump.offset, &count, 4);
+				struct Entry { char id[4]; uint16_t flags, version; int32_t offset, length; };
+				for (int32_t i = 0; i < count && i < 64; ++i)
 				{
-					// Skip decorative/skybox/roof props far from any playable navmesh area.
-					const CNavArea* nearArea = TheNavMesh->GetNearestNavArea(pos, 400.0f, false, false);
-					if (nearArea == nullptr)
+					Entry entry{};
+					if (!readAt(gameLump.offset + 4 + 16 * i, &entry, sizeof(entry)) ||
+						std::memcmp(entry.id, "prps", 4) != 0 || (entry.flags & 1) != 0 || entry.length <= 12)
 						continue;
-					floorZ = nearArea->GetZ(pos);
-					if (std::fabs(floorZ - pos.z) > 220.0f)
-						continue;
+					std::vector<char> data(static_cast<std::size_t>(entry.length));
+					if (!readAt(entry.offset, data.data(), data.size()))
+						break;
+					std::size_t p = 0;
+					const auto readInt = [&](int32_t& value)
+					{
+						if (p + 4 > data.size())
+							return false;
+						std::memcpy(&value, &data[p], 4);
+						p += 4;
+						return true;
+					};
+					int32_t dictCount = 0, leafCount = 0, propCount = 0;
+					if (!readInt(dictCount) || dictCount < 0 || p + 128u * dictCount > data.size())
+						break;
+					std::vector<bool> thin(static_cast<std::size_t>(dictCount));
+					for (int32_t k = 0; k < dictCount; ++k)
+					{
+						const std::string model(&data[p + 128u * k], strnlen(&data[p + 128u * k], 128));
+						thin[k] = model.find("palm") != std::string::npos || model.find("trees/") != std::string::npos ||
+							model.find("polecluster") != std::string::npos;
+					}
+					p += 128u * dictCount;
+					if (!readInt(leafCount) || leafCount < 0)
+						break;
+					p += 2u * leafCount;
+					if (!readInt(propCount) || propCount <= 0)
+						break;
+					const std::size_t stride = (data.size() - p) / static_cast<std::size_t>(propCount);
+					if (stride < 32)
+						break;
+					for (int32_t k = 0; k < propCount; ++k)
+					{
+						const char* e = &data[p + stride * k];
+						float origin[3];
+						uint16_t type;
+						std::memcpy(origin, e, 12);
+						std::memcpy(&type, e + 24, 2);
+						const uint8_t solid = static_cast<uint8_t>(e[30]);
+						if (solid < 2 || type >= thin.size())
+							continue;
+						const Vector pos(origin[0], origin[1], origin[2]);
+						const bool isTree = thin[type];
+						float floorZ = pos.z;
+						if (!isTree && TheNavMesh != nullptr)
+						{
+							// Skip decorative/skybox/roof props far from any playable navmesh area.
+							const CNavArea* nearArea = TheNavMesh->GetNearestNavArea(pos, 400.0f, false, false);
+							if (nearArea == nullptr)
+								continue;
+							floorZ = nearArea->GetZ(pos);
+							if (std::fabs(floorZ - pos.z) > 220.0f)
+								continue;
+						}
+						rawProps.push_back({pos, floorZ, isTree});
+					}
+					break;
 				}
-				rawProps.push_back({pos, floorZ, isTree});
 			}
-			break;
-		}
-	}
-	std::fclose(file);
-	// Feel every candidate solid static prop at vehicle body height (+36/+88 above floor) with 8 radial
-	// StaticPropsOnly rays. Only vertical faces (normal.z < 0.7) count so flat drivable bridge props or
-	// high overhead lights are never flagged; thin trees keep their fallback if sparse rays miss a trunk.
-	int probed = 0;
-	float maxShift = 0.0f;
-	struct StaticPropsOnly : public CTraceFilter
-	{
-		bool ShouldHitEntity(IHandleEntity* handle, int) override
-		{
-			return staticpropmgr != nullptr && staticpropmgr->IsStaticProp(handle);
-		}
-		TraceType_t GetTraceType() const override { return TRACE_EVERYTHING; }
-	} propsOnly;
-	for (const RawProp& raw : rawProps)
-	{
-		if (enginetrace == nullptr)
-		{
-			if (raw.isThinTree)
-				props.push_back({raw.pos, 48.0f});
-			continue;
-		}
-		Vector sum(0, 0, 0);
-		std::vector<Vector> hits;
-		const float baseZ = raw.isThinTree ? raw.pos.z : raw.floorZ;
-		const float h0 = raw.isThinTree ? 48.0f : 36.0f;
-		const float h1 = raw.isThinTree ? 110.0f : 88.0f;
-		for (const float height : {h0, h1})
-			for (int k = 0; k < 8; ++k)
+			std::fclose(file);
+			int probed = 0;
+			float maxShift = 0.0f;
+			struct StaticPropsOnly : public CTraceFilter
 			{
-				const float angle = k * 0.785398f;
-				const Vector dir(std::cos(angle), std::sin(angle), 0.0f);
-				const Vector top(raw.pos.x, raw.pos.y, baseZ + height);
-				Ray_t ray;
-				ray.Init(top + dir * 360.0f, top);
-				trace_t hit;
-				enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &propsOnly, &hit);
-				if (hit.startsolid || hit.fraction >= 1.0f || hit.plane.normal.z >= 0.7f ||
-					(hit.endpos - top).Length2D() > 260.0f)
-					continue; // nothing, drivable flat surface, or a distant neighbouring prop
-				hits.push_back(hit.endpos);
-				sum += hit.endpos;
+				bool ShouldHitEntity(IHandleEntity* handle, int) override
+				{
+					return staticpropmgr != nullptr && staticpropmgr->IsStaticProp(handle);
+				}
+				TraceType_t GetTraceType() const override { return TRACE_EVERYTHING; }
+			} propsOnly;
+			for (const RawProp& raw : rawProps)
+			{
+				if (enginetrace == nullptr)
+				{
+					if (raw.isThinTree)
+						props.push_back({raw.pos, 48.0f});
+					continue;
+				}
+				Vector sum(0, 0, 0);
+				std::vector<Vector> hits;
+				const float baseZ = raw.isThinTree ? raw.pos.z : raw.floorZ;
+				const float h0 = raw.isThinTree ? 48.0f : 36.0f;
+				const float h1 = raw.isThinTree ? 110.0f : 88.0f;
+				for (const float height : {h0, h1})
+					for (int k = 0; k < 8; ++k)
+					{
+						const float angle = k * 0.785398f;
+						const Vector dir(std::cos(angle), std::sin(angle), 0.0f);
+						const Vector top(raw.pos.x, raw.pos.y, baseZ + height);
+						Ray_t ray;
+						ray.Init(top + dir * 360.0f, top);
+						trace_t hit;
+						enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &propsOnly, &hit);
+						if (hit.startsolid || hit.fraction >= 1.0f || hit.plane.normal.z >= 0.7f ||
+							(hit.endpos - top).Length2D() > 260.0f)
+							continue; // nothing, drivable flat surface, or a distant neighbouring prop
+						hits.push_back(hit.endpos);
+						sum += hit.endpos;
+					}
+				if (hits.size() >= 2)
+				{
+					Vector centre = sum / static_cast<float>(hits.size());
+					centre.z = baseZ;
+					float radius = 0.0f;
+					for (const Vector& h : hits)
+						radius = (std::max)(radius, (h - centre).Length2D());
+					maxShift = (std::max)(maxShift, (centre - raw.pos).Length2D());
+					const float minR = raw.isThinTree ? 48.0f : 36.0f;
+					props.push_back({centre, (std::max)(minR, (std::min)(radius + 16.0f, 220.0f))});
+					++probed;
+				}
+				else if (raw.isThinTree)
+				{
+					props.push_back({raw.pos, 48.0f});
+				}
 			}
-		if (hits.size() >= 2)
-		{
-			Vector centre = sum / static_cast<float>(hits.size());
-			centre.z = baseZ;
-			float radius = 0.0f;
-			for (const Vector& h : hits)
-				radius = (std::max)(radius, (h - centre).Length2D());
-			maxShift = (std::max)(maxShift, (centre - raw.pos).Length2D());
-			const float minR = raw.isThinTree ? 48.0f : 36.0f;
-			props.push_back({centre, (std::max)(minR, (std::min)(radius + 16.0f, 220.0f))});
-			++probed;
-		}
-		else if (raw.isThinTree)
-		{
-			props.push_back({raw.pos, 48.0f});
+			RCBOT_DIAG("[RCBOT2] vehicle-nav static-props map=%s candidates=%zu solid-obstacles=%zu probed=%d max_shift=%.0f\n",
+				map, rawProps.size(), props.size(), probed, maxShift);
 		}
 	}
-	RCBOT_DIAG("[RCBOT2] vehicle-nav static-props map=%s candidates=%zu solid-obstacles=%zu probed=%d max_shift=%.0f\n",
-		map, rawProps.size(), props.size(), probed, maxShift);
+	// Etappe B2 (V2): Also probe stationary solid prop_dynamic trunks/pillars near the navmesh
+	// (e.g. emp_crossroads east-edge tree_orex.mdl at (4720, -7104) / (4648, -6840), which live
+	// in the entity lump rather than 'prps') so ApplyStaticPropDetours, PropChokesVehicleArea,
+	// and StaticClutterCounts route cleanly around them without touching AreasUnderBuildings caching.
+	if (!scannedDynamicProps && enginetrace != nullptr && gpGlobals->maxEntities > gpGlobals->maxClients + 1 &&
+		TheNavMesh != nullptr)
+	{
+		int dynamicSeen = 0;
+		int dynamicAdded = 0;
+		for (int index = gpGlobals->maxClients + 1; index < gpGlobals->maxEntities; ++index)
+		{
+			edict_t* edict = engine->PEntityOfEntIndex(index);
+			if (edict == nullptr || edict->IsFree())
+				continue;
+			const char* cls = edict->GetClassName();
+			if (cls == nullptr || std::strcmp(cls, "prop_dynamic") != 0)
+				continue;
+			++dynamicSeen;
+			if (IsSolidMovableGateForVehicle(edict, cls))
+				continue;
+			ICollideable* col = edict->GetCollideable();
+			IServerEntity* se = edict->GetIServerEntity();
+			if (col == nullptr || se == nullptr || col->GetSolid() == SOLID_NONE ||
+				(col->GetSolidFlags() & FSOLID_NOT_SOLID) != 0)
+				continue;
+			Vector mins, maxs;
+			col->WorldSpaceSurroundingBounds(&mins, &maxs);
+			const float spanX = maxs.x - mins.x;
+			const float spanY = maxs.y - mins.y;
+			const char* model = STRING(se->GetModelName());
+			const bool isFoliageOrPole = model != nullptr &&
+				(std::strstr(model, "trees/") != nullptr || std::strstr(model, "palm") != nullptr ||
+				 std::strstr(model, "foliage") != nullptr || std::strstr(model, "pole") != nullptr ||
+				 std::strstr(model, "rock") != nullptr || std::strstr(model, "pillar") != nullptr);
+			if (!isFoliageOrPole && (spanX > 360.0f || spanY > 360.0f))
+				continue;
+			const Vector origin = col->GetCollisionOrigin();
+			const CNavArea* nearArea = TheNavMesh->GetNearestNavArea(origin, 400.0f, false, false);
+			if (nearArea == nullptr)
+				continue;
+			const float floorZ = nearArea->GetZ(origin);
+			if (std::fabs(floorZ - origin.z) > 220.0f)
+				continue;
+			Vector sum(0, 0, 0);
+			std::vector<Vector> hits;
+			const float baseZ = isFoliageOrPole ? origin.z : floorZ;
+			const float h0 = isFoliageOrPole ? 48.0f : 36.0f;
+			const float h1 = isFoliageOrPole ? 110.0f : 88.0f;
+			for (const float height : {h0, h1})
+				for (int k = 0; k < 8; ++k)
+				{
+					const float angle = k * 0.785398f;
+					const Vector dir(std::cos(angle), std::sin(angle), 0.0f);
+					const Vector top(origin.x, origin.y, baseZ + height);
+					Ray_t ray;
+					ray.Init(top + dir * 280.0f, top);
+					trace_t hit;
+					enginetrace->ClipRayToEntity(ray, MASK_PLAYERSOLID, se, &hit);
+					if (hit.startsolid || hit.fraction >= 1.0f || hit.plane.normal.z >= 0.7f ||
+						(hit.endpos - top).Length2D() > 220.0f)
+						continue;
+					hits.push_back(hit.endpos);
+					sum += hit.endpos;
+				}
+			Vector centre = origin;
+			float radius = 48.0f;
+			if (hits.size() >= 2)
+			{
+				centre = sum / static_cast<float>(hits.size());
+				centre.z = baseZ;
+				float r = 0.0f;
+				for (const Vector& h : hits)
+					r = (std::max)(r, (h - centre).Length2D());
+				const float minR = isFoliageOrPole ? 48.0f : 36.0f;
+				radius = (std::max)(minR, (std::min)(r + 16.0f, 180.0f));
+			}
+			else if (!isFoliageOrPole)
+			{
+				continue;
+			}
+			bool dup = false;
+			for (const StaticObstacle& existing : props)
+				if ((existing.pos - centre).Length2D() < 32.0f && std::fabs(existing.pos.z - centre.z) < 120.0f)
+				{
+					dup = true;
+					break;
+				}
+			if (!dup)
+			{
+				props.push_back({centre, radius});
+				++dynamicAdded;
+			}
+		}
+		if (dynamicSeen > 0 || gpGlobals->curtime > 1.0f)
+		{
+			scannedDynamicProps = true;
+			if (dynamicAdded > 0)
+				RCBOT_DIAG("[RCBOT2] vehicle-nav dynamic-props map=%s seen=%d added=%d total=%zu\n",
+					map, dynamicSeen, dynamicAdded, props.size());
+		}
+	}
 	return props;
 }
 
@@ -4586,15 +4983,18 @@ const std::unordered_map<unsigned, int>& StaticClutterCounts(float vehicleHalf)
 	static std::unordered_map<int, std::unordered_map<unsigned, int>> byBucket;
 	static std::string countedMap;
 	static int countedAreas = -1;
+	static std::size_t countedProps = 0;
 	static const std::unordered_map<unsigned, int> kEmpty;
 	const char* map = gpGlobals != nullptr ? STRING(gpGlobals->mapname) : nullptr;
 	if (map == nullptr)
 		return kEmpty;
-	if (countedMap != map || countedAreas != TheNavAreas.Count())
+	const std::vector<StaticObstacle>& curProps = StaticPropObstacles();
+	if (countedMap != map || countedAreas != TheNavAreas.Count() || countedProps != curProps.size())
 	{
 		byBucket.clear();
 		countedMap = map;
 		countedAreas = TheNavAreas.Count();
+		countedProps = curProps.size();
 	}
 	const int bucket = RCBotNavPerf::StaticClutterHalfBucket(vehicleHalf);
 	auto existing = byBucket.find(bucket);
@@ -4803,6 +5203,47 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 		{
 			for (const auto& entry : TeamVehicleDangerAreas(vehTeam))
 				hotCost[entry.first] += entry.second * dangerCost;
+		}
+	}
+	// Etappe B2 (V3): Dynamic choke penalty for quarantined abandoned/wedged vehicles (vehicle A*
+	// only — infantry BuildPath never reads hotCost; AreasUnderBuildings epoch caching untouched).
+	if (gpGlobals != nullptr)
+	{
+		const float qNow = gpGlobals->curtime;
+		EmpiresRefreshVehicleQuarantineLive(qNow);
+		const auto& qReg = EmpiresGetVehicleQuarantineRegistry();
+		if (qReg.ActiveCount(qNow) > 0)
+		{
+			const int excludeIdx = (drivenVehicle != nullptr && engine != nullptr)
+				? engine->IndexOfEdict(const_cast<edict_t*>(drivenVehicle)) : -1;
+			std::unordered_set<unsigned> visitedQuarantineAreas;
+			const auto* qEntries = qReg.Entries();
+			for (std::size_t qi = 0; qi < EmpiresVehicleQuarantine::kMaxQuarantinedVehicles; ++qi)
+			{
+				const auto& qe = qEntries[qi];
+				if (EmpiresVehicleQuarantine::IsEntryExpired(qe, qNow) || qe.inFactoryBay ||
+					qe.entIndex == excludeIdx)
+					continue;
+				BuildingBox qBox;
+				qBox.mins = Vector(qe.wedgedX - qe.halfWidth, qe.wedgedY - qe.halfWidth, qe.wedgedZ - 64.0f);
+				qBox.maxs = Vector(qe.wedgedX + qe.halfWidth, qe.wedgedY + qe.halfWidth, qe.wedgedZ + 128.0f);
+				ForEachNavAreaInPaddedBox(qBox, EmpiresVehicleQuarantine::kQuarantinePenaltyRadius + 350.0f,
+					[&](CNavArea* area) {
+						if (area == nullptr)
+							return;
+						const unsigned aid = area->GetID();
+						if (!visitedQuarantineAreas.insert(aid).second)
+							return;
+						const Vector c = area->GetCenter();
+						const Vector nw = area->GetCorner(NORTH_WEST);
+						const Vector se = area->GetCorner(SOUTH_EAST);
+						const bool narrow = AreaVehicleNarrow(area, width);
+						const float pen = qReg.ComputeAreaHotPenalty(
+							c.x, c.y, nw.x, nw.y, se.x, se.y, narrow, excludeIdx, qNow);
+						if (pen > 0.0f)
+							hotCost[aid] += pen;
+					});
+			}
 		}
 	}
 	struct HotScope
@@ -5451,6 +5892,20 @@ int BlockVehicleEdgeAt(const Vector &position, const std::vector<unsigned int> &
 		return -1;
 	s_vehicleBlockedEdges[{areaIds[best - 1], areaIds[best]}] = gpGlobals->curtime + seconds;
 	return static_cast<int>(best - 1);
+}
+
+bool HasBlockedVehicleEdgeOnAreas(const std::vector<unsigned int> &areaIds)
+{
+	if (gpGlobals == nullptr || areaIds.size() < 2 || s_vehicleBlockedEdges.empty())
+		return false;
+	const float now = gpGlobals->curtime;
+	for (std::size_t i = 0; i + 1 < areaIds.size(); ++i)
+	{
+		const auto it = s_vehicleBlockedEdges.find({areaIds[i], areaIds[i + 1]});
+		if (it != s_vehicleBlockedEdges.end() && it->second > now)
+			return true;
+	}
+	return false;
 }
 
 namespace { class ScanFilter : public CTraceFilter {

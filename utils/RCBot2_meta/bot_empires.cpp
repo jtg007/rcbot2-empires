@@ -101,6 +101,119 @@ namespace
 		}
 	};
 
+	// Matches CWeaponNFEngineerKit::PrimaryAttack shot trace (hits world, props, buildings,
+	// walls, and players; skips self, vehicle clip, resource trigger, and vehicle physbox).
+	class CKitAimShotFilter : public CBuildStandTraceFilter
+	{
+	public:
+		using CBuildStandTraceFilter::CBuildStandTraceFilter;
+		bool ShouldHitEntity(IHandleEntity* entity, int mask) override
+		{
+			if (!CBuildStandTraceFilter::ShouldHitEntity(entity, mask))
+				return false;
+			if (enginetrace != nullptr)
+			{
+				const ICollideable* collideable = enginetrace->GetCollideable(entity);
+				if (collideable != nullptr &&
+					collideable->GetCollisionGroup() == COLLISION_GROUP_VEHICLE_CLIP)
+					return false;
+			}
+			return true;
+		}
+		TraceType_t GetTraceType() const override
+		{
+			return TRACE_EVERYTHING;
+		}
+	};
+
+	bool BuildEmpiresSurfaceObb(edict_t* building, EmpiresEngineerSurface::BuildingObb& outObb,
+		float& outBaseZ, EmpiresEngineerSurface::BuildingSurfaceKind& outKind)
+	{
+		if (building == nullptr || building->IsFree())
+			return false;
+		outKind = EmpiresEngineerSurface::ClassifyBuildingSurfaceKind(building->GetClassName());
+		ICollideable* collide = building->GetCollideable();
+		const Vector origin = CBotGlobals::entityOrigin(building);
+		outBaseZ = origin.z;
+		if (collide == nullptr)
+		{
+			outObb.originX = origin.x;
+			outObb.originY = origin.y;
+			outObb.originZ = origin.z;
+			outObb.yawDeg = 0.0f;
+			outObb.minX = -64.0f;
+			outObb.minY = -64.0f;
+			outObb.minZ = 0.0f;
+			outObb.maxX = 64.0f;
+			outObb.maxY = 64.0f;
+			outObb.maxZ = 96.0f;
+			return true;
+		}
+		if (outKind == EmpiresEngineerSurface::BuildingSurfaceKind::MapObject)
+		{
+			Vector bmins, bmaxs;
+			collide->WorldSpaceSurroundingBounds(&bmins, &bmaxs);
+			const Vector center = (bmins + bmaxs) * 0.5f;
+			outObb.originX = center.x;
+			outObb.originY = center.y;
+			outObb.originZ = center.z;
+			outObb.yawDeg = 0.0f;
+			outObb.minX = bmins.x - center.x;
+			outObb.minY = bmins.y - center.y;
+			outObb.minZ = bmins.z - center.z;
+			outObb.maxX = bmaxs.x - center.x;
+			outObb.maxY = bmaxs.y - center.y;
+			outObb.maxZ = bmaxs.z - center.z;
+			outBaseZ = bmins.z;
+			return true;
+		}
+		const Vector colOrigin = collide->GetCollisionOrigin();
+		const QAngle colAngles = collide->GetCollisionAngles();
+		const Vector mins = collide->OBBMins();
+		const Vector maxs = collide->OBBMaxs();
+		outObb.originX = colOrigin.x;
+		outObb.originY = colOrigin.y;
+		outObb.originZ = colOrigin.z;
+		outObb.yawDeg = colAngles.y;
+		outObb.minX = mins.x;
+		outObb.minY = mins.y;
+		outObb.minZ = mins.z;
+		outObb.maxX = maxs.x;
+		outObb.maxY = maxs.y;
+		outObb.maxZ = maxs.z;
+		outBaseZ = colOrigin.z;
+		return true;
+	}
+
+	bool HasActiveVehicleInBuildingLane(EmpiresEngineerSurface::BuildingSurfaceKind kind,
+		const EmpiresEngineerSurface::BuildingObb& obb)
+	{
+		if (kind != EmpiresEngineerSurface::BuildingSurfaceKind::VehicleFactory &&
+			kind != EmpiresEngineerSurface::BuildingSurfaceKind::RepairPad)
+			return false;
+		const EmpiresWorldSnapshot& snap = GetEmpiresWorldSnapshot();
+		for (const EmpiresSnapshotVehicle& veh : snap.vehicles)
+		{
+			if (!veh.alive)
+				continue;
+			const EmpiresEngineerSurface::Point3D l = EmpiresEngineerSurface::WorldToLocal(
+				obb, { veh.origin.x, veh.origin.y, veh.origin.z });
+			if (kind == EmpiresEngineerSurface::BuildingSurfaceKind::VehicleFactory)
+			{
+				if (l.x >= obb.minX - 100.0f && l.x <= obb.maxX + 750.0f &&
+					std::fabs(l.y) <= 360.0f)
+					return true;
+			}
+			else
+			{
+				if (std::fabs(l.x) <= 360.0f &&
+					l.y >= obb.minY - 650.0f && l.y <= obb.maxY + 650.0f)
+					return true;
+			}
+		}
+		return false;
+	}
+
 	// The Use press only works when the eye ray actually reaches the vehicle;
 	// distance to its center says nothing about that.
 	bool TraceCommanderEntryUse(edict_t* actor, edict_t* vehicle,
@@ -955,6 +1068,7 @@ void CBotEmpires::setup()
 	m_engRepairAction.deadline = 0.0f;
 	m_engRepairAction.requireFullHealth = false;
 	m_engRepairAction.progressLogged = false;
+	m_engRepairAction.resetContactTracking(0.0f);
 	m_engBuildAction.state = EmpiresEngineerBuildActionState::IDLE;
 	m_engBuildAction.team = -1;
 	m_engBuildAction.item = 1;
@@ -1613,9 +1727,10 @@ void CBotEmpires::pollEmpiresHurt(int health, bool worldDamage, const Vector* da
 	edict_t* enemy = m_pEnemy.get();
 	if (enemy != nullptr && engine != nullptr && m_fLastSeeEnemy > 0.0f && CBotGlobals::entityIsAlive(enemy))
 		in.enemySeenAgo = (std::max)(0.0f, static_cast<float>(engine->Time()) - m_fLastSeeEnemy);
-	in.buildAssigned = EmpiresSkirmishLogic::BuildAssignBlocksHurtCover(
-		m_buildAssign.stage, isEmpiresEngineerRepairActionActive(),
-		(m_buildAssign.spot - getOrigin()).Length2D());
+	in.buildAssigned = (m_buildAssign.stage == 1 && m_buildAssign.cover.sprintingToShelter && health >= 20) ||
+		EmpiresSkirmishLogic::BuildAssignBlocksHurtCover(
+			m_buildAssign.stage, isEmpiresEngineerRepairActionActive(),
+			(m_buildAssign.spot - getOrigin()).Length2D());
 	const EmpiresSkirmishLogic::PolledHurtDecision d = EmpiresSkirmishLogic::DecidePolledHurt(in);
 	if (!d.fire)
 		return;
@@ -1667,6 +1782,99 @@ bool CBotEmpires::hurt(edict_t* pAttacker, const int iHealthNow,
 		m_engRepairAction.barracksHoldUntil = 0.0f;
 		if (isEmpiresEngineerRepairActionActive())
 			failEmpiresEngineerRepairAction("barracks-hurt-under-fire");
+	}
+
+	// Etappe B1 (3/3): Under-fire building cover relocation for an on-foot Engineer
+	// building/repairing a friendly structure. If a verified Barracks interior or Leeward
+	// exterior shelter is reachable at the target building, relocate via legitimized sprint
+	// within BUILD_ASSIGNMENT instead of being torn away by generic COVER.
+	if (engine != nullptr && !empiresVehicleOwnsBot() &&
+		m_commanderEntry.stage == 0 && m_commanderBuild.stage == 0 &&
+		isEmpiresEngineerClass())
+	{
+		edict_t* coverBuilding = m_buildAssign.stage > 0 ? m_buildAssign.building.get() : nullptr;
+		if (coverBuilding == nullptr && isEmpiresEngineerRepairActionActive() &&
+			m_engRepairAction.building != nullptr)
+		{
+			coverBuilding = const_cast<edict_t*>(m_engRepairAction.building);
+		}
+		if (coverBuilding != nullptr && !coverBuilding->IsFree() &&
+			CClassInterface::getTeam(coverBuilding) == getTeam())
+		{
+			Vector threatPos = vec3_origin;
+			bool haveThreat = false;
+			if (pAttacker != nullptr && !pAttacker->IsFree() && CClassInterface::getTeam(pAttacker) != getTeam())
+			{
+				threatPos = CBotGlobals::entityOrigin(pAttacker);
+				haveThreat = true;
+			}
+			else if (m_hurtCover.polledHurt && m_hurtCover.polledHurtOriginValid &&
+				m_hurtCover.polledHurtOrigin.DistToSqr(getOrigin()) > 64.0f * 64.0f)
+			{
+				threatPos = m_hurtCover.polledHurtOrigin;
+				haveThreat = true;
+			}
+			else if (m_pEnemy.get() != nullptr && !m_pEnemy.get()->IsFree() &&
+				CBotGlobals::entityIsAlive(m_pEnemy.get()))
+			{
+				threatPos = CBotGlobals::entityOrigin(m_pEnemy.get());
+				haveThreat = true;
+			}
+			const float now = engine->Time();
+			const float distToBldg = (CBotGlobals::entityOrigin(coverBuilding) - getOrigin()).Length2D();
+			const float threatDist = haveThreat ? (threatPos - getOrigin()).Length2D() : 1.0e9f;
+			const bool sprintingNow = (m_buildAssign.stage == 1 && m_buildAssign.cover.sprintingToShelter);
+			const bool inShelterNow = (m_buildAssign.stage > 0 &&
+				m_buildAssign.building.get() == coverBuilding &&
+				m_buildAssign.cover.mode != EmpiresEngineerSurface::CoverShelterKind::None &&
+				!m_buildAssign.cover.sprintingToShelter);
+			const bool shieldedHere = inShelterNow && haveThreat &&
+				isPointShieldedFromThreat(getEyePosition(), threatPos + Vector(0.0f, 0.0f, 48.0f), pAttacker);
+
+			EmpiresEngineerSurface::CoverTriggerInput trigIn;
+			trigIn.alive = isAlive();
+			trigIn.health = iHealthNow;
+			trigIn.maxHealth = m_pPlayerInfo != nullptr ? m_pPlayerInfo->GetMaxHealth() : 100;
+			trigIn.buildingAssigned = (m_buildAssign.stage > 0);
+			trigIn.repairActionActive = isEmpiresEngineerRepairActionActive();
+			trigIn.distToBuilding2D = distToBldg;
+			trigIn.tookRecentDamage = true;
+			trigIn.directEnemyLos = haveThreat && !shieldedHere;
+			trigIn.currentlyShielded = shieldedHere;
+			trigIn.alreadySprintingToCover = sprintingNow;
+			trigIn.hasThreatOrigin = haveThreat;
+			trigIn.threatDist2D = threatDist;
+			trigIn.hasReachableShelter = true; // verified below if triggerRelocation fires
+
+			const EmpiresEngineerSurface::CoverTriggerDecision trig =
+				EmpiresEngineerSurface::EvaluateBuildingCoverTrigger(trigIn);
+			if (sprintingNow && trig.suppressGenericCover)
+			{
+				if (haveThreat)
+				{
+					m_buildAssign.cover.threatOrigin = threatPos;
+					m_buildAssign.cover.threatValidUntil = now + EmpiresEngineerSurface::kCoverThreatMemorySeconds;
+				}
+				(void)CBot::hurt(pAttacker, iHealthNow, true);
+				return false;
+			}
+			if (shieldedHere && trig.suppressGenericCover)
+			{
+				m_buildAssign.cover.threatOrigin = threatPos;
+				m_buildAssign.cover.threatValidUntil = now + EmpiresEngineerSurface::kCoverThreatMemorySeconds;
+				m_buildAssign.cover.shelterHoldUntil = (std::max)(
+					m_buildAssign.cover.shelterHoldUntil,
+					now + EmpiresEngineerSurface::kCoverHysteresisSeconds);
+				(void)CBot::hurt(pAttacker, iHealthNow, true);
+				return false;
+			}
+			if (trig.triggerRelocation && haveThreat &&
+				tryStartEmpiresBuildCoverRelocation(coverBuilding, threatPos, "hurt"))
+			{
+				(void)CBot::hurt(pAttacker, iHealthNow, true);
+				return false;
+			}
+		}
 	}
 
 	// Human test 26.11. / Wave 2: immediately react on EVERY real damage tick (>= 1 HP loss):
@@ -1744,9 +1952,10 @@ bool CBotEmpires::hurt(edict_t* pAttacker, const int iHealthNow,
 	// 3.25b: a director sector order (push/hold/defense from our own bot commander) does not stop the
 	// short navmesh hurt cover; the order pauses and re-plans afterwards. Build, revive, vehicle and
 	// commander work still suppress it.
-	const bool buildBlocksHurt = EmpiresSkirmishLogic::BuildAssignBlocksHurtCover(
-		m_buildAssign.stage, isEmpiresEngineerRepairActionActive(),
-		(m_buildAssign.spot - getOrigin()).Length2D());
+	const bool buildBlocksHurt = (m_buildAssign.stage == 1 && m_buildAssign.cover.sprintingToShelter && iHealthNow >= 20) ||
+		EmpiresSkirmishLogic::BuildAssignBlocksHurtCover(
+			m_buildAssign.stage, isEmpiresEngineerRepairActionActive(),
+			(m_buildAssign.spot - getOrigin()).Length2D());
 	const bool sectorOrderCover = isEmpiresCommanderMoveActive() && rcbot_empires_navmesh_hurt_cover.GetBool() &&
 		RCBotNavMesh::IsLoaded() && engine != nullptr && m_pEdict != nullptr &&
 		EmpiresCommanderOrderIsOurs(getTeam(), engine->IndexOfEdict(m_pEdict)) &&
@@ -3284,6 +3493,7 @@ void CBotEmpires::died(edict_t* pKiller, const char* pszWeapon)
 	if (m_buildAssign.stage > 0)
 	{
 		m_buildAssign.stage = 1; // resumes from the walk after respawn
+		m_buildAssign.cover.reset();
 		RCBOT_DIAG("[RCBOT2] build-assign event=died resuming-after-respawn\n");
 	}
 	CBot::died(pKiller, pszWeapon);
@@ -3429,6 +3639,7 @@ EmpiresActionArbitration::StateSnapshot CBotEmpires::captureEmpiresActionOwnerSn
 
 	s.barracksRepairActive = m_engRepairAction.barracks.get() != nullptr;
 	s.buildAssignStage = m_buildAssign.stage;
+	s.buildAssignCoverSprint = (m_buildAssign.stage == 1 && m_buildAssign.cover.sprintingToShelter);
 	s.engineerRepairActionActive = isEmpiresEngineerRepairActionActive();
 	s.deployStage = m_deploy.stage;
 	s.engineerBuildActionActive = isEmpiresEngineerBuildActionActive();
@@ -3521,6 +3732,7 @@ void CBotEmpires::abortEmpiresBuildAssignment(const char* reason)
 	completeEmpiresRefineryTurretHandoff(building, false, health, maxHealth);
 	m_buildAssign.stage = 0;
 	m_buildAssign.building = nullptr;
+	m_buildAssign.resetSectorState();
 }
 
 void CBotEmpires::releaseCompetingEmpiresEngineerModes(const EmpiresActionOwner newOwner, const char* reason,
@@ -3571,6 +3783,11 @@ void CBotEmpires::releaseCompetingEmpiresEngineerModes(const EmpiresActionOwner 
 		m_turretAttack.rocketTarget = nullptr;
 		if (isEmpiresMortarActionActive())
 			failEmpiresMortarAction(why);
+		const bool keepMineTriggerObservation =
+			newOwner == EmpiresActionOwner::NONE &&
+			m_mine.triggerMode && m_mine.triggerNaturalDeathLogged;
+		if (isEmpiresMineActionActive() && !keepMineTriggerObservation)
+			failEmpiresMineAction(why);
 		if (isEmpiresScoutBinocularActionActive())
 			failEmpiresScoutBinocularAction(why);
 	}
@@ -5233,21 +5450,7 @@ bool CBotEmpires::handleEmpiresCommanderMoveProviderNeutral()
 			!m_commanderMove.testActive && preOwnBotOrder)
 			return false;
 		if (specialActionOrCoverBlocksOrder)
-		{
-			if (otherOwnerActiveBeforeOrder)
-				releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::COMMANDER_MOVE, "commander-order");
-			if (isEmpiresMortarActionActive())
-				failEmpiresMortarAction("commander-order");
-			if (m_turretAttack.rocketUntil > 0.0f)
-				m_turretAttack.rocketUntil = 0.0f;
-			if (isEmpiresScoutBinocularActionActive())
-				failEmpiresScoutBinocularAction("commander-order");
-			if (m_hurtCover.coverScheduleActive)
-			{
-				m_hurtCover.coverScheduleActive = false;
-				m_hurtCover.meshCoverUntil = 0.0f;
-			}
-		}
+			releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::COMMANDER_MOVE, "commander-order");
 		const bool replacement = m_commanderMove.routeIssued &&
 			!m_commanderMove.finished && !m_commanderMove.failed;
 		if (replacement)
@@ -5453,7 +5656,7 @@ void CBotEmpires::getTasks(const unsigned iIgnore)
 	// A normal mine action owns its bounded input window. Do not recreate a
 	// Goal-Roam schedule while the existing action waits for selection,
 	// readiness or the engine's delayed deployment state.
-	if (isEmpiresMineActionActive())
+	if (isEmpiresMineActionActive() || isEmpiresScoutBinocularActionActive())
 		return;
 
 	// The bounded Engineer build probe owns the bot's position and input
@@ -5485,6 +5688,7 @@ void CBotEmpires::getTasks(const unsigned iIgnore)
 		{
 			// Defensive recovery for a schedule created by the generic hurt path.
 			// The Empires override normally marks this before the next Think.
+			releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::COVER, "cover-recovery");
 			m_hurtCover.coverScheduleActive = true;
 			RCBOT_DIAG("[RCBOT2] cover start userid=%d wait=-1 route=existing-CGotoHideSpotSched\n",
 				engine->GetPlayerUserId(m_pEdict));
@@ -6209,25 +6413,63 @@ void CBotEmpires::getTasks(const unsigned iIgnore)
 			engine->Time() >= m_engSupport.nextTime)
 		{
 			int nearbyBuildingIndex = -1;
-			if (findEmpiresEngineerNearbySupportTarget(nearbyBuildingIndex) &&
-				requestEmpiresEngineerRepairOnce(nearbyBuildingIndex, true))
+			if (findEmpiresEngineerNearbySupportTarget(nearbyBuildingIndex))
 			{
-				m_engSupport.taskIssued = true;
-				m_engSupport.nearby = true;
-				m_engSupport.buildingIndex = nearbyBuildingIndex;
-				m_engSupport.waypoint = -1;
-				m_engSupport.waypointOrigin = getOrigin();
-				EmpiresAnalysis::RecordBotEvent(this,
-					"ENGINEER_SUPPORT_SELECTED", nullptr,
-					"nearby-building;normal-goal");
-				EmpiresAnalysis::RecordBotEvent(this,
-					"ENGINEER_REPAIR_STARTED", nullptr,
-					"nearby-building;normal-goal");
-				logger->Log(LogLevel::INFO,
-					"Empires gameplay engineer-support=nearby-repair-started index=%d userid=%d building_index=%d mode=normal-goal",
-					engine->IndexOfEdict(m_pEdict),
-					engine->GetPlayerUserId(m_pEdict), nearbyBuildingIndex);
-				return;
+				edict_t* nearbyBuilding = engine->PEntityOfEntIndex(nearbyBuildingIndex);
+				bool needSurfaceReposition = false;
+				if (nearbyBuilding != nullptr && !nearbyBuilding->IsFree())
+				{
+					Vector aimCheck = vec3_origin;
+					const bool aimClear = findEmpiresKitAim(nearbyBuilding, getEyePosition(), aimCheck);
+					std::vector<Vector> nearbyHelpers;
+					collectEmpiresBuildingHelperSpots(nearbyBuildingIndex, nearbyHelpers);
+					bool crowdedHere = false;
+					for (const Vector& hp : nearbyHelpers)
+					{
+						if ((hp - getOrigin()).Length2D() < EmpiresEngineerSurface::kTightTeammateSpacing)
+						{
+							crowdedHere = true;
+							break;
+						}
+					}
+					EmpiresEngineerSurface::BuildingObb nbObb;
+					float nbBaseZ = 0.0f;
+					EmpiresEngineerSurface::BuildingSurfaceKind nbKind =
+						EmpiresEngineerSurface::BuildingSurfaceKind::Standard;
+					bool inLane = false;
+					if (BuildEmpiresSurfaceObb(nearbyBuilding, nbObb, nbBaseZ, nbKind))
+					{
+						const Vector o = getOrigin();
+						inLane = EmpiresEngineerSurface::IsInVehicleLaneExclusion(
+							nbKind, nbObb, { o.x, o.y, o.z },
+							HasActiveVehicleInBuildingLane(nbKind, nbObb));
+					}
+					needSurfaceReposition = !aimClear || crowdedHere || inLane;
+				}
+				if (needSurfaceReposition && nearbyBuilding != nullptr &&
+					requestEmpiresBuildAssignment(nearbyBuilding))
+				{
+					return;
+				}
+				if (requestEmpiresEngineerRepairOnce(nearbyBuildingIndex, true))
+				{
+					m_engSupport.taskIssued = true;
+					m_engSupport.nearby = true;
+					m_engSupport.buildingIndex = nearbyBuildingIndex;
+					m_engSupport.waypoint = -1;
+					m_engSupport.waypointOrigin = getOrigin();
+					EmpiresAnalysis::RecordBotEvent(this,
+						"ENGINEER_SUPPORT_SELECTED", nullptr,
+						"nearby-building;normal-goal");
+					EmpiresAnalysis::RecordBotEvent(this,
+						"ENGINEER_REPAIR_STARTED", nullptr,
+						"nearby-building;normal-goal");
+					logger->Log(LogLevel::INFO,
+						"Empires gameplay engineer-support=nearby-repair-started index=%d userid=%d building_index=%d mode=normal-goal",
+						engine->IndexOfEdict(m_pEdict),
+						engine->GetPlayerUserId(m_pEdict), nearbyBuildingIndex);
+					return;
+				}
 			}
 
 			int buildingIndex = -1;
@@ -6873,8 +7115,16 @@ void CBotEmpires::tickEmpiresSprint()
 	const float avgVel2D = m_vVelocity.Length2D();
 	const bool movingForward = (m_fForwardSpeed > 50.0f && (absVel2D > 15.0f || avgVel2D > 60.0f));
 
+	const bool coverRelocSprint = (m_buildAssign.stage == 1 && m_buildAssign.cover.sprintingToShelter);
 	float goalDist = 0.0f;
-	if (isEmpiresCommanderMoveActive())
+	if (coverRelocSprint)
+	{
+		const Vector target = (m_buildAssign.cover.mode == EmpiresEngineerSurface::CoverShelterKind::BarracksInterior &&
+			m_buildAssign.cover.doorwayPhase) ?
+			m_buildAssign.cover.doorAnchor : m_buildAssign.cover.shelterSpot;
+		goalDist = (target - getOrigin()).Length2D();
+	}
+	else if (isEmpiresCommanderMoveActive())
 		goalDist = (m_commanderMove.target - getOrigin()).Length2D();
 	else if (m_navGoal.active)
 		goalDist = (m_navGoal.origin - getOrigin()).Length2D();
@@ -6903,6 +7153,7 @@ void CBotEmpires::tickEmpiresSprint()
 	sprintIn.enabled = true;
 	sprintIn.currentlySprinting = m_sprint.active;
 	sprintIn.forced = forced;
+	sprintIn.coverRelocationSprint = coverRelocSprint;
 	sprintIn.catchingUpToHuman = catchingUpToHuman;
 	sprintIn.enemyInView = enemyInView;
 	sprintIn.recentEnemy = recentEnemy;
@@ -7931,7 +8182,10 @@ bool CBotEmpires::requestEmpiresBuildAssignment(edict_t* building, int tier)
 	std::vector<Vector> avoidSpots;
 	collectEmpiresBuildingHelperSpots(index, avoidSpots);
 	Vector spot = vec3_origin;
-	if (!findEmpiresBuildStandSpot(building, spot, avoidSpots.empty() ? nullptr : &avoidSpots))
+	int activeFace = -1;
+	int activeSector = -1;
+	if (!findEmpiresBuildStandSpot(building, spot, avoidSpots.empty() ? nullptr : &avoidSpots,
+		0, 0, &activeFace, &activeSector))
 		return false;
 
 	if (preempting)
@@ -7963,7 +8217,10 @@ bool CBotEmpires::requestEmpiresBuildAssignment(edict_t* building, int tier)
 	m_buildAssign.progressPos = getOrigin();
 	m_buildAssign.escalations = 0;
 	m_buildAssign.requireSpot = false;
-	m_buildAssign.badSpots.clear();
+	m_buildAssign.resetSectorState();
+	m_buildAssign.activeFace = activeFace;
+	m_buildAssign.activeSector = activeSector;
+	m_engRepairAction.lastFailIneffectiveBeam = false;
 	m_footCombat.approachTarget = nullptr;
 	m_footCombat.approachTaskIssued = false;
 	cancelNavigationAttempt("build-assignment-replaced");
@@ -7978,134 +8235,349 @@ bool CBotEmpires::requestEmpiresBuildAssignment(edict_t* building, int tier)
 // The Engineer kit traces only 100 units from the eye (server binary,
 // CWeaponNFEngineerKit::PrimaryAttack), so what counts is the distance to the
 // building's collision surface, not to its origin.
+// Etappe B1 (2/3): aims at the nearest real hittable point on the building's
+// collision hull via OBB closest-point probing + MASK_SHOT blocker check
+// (rejecting teammate/world/prop occlusions so hit == building).
 bool CBotEmpires::findEmpiresKitAim(edict_t* building, const Vector& eye, Vector& aim, const bool keepAim,
 	bool insideBarracks) const
 {
-	constexpr float kReach = 92.0f;
+	constexpr float kReach = EmpiresEngineerSurface::kKitReach;
 	if (enginetrace == nullptr || building == nullptr || building->IsFree() ||
-		building->GetIServerEntity() == nullptr)
+		building->GetIServerEntity() == nullptr || m_pEdict == nullptr ||
+		m_pEdict->GetUnknown() == nullptr)
 		return false;
 	Vector center = CBotGlobals::entityOrigin(building);
 	const char* const cls = building->GetClassName();
 	const bool isMapBrush = cls != nullptr && std::strcmp(cls, "emp_eng_map_brush") == 0;
 	const bool isMapObject = isMapBrush || (cls != nullptr && std::strcmp(cls, "emp_eng_map_model") == 0);
-	if (isMapObject && building->GetCollideable() != nullptr)
-	{
-		Vector bmins, bmaxs;
-		building->GetCollideable()->WorldSpaceSurroundingBounds(&bmins, &bmaxs);
-		center = (bmins + bmaxs) * 0.5f;
-	}
-	const float yaw = std::atan2(center.y - eye.y, center.x - eye.x);
-	CTraceFilterWorldOnly worldOnly;
-	float best = kReach;
-	bool found = false;
-	// Keep the aim of the last frame while it still works, so the view rests.
-	Vector keep = aim - eye;
-	if (keepAim && VectorNormalize(keep) > 1.0f)
-	{
-		Ray_t ray;
-		ray.Init(eye, eye + keep * kReach);
-		trace_t hit, world;
-		enginetrace->ClipRayToEntity(ray, MASK_SHOT, building->GetIServerEntity(), &hit);
-		enginetrace->TraceRay(ray, MASK_SHOT, &worldOnly, &world);
-		if (!hit.startsolid && hit.fraction < 1.0f && world.fraction >= hit.fraction)
-			return true;
-	}
-	const auto probe = [&](float direction, float rise) {
-		Vector dir(std::cos(direction), std::sin(direction), rise);
-		VectorNormalize(dir);
-		Ray_t ray;
-		ray.Init(eye, eye + dir * kReach);
-		trace_t hit;
-		enginetrace->ClipRayToEntity(ray, MASK_SHOT, building->GetIServerEntity(), &hit);
-		if (hit.startsolid || hit.fraction >= 1.0f || hit.fraction * kReach >= best)
-			return;
-		trace_t world;
-		enginetrace->TraceRay(ray, MASK_SHOT, &worldOnly, &world);
-		if (world.fraction < hit.fraction)
-			return;
-		best = hit.fraction * kReach;
-		aim = eye + dir * (best + 8.0f);
-		found = true;
-	};
-	for (const float yawOffset : {0.0f, -0.35f, 0.35f, -0.7f, 0.7f})
-		for (const float rise : {0.0f, -0.35f, 0.35f, -0.7f})
-			probe(yaw + yawOffset, rise);
-	if (!found && insideBarracks)
-	{
-		// An Engineer inside a barracks can be closer to the outer wall or the floor
-		// than to the surfaces in the direction of the building origin.
-		for (int i = 0; i < 8; ++i)
-			for (const float rise : {0.0f, -0.65f, -2.5f})
-				probe(yaw + i * 0.7853982f, rise);
-	}
-	return found;
-}
-
-void CBotEmpires::collectEmpiresBuildingHelperSpots(int buildingEnt, std::vector<Vector>& out)
-{
-	if (buildingEnt <= 0 || engine == nullptr || m_pEdict == nullptr || gpGlobals == nullptr)
-		return;
-	const int team = getTeam();
-	for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
-	{
-		CBot* bot = CBots::getBot(slot);
-		if (bot == nullptr || !bot->inUse() || !bot->isAlive() || bot->getEdict() == nullptr ||
-			bot->getEdict() == m_pEdict || bot->getTeam() != team)
-			continue;
-		CBotEmpires* other = static_cast<CBotEmpires*>(bot);
-		if (other->m_useBuild.target == buildingEnt)
-		{
-			out.push_back(other->m_useBuild.spot);
-			if (other->m_useBuild.inReach)
-				out.push_back(CBotGlobals::entityOrigin(other->getEdict()));
-		}
-		else if (other->m_buildAssign.stage > 0 && other->m_buildAssign.building.get() != nullptr &&
-			engine->IndexOfEdict(other->m_buildAssign.building.get()) == buildingEnt)
-		{
-			out.push_back(other->m_buildAssign.spot);
-		}
-	}
-}
-
-bool CBotEmpires::findEmpiresBuildStandSpot(edict_t* building, Vector& spot,
-	const std::vector<Vector>* avoidSpots) const
-{
-	Vector center = CBotGlobals::entityOrigin(building);
-	const Vector eyeOffset = getEyePosition() - getOrigin();
-	const char* const cls = building->GetClassName();
-	const bool isMapBrush = cls != nullptr && std::strcmp(cls, "emp_eng_map_brush") == 0;
-	const bool isMapObject = isMapBrush || (cls != nullptr && std::strcmp(cls, "emp_eng_map_model") == 0);
-	ICollideable* collide = building->GetCollideable();
-	float outer = (collide != nullptr ?
-		(std::max)(collide->OBBMins().Length2D(), collide->OBBMaxs().Length2D()) : 1000.0f) + 200.0f;
-	float probeZ[2] = {center.z + 40.0f, center.z + 100.0f};
+	ICollideable* const collide = building->GetCollideable();
 	if (isMapObject && collide != nullptr)
 	{
 		Vector bmins, bmaxs;
 		collide->WorldSpaceSurroundingBounds(&bmins, &bmaxs);
 		center = (bmins + bmaxs) * 0.5f;
-		outer = ((bmaxs - bmins) * 0.5f).Length2D() + 200.0f;
-		if (bmaxs.z - bmins.z < 100.0f)
+	}
+	CBaseEntity* const buildingBase = building->GetUnknown() != nullptr ?
+		building->GetUnknown()->GetBaseEntity() : nullptr;
+	CKitAimShotFilter shotFilter(m_pEdict->GetUnknown());
+	CTraceFilterWorldOnly worldOnly;
+	ITraceFilter* const blockerFilter = isMapBrush ?
+		static_cast<ITraceFilter*>(&worldOnly) : static_cast<ITraceFilter*>(&shotFilter);
+
+	auto rayHitsBuildingUnblocked = [&](const Vector& dir, float maxDist, float& outDist) -> bool {
+		Ray_t ray;
+		ray.Init(eye, eye + dir * maxDist);
+		trace_t hit;
+		enginetrace->ClipRayToEntity(ray, MASK_SHOT, building->GetIServerEntity(), &hit);
+		if (hit.startsolid || hit.fraction >= 1.0f)
+			return false;
+		trace_t blocker;
+		enginetrace->TraceRay(ray, MASK_SHOT, blockerFilter, &blocker);
+		if (blocker.startsolid && blocker.m_pEnt != buildingBase)
+			return false;
+		if (blocker.fraction + 0.002f < hit.fraction && blocker.m_pEnt != buildingBase)
+			return false;
+		outDist = hit.fraction * maxDist;
+		return true;
+	};
+
+	float best = kReach;
+	bool found = false;
+	// Keep the aim of the last frame while it still cleanly hits the building unobstructed.
+	Vector keep = aim - eye;
+	if (keepAim && VectorNormalize(keep) > 1.0f)
+	{
+		float keepDist = kReach;
+		if (rayHitsBuildingUnblocked(keep, kReach, keepDist))
+			return true;
+	}
+
+	const auto probeVec = [&](Vector dir) {
+		if (VectorNormalize(dir) <= 0.001f)
+			return;
+		float hitDist = kReach;
+		if (!rayHitsBuildingUnblocked(dir, kReach, hitDist) || hitDist >= best)
+			return;
+		best = hitDist;
+		aim = eye + dir * (best + 8.0f);
+		found = true;
+	};
+
+	const auto probe = [&](float direction, float rise) {
+		probeVec(Vector(std::cos(direction), std::sin(direction), rise));
+	};
+
+	// 1. Primary: probe directly toward the closest point on the building's OBB so long walls
+	//    (VF, Barracks) aim straight perpendicular into the nearest wall face.
+	if (collide != nullptr && !isMapObject)
+	{
+		const matrix3x4_t& toWorld = collide->CollisionToWorldTransform();
+		Vector localEye, localClosest, worldClosest;
+		VectorITransform(eye, toWorld, localEye);
+		CalcClosestPointOnAABB(collide->OBBMins(), collide->OBBMaxs(), localEye, localClosest);
+		VectorTransform(localClosest, toWorld, worldClosest);
+		const Vector toClosest = worldClosest - eye;
+		if (toClosest.LengthSqr() > 4.0f)
 		{
-			probeZ[0] = bmaxs.z - 8.0f;
-			probeZ[1] = (bmins.z + bmaxs.z) * 0.5f;
-		}
-		else
-		{
-			probeZ[0] = bmins.z + 40.0f;
-			probeZ[1] = bmins.z + 100.0f;
+			probeVec(toClosest);
+			const float closestYaw = std::atan2(toClosest.y, toClosest.x);
+			const float horiz = toClosest.Length2D();
+			const float baseRise = horiz > 4.0f ? (toClosest.z / horiz) : 0.0f;
+			for (const float yawOffset : {0.0f, -0.25f, 0.25f, -0.5f, 0.5f})
+				for (const float riseDelta : {0.0f, -0.25f, 0.25f, -0.55f})
+					probe(closestYaw + yawOffset, baseRise + riseDelta);
 		}
 	}
+
+	// 2. Secondary: probe around the building center (keeps strictly closer hits if any).
+	const float yaw = std::atan2(center.y - eye.y, center.x - eye.x);
+	for (const float yawOffset : {0.0f, -0.35f, 0.35f, -0.7f, 0.7f})
+		for (const float rise : {0.0f, -0.35f, 0.35f, -0.7f})
+			probe(yaw + yawOffset, rise);
+
+	// 3. Inside a barracks: enforce the verified interior aim contract (solid interior
+	//    wall, baffle, or ceiling with hit == building within kKitReach; never fire out
+	//    an open doorway into empty air).
+	if (insideBarracks)
+	{
+		EmpiresEngineerSurface::InteriorAimRayProbe probes[48];
+		std::size_t probeCount = 0;
+		auto tryInteriorDir = [&](Vector dir, bool isFloor) {
+			if (probeCount >= 48 || VectorNormalize(dir) <= 0.001f)
+				return;
+			Ray_t ray;
+			ray.Init(eye, eye + dir * kReach);
+			trace_t hit;
+			enginetrace->ClipRayToEntity(ray, MASK_SHOT, building->GetIServerEntity(), &hit);
+			if (hit.startsolid || hit.fraction >= 1.0f)
+				return;
+			trace_t shot;
+			enginetrace->TraceRay(ray, MASK_SHOT, blockerFilter, &shot);
+			// Strict interior contract: live MASK_SHOT trace MUST terminate on buildingBase
+			// itself (never pass through an open doorway to hit worldspawn/empty air).
+			if (shot.startsolid || shot.fraction >= 1.0f || shot.m_pEnt != buildingBase)
+				return;
+			const float hitDist = hit.fraction * kReach;
+			EmpiresEngineerSurface::InteriorAimRayProbe& p = probes[probeCount++];
+			p.hitsBuilding = true;
+			p.isFloorHit = isFloor;
+			p.hitDist = hitDist;
+			const Vector aimPt = eye + dir * (hitDist + 8.0f);
+			p.aimPos = { aimPt.x, aimPt.y, aimPt.z };
+		};
+		for (int i = 0; i < 8; ++i)
+		{
+			const float ang = yaw + i * 0.7853982f;
+			const float cs = std::cos(ang);
+			const float sn = std::sin(ang);
+			tryInteriorDir(Vector(cs, sn, 0.0f), false);
+			tryInteriorDir(Vector(cs, sn, 0.35f), false);
+			tryInteriorDir(Vector(cs, sn, 0.85f), false);
+			tryInteriorDir(Vector(cs, sn, -0.35f), false);
+			tryInteriorDir(Vector(cs, sn, -0.85f), true);
+		}
+		tryInteriorDir(Vector(0.0f, 0.0f, 1.0f), false); // solid interior ceiling
+		EmpiresEngineerSurface::Point3D interiorBest;
+		if (EmpiresEngineerSurface::SelectBestInteriorAimRay(probes, probeCount, interiorBest))
+		{
+			aim = Vector(interiorBest.x, interiorBest.y, interiorBest.z);
+			return true;
+		}
+		return found;
+	}
+	return found;
+}
+
+bool CBotEmpires::isPointShieldedFromThreat(const Vector& eyePos, const Vector& threatPos,
+	edict_t* ignoreThreat) const
+{
+	if (enginetrace == nullptr || m_pEdict == nullptr || m_pEdict->GetUnknown() == nullptr)
+		return false;
+	if ((threatPos - eyePos).LengthSqr() < 16.0f * 16.0f)
+		return false;
+	class CThreatShieldFilter : public CBuildStandTraceFilter
+	{
+	public:
+		CThreatShieldFilter(const IHandleEntity* selfEnt, const IHandleEntity* threatEnt)
+			: CBuildStandTraceFilter(selfEnt), m_threat(threatEnt) {}
+		bool ShouldHitEntity(IHandleEntity* entity, int mask) override
+		{
+			if (entity == m_threat)
+				return false;
+			if (!CBuildStandTraceFilter::ShouldHitEntity(entity, mask))
+				return false;
+			if (enginetrace != nullptr)
+			{
+				const ICollideable* col = enginetrace->GetCollideable(entity);
+				if (col != nullptr && col->GetCollisionGroup() == COLLISION_GROUP_VEHICLE_CLIP)
+					return false;
+			}
+			// Do not count transient players as permanent cover against enemy fire.
+			IServerUnknown* unk = static_cast<IServerUnknown*>(entity);
+			IServerNetworkable* net = unk != nullptr ? unk->GetNetworkable() : nullptr;
+			edict_t* e = net != nullptr ? net->GetEdict() : nullptr;
+			const char* cls = e != nullptr && !e->IsFree() ? e->GetClassName() : nullptr;
+			if (cls != nullptr && std::strcmp(cls, "player") == 0)
+				return false;
+			return true;
+		}
+	private:
+		const IHandleEntity* m_threat;
+	};
+	const IHandleEntity* threatHandle = (ignoreThreat != nullptr && !ignoreThreat->IsFree() &&
+		ignoreThreat->GetUnknown() != nullptr) ? ignoreThreat->GetUnknown() : nullptr;
+	CThreatShieldFilter filter(m_pEdict->GetUnknown(), threatHandle);
+	Ray_t ray;
+	ray.Init(threatPos, eyePos);
+	trace_t tr;
+	enginetrace->TraceRay(ray, MASK_SHOT, &filter, &tr);
+	return tr.startsolid || tr.fraction < 0.98f;
+}
+
+bool CBotEmpires::resolveEmpiresBuildingCoverShelter(edict_t* building, const Vector& threatPos,
+	EmpiresEngineerSurface::ShelterResolutionResult& outResult)
+{
+	outResult = EmpiresEngineerSurface::ShelterResolutionResult{};
+	if (enginetrace == nullptr || engine == nullptr || building == nullptr || building->IsFree() ||
+		building->GetUnknown() == nullptr || m_pEdict == nullptr || m_pEdict->GetUnknown() == nullptr)
+		return false;
+
+	EmpiresEngineerSurface::BuildingObb obb;
+	float baseZ = 0.0f;
+	EmpiresEngineerSurface::BuildingSurfaceKind kind = EmpiresEngineerSurface::BuildingSurfaceKind::Standard;
+	if (!BuildEmpiresSurfaceObb(building, obb, baseZ, kind))
+		return false;
+
+	bool fullyBuilt = false;
+	int hp = 0, maxHp = 0;
+	const bool builtKnown = readEmpiresEntityBoolProperty(building, "m_bFullyBuilt", fullyBuilt);
+	if (!builtKnown && readEmpiresEntityIntProperty(building, "m_iHealth", hp) &&
+		readEmpiresEntityIntProperty(building, "m_iMaxHealth", maxHp) && maxHp > 0 && hp >= maxHp)
+		fullyBuilt = true;
+
+	const int buildingEnt = engine->IndexOfEdict(building);
+	const int buildingTeam = CClassInterface::getTeam(building);
+	const int botTeam = getTeam();
+	const Vector here = getOrigin();
+	const Vector eyeOffset = getEyePosition() - here;
+	const Vector threatEye = threatPos + Vector(0.0f, 0.0f, 48.0f);
+	const bool isMapBrush = building->GetClassName() != nullptr &&
+		std::strcmp(building->GetClassName(), "emp_eng_map_brush") == 0;
+	const bool isMapObject = (kind == EmpiresEngineerSurface::BuildingSurfaceKind::MapObject);
 	CBaseEntity* const buildingEntity = building->GetUnknown()->GetBaseEntity();
 	CBuildStandTraceFilter filter(m_pEdict->GetUnknown());
 	CTraceFilterWorldOnly worldOnly;
 	ITraceFilter* const traceFilter = isMapBrush ? static_cast<ITraceFilter*>(&worldOnly) : &filter;
-	float spotCost = (std::numeric_limits<float>::max)();
-	int noSurface = 0, noGround = 0, blocked = 0, noAim = 0, inside = 0;
-	int ngSolid = 0, ngMiss = 0, ngSelf = 0;
-	const char* ngHitClass = "-";
-	// Player hull (16) beside the building's oriented box, between its bottom and top.
+	ICollideable* const collide = building->GetCollideable();
+
+	const auto standHullClearAt = [&](float x, float y, float groundZ) -> bool
+	{
+		Ray_t standRay;
+		trace_t stHit;
+		standRay.Init(Vector(x, y, groundZ + 2.0f), Vector(x, y, groundZ + 3.0f),
+			Vector(-16.0f, -16.0f, 0.0f), Vector(16.0f, 16.0f, 72.0f));
+		enginetrace->TraceRay(standRay, MASK_PLAYERSOLID, traceFilter, &stHit);
+		return !stHit.startsolid && !stHit.allsolid && stHit.fraction >= 1.0f;
+	};
+
+	const auto probeDoorAnchor = [&](float ax, float ay, float refZ) -> EmpiresBuildingExit::BarracksEgressAnchorProbe
+	{
+		EmpiresBuildingExit::BarracksEgressAnchorProbe ap;
+		Ray_t downRay;
+		trace_t hit;
+		downRay.Init(Vector(ax, ay, refZ + 64.0f), Vector(ax, ay, refZ - 160.0f));
+		enginetrace->TraceRay(downRay, MASK_PLAYERSOLID, traceFilter, &hit);
+		ap.groundStartSolid = hit.startsolid || hit.allsolid;
+		ap.groundHit = !ap.groundStartSolid && hit.fraction < 1.0f;
+		ap.groundHitSky = hit.DidHit() && ((hit.surface.flags & SURF_SKY) != 0);
+		ap.groundZ = hit.endpos.z;
+		ap.normalZ = hit.plane.normal.z;
+		const float checkZ = ap.groundHit ? ap.groundZ : refZ;
+		ap.inWater =
+			((enginetrace->GetPointContents(Vector(ax, ay, checkZ + 8.0f)) & MASK_WATER) != 0) ||
+			((enginetrace->GetPointContents(Vector(ax, ay, checkZ + 24.0f)) & MASK_WATER) != 0);
+		if (!ap.groundHit || ap.groundHitSky || ap.inWater)
+			return ap;
+		if (!standHullClearAt(ax, ay, ap.groundZ))
+			return ap;
+		if (RCBotNavMesh::IsLoaded())
+		{
+			Vector meshPt;
+			if (!RCBotNavMesh::ClosestPointOnMesh(Vector(ax, ay, ap.groundZ), 128.0f, meshPt))
+				return ap;
+			if ((meshPt - Vector(ax, ay, ap.groundZ)).Length2D() > 16.0f &&
+				!standHullClearAt(meshPt.x, meshPt.y, meshPt.z))
+				return ap;
+			ap.standClear = true;
+			ap.hasNavMesh = true;
+			ap.navAnchor = { meshPt.x, meshPt.y, meshPt.z };
+			ap.navCanReachGoal = RCBotNavMesh::CanReachComponent(here, meshPt);
+		}
+		else
+		{
+			ap.standClear = true;
+			ap.hasNavMesh = true;
+			ap.navAnchor = { ax, ay, ap.groundZ };
+			ap.navCanReachGoal = true;
+		}
+		return ap;
+	};
+
+	const auto traceHullLeg = [&](float x0, float y0, float z0, float x1, float y1, float z1) -> bool
+	{
+		const float zSweep = (std::max)(z0, z1) + 2.0f;
+		Ray_t ray;
+		trace_t hit;
+		ray.Init(Vector(x0, y0, zSweep), Vector(x1, y1, zSweep),
+			Vector(-16.0f, -16.0f, 0.0f), Vector(16.0f, 16.0f, 72.0f));
+		enginetrace->TraceRay(ray, MASK_PLAYERSOLID, traceFilter, &hit);
+		bool horizClear = !hit.startsolid && !hit.allsolid && hit.fraction >= 1.0f;
+		if (!horizClear && !hit.startsolid && !hit.allsolid && hit.fraction > 0.0f)
+		{
+			// Allow stepping over a <= 18 HU doorstep/ramp lip while still rejecting walls/baffles.
+			Ray_t stepRay;
+			trace_t stepHit;
+			stepRay.Init(Vector(x0, y0, zSweep + 16.0f), Vector(x1, y1, zSweep + 16.0f),
+				Vector(-16.0f, -16.0f, 0.0f), Vector(16.0f, 16.0f, 56.0f));
+			enginetrace->TraceRay(stepRay, MASK_PLAYERSOLID, traceFilter, &stepHit);
+			horizClear = !stepHit.startsolid && !stepHit.allsolid && stepHit.fraction >= 1.0f;
+		}
+		return horizClear;
+	};
+
+	const auto probeInteriorSpot = [&](const EmpiresEngineerSurface::Point3D& pt) -> EmpiresEngineerSurface::InteriorSpotProbe
+	{
+		EmpiresEngineerSurface::InteriorSpotProbe sp;
+		Ray_t downRay;
+		trace_t ground;
+		downRay.Init(Vector(pt.x, pt.y, baseZ + 72.0f), Vector(pt.x, pt.y, baseZ - 96.0f));
+		enginetrace->TraceRay(downRay, MASK_PLAYERSOLID, traceFilter, &ground);
+		if (ground.startsolid || ground.allsolid || ground.fraction >= 1.0f)
+			return sp;
+		const bool inWater = (enginetrace->GetPointContents(ground.endpos + Vector(0.0f, 0.0f, 20.0f)) & MASK_WATER) != 0;
+		if (inWater || ground.plane.normal.z < 0.72f)
+			return sp;
+		const float dz = ground.endpos.z - baseZ;
+		if (dz < -EmpiresEngineerSurface::kMaxStandSpotDrop || dz > EmpiresEngineerSurface::kMaxStandSpotRise)
+			return sp;
+		sp.groundValid = true;
+		sp.floorZ = ground.endpos.z;
+		sp.hullClear = standHullClearAt(pt.x, pt.y, sp.floorZ);
+		if (!sp.hullClear)
+			return sp;
+		const Vector spotEye = Vector(pt.x, pt.y, sp.floorZ) + eyeOffset;
+		sp.shieldedFromThreat = isPointShieldedFromThreat(spotEye, threatEye);
+		if (!sp.shieldedFromThreat)
+			return sp;
+		Vector aim = vec3_origin;
+		if (findEmpiresKitAim(building, spotEye, aim, false, true))
+		{
+			sp.hasSolidInteriorAim = true;
+			sp.interiorAimPos = { aim.x, aim.y, aim.z };
+		}
+		return sp;
+	};
+
 	const auto insideFootprint = [&](const Vector& p) {
 		if (isMapObject || collide == nullptr)
 			return false;
@@ -8116,143 +8588,543 @@ bool CBotEmpires::findEmpiresBuildStandSpot(edict_t* building, Vector& spot,
 			local.y < maxs.y + 16.0f && local.z > mins.z - 72.0f && local.z < maxs.z;
 	};
 
-	const auto searchPass = [&](const float* heights, int heightCount, const float* steps, int stepCount, bool countStats)
+	const float probeHeights[3] = { baseZ + 36.0f, baseZ + 68.0f, baseZ + 14.0f };
+	const float wallSteps[3] = { 32.0f, 48.0f, 64.0f };
+	const float depthX = (std::max)(96.0f, (std::min)((obb.maxX - obb.minX) * 0.65f, 260.0f));
+	const float depthY = (std::max)(96.0f, (std::min)((obb.maxY - obb.minY) * 0.65f, 260.0f));
+
+	const auto probeLeeward = [&](const EmpiresEngineerSurface::SurfaceCandidate& cand) -> EmpiresEngineerSurface::LeewardProbeResult
 	{
+		EmpiresEngineerSurface::LeewardProbeResult lr;
+		const Vector outDir(cand.normalWorldX, cand.normalWorldY, 0.0f);
+		const float inwardDepth = (cand.face == 0 || cand.face == 2) ? depthX : depthY;
+		auto tryStand = [&](const Vector& guess) -> bool {
+			Ray_t down;
+			const float topZ = isMapObject ? (guess.z + 80.0f) : (std::min)(guess.z + 44.0f, baseZ + 84.0f);
+			const float botZ = isMapObject ? (guess.z - 240.0f) : (baseZ - 160.0f);
+			down.Init(Vector(guess.x, guess.y, topZ), Vector(guess.x, guess.y, botZ));
+			trace_t ground;
+			enginetrace->TraceRay(down, MASK_PLAYERSOLID, traceFilter, &ground);
+			if (ground.startsolid || ground.fraction >= 1.0f || ground.m_pEnt == buildingEntity)
+				return false;
+			const bool inWater = (enginetrace->GetPointContents(ground.endpos + Vector(0.0f, 0.0f, 24.0f)) & MASK_WATER) != 0;
+			if (!EmpiresEngineerSurface::IsStandElevationValid(kind, baseZ, ground.endpos.z, ground.plane.normal.z, inWater))
+				return false;
+			if (insideFootprint(ground.endpos))
+				return false;
+			if (!standHullClearAt(ground.endpos.x, ground.endpos.y, ground.endpos.z))
+				return false;
+			Vector aim = vec3_origin;
+			const Vector spotEye = ground.endpos + eyeOffset;
+			if (!findEmpiresKitAim(building, spotEye, aim))
+				return false;
+			lr.stand.valid = true;
+			lr.stand.standPos = { ground.endpos.x, ground.endpos.y, ground.endpos.z };
+			lr.stand.aimPos = { aim.x, aim.y, aim.z };
+			lr.stand.groundNormalZ = ground.plane.normal.z;
+			lr.stand.inWater = inWater;
+			lr.stand.hitsBuilding = true;
+			lr.shieldedFromThreat = isPointShieldedFromThreat(spotEye, threatEye);
+			return true;
+		};
+		for (int h = 0; h < 3; ++h)
+		{
+			const float z = isMapObject ?
+				((h == 0) ? (obb.originZ + obb.maxZ - 8.0f) : ((h == 1) ? obb.originZ : (baseZ + 36.0f))) :
+				probeHeights[h];
+			const Vector wallPt(cand.wallWorld.x, cand.wallWorld.y, z);
+			Ray_t inward;
+			inward.Init(wallPt + outDir * 96.0f, wallPt - outDir * inwardDepth);
+			trace_t wall;
+			enginetrace->ClipRayToEntity(inward, MASK_PLAYERSOLID, building->GetIServerEntity(), &wall);
+			if (wall.startsolid || wall.fraction >= 1.0f)
+				continue;
+			for (int s = 0; s < 3; ++s)
+			{
+				if (tryStand(wall.endpos + outDir * wallSteps[s]))
+					return lr;
+			}
+		}
+		tryStand(Vector(cand.wallWorld.x + outDir.x * 26.0f, cand.wallWorld.y + outDir.y * 26.0f, baseZ + 24.0f));
+		return lr;
+	};
+
+	std::vector<Vector> avoidSpots;
+	collectEmpiresBuildingHelperSpots(buildingEnt, avoidSpots);
+	std::vector<EmpiresEngineerSurface::Point3D> teammatePts;
+	teammatePts.reserve(avoidSpots.size());
+	for (const Vector& p : avoidSpots)
+		teammatePts.push_back({ p.x, p.y, p.z });
+	std::vector<EmpiresEngineerSurface::Point3D> badPts;
+	badPts.reserve(m_buildAssign.badSpots.size());
+	for (const Vector& p : m_buildAssign.badSpots)
+		badPts.push_back({ p.x, p.y, p.z });
+
+	const EmpiresBuildingExit::BarracksObb bObb =
+		EmpiresEngineerSurface::ToBarracksExitObb(obb, buildingTeam, buildingEnt);
+	const bool alreadyInside = (kind == EmpiresEngineerSurface::BuildingSurfaceKind::Barracks) &&
+		EmpiresBuildingExit::IsInsideFriendlyBarracksObb(bObb, botTeam, here.x, here.y, here.z, 0.0f);
+
+	EmpiresEngineerSurface::ShelterResolutionRequest req;
+	req.obb = obb;
+	req.kind = kind;
+	req.botTeam = botTeam;
+	req.buildingTeam = buildingTeam;
+	req.buildingEntIndex = buildingEnt;
+	req.buildingFullyBuilt = fullyBuilt;
+	req.botAlreadyInsideBarracks = alreadyInside;
+	req.buildingBaseZ = baseZ;
+	req.approachPos = { here.x, here.y, here.z };
+	req.threatPos = { threatPos.x, threatPos.y, threatPos.z };
+	req.vehicleActiveInLane = HasActiveVehicleInBuildingLane(kind, obb);
+	req.teammateSpots = teammatePts.empty() ? nullptr : teammatePts.data();
+	req.teammateCount = teammatePts.size();
+	req.badSpots = badPts.empty() ? nullptr : badPts.data();
+	req.badSpotCount = badPts.size();
+	req.bannedSectorMask = m_buildAssign.bannedSectorMask;
+	req.tieBreakParity = engine->IndexOfEdict(m_pEdict) & 1;
+
+	outResult = EmpiresEngineerSurface::ResolveBuildingCoverShelter(
+		req, probeDoorAnchor, traceHullLeg, probeInteriorSpot, probeLeeward);
+	return outResult.found;
+}
+
+bool CBotEmpires::tryStartEmpiresBuildCoverRelocation(edict_t* building, const Vector& threatPos,
+	const char* reason)
+{
+	if (building == nullptr || building->IsFree() || engine == nullptr || m_pSchedules == nullptr || !isAlive())
+		return false;
+	const float now = engine->Time();
+	if (m_buildAssign.stage > 0 && m_buildAssign.building.get() == building &&
+		now < m_buildAssign.cover.nextEvalAt)
+		return false;
+	m_buildAssign.cover.nextEvalAt = now + 0.5f;
+
+	EmpiresEngineerSurface::ShelterResolutionResult res;
+	if (!resolveEmpiresBuildingCoverShelter(building, threatPos, res))
+		return false;
+
+	// If triggered from standalone nearby ENGINEER_REPAIR (not yet in m_buildAssign), promote cleanly
+	// into BUILD_ASSIGNMENT so ownership stays single-owner with zero conflicts.
+	if (m_buildAssign.stage == 0 || m_buildAssign.building.get() != building)
+	{
+		if (m_buildAssign.stage != 0)
+			abortEmpiresBuildAssignment("build-cover-replaced");
+		m_buildAssign.building = building;
+		m_buildAssign.tier = EmpiresPriority::BuildingTier(building->GetClassName(), false, true);
+		m_buildAssign.attempts = 0;
+		m_buildAssign.start = now;
+		m_buildAssign.bestHealth = -1;
+		m_buildAssign.progressPos = getOrigin();
+		m_buildAssign.escalations = 0;
+		m_buildAssign.resetSectorState();
+	}
+	if (m_engSupport.taskIssued)
+	{
+		m_engSupport.taskIssued = false;
+		m_engSupport.nearby = false;
+		m_engSupport.buildingIndex = -1;
+		m_engSupport.waypoint = -1;
+	}
+	if (isEmpiresEngineerRepairActionActive())
+		failEmpiresEngineerRepairAction("relocate-to-cover");
+	// Clear any competing modes (COVER / SKIRMISH / foot combat engagement) before sprinting.
+	releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::BUILD_ASSIGNMENT, "build-cover-sprint");
+	m_footCombat.engaged = false;
+	wantToShoot(false);
+	if (m_pButtons != nullptr)
+	{
+		m_pButtons->letGo(IN_ATTACK);
+		m_pButtons->letGo(IN_ATTACK2);
+		m_pButtons->letGo(IN_RELOAD);
+		m_pButtons->letGo(IN_DUCK);
+	}
+	m_iButtons &= ~(IN_ATTACK | IN_ATTACK2 | IN_RELOAD | IN_DUCK);
+
+	m_buildAssign.cover.mode = res.kind;
+	m_buildAssign.cover.sprintingToShelter = true;
+	m_buildAssign.cover.threatOrigin = threatPos;
+	m_buildAssign.cover.threatValidUntil = now + EmpiresEngineerSurface::kCoverThreatMemorySeconds;
+	m_buildAssign.cover.shelterHoldUntil = now + EmpiresEngineerSurface::kCoverHysteresisSeconds;
+	m_buildAssign.cover.sprintStartedAt = now;
+	m_buildAssign.cover.shelterSpot = Vector(res.shelterSpot.x, res.shelterSpot.y, res.shelterSpot.z);
+	m_buildAssign.cover.shelterAim = Vector(res.shelterAim.x, res.shelterAim.y, res.shelterAim.z);
+	m_buildAssign.cover.doorAnchor = Vector(res.doorAnchor.x, res.doorAnchor.y, res.doorAnchor.z);
+	m_buildAssign.cover.interiorWaypointCount = res.interiorWaypointCount;
+	m_buildAssign.cover.interiorWaypointIndex = 0;
+	for (int i = 0; i < res.interiorWaypointCount && i < EmpiresEngineerSurface::kMaxInteriorWaypoints; ++i)
+	{
+		m_buildAssign.cover.interiorWaypoints[i] =
+			Vector(res.interiorWaypoints[i].x, res.interiorWaypoints[i].y, res.interiorWaypoints[i].z);
+	}
+
+	const Vector here = getOrigin();
+	EmpiresEngineerSurface::BuildingObb obb;
+	float baseZ = 0.0f;
+	EmpiresEngineerSurface::BuildingSurfaceKind kind = EmpiresEngineerSurface::BuildingSurfaceKind::Standard;
+	const bool alreadyInsideBarracks =
+		res.kind == EmpiresEngineerSurface::CoverShelterKind::BarracksInterior &&
+		BuildEmpiresSurfaceObb(building, obb, baseZ, kind) &&
+		EmpiresBuildingExit::IsInsideFriendlyBarracksObb(
+			EmpiresEngineerSurface::ToBarracksExitObb(obb, CClassInterface::getTeam(building), engine->IndexOfEdict(building)),
+			getTeam(), here.x, here.y, here.z, 0.0f);
+
+	if (res.kind == EmpiresEngineerSurface::CoverShelterKind::BarracksInterior)
+	{
+		m_buildAssign.cover.doorwayPhase = !alreadyInsideBarracks;
+		m_buildAssign.spot = m_buildAssign.cover.doorwayPhase ?
+			m_buildAssign.cover.doorAnchor : m_buildAssign.cover.shelterSpot;
+	}
+	else
+	{
+		m_buildAssign.cover.doorwayPhase = false;
+		m_buildAssign.spot = m_buildAssign.cover.shelterSpot;
+		m_buildAssign.activeFace = res.leewardFace;
+		m_buildAssign.activeSector = res.leewardSector;
+	}
+
+	m_buildAssign.stage = 1;
+	m_buildAssign.requireSpot = true;
+	m_buildAssign.nextTry = 0.0f;
+	m_buildAssign.progressAt = now;
+	m_buildAssign.progressPos = here;
+	m_engRepairAction.lastFailIneffectiveBeam = false;
+	cancelNavigationAttempt("build-cover-sprint");
+	m_pSchedules->freeMemory();
+	clearNavigationAttemptCooldownForStartAnchorRetry();
+	if (m_buildAssign.cover.mode == EmpiresEngineerSurface::CoverShelterKind::LeewardExterior ||
+		m_buildAssign.cover.doorwayPhase)
+	{
+		queueEmpiresBuildAssignRoute();
+	}
+	RCBOT_DIAG("[RCBOT2] build-assign cover-sprint userid=%d building=%d reason=%s mode=%s door_phase=%d spot=(%.0f %.0f %.0f) door=(%.0f %.0f %.0f)\n",
+		engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(building),
+		reason != nullptr ? reason : "threat",
+		res.kind == EmpiresEngineerSurface::CoverShelterKind::BarracksInterior ? "barracks-interior" : "leeward-exterior",
+		m_buildAssign.cover.doorwayPhase ? 1 : 0,
+		m_buildAssign.cover.shelterSpot.x, m_buildAssign.cover.shelterSpot.y, m_buildAssign.cover.shelterSpot.z,
+		m_buildAssign.cover.doorAnchor.x, m_buildAssign.cover.doorAnchor.y, m_buildAssign.cover.doorAnchor.z);
+	return true;
+}
+
+void CBotEmpires::collectEmpiresBuildingHelperSpots(int buildingEnt, std::vector<Vector>& out)
+{
+	if (buildingEnt <= 0 || engine == nullptr || m_pEdict == nullptr || gpGlobals == nullptr)
+		return;
+	const int team = getTeam();
+	edict_t* building = engine->PEntityOfEntIndex(buildingEnt);
+	EmpiresEngineerSurface::BuildingObb obb;
+	float baseZ = 0.0f;
+	EmpiresEngineerSurface::BuildingSurfaceKind kind = EmpiresEngineerSurface::BuildingSurfaceKind::Standard;
+	const bool haveObb = building != nullptr && !building->IsFree() &&
+		BuildEmpiresSurfaceObb(building, obb, baseZ, kind);
+
+	for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
+	{
+		CBot* bot = CBots::getBot(slot);
+		if (bot == nullptr || !bot->inUse() || !bot->isAlive() || bot->getEdict() == nullptr ||
+			bot->getEdict() == m_pEdict || bot->getTeam() != team)
+			continue;
+		CBotEmpires* other = static_cast<CBotEmpires*>(bot);
+		const Vector otherOrigin = CBotGlobals::entityOrigin(other->getEdict());
+		if (other->m_useBuild.target == buildingEnt)
+		{
+			out.push_back(other->m_useBuild.spot);
+			if (other->m_useBuild.inReach || (otherOrigin - other->m_useBuild.spot).Length2D() < 220.0f)
+				out.push_back(otherOrigin);
+		}
+		else if (other->m_buildAssign.stage > 0 && other->m_buildAssign.building.get() != nullptr &&
+			engine->IndexOfEdict(other->m_buildAssign.building.get()) == buildingEnt)
+		{
+			out.push_back(other->m_buildAssign.spot);
+			if (other->m_buildAssign.stage >= 2 || (otherOrigin - other->m_buildAssign.spot).Length2D() < 220.0f)
+				out.push_back(otherOrigin);
+		}
+		else if (other->isEmpiresEngineerRepairActionActive() &&
+			other->m_engRepairAction.buildingIndex == buildingEnt)
+		{
+			out.push_back(otherOrigin);
+		}
+		else if (other->m_engRepairAction.barracks.get() != nullptr &&
+			engine->IndexOfEdict(other->m_engRepairAction.barracks.get()) == buildingEnt)
+		{
+			out.push_back(otherOrigin);
+		}
+	}
+
+	// Also account for friendly human (or unassigned) on-foot players standing right against
+	// this building's OBB surface so we never stack behind them and shoot into their back.
+	if (haveObb && playerinfomanager != nullptr)
+	{
+		for (int i = 1; i <= gpGlobals->maxClients && i <= MAX_PLAYERS; ++i)
+		{
+			edict_t* player = engine->PEntityOfEntIndex(i);
+			if (player == nullptr || player->IsFree() || player == m_pEdict)
+				continue;
+			IPlayerInfo* info = playerinfomanager->GetPlayerInfo(player);
+			if (info == nullptr || !info->IsConnected() || info->IsDead() ||
+				info->GetTeamIndex() != team || info->IsInAVehicle())
+				continue;
+			const Vector po = CBotGlobals::entityOrigin(player);
+			const EmpiresEngineerSurface::Point3D closest =
+				EmpiresEngineerSurface::ClosestPointOnObbWorld(obb, { po.x, po.y, po.z });
+			const float dx = po.x - closest.x;
+			const float dy = po.y - closest.y;
+			if (dx * dx + dy * dy <= 140.0f * 140.0f && std::fabs(po.z - baseZ) <= 96.0f)
+				out.push_back(po);
+		}
+	}
+}
+
+bool CBotEmpires::findEmpiresBuildStandSpot(edict_t* building, Vector& spot,
+	const std::vector<Vector>* avoidSpots, const std::uint32_t bannedSectorMask,
+	const std::uint8_t bannedFaceMask, int* outFace, int* outSector) const
+{
+	if (outFace != nullptr)
+		*outFace = -1;
+	if (outSector != nullptr)
+		*outSector = -1;
+	if (enginetrace == nullptr || building == nullptr || building->IsFree() ||
+		building->GetUnknown() == nullptr || m_pEdict == nullptr || m_pEdict->GetUnknown() == nullptr)
+		return false;
+
+	EmpiresEngineerSurface::BuildingObb obb;
+	float baseZ = 0.0f;
+	EmpiresEngineerSurface::BuildingSurfaceKind kind = EmpiresEngineerSurface::BuildingSurfaceKind::Standard;
+	if (!BuildEmpiresSurfaceObb(building, obb, baseZ, kind))
+		return false;
+
+	const bool isMapBrush = building->GetClassName() != nullptr &&
+		std::strcmp(building->GetClassName(), "emp_eng_map_brush") == 0;
+	const bool isMapObject = (kind == EmpiresEngineerSurface::BuildingSurfaceKind::MapObject);
+	ICollideable* const collide = building->GetCollideable();
+	const Vector eyeOffset = getEyePosition() - getOrigin();
+	CBaseEntity* const buildingEntity = building->GetUnknown()->GetBaseEntity();
+	CBuildStandTraceFilter filter(m_pEdict->GetUnknown());
+	CTraceFilterWorldOnly worldOnly;
+	ITraceFilter* const traceFilter = isMapBrush ? static_cast<ITraceFilter*>(&worldOnly) : &filter;
+
+	int noSurface = 0, noGround = 0, blocked = 0, noAim = 0, inside = 0, badElev = 0;
+	int ngSolid = 0, ngMiss = 0, ngSelf = 0;
+	const char* ngHitClass = "-";
+
+	const auto insideFootprint = [&](const Vector& p) {
+		if (isMapObject || collide == nullptr)
+			return false;
+		Vector local;
+		VectorITransform(p, collide->CollisionToWorldTransform(), local);
+		const Vector mins = collide->OBBMins(), maxs = collide->OBBMaxs();
+		return local.x > mins.x - 16.0f && local.x < maxs.x + 16.0f && local.y > mins.y - 16.0f &&
+			local.y < maxs.y + 16.0f && local.z > mins.z - 72.0f && local.z < maxs.z;
+	};
+
+	const auto validateStandPoint = [&](const Vector& standGuess, bool countStats,
+		EmpiresEngineerSurface::StandProbeResult& outProbe) -> bool
+	{
+		Ray_t down;
+		const float topZ = isMapObject ? (standGuess.z + 80.0f) :
+			(std::min)(standGuess.z + 44.0f, baseZ + 84.0f);
+		const float botZ = isMapObject ? (standGuess.z - 240.0f) : (baseZ - 160.0f);
+		down.Init(Vector(standGuess.x, standGuess.y, topZ), Vector(standGuess.x, standGuess.y, botZ));
+		trace_t ground;
+		enginetrace->TraceRay(down, MASK_PLAYERSOLID, traceFilter, &ground);
+		if (ground.startsolid || ground.fraction >= 1.0f || ground.m_pEnt == buildingEntity)
+		{
+			if (countStats)
+			{
+				++noGround;
+				if (ground.startsolid)
+					++ngSolid;
+				else if (ground.fraction >= 1.0f)
+					++ngMiss;
+				else
+					++ngSelf;
+				if (ngHitClass[0] == '-' && ground.m_pEnt != nullptr && servergameents != nullptr)
+				{
+					edict_t* he = servergameents->BaseEntityToEdict(ground.m_pEnt);
+					if (he != nullptr && !he->IsFree() && he->GetClassName() != nullptr)
+						ngHitClass = he->GetClassName();
+				}
+			}
+			return false;
+		}
+		const bool inWater = (enginetrace->GetPointContents(ground.endpos + Vector(0.0f, 0.0f, 24.0f)) & MASK_WATER) != 0;
+		if (!EmpiresEngineerSurface::IsStandElevationValid(kind, baseZ, ground.endpos.z, ground.plane.normal.z, inWater))
+		{
+			if (countStats)
+				++badElev;
+			return false;
+		}
+		if (insideFootprint(ground.endpos))
+		{
+			if (countStats)
+				++inside;
+			return false;
+		}
+		Ray_t body;
+		body.Init(ground.endpos + Vector(0.0f, 0.0f, 2.0f), ground.endpos + Vector(0.0f, 0.0f, 3.0f),
+			Vector(-16.0f, -16.0f, 0.0f), Vector(16.0f, 16.0f, 72.0f));
+		trace_t bodyHit;
+		enginetrace->TraceRay(body, MASK_PLAYERSOLID, traceFilter, &bodyHit);
+		if (bodyHit.startsolid || bodyHit.fraction < 1.0f)
+		{
+			if (countStats)
+				++blocked;
+			return false;
+		}
+		Vector aim = vec3_origin;
+		if (!findEmpiresKitAim(building, ground.endpos + eyeOffset, aim))
+		{
+			if (countStats)
+				++noAim;
+			return false;
+		}
+		outProbe.valid = true;
+		outProbe.standPos = { ground.endpos.x, ground.endpos.y, ground.endpos.z };
+		outProbe.aimPos = { aim.x, aim.y, aim.z };
+		outProbe.groundNormalZ = ground.plane.normal.z;
+		outProbe.inWater = inWater;
+		outProbe.hitsBuilding = true;
+		return true;
+	};
+
+	const float probeHeights[3] = { baseZ + 36.0f, baseZ + 68.0f, baseZ + 14.0f };
+	const float wallSteps[3] = { 32.0f, 48.0f, 64.0f };
+	const float depthX = (std::max)(96.0f, (std::min)((obb.maxX - obb.minX) * 0.65f, 260.0f));
+	const float depthY = (std::max)(96.0f, (std::min)((obb.maxY - obb.minY) * 0.65f, 260.0f));
+
+	auto probeCandidate = [&](const EmpiresEngineerSurface::SurfaceCandidate& cand) -> EmpiresEngineerSurface::StandProbeResult
+	{
+		EmpiresEngineerSurface::StandProbeResult res;
+		const Vector outDir(cand.normalWorldX, cand.normalWorldY, 0.0f);
+		const float inwardDepth = (cand.face == 0 || cand.face == 2) ? depthX : depthY;
+		bool anySurface = false;
+		for (int h = 0; h < 3; ++h)
+		{
+			const float z = isMapObject ?
+				((h == 0) ? (obb.originZ + obb.maxZ - 8.0f) : ((h == 1) ? obb.originZ : (baseZ + 36.0f))) :
+				probeHeights[h];
+			const Vector wallPt(cand.wallWorld.x, cand.wallWorld.y, z);
+			Ray_t inward;
+			inward.Init(wallPt + outDir * 96.0f, wallPt - outDir * inwardDepth);
+			trace_t wall;
+			enginetrace->ClipRayToEntity(inward, MASK_PLAYERSOLID, building->GetIServerEntity(), &wall);
+			if (wall.startsolid || wall.fraction >= 1.0f)
+				continue;
+			anySurface = true;
+			for (int s = 0; s < 3; ++s)
+			{
+				const Vector standGuess = wall.endpos + outDir * wallSteps[s];
+				if (validateStandPoint(standGuess, h == 0 && s == 0, res))
+					return res;
+			}
+		}
+		// Fallback right outside the OBB face (handles aprons/recessed frames where the physical
+		// surface lies just inside the OBB boundary but still within 92 HU kit reach).
+		const Vector obbEdgeStand(cand.wallWorld.x + outDir.x * 26.0f, cand.wallWorld.y + outDir.y * 26.0f, baseZ + 24.0f);
+		if (validateStandPoint(obbEdgeStand, !anySurface, res))
+			return res;
+		if (!anySurface)
+			++noSurface;
+		return res;
+	};
+
+	std::vector<EmpiresEngineerSurface::Point3D> teammatePts;
+	if (avoidSpots != nullptr)
+	{
+		teammatePts.reserve(avoidSpots->size());
+		for (const Vector& p : *avoidSpots)
+			teammatePts.push_back({ p.x, p.y, p.z });
+	}
+	std::vector<EmpiresEngineerSurface::Point3D> badPts;
+	badPts.reserve(m_buildAssign.badSpots.size());
+	for (const Vector& p : m_buildAssign.badSpots)
+		badPts.push_back({ p.x, p.y, p.z });
+
+	EmpiresEngineerSurface::StandSpotSelectionRequest req;
+	req.obb = obb;
+	req.kind = kind;
+	const Vector here = getOrigin();
+	req.approachPos = { here.x, here.y, here.z };
+	req.buildingBaseZ = baseZ;
+	req.vehicleActiveInLane = HasActiveVehicleInBuildingLane(kind, obb);
+	req.teammateSpots = teammatePts.empty() ? nullptr : teammatePts.data();
+	req.teammateCount = teammatePts.size();
+	req.badSpots = badPts.empty() ? nullptr : badPts.data();
+	req.badSpotCount = badPts.size();
+	req.bannedSectorMask = bannedSectorMask;
+	req.bannedFaceMask = bannedFaceMask;
+	req.tieBreakParity = engine != nullptr ? (engine->IndexOfEdict(m_pEdict) & 1) : 0;
+
+	const EmpiresEngineerSurface::StandSpotSelectionResult sel =
+		EmpiresEngineerSurface::SelectBestSurfaceStandSpot(req, probeCandidate);
+	if (sel.found)
+	{
+		spot = Vector(sel.standPos.x, sel.standPos.y, sel.standPos.z);
+		if (outFace != nullptr)
+			*outFace = sel.face;
+		if (outSector != nullptr)
+			*outSector = sel.sector;
+		return true;
+	}
+
+	// Radial fallback strictly for irregular/concave map brush/model buildables.
+	if (isMapObject)
+	{
+		const Vector center(obb.originX, obb.originY, obb.originZ);
+		const float outer = std::sqrt(obb.maxX * obb.maxX + obb.maxY * obb.maxY) + 200.0f;
+		const float radialZ[2] = { obb.originZ + obb.maxZ - 8.0f, obb.originZ };
+		float bestDist = (std::numeric_limits<float>::max)();
+		bool radialFound = false;
 		for (int i = 0; i < 32; ++i)
 		{
 			const float angle = i * (6.28318530718f / 32.0f);
 			const Vector dir(std::cos(angle), std::sin(angle), 0.0f);
-			for (int h = 0; h < heightCount; ++h)
+			for (int h = 0; h < 2; ++h)
 			{
-				const float z = heights[h];
-				// Outer wall as seen from outside in this direction.
 				Ray_t inward;
-				inward.Init(Vector(center.x + dir.x * outer, center.y + dir.y * outer, z),
-					Vector(center.x, center.y, z));
+				inward.Init(Vector(center.x + dir.x * outer, center.y + dir.y * outer, radialZ[h]),
+					Vector(center.x, center.y, radialZ[h]));
 				trace_t wall;
 				enginetrace->ClipRayToEntity(inward, MASK_PLAYERSOLID, building->GetIServerEntity(), &wall);
 				if (wall.startsolid || wall.fraction >= 1.0f)
-				{
-					if (countStats)
-						++noSurface;
 					continue;
-				}
-				for (int s = 0; s < stepCount; ++s)
+				for (int s = 0; s < 3; ++s)
 				{
-					const Vector stand = wall.endpos + dir * steps[s];
-					Ray_t down;
-					down.Init(stand + Vector(0.0f, 0.0f, 80.0f), stand - Vector(0.0f, 0.0f, 240.0f));
-					trace_t ground;
-					enginetrace->TraceRay(down, MASK_PLAYERSOLID, traceFilter, &ground);
-					if (ground.startsolid || ground.fraction >= 1.0f || ground.m_pEnt == buildingEntity)
-					{
-						if (countStats)
-						{
-							++noGround;
-							if (ground.startsolid)
-								++ngSolid;
-							else if (ground.fraction >= 1.0f)
-								++ngMiss;
-							else
-								++ngSelf;
-							if (ngHitClass[0] == '-' && ground.m_pEnt != nullptr && servergameents != nullptr)
-							{
-								edict_t* he = servergameents->BaseEntityToEdict(ground.m_pEnt);
-								if (he != nullptr && !he->IsFree() && he->GetClassName() != nullptr)
-									ngHitClass = he->GetClassName();
-							}
-						}
+					EmpiresEngineerSurface::StandProbeResult pr;
+					if (!validateStandPoint(wall.endpos + dir * wallSteps[s], false, pr))
 						continue;
-					}
-					// Never inside the building's footprint: an unfinished base (NF repair pad apron) lets the
-					// ground trace through, and the finished building then encloses the engineer (crossroads
-					// 20261127-122345: engineer 407 s at (-327 -11152) inside repair station #544).
-					if (insideFootprint(ground.endpos))
-					{
-						++inside;
-						continue;
-					}
-					Ray_t body;
-					body.Init(ground.endpos + Vector(0.0f, 0.0f, 2.0f), ground.endpos + Vector(0.0f, 0.0f, 3.0f),
-						Vector(-16.0f, -16.0f, 0.0f), Vector(16.0f, 16.0f, 72.0f));
-					trace_t bodyHit;
-					enginetrace->TraceRay(body, MASK_PLAYERSOLID, traceFilter, &bodyHit);
-					if (bodyHit.startsolid || bodyHit.fraction < 1.0f)
-					{
-						if (countStats)
-							++blocked;
-						continue;
-					}
-					Vector aim;
-					if (!findEmpiresKitAim(building, ground.endpos + eyeOffset, aim))
-					{
-						if (countStats)
-							++noAim;
-						continue;
-					}
+					const Vector candPos(pr.standPos.x, pr.standPos.y, pr.standPos.z);
 					bool bad = false;
-					for (const Vector& badSpot : m_buildAssign.badSpots)
-						if ((ground.endpos - badSpot).Length2D() < 150.0f)
+					for (const Vector& bs : m_buildAssign.badSpots)
+						if ((candPos - bs).Length2D() < 150.0f)
 							bad = true;
 					if (bad)
-					{
-						if (countStats)
-							++blocked;
 						continue;
-					}
-					float cost = (ground.endpos - getOrigin()).LengthSqr();
-					if (!isMapObject)
-						cost += EmpiresTurretPlan::StandSpotElevationPenaltySq(ground.endpos.z, center.z);
-					// TODO 40: fan multiple +use helpers / engineers around the building perimeter
-					// instead of stacking them on the exact same stand spot where they block each other's ray.
+					float score = (candPos - here).Length2D();
 					if (avoidSpots != nullptr)
 					{
 						for (const Vector& taken : *avoidSpots)
-						{
-							const float d = (ground.endpos - taken).Length2D();
-							if (d < 96.0f)
-								cost += 600.0f * 600.0f;
-							else if (d < 144.0f)
-								cost += 260.0f * 260.0f;
-						}
+							if ((candPos - taken).Length2D() < EmpiresEngineerSurface::kMinTeammateSpacing)
+								score += 2000.0f;
 					}
-					if (cost < spotCost)
+					if (score < bestDist)
 					{
-						spotCost = cost;
-						spot = ground.endpos;
+						bestDist = score;
+						spot = candPos;
+						radialFound = true;
 					}
-					break; // closest valid step for this angle and probe height
+					break;
 				}
 			}
 		}
-	};
+		if (radialFound)
+			return true;
+	}
 
-	const float primarySteps[1] = {30.0f};
-	searchPass(probeZ, 2, primarySteps, 1, true);
-	// Buildings with a wider low apron or bevel (e.g. NF repair pad's ~4 HU concrete base at human
-	// placement height) leave step=30 from +40/+100 over or clipping the apron; retry at base height
-	// and wider wall offsets (still verified by the 92 HU kit aim check).
-	if (spotCost == (std::numeric_limits<float>::max)())
-	{
-		const float fallbackSteps[3] = {30.0f, 48.0f, 64.0f};
-		if (isMapObject)
-		{
-			searchPass(probeZ, 2, fallbackSteps + 1, 2, false);
-		}
-		else
-		{
-			const float lowZ[2] = {center.z + 2.0f, center.z + 16.0f};
-			searchPass(lowZ, 2, fallbackSteps, 3, false);
-			searchPass(probeZ, 2, fallbackSteps + 1, 2, false);
-		}
-	}
-	if (spotCost == (std::numeric_limits<float>::max)())
-	{
-		RCBOT_DIAG("[RCBOT2] build-assign result=REJECT reason=no-standing-spot building=%d no_surface=%d no_ground=%d(solid=%d,miss=%d,self=%d,hit=%s) blocked=%d no_aim=%d inside=%d\n",
-			engine->IndexOfEdict(building), noSurface, noGround, ngSolid, ngMiss, ngSelf, ngHitClass, blocked, noAim, inside);
-		return false;
-	}
-	return true;
+	RCBOT_DIAG("[RCBOT2] build-assign result=REJECT reason=no-standing-spot building=%d no_surface=%d no_ground=%d(solid=%d,miss=%d,self=%d,hit=%s) bad_elev=%d blocked=%d no_aim=%d inside=%d\n",
+		engine->IndexOfEdict(building), noSurface, noGround, ngSolid, ngMiss, ngSelf, ngHitClass, badElev, blocked, noAim, inside);
+	return false;
 }
 
 void CBotEmpires::queueEmpiresBuildAssignRoute()
@@ -8457,6 +9329,7 @@ void CBotEmpires::tickEmpiresBuildAssignment()
 		completeEmpiresRefineryTurretHandoff(building, std::strcmp(result, "COMPLETE") == 0, health, maxHealth);
 		m_buildAssign.stage = 0;
 		m_buildAssign.building = nullptr;
+		m_buildAssign.resetSectorState();
 	};
 
 	if (!readable)
@@ -8510,11 +9383,103 @@ void CBotEmpires::tickEmpiresBuildAssignment()
 	}
 	// A human notices when the work does not move on (TODO 3.26): Crossroads run 20261120-201110,
 	// engineer pressed against the radar for 8 min; Palmbay 205131, three repair tries from one spot
-	// without a health gain. Health gain or movement is progress; 20 s of neither tries another
-	// stand spot, the third stall gives up.
+	// without a health gain. Health gain, verified contact under fire, or movement is progress;
+	// an ineffective beam immediately bans this perimeter sector and rotates to another edge.
+	const int buildingEnt = engine->IndexOfEdict(building);
+	EmpiresEngineerSurface::BuildingObb buildingObb;
+	float buildingBaseZ = 0.0f;
+	EmpiresEngineerSurface::BuildingSurfaceKind buildingKind =
+		EmpiresEngineerSurface::BuildingSurfaceKind::Standard;
+	const bool haveBuildingObb = BuildEmpiresSurfaceObb(building, buildingObb, buildingBaseZ, buildingKind);
+
+	const auto rotateAfterStall = [&](const char* reasonLabel, const bool checkVehicleThreat) -> bool
 	{
 		const Vector here = getOrigin();
-		if (health > m_buildAssign.bestHealth || (here - m_buildAssign.progressPos).Length2D() > 150.0f)
+		++m_buildAssign.escalations;
+		const Vector buildingAt = CBotGlobals::entityOrigin(building);
+		const float vehicleHere = checkVehicleThreat ? EmpiresThreatAt(getTeam(), here, true) : 0.0f;
+		const float vehicleSite = checkVehicleThreat ? EmpiresThreatAt(getTeam(), buildingAt, true) : 0.0f;
+		const bool vehicleBlock = checkVehicleThreat &&
+			(std::max)(vehicleHere, vehicleSite) >= EmpiresThreatMap::kVehicleBlockThreshold;
+		if (haveBuildingObb)
+		{
+			EmpiresEngineerSurface::BanFailedSector(buildingObb, { here.x, here.y, here.z },
+				m_buildAssign.bannedSectorMask, m_buildAssign.bannedFaceMask);
+			EmpiresEngineerSurface::BanFailedSector(buildingObb,
+				{ m_buildAssign.spot.x, m_buildAssign.spot.y, m_buildAssign.spot.z },
+				m_buildAssign.bannedSectorMask, m_buildAssign.bannedFaceMask);
+		}
+		RCBOT_DIAG("[RCBOT2] stall-escalate who=engineer userid=%d stage=%d reason=%s building=%d health=%d/%d pos=(%.0f %.0f %.0f) spot=(%.0f %.0f %.0f) vthreat=%.1f/%.1f banned_faces=0x%x banned_sectors=0x%x\n",
+			engine->GetPlayerUserId(m_pEdict), m_buildAssign.escalations,
+			vehicleBlock ? "enemy-vehicle" : reasonLabel,
+			buildingEnt, health, maxHealth, here.x, here.y, here.z,
+			m_buildAssign.spot.x, m_buildAssign.spot.y, m_buildAssign.spot.z, vehicleHere, vehicleSite,
+			unsigned(m_buildAssign.bannedFaceMask), unsigned(m_buildAssign.bannedSectorMask));
+		if (vehicleBlock)
+		{
+			EmpiresThreatMarkVehicleBlock(getTeam(), buildingEnt,
+				vehicleHere >= vehicleSite ? here : buildingAt);
+			if (isEmpiresEngineerRepairActionActive())
+				failEmpiresEngineerRepairAction("build-assign-enemy-vehicle");
+			cancelNavigationAttempt("build-assign-enemy-vehicle");
+			if (m_pSchedules != nullptr)
+				m_pSchedules->freeMemory();
+			finish("FAIL_THREAT");
+			return true;
+		}
+		m_buildAssign.badSpots.push_back(here);
+		m_buildAssign.badSpots.push_back(m_buildAssign.spot);
+		std::vector<Vector> avoidSpots;
+		collectEmpiresBuildingHelperSpots(buildingEnt, avoidSpots);
+		Vector spot = vec3_origin;
+		int newFace = -1;
+		int newSector = -1;
+		if (m_buildAssign.escalations >= 4 || !findEmpiresBuildStandSpot(building, spot,
+			avoidSpots.empty() ? nullptr : &avoidSpots,
+			m_buildAssign.bannedSectorMask, m_buildAssign.bannedFaceMask, &newFace, &newSector))
+		{
+			if (isEmpiresEngineerRepairActionActive())
+				failEmpiresEngineerRepairAction("build-assign-stalled");
+			finish("FAIL_STALL");
+			return true;
+		}
+		if (isEmpiresEngineerRepairActionActive())
+			failEmpiresEngineerRepairAction("build-assign-new-spot");
+		cancelNavigationAttempt("build-assign-new-spot");
+		if (m_pSchedules != nullptr)
+			m_pSchedules->freeMemory();
+		m_buildAssign.spot = spot;
+		m_buildAssign.activeFace = newFace;
+		m_buildAssign.activeSector = newSector;
+		m_buildAssign.stage = 1;
+		m_buildAssign.attempts = 0;
+		m_buildAssign.nextTry = 0.0f;
+		m_buildAssign.requireSpot = true;
+		m_buildAssign.progressPos = here;
+		m_buildAssign.progressAt = now;
+		clearNavigationAttemptCooldownForStartAnchorRetry();
+		queueEmpiresBuildAssignRoute();
+		return true;
+	};
+
+	// Etappe B1 (2/3): Immediate sector rotation after a verified ineffective-beam failure
+	// (no 4x retries at the exact same dead spot like Rainbowroad NF-VF #211).
+	if (!isEmpiresEngineerRepairActionActive() &&
+		m_engRepairAction.state == EmpiresEngineerRepairActionState::FAILED &&
+		m_engRepairAction.lastFailIneffectiveBeam &&
+		m_engRepairAction.buildingIndex == buildingEnt)
+	{
+		m_engRepairAction.lastFailIneffectiveBeam = false;
+		if (rotateAfterStall("ineffective-beam-rotate", false))
+			return;
+	}
+
+	{
+		const Vector here = getOrigin();
+		const bool activeVerifiedRepair = isEmpiresEngineerRepairActionActive() &&
+			m_engRepairAction.buildingIndex == buildingEnt && m_engRepairAction.verifiedContact;
+		if (health > m_buildAssign.bestHealth || activeVerifiedRepair ||
+			(here - m_buildAssign.progressPos).Length2D() > 150.0f)
 		{
 			m_buildAssign.bestHealth = (std::max)(m_buildAssign.bestHealth, health);
 			m_buildAssign.progressPos = here;
@@ -8522,59 +9487,187 @@ void CBotEmpires::tickEmpiresBuildAssignment()
 		}
 		else if (now - m_buildAssign.progressAt > 20.0f)
 		{
-			++m_buildAssign.escalations;
 			const bool working = m_buildAssign.stage == 2;
-			// TODO 9.8 (rcbot_empires_threat_map): a known enemy vehicle where the engineer stalls or at the
-			// site is a threat, not an obstacle. A new stand spot re-planned the same passage into the tank
-			// (crossroads 20261126-194313), so give the job up and hold the building for the team.
-			const Vector buildingAt = CBotGlobals::entityOrigin(building);
-			const float vehicleHere = EmpiresThreatAt(getTeam(), here, true);
-			const float vehicleSite = EmpiresThreatAt(getTeam(), buildingAt, true);
-			const bool vehicleBlock = (std::max)(vehicleHere, vehicleSite) >= EmpiresThreatMap::kVehicleBlockThreshold;
-			RCBOT_DIAG("[RCBOT2] stall-escalate who=engineer userid=%d stage=%d reason=%s building=%d health=%d/%d pos=(%.0f %.0f %.0f) spot=(%.0f %.0f %.0f) vthreat=%.1f/%.1f\n",
-				engine->GetPlayerUserId(m_pEdict), m_buildAssign.escalations,
-				vehicleBlock ? "enemy-vehicle" : (working ? "no-health-gain" : "no-movement"),
-				engine->IndexOfEdict(building), health, maxHealth, here.x, here.y, here.z,
-				m_buildAssign.spot.x, m_buildAssign.spot.y, m_buildAssign.spot.z, vehicleHere, vehicleSite);
-			if (vehicleBlock)
-			{
-				EmpiresThreatMarkVehicleBlock(getTeam(), engine->IndexOfEdict(building),
-					vehicleHere >= vehicleSite ? here : buildingAt);
-				if (isEmpiresEngineerRepairActionActive())
-					failEmpiresEngineerRepairAction("build-assign-enemy-vehicle");
-				cancelNavigationAttempt("build-assign-enemy-vehicle");
-				if (m_pSchedules != nullptr)
-					m_pSchedules->freeMemory();
-				finish("FAIL_THREAT");
+			if (rotateAfterStall(working ? "no-health-gain" : "no-movement", true))
 				return;
-			}
-			m_buildAssign.badSpots.push_back(here);
-			m_buildAssign.badSpots.push_back(m_buildAssign.spot);
-			Vector spot;
-			if (m_buildAssign.escalations >= 3 || !findEmpiresBuildStandSpot(building, spot))
-			{
-				if (isEmpiresEngineerRepairActionActive())
-					failEmpiresEngineerRepairAction("build-assign-stalled");
-				finish("FAIL_STALL");
-				return;
-			}
-			if (isEmpiresEngineerRepairActionActive())
-				failEmpiresEngineerRepairAction("build-assign-new-spot");
-			cancelNavigationAttempt("build-assign-new-spot");
-			if (m_pSchedules != nullptr)
-				m_pSchedules->freeMemory();
-			m_buildAssign.spot = spot;
-			m_buildAssign.stage = 1;
-			m_buildAssign.attempts = 0;
-			m_buildAssign.nextTry = 0.0f;
-			m_buildAssign.requireSpot = true;
-			m_buildAssign.progressPos = here;
-			m_buildAssign.progressAt = now;
-			clearNavigationAttemptCooldownForStartAnchorRetry();
-			queueEmpiresBuildAssignRoute();
-			return;
 		}
 	}
+	// Etappe B1 (3/3): Active under-fire cover relocation sprint (Barracks interior doorway ->
+	// behind baffle, or Leeward exterior backside). Runs cleanly under BUILD_ASSIGNMENT with
+	// legitimized kSpeed and stops sprint cleanly on arrival before starting eng_kit repair.
+	if (m_buildAssign.cover.sprintingToShelter)
+	{
+		const Vector here = getOrigin();
+		m_buildAssign.progressAt = now;
+		if (now - m_buildAssign.cover.sprintStartedAt > 10.0f)
+		{
+			const bool wasInterior =
+				(m_buildAssign.cover.mode == EmpiresEngineerSurface::CoverShelterKind::BarracksInterior);
+			m_buildAssign.cover.sprintingToShelter = false;
+			if (wasInterior)
+			{
+				// Interior doorway blocked dynamically: fall back to leeward exterior backside.
+				m_buildAssign.cover.mode = EmpiresEngineerSurface::CoverShelterKind::None;
+				EmpiresEngineerSurface::ShelterResolutionResult leeRes;
+				if (haveBuildingObb)
+				{
+					// Resolve leeward directly via normal stand-spot fallback if interior stalled.
+					std::vector<Vector> avoidSpots;
+					collectEmpiresBuildingHelperSpots(buildingEnt, avoidSpots);
+					Vector fallbackSpot = vec3_origin;
+					if (findEmpiresBuildStandSpot(building, fallbackSpot,
+						avoidSpots.empty() ? nullptr : &avoidSpots,
+						m_buildAssign.bannedSectorMask, m_buildAssign.bannedFaceMask))
+					{
+						m_buildAssign.spot = fallbackSpot;
+						m_buildAssign.requireSpot = true;
+						cancelNavigationAttempt("build-cover-timeout");
+						if (m_pSchedules != nullptr)
+							m_pSchedules->freeMemory();
+						queueEmpiresBuildAssignRoute();
+					}
+				}
+			}
+			else
+			{
+				m_buildAssign.cover.mode = EmpiresEngineerSurface::CoverShelterKind::None;
+			}
+		}
+		else if (m_buildAssign.cover.mode == EmpiresEngineerSurface::CoverShelterKind::BarracksInterior)
+		{
+			const bool insideNow = haveBuildingObb &&
+				EmpiresBuildingExit::IsInsideFriendlyBarracksObb(
+					EmpiresEngineerSurface::ToBarracksExitObb(buildingObb, CClassInterface::getTeam(building), buildingEnt),
+					getTeam(), here.x, here.y, here.z, 0.0f);
+			if (m_buildAssign.cover.doorwayPhase &&
+				(insideNow || (m_buildAssign.cover.doorAnchor - here).Length2D() <= 68.0f))
+			{
+				m_buildAssign.cover.doorwayPhase = false;
+				m_buildAssign.cover.interiorWaypointIndex = 0;
+				m_buildAssign.spot = m_buildAssign.cover.shelterSpot;
+				cancelNavigationAttempt("barracks-interior-enter");
+				if (m_pSchedules != nullptr)
+					m_pSchedules->freeMemory();
+			}
+			if (m_buildAssign.cover.doorwayPhase)
+			{
+				const Vector toDoor = m_buildAssign.cover.doorAnchor - here;
+				if (m_pSchedules == nullptr || m_pSchedules->isEmpty())
+				{
+					if (toDoor.Length2D() <= 180.0f && std::fabs(toDoor.z) <= 48.0f)
+						setMoveTo(m_buildAssign.cover.doorAnchor);
+					else if (now >= m_buildAssign.nextTry)
+					{
+						m_buildAssign.nextTry = now + 1.5f;
+						clearNavigationAttemptCooldownForStartAnchorRetry();
+						queueEmpiresBuildAssignRoute();
+					}
+				}
+				return;
+			}
+			// Past the doorway anchor: sprint directly through verified player-hull interior waypoints.
+			while (m_buildAssign.cover.interiorWaypointIndex + 1 < m_buildAssign.cover.interiorWaypointCount &&
+				(m_buildAssign.cover.interiorWaypoints[m_buildAssign.cover.interiorWaypointIndex] - here).Length2D() <= 48.0f)
+			{
+				++m_buildAssign.cover.interiorWaypointIndex;
+			}
+			const Vector targetWp = (m_buildAssign.cover.interiorWaypointCount > 0 &&
+				m_buildAssign.cover.interiorWaypointIndex < m_buildAssign.cover.interiorWaypointCount) ?
+				m_buildAssign.cover.interiorWaypoints[m_buildAssign.cover.interiorWaypointIndex] :
+				m_buildAssign.cover.shelterSpot;
+			const float distToShelter = (m_buildAssign.cover.shelterSpot - here).Length2D();
+			Vector interiorAim = m_buildAssign.cover.shelterAim;
+			if (distToShelter <= 56.0f && insideNow &&
+				findEmpiresKitAim(building, getEyePosition(), interiorAim, false, true))
+			{
+				m_buildAssign.cover.sprintingToShelter = false;
+				m_buildAssign.cover.shelterHoldUntil = now + EmpiresEngineerSurface::kCoverHysteresisSeconds;
+				m_buildAssign.requireSpot = false;
+				m_buildAssign.kitAim = interiorAim;
+				haltEmpiresFootLocomotion("build-cover-arrived");
+				RCBOT_DIAG("[RCBOT2] build-assign cover-arrived userid=%d building=%d mode=barracks-interior pos=(%.0f %.0f %.0f)\n",
+					engine->GetPlayerUserId(m_pEdict), buildingEnt, here.x, here.y, here.z);
+			}
+			else
+			{
+				if (m_pSchedules != nullptr && !m_pSchedules->isEmpty())
+					m_pSchedules->freeMemory();
+				setMoveTo(targetWp);
+				return;
+			}
+		}
+		else
+		{
+			// LeewardExterior cover sprint along verified external NavMesh route.
+			const Vector toShelter = m_buildAssign.cover.shelterSpot - here;
+			Vector leeAim = m_buildAssign.cover.shelterAim;
+			if (toShelter.Length2D() <= 68.0f &&
+				findEmpiresKitAim(building, getEyePosition(), leeAim))
+			{
+				m_buildAssign.cover.sprintingToShelter = false;
+				m_buildAssign.cover.shelterHoldUntil = now + EmpiresEngineerSurface::kCoverHysteresisSeconds;
+				m_buildAssign.requireSpot = false;
+				m_buildAssign.kitAim = leeAim;
+				haltEmpiresFootLocomotion("build-cover-arrived");
+				RCBOT_DIAG("[RCBOT2] build-assign cover-arrived userid=%d building=%d mode=leeward-exterior pos=(%.0f %.0f %.0f)\n",
+					engine->GetPlayerUserId(m_pEdict), buildingEnt, here.x, here.y, here.z);
+			}
+			else
+			{
+				if (m_pSchedules == nullptr || m_pSchedules->isEmpty())
+				{
+					if (toShelter.Length2D() <= 200.0f && std::fabs(toShelter.z) <= 48.0f)
+						setMoveTo(m_buildAssign.cover.shelterSpot);
+					else if (now >= m_buildAssign.nextTry)
+					{
+						m_buildAssign.nextTry = now + 1.5f;
+						clearNavigationAttemptCooldownForStartAnchorRetry();
+						queueEmpiresBuildAssignRoute();
+					}
+				}
+				return;
+			}
+		}
+	}
+
+	// Etappe B1 (3/3): Detect exposed direct enemy LOS (even before taking a fatal hit) while
+	// approaching near or repairing the building, and sprint into Barracks interior / Leeward cover.
+	if (now >= m_buildAssign.cover.nextEvalAt &&
+		hasSomeConditions(CONDITION_SEE_CUR_ENEMY) && m_pEnemy.get() != nullptr &&
+		!m_pEnemy.get()->IsFree() && CBotGlobals::entityIsAlive(m_pEnemy.get()))
+	{
+		const Vector enemyPos = CBotGlobals::entityOrigin(m_pEnemy.get());
+		const float enemyDist = (enemyPos - getOrigin()).Length2D();
+		const float bldgDist = (CBotGlobals::entityOrigin(building) - getOrigin()).Length2D();
+		if (enemyDist <= 2800.0f && bldgDist <= EmpiresEngineerSurface::kCoverRelocationBuildingDist)
+		{
+			const bool exposed = !isPointShieldedFromThreat(
+				getEyePosition(), enemyPos + Vector(0.0f, 0.0f, 48.0f), m_pEnemy.get());
+			if (exposed)
+			{
+				EmpiresEngineerSurface::CoverTriggerInput trigIn;
+				trigIn.alive = true;
+				trigIn.health = m_pPlayerInfo != nullptr ? m_pPlayerInfo->GetHealth() : 100;
+				trigIn.maxHealth = m_pPlayerInfo != nullptr ? m_pPlayerInfo->GetMaxHealth() : 100;
+				trigIn.buildingAssigned = true;
+				trigIn.repairActionActive = isEmpiresEngineerRepairActionActive();
+				trigIn.distToBuilding2D = bldgDist;
+				trigIn.tookRecentDamage = false;
+				trigIn.directEnemyLos = true;
+				trigIn.currentlyShielded = false;
+				trigIn.alreadySprintingToCover = false;
+				trigIn.hasThreatOrigin = true;
+				trigIn.threatDist2D = enemyDist;
+				trigIn.hasReachableShelter = true;
+				if (EmpiresEngineerSurface::EvaluateBuildingCoverTrigger(trigIn).triggerRelocation &&
+					tryStartEmpiresBuildCoverRelocation(building, enemyPos, "enemy-los"))
+				{
+					return;
+				}
+			}
+		}
+	}
+
 	if (isEmpiresEngineerRepairActionActive())
 	{
 		if (now >= m_buildAssign.nextLog)
@@ -8589,31 +9682,69 @@ void CBotEmpires::tickEmpiresBuildAssignment()
 		return;
 	}
 
+	const bool interiorShelterActive =
+		m_buildAssign.cover.mode == EmpiresEngineerSurface::CoverShelterKind::BarracksInterior &&
+		!m_buildAssign.cover.sprintingToShelter;
 	const float distance = distanceFrom(building);
 	const Vector toSpot = m_buildAssign.spot - getOrigin();
-	Vector aim;
+	Vector aim = m_buildAssign.kitAim;
 	// Arrived means the kit can actually reach the building from here (after a stall: from the new spot).
 	if (m_buildAssign.requireSpot && toSpot.Length2D() <= 80.0f)
 		m_buildAssign.requireSpot = false;
-	// Not from inside the building's footprint either (TODO K2, crossroads 20261127-134849: the engineer
-	// "arrived" 460 from the NF repair pad centre, inside its 495 half width, and stood on the finished
-	// pad's lip with on_ground=0 for minutes). The stand spot itself is outside (findEmpiresBuildStandSpot).
-	if (!m_buildAssign.requireSpot && toSpot.Length2D() > 80.0f && building->GetCollideable() != nullptr &&
-		std::strncmp(building->GetClassName(), "emp_eng_map_", 12) != 0)
+	// Not from inside the building's footprint or a VF/Pad vehicle lane either (except a verified
+	// Barracks interior shelter spot where staying inside behind the baffle is intentional!).
+	if (!interiorShelterActive && !m_buildAssign.requireSpot && toSpot.Length2D() > 64.0f && haveBuildingObb)
 	{
-		ICollideable* collide = building->GetCollideable();
-		Vector local;
-		VectorITransform(getOrigin(), collide->CollisionToWorldTransform(), local);
-		const Vector mins = collide->OBBMins(), maxs = collide->OBBMaxs();
-		if (local.x > mins.x - 16.0f && local.x < maxs.x + 16.0f && local.y > mins.y - 16.0f &&
-			local.y < maxs.y + 16.0f && local.z > mins.z - 72.0f && local.z < maxs.z)
+		const Vector here = getOrigin();
+		const EmpiresEngineerSurface::Point3D herePt{ here.x, here.y, here.z };
+		const bool insideBox = buildingKind != EmpiresEngineerSurface::BuildingSurfaceKind::MapObject &&
+			EmpiresEngineerSurface::IsInsideBuildingFootprint(buildingObb, herePt, 16.0f);
+		const bool inVehLane = EmpiresEngineerSurface::IsInVehicleLaneExclusion(
+			buildingKind, buildingObb, herePt, HasActiveVehicleInBuildingLane(buildingKind, buildingObb));
+		if (insideBox || inVehLane)
 		{
 			m_buildAssign.requireSpot = true;
-			RCBOT_DIAG("[RCBOT2] build-assign inside-footprint building=%d bot=(%.0f %.0f) spot=(%.0f %.0f)\n",
-				engine->IndexOfEdict(building), getOrigin().x, getOrigin().y, m_buildAssign.spot.x, m_buildAssign.spot.y);
+			RCBOT_DIAG("[RCBOT2] build-assign inside-footprint building=%d bot=(%.0f %.0f) spot=(%.0f %.0f) lane=%d\n",
+				buildingEnt, here.x, here.y, m_buildAssign.spot.x, m_buildAssign.spot.y, inVehLane ? 1 : 0);
 		}
 	}
-	if (m_buildAssign.requireSpot || !findEmpiresKitAim(building, getEyePosition(), aim))
+	// Local neighbor spacing guard: never stop early behind another teammate (< 86 HU) and block their beam.
+	std::vector<Vector> liveHelpers;
+	collectEmpiresBuildingHelperSpots(buildingEnt, liveHelpers);
+	bool crowdedHere = false;
+	for (const Vector& helperPos : liveHelpers)
+	{
+		if ((helperPos - getOrigin()).Length2D() < EmpiresEngineerSurface::kTightTeammateSpacing)
+		{
+			crowdedHere = true;
+			break;
+		}
+	}
+	if (!interiorShelterActive && !m_buildAssign.requireSpot && crowdedHere && toSpot.Length2D() > 48.0f)
+		m_buildAssign.requireSpot = true;
+	// If another teammate occupied our spot while we were already here and blocks our kit aim, shift locally.
+	if (!interiorShelterActive && crowdedHere && toSpot.Length2D() <= 64.0f && !findEmpiresKitAim(building, getEyePosition(), aim))
+	{
+		Vector shiftedSpot = vec3_origin;
+		int newFace = -1;
+		int newSector = -1;
+		if (findEmpiresBuildStandSpot(building, shiftedSpot, &liveHelpers,
+			m_buildAssign.bannedSectorMask, m_buildAssign.bannedFaceMask, &newFace, &newSector) &&
+			(shiftedSpot - m_buildAssign.spot).Length2D() > 48.0f)
+		{
+			m_buildAssign.spot = shiftedSpot;
+			m_buildAssign.activeFace = newFace;
+			m_buildAssign.activeSector = newSector;
+			m_buildAssign.stage = 1;
+			m_buildAssign.requireSpot = true;
+			cancelNavigationAttempt("build-assign-neighbor-shift");
+			if (m_pSchedules != nullptr)
+				m_pSchedules->freeMemory();
+			queueEmpiresBuildAssignRoute();
+			return;
+		}
+	}
+	if (m_buildAssign.requireSpot || !findEmpiresKitAim(building, getEyePosition(), aim, false, interiorShelterActive))
 	{
 		m_buildAssign.stage = 1;
 		if (m_pSchedules == nullptr || !m_pSchedules->isEmpty())
@@ -8637,13 +9768,10 @@ void CBotEmpires::tickEmpiresBuildAssignment()
 
 	if (m_buildAssign.stage == 1)
 	{
-		cancelNavigationAttempt("build-assignment-arrived");
-		if (m_pSchedules != nullptr)
-			m_pSchedules->freeMemory();
-		stopMoving();
+		haltEmpiresFootLocomotion("build-assignment-arrived");
 		m_buildAssign.stage = 2;
-		RCBOT_DIAG("[RCBOT2] build-assign stage=arrived elapsed=%.1f distance=%.1f health=%d/%d\n",
-			elapsed, distance, health, maxHealth);
+		RCBOT_DIAG("[RCBOT2] build-assign stage=arrived elapsed=%.1f distance=%.1f health=%d/%d shelter=%d\n",
+			elapsed, distance, health, maxHealth, int(m_buildAssign.cover.mode));
 	}
 
 	if (now < m_buildAssign.nextTry)
@@ -9370,6 +10498,8 @@ bool CBotEmpires::requestEmpiresMortarFireOnce()
 		m_commanderMove.retryAt = engine->Time() + 8.0f;
 		m_commanderMove.orderRearmAt = engine->Time() + 8.0f;
 	}
+	if (m_navGoal.active)
+		endEmpiresNavmeshGoal("drop", "mortar-action", 0.0f);
 	haltEmpiresFootLocomotion("mortar-action");
 	m_iButtons = 0;
 	m_pButtons->letGo(IN_DUCK);
@@ -9542,9 +10672,17 @@ bool CBotEmpires::requestEmpiresMineFireOnce()
 	if (ammoType1 >= 0)
 		m_mine.ammoBefore = getAmmo(static_cast<std::size_t>(ammoType1));
 
-	m_fForwardSpeed = 0.0f;
-	m_fSideSpeed = 0.0f;
-	m_fUpSpeed = 0.0f;
+	releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::MORTAR_OR_GUIDED_RPG, "mine-action");
+	if (isEmpiresCommanderMoveActive() && engine != nullptr)
+	{
+		m_commanderMove.failed = true;
+		m_commanderMove.stuck = true;
+		m_commanderMove.retryAt = engine->Time() + 8.0f;
+		m_commanderMove.orderRearmAt = engine->Time() + 8.0f;
+	}
+	if (m_navGoal.active)
+		endEmpiresNavmeshGoal("drop", "mine-action", 0.0f);
+	haltEmpiresFootLocomotion("mine-action");
 	m_iButtons = 0;
 	m_pButtons->letGo(IN_ATTACK);
 	m_pButtons->letGo(IN_ATTACK2);
@@ -13604,6 +14742,7 @@ bool CBotEmpires::requestEmpiresEngineerRepairOnce(const int buildingIndex,
 		gpGlobals->curtime + kEmpiresEngineerRepairActionSeconds;
 	m_engRepairAction.requireFullHealth = requireFullHealth;
 	m_engRepairAction.progressLogged = false;
+	m_engRepairAction.resetContactTracking(gpGlobals->curtime);
 	m_engRepairAction.state =
 		EmpiresEngineerRepairActionState::WAITING_FOR_ACTIVE;
 
@@ -15367,6 +16506,7 @@ bool CBotEmpires::startGame()
 		m_engRepairAction.deadline = 0.0f;
 		m_engRepairAction.requireFullHealth = false;
 		m_engRepairAction.progressLogged = false;
+		m_engRepairAction.resetContactTracking(0.0f);
 		m_mortar.aimRequested = false;
 		m_mortar.aimTargetWaypoint = -1;
 		m_mortar.aimTarget = Vector(0.0f, 0.0f, 0.0f);
@@ -16000,6 +17140,7 @@ void CBotEmpires::freeMapMemory()
 	m_engRepairAction.deadline = 0.0f;
 	m_engRepairAction.requireFullHealth = false;
 	m_engRepairAction.progressLogged = false;
+	m_engRepairAction.resetContactTracking(0.0f);
 	m_engBuildAction.state = EmpiresEngineerBuildActionState::IDLE;
 	m_engBuildAction.team = -1;
 	m_engBuildAction.item = 1;
@@ -16093,6 +17234,7 @@ void CBotEmpires::freeMapMemory()
 	m_buildAssign.spot = Vector(0.0f, 0.0f, 0.0f);
 	m_buildAssign.nextLog = 0.0f;
 	m_buildAssign.kitAim = Vector(0.0f, 0.0f, 0.0f);
+	m_buildAssign.resetSectorState();
 	m_revive.target = 0;
 	m_revive.retries.clear();
 	m_revive.until = 0.0f;

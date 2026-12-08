@@ -666,6 +666,25 @@ int ObserverUserId(const CBot* bot)
 {
 	return bot != nullptr && engine != nullptr ? engine->GetPlayerUserId(const_cast<CBot*>(bot)->getEdict()) : -1;
 }
+bool ObserverIsOnFoot(const CBot* bot)
+{
+	if (bot == nullptr)
+		return false;
+	edict_t* edict = const_cast<CBot*>(bot)->getEdict();
+	if (edict == nullptr || edict->IsFree())
+		return false;
+	IPlayerInfo* info = playerinfomanager != nullptr ? playerinfomanager->GetPlayerInfo(edict) : nullptr;
+	if (info != nullptr)
+		return !info->IsDead() && !info->IsInAVehicle();
+	return const_cast<CBot*>(bot)->isAlive();
+}
+IHandleEntity* ObserverHandle(const CBot* bot)
+{
+	if (bot == nullptr)
+		return nullptr;
+	edict_t* edict = const_cast<CBot*>(bot)->getEdict();
+	return edict != nullptr && !edict->IsFree() ? edict->GetIServerEntity() : nullptr;
+}
 }
 
 namespace RCBotNavMeshProvider

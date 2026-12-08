@@ -157,6 +157,7 @@ bool VehicleFieldLeg(int slot, const Vector& goal, const Vector& from, float lea
 // Closes the path link the vehicle is stuck on, for vehicles only. Returns its
 // index in areaIds or -1.
 int BlockVehicleEdgeAt(const Vector &position, const std::vector<unsigned int> &areaIds, float seconds);
+bool HasBlockedVehicleEdgeOnAreas(const std::vector<unsigned int> &areaIds);
 
 struct GroundSample
 {

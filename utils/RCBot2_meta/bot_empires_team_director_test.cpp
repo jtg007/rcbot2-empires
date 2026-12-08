@@ -588,6 +588,118 @@ int main()
 		Check(SectorOrderLeashRadius(2, true, ROLE_HOLD, true, 240.0f) >= 1900.0f,
 			"bot director ROLE_HOLD does not yank during active combat");
 	}
+	// Etappe A1 (4/4): >= 6 bots, no flags, no own-half neutral refs, buildup active ->
+	// push MUST NOT empty into defense/cv collapse, and MUST stage at controlled frontline rally
+	// instead of rushing solo into the enemy main base.
+	{
+		const float home[3] = { -12000.0f, 0.0f, 280.0f };
+		const float enemyBase[3] = { 12000.0f, 0.0f, 280.0f };
+		const bool buildup = !BuildupDone(/*laneCount=*/2, /*lanesWithRefinery=*/2, /*forwardBarracks=*/0, /*sinceStart=*/30.0f);
+		Check(buildup, "buildup active with 2 lanes and 0 forward barracks at t=30s");
+
+		// Only fallback push candidate on a flagless map without own-half neutral resources is enemy-base.
+		PushCandidateSummary cands[2];
+		cands[0].entity = -1;
+		cands[0].pos[0] = 11550.0f;
+		cands[0].pos[1] = 0.0f;
+		cands[0].pos[2] = 280.0f;
+		cands[0].kind = "enemy-base";
+		cands[0].sortKey = 0.0f;
+		Check(AxisFraction2D(home, enemyBase, cands[0].pos) > kLaneOwnHalfFraction,
+			"enemy-base sits beyond kLaneOwnHalfFraction");
+
+		const int kept = FilterBuildupPushCandidates(
+			cands, /*count=*/1, /*capacity=*/2, buildup,
+			/*homeKnown=*/true, home, /*enemyKnown=*/true, enemyBase);
+		Check(kept == 1, "buildup never empties push list when home and enemy base are known");
+		Check(std::strcmp(cands[0].kind, "buildup-rally") == 0,
+			"empty buildup push synthesizes controlled buildup-rally instead of enemy-base");
+		const float rallyFrac = AxisFraction2D(home, enemyBase, cands[0].pos);
+		Check(rallyFrac >= 0.25f && rallyFrac <= kLaneOwnHalfFraction,
+			"buildup-rally sits on own advance axis at/before kLaneOwnHalfFraction (no enemy-base rush)");
+
+		// Full role assignment with 12 team bots (8 free combat bots >= 6) and 0 hold goals:
+		// combat bots MUST push to the frontline rally instead of collapsing into defense/cv.
+		Board board;
+		board.phase = PHASE_PUSH;
+		board.buildup = buildup;
+		board.base.entity = 56;
+		board.base.pos[0] = home[0];
+		board.base.pos[1] = home[1];
+		board.base.pos[2] = home[2];
+		board.base.kind = "cv";
+
+		int sides[1] = { FlankSideOf(home, enemyBase, cands[0].pos) };
+		int pick[kMaxGoals] = {};
+		board.pushCount = PickFlankGoals(sides, kept, /*flanks=*/true, pick, /*threeLanes=*/false);
+		Check(board.pushCount == 1, "PickFlankGoals retains synthesized buildup-rally push goal");
+		board.push[0].entity = cands[pick[0]].entity;
+		board.push[0].pos[0] = cands[pick[0]].pos[0];
+		board.push[0].pos[1] = cands[pick[0]].pos[1];
+		board.push[0].pos[2] = cands[pick[0]].pos[2];
+		board.push[0].kind = cands[pick[0]].kind;
+		board.pushSide[0] = sides[pick[0]];
+		Check(board.push[0].valid(), "synthesized buildup-rally Goal is valid()");
+
+		constexpr int kFreeCombatBots = 8;
+		constexpr int kTeamBots = 12;
+		RoleSplit split = SplitRoles(kFreeCombatBots, kTeamBots, PHASE_PUSH, /*hasHold=*/false, /*leanDefense=*/2);
+		split = ApplyGoalAvailabilityToSplit(split, board.pushCount, /*holdCount=*/0, /*allDefend=*/false, kFreeCombatBots);
+		Check(split.push >= 6 && split.defense < kFreeCombatBots,
+			"combat bots do NOT collapse into defense/cv during buildup");
+
+		int prev[kFreeCombatBots] = {};
+		bool locked[kFreeCombatBots] = {};
+		int roles[kFreeCombatBots] = {};
+		AssignRoles(prev, locked, kFreeCombatBots, split, roles);
+		int pushBots = 0;
+		int defenseBots = 0;
+		for (int i = 0; i < kFreeCombatBots; ++i)
+		{
+			const int client = i + 1;
+			board.role[client] = roles[i];
+			board.goal[client] = roles[i] == ROLE_PUSH ? 0 : -1;
+			const Goal* g = RoleGoal(board, client);
+			Check(g != nullptr, "every assigned combat bot resolves a non-null RoleGoal");
+			if (roles[i] == ROLE_PUSH)
+			{
+				++pushBots;
+				Check(g != nullptr && std::strcmp(g->kind, "buildup-rally") == 0,
+					"push combat bots target buildup-rally");
+			}
+			else if (roles[i] == ROLE_DEFENSE)
+			{
+				++defenseBots;
+			}
+		}
+		Check(pushBots >= 6 && defenseBots <= 2,
+			"majority of 8 combat bots push to buildup-rally rather than freezing at defense/cv");
+
+		// Contrast 1: when an own-half resource already exists during buildup, keep it (no rally synthesized).
+		PushCandidateSummary mixed[2];
+		mixed[0] = { 120, { -3000.0f, 800.0f, 280.0f }, "resource", 1.0f }; // axis frac ~ 0.375 <= 0.55
+		mixed[1] = { -1, { 11550.0f, 0.0f, 280.0f }, "enemy-base", 2.0f };  // axis frac ~ 0.98 > 0.55
+		const int keptMixed = FilterBuildupPushCandidates(
+			mixed, 2, 2, true, true, home, true, enemyBase);
+		Check(keptMixed == 1 && mixed[0].entity == 120 && std::strcmp(mixed[0].kind, "resource") == 0,
+			"buildup keeps own-half resource and drops enemy-base without synthesizing rally");
+
+		// Contrast 2: when buildup is done, enemy-base stays untouched.
+		PushCandidateSummary postBuildup[1] = { { -1, { 11550.0f, 0.0f, 280.0f }, "enemy-base", 0.0f } };
+		const int keptPost = FilterBuildupPushCandidates(
+			postBuildup, 1, 1, false, true, home, true, enemyBase);
+		Check(keptPost == 1 && std::strcmp(postBuildup[0].kind, "enemy-base") == 0,
+			"after buildup finishes, enemy-base push goal remains intact");
+
+		// Contrast 3: snapped navmesh rally position is respected verbatim when provided.
+		PushCandidateSummary snappedTest[1] = { { -1, { 11550.0f, 0.0f, 280.0f }, "enemy-base", 0.0f } };
+		const float snappedPos[3] = { -400.0f, 220.0f, 310.0f };
+		const int keptSnapped = FilterBuildupPushCandidates(
+			snappedTest, 1, 1, true, true, home, true, enemyBase, true, snappedPos);
+		Check(keptSnapped == 1 && std::strcmp(snappedTest[0].kind, "buildup-rally") == 0 &&
+			snappedTest[0].pos[0] == -400.0f && snappedTest[0].pos[1] == 220.0f && snappedTest[0].pos[2] == 310.0f,
+			"snapped walkable rally coordinate is preserved");
+	}
 	if (g_failures == 0)
 		std::printf("team director tests PASS\n");
 	return g_failures == 0 ? 0 : 1;

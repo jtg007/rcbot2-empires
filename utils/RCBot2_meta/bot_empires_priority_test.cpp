@@ -194,6 +194,23 @@ int main()
 		Expect(DecideInfantrySprint(s), "human catch-up sprints above 450 HU");
 		s.goalDist = 300.0f;
 		Expect(!DecideInfantrySprint(s), "within 450 HU of human does not waste stamina sprinting");
+
+		// Etappe B1 (3/3): Under-fire building cover relocation sprints even with enemyInView & short distance.
+		s.catchingUpToHuman = false;
+		s.coverRelocationSprint = true;
+		s.enemyInView = true;
+		s.recentEnemy = true;
+		s.combatBlocking = false;
+		s.movingForward = true;
+		s.currentlySprinting = false;
+		s.goalDist = 240.0f;
+		s.stamina = 22.0f;
+		Expect(DecideInfantrySprint(s), "cover relocation sprint runs even with enemyInView");
+		s.combatBlocking = true;
+		Expect(!DecideInfantrySprint(s), "cover relocation sprint still yields if firing/ducking");
+		s.combatBlocking = false;
+		s.movingForward = false;
+		Expect(!DecideInfantrySprint(s), "cover relocation sprint stops cleanly on arrival");
 	}
 
 	if (g_failures != 0)

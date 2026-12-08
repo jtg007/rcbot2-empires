@@ -146,6 +146,223 @@ inline float BuildingAimZ(const char* cls, float originZ, float minsZ, float max
 	return (std::max)(boxMidZ, originZ + (maxsZ - originZ) * 0.5f);
 }
 
+// Etappe A3 (1/2): Shared multi-point building sight & 3D aimpoint contract (playtest 20261207 Befund 2).
+// Used identically by push-hold spot validation, target acquisition (inSight), fire-line checks, and
+// cannon aiming so a rock/prop/wreck occluding EntityCenter never leaves a half-exposed barracks
+// untargetable, nor aims shells into the occluder at a hidden EntityCenter.
+struct AimPoint3D
+{
+	float x = 0.0f;
+	float y = 0.0f;
+	float z = 0.0f;
+};
+
+struct BuildingAimObb
+{
+	const char* className = nullptr;
+	float originX = 0.0f;
+	float originY = 0.0f;
+	float originZ = 0.0f;
+	float pitchDeg = 0.0f;
+	float yawDeg = 0.0f;
+	float rollDeg = 0.0f;
+	float obbMinX = 0.0f;
+	float obbMinY = 0.0f;
+	float obbMinZ = 0.0f;
+	float obbMaxX = 0.0f;
+	float obbMaxY = 0.0f;
+	float obbMaxZ = 0.0f;
+	AimPoint3D primaryCenter{};
+	bool hasPrimaryCenter = false;
+	float worldMinZ = 0.0f;
+	float worldMaxZ = 0.0f;
+	bool hasWorldBounds = false;
+};
+
+constexpr int kMaxBuildingAimCandidates = 10;
+
+// Deterministic sector IDs in priority order (0 = EntityCenter always preferred when visible).
+enum BuildingAimSector
+{
+	BUILDING_AIM_CENTER = 0,
+	BUILDING_AIM_UPPER_CENTER = 1,
+	BUILDING_AIM_MID_POS_X = 2,
+	BUILDING_AIM_MID_NEG_X = 3,
+	BUILDING_AIM_MID_POS_Y = 4,
+	BUILDING_AIM_MID_NEG_Y = 5,
+	BUILDING_AIM_UPPER_POS_X = 6,
+	BUILDING_AIM_UPPER_NEG_X = 7,
+	BUILDING_AIM_UPPER_POS_Y = 8,
+	BUILDING_AIM_UPPER_NEG_Y = 9
+};
+
+struct BuildingAimCandidate
+{
+	AimPoint3D point{};
+	int sector = BUILDING_AIM_CENTER;
+};
+
+inline bool IsMultiPointBuildingClass(const char* cls)
+{
+	return cls != nullptr &&
+		std::strncmp(cls, "emp_building_", 13) == 0 &&
+		std::strstr(cls, "physbox") == nullptr &&
+		std::strstr(cls, "panel") == nullptr;
+}
+
+// Source Engine AngleMatrix local-to-world transform (pitch=Y, yaw=Z, roll=X; degrees).
+inline AimPoint3D ObbLocalToWorld(const BuildingAimObb& obb, float lx, float ly, float lz)
+{
+	constexpr float kDegToRad = 3.14159265f / 180.0f;
+	const float sp = std::sin(obb.pitchDeg * kDegToRad);
+	const float cp = std::cos(obb.pitchDeg * kDegToRad);
+	const float sy = std::sin(obb.yawDeg * kDegToRad);
+	const float cy = std::cos(obb.yawDeg * kDegToRad);
+	const float sr = std::sin(obb.rollDeg * kDegToRad);
+	const float cr = std::cos(obb.rollDeg * kDegToRad);
+
+	const float xx = cp * cy;
+	const float xy = cp * sy;
+	const float xz = -sp;
+
+	const float yx = sr * sp * cy - cr * sy;
+	const float yy = sr * sp * sy + cr * cy;
+	const float yz = sr * cp;
+
+	const float zx = cr * sp * cy + sr * sy;
+	const float zy = cr * sp * sy - sr * cy;
+	const float zz = cr * cp;
+
+	AimPoint3D out;
+	out.x = obb.originX + lx * xx + ly * yx + lz * zx;
+	out.y = obb.originY + lx * xy + ly * yy + lz * zy;
+	out.z = obb.originZ + lx * xz + ly * yz + lz * zz;
+	return out;
+}
+
+// Generates deterministic, inward-inset hit candidates on a building's OBB so cannon shells reliably
+// strike the building body instead of skimming past outer corners or sloped roof edges.
+// Candidate 0 is always EntityCenter (primaryCenter) so open targets retain exact legacy aim.
+inline int BuildBuildingAimCandidates(const BuildingAimObb& obb, BuildingAimCandidate* out, int maxOut)
+{
+	if (out == nullptr || maxOut <= 0)
+		return 0;
+
+	const bool validObb = (obb.obbMaxX > obb.obbMinX) && (obb.obbMaxY > obb.obbMinY) && (obb.obbMaxZ > obb.obbMinZ);
+	const float midX = validObb ? 0.5f * (obb.obbMinX + obb.obbMaxX) : 0.0f;
+	const float midY = validObb ? 0.5f * (obb.obbMinY + obb.obbMaxY) : 0.0f;
+	const float halfX = validObb ? 0.5f * (obb.obbMaxX - obb.obbMinX) : 0.0f;
+	const float halfY = validObb ? 0.5f * (obb.obbMaxY - obb.obbMinY) : 0.0f;
+
+	const float wMinZ = obb.hasWorldBounds ? obb.worldMinZ : (obb.originZ + obb.obbMinZ);
+	const float wMaxZ = obb.hasWorldBounds ? obb.worldMaxZ : (obb.originZ + obb.obbMaxZ);
+	const float defaultAimZ = BuildingAimZ(obb.className, obb.originZ, wMinZ, wMaxZ);
+
+	AimPoint3D centerPt = obb.primaryCenter;
+	if (!obb.hasPrimaryCenter)
+	{
+		if (validObb)
+			centerPt = ObbLocalToWorld(obb, midX, midY, defaultAimZ - obb.originZ);
+		else
+			centerPt = { obb.originX, obb.originY, obb.originZ + 40.0f };
+	}
+
+	int count = 0;
+	auto push = [&](const AimPoint3D& pt, int sector) {
+		if (count < maxOut)
+		{
+			out[count].point = pt;
+			out[count].sector = sector;
+			++count;
+		}
+	};
+
+	push(centerPt, BUILDING_AIM_CENTER);
+	if (!validObb)
+		return count;
+
+	// Ground-relative local Z span (handles map refineries whose foundations reach below originZ,
+	// as well as world-origin brush buildings whose bounds are entirely negative).
+	const float baseLocalZ = (obb.obbMinZ < 0.0f && obb.obbMaxZ > 0.0f) ? 0.0f : obb.obbMinZ;
+	const float topLocalZ = obb.obbMaxZ;
+	const float aboveGroundH = topLocalZ - baseLocalZ;
+	float midLocalZ = (obb.hasPrimaryCenter ? centerPt.z : defaultAimZ) - obb.originZ;
+	if (midLocalZ < baseLocalZ)
+		midLocalZ = baseLocalZ;
+	if (midLocalZ > topLocalZ)
+		midLocalZ = topLocalZ;
+
+	const bool isRepairPad = obb.className != nullptr && std::strstr(obb.className, "repairstation") != nullptr;
+	bool hasUpper = false;
+	float upperLocalZ = midLocalZ;
+	if (!isRepairPad && aboveGroundH >= 64.0f)
+	{
+		const float topInset = (std::max)(24.0f, (std::min)(56.0f, aboveGroundH * 0.22f));
+		upperLocalZ = topLocalZ - topInset;
+		if (upperLocalZ >= midLocalZ + 20.0f && upperLocalZ <= topLocalZ - 16.0f)
+			hasUpper = true;
+	}
+
+	// Pull lateral points inward by >= 40% of the half-extent and >= 48 HU from each face so
+	// cannon shells hit the solid hull instead of flying past edges or doorway lips.
+	constexpr float kLateralFrac = 0.60f;
+	constexpr float kMinEdgeInset = 48.0f;
+	constexpr float kMinLateralOffset = 40.0f;
+	const float offX = (std::min)(halfX * kLateralFrac, halfX - kMinEdgeInset);
+	const float offY = (std::min)(halfY * kLateralFrac, halfY - kMinEdgeInset);
+	const bool hasSideX = offX >= kMinLateralOffset;
+	const bool hasSideY = offY >= kMinLateralOffset;
+
+	// Priority: upper center -> mid-height inward sides -> upper-hull inward sides.
+	if (hasUpper)
+		push(ObbLocalToWorld(obb, midX, midY, upperLocalZ), BUILDING_AIM_UPPER_CENTER);
+
+	if (hasSideX)
+	{
+		push(ObbLocalToWorld(obb, midX + offX, midY, midLocalZ), BUILDING_AIM_MID_POS_X);
+		push(ObbLocalToWorld(obb, midX - offX, midY, midLocalZ), BUILDING_AIM_MID_NEG_X);
+	}
+	if (hasSideY)
+	{
+		push(ObbLocalToWorld(obb, midX, midY + offY, midLocalZ), BUILDING_AIM_MID_POS_Y);
+		push(ObbLocalToWorld(obb, midX, midY - offY, midLocalZ), BUILDING_AIM_MID_NEG_Y);
+	}
+	if (hasUpper && hasSideX)
+	{
+		push(ObbLocalToWorld(obb, midX + offX, midY, upperLocalZ), BUILDING_AIM_UPPER_POS_X);
+		push(ObbLocalToWorld(obb, midX - offX, midY, upperLocalZ), BUILDING_AIM_UPPER_NEG_X);
+	}
+	if (hasUpper && hasSideY)
+	{
+		push(ObbLocalToWorld(obb, midX, midY + offY, upperLocalZ), BUILDING_AIM_UPPER_POS_Y);
+		push(ObbLocalToWorld(obb, midX, midY - offY, upperLocalZ), BUILDING_AIM_UPPER_NEG_Y);
+	}
+
+	return count;
+}
+
+// Single shared building visibility & 3D aimpoint resolution contract.
+// Calls sightCheck(const AimPoint3D&) in deterministic priority order (Candidate 0 = EntityCenter first).
+// Returns true and writes the exact visible 3D point into outAim; returns false when all candidates are occluded.
+template <typename SightCheckFn>
+inline bool SelectVisibleBuildingAimPoint(const BuildingAimObb& obb, SightCheckFn&& sightCheck,
+	AimPoint3D& outAim, int* outSector = nullptr)
+{
+	BuildingAimCandidate cands[kMaxBuildingAimCandidates];
+	const int count = BuildBuildingAimCandidates(obb, cands, kMaxBuildingAimCandidates);
+	for (int i = 0; i < count; ++i)
+	{
+		if (sightCheck(cands[i].point))
+		{
+			outAim = cands[i].point;
+			if (outSector != nullptr)
+				*outSector = cands[i].sector;
+			return true;
+		}
+	}
+	return false;
+}
+
 // Front-to-rear cannon pitch limits matching CEmpTankCannon::SetTargetRotation (0x3e6d50):
 // blends front and rear limits by t = |AngleNormalize(localYaw - 90)| / 180 (0 = front, 1 = rear).
 inline void BlendedPitchLimits(float localYawDeg, float minFront, float maxFront,

@@ -641,6 +641,7 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 			v.retreating = true;
 			v.lastHealth = total;
 			v.lastHealthRise = now;
+			v.retreatCorridor.ResetForRetreatStart(now, health, total);
 			v.padDamageWaitLogged = false;
 			v.padNoPathCount = 0;
 			v.nextReplan = 0.0f;
@@ -673,13 +674,19 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 		}
 		if (v.retreating)
 		{
-			if (total > v.lastHealth + 0.5f)
-				v.lastHealthRise = now;
+			// Etappe B2 (V1): Distinguish genuine active healing (hull rise or > 12 HP/s rate)
+			// from passive Composite/Regenerative armor trickle (~1.5..6 HP/s) so retreat-park
+			// and retreat-timeout never lock up indefinitely (playtest 20261207: 192.3 s East Gate block).
+			const bool padCooldownGrace = nearestPadDist < 600.0f &&
+				EmpiresVehicleLoadout::PadDamageCooldownActive(now, v.lastDamageAt);
+			EmpiresVehicleRetreat::UpdateActiveRepairTimestamp(
+				v.retreatCorridor, now, health, total, padCooldownGrace);
+			v.lastHealthRise = v.retreatCorridor.lastActiveRepairAt;
 			v.lastHealth = total;
 			// User feedback 04.12. (CEmpTank::DoRepairs 0x69a760): empires blocks repair-pad healing
 			// for 10.0 s after non-biological vehicle damage. While sitting in pad radius (< 600 HU)
 			// during this cooldown, hold lastHealthRise/parkSince so we never false-timeout or abort.
-			if (nearestPadDist < 600.0f && EmpiresVehicleLoadout::PadDamageCooldownActive(now, v.lastDamageAt))
+			if (padCooldownGrace)
 			{
 				v.lastHealthRise = (std::max)(v.lastHealthRise, now);
 				if (v.parkValid)
@@ -692,11 +699,12 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 						EmpiresVehicleLoadout::kRepairPadDamageCooldown - (now - v.lastDamageAt));
 				}
 			}
-			// An engineer on the way keeps the wait alive (run 214309: walked
-			// 16000 units, the request expired at 10000).
+			// An engineer claim extends the no-repair park window (20 s -> 30 s) inside
+			// EvaluateRetreatParkHold, but never freezes lastHealthRise forever or overrides
+			// the hard wall-clock ceiling (45 s) / total retreat timeout (120 s).
 			const RepairRequest& req = s_repairRequest[team];
-			if (req.vehicle == v.vehicleIndex && req.engineerUserId >= 0 && now <= req.claimUntil)
-				v.lastHealthRise = (std::max)(v.lastHealthRise, now - 20.0f);
+			const bool engineerClaimActive = req.vehicle == v.vehicleIndex &&
+				req.engineerUserId >= 0 && now <= req.claimUntil;
 			// The hull may stop short of the highest value seen (run 220710:
 			// 140/150, healed while waiting): a long plateau high up counts too.
 			const bool plateau = now - v.lastHealthRise > 30.0f && hullFrac >= 0.8f && worstArmor >= 0.8f;
@@ -710,19 +718,26 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 				v.refitDone, v.preserveCustomLoadout, v.loadoutRefit, activeRefit,
 				onPadFinal, v.padStalls, now - v.lastHealthRise);
 			const char* end = v.crateDone ? "resupplied" : refitPending ? (now - v.lastHealthRise > 180.0f ? "retreat-timeout" : nullptr) : (hullFrac >= 0.95f && worstArmor >= 0.9f) || plateau ? "repaired" :
-				now - v.lastHealthRise > 120.0f ? "retreat-timeout" : nullptr;
-			// Never park for good (user): after 20 s without repairs try again
-			// (the stuck edge is blocked for vehicles, the other pad entrance
-			// next); after three parks give the retreat up and fight on.
+				now - v.lastHealthRise > EmpiresVehicleRetreat::kRetreatTotalNoActiveRepairTimeout ? "retreat-timeout" : nullptr;
+			// Never park for good: enforce both the no-active-repair window (20 s / 30 s claimed)
+			// and the hard wall-clock cap (45 s outside a pad aura) via EvaluateRetreatParkHold.
 			if (end == nullptr && v.padGiveUp)
 				end = "retreat-abort";
-			if (end == nullptr && v.parkValid && now - v.parkSince > 20.0f && now - v.lastHealthRise > 8.0f)
+			if (end == nullptr && v.parkValid)
 			{
-				if (v.parkCount >= 3)
+				const EmpiresVehicleRetreat::RetreatParkHoldAction parkAction =
+					EmpiresVehicleRetreat::EvaluateRetreatParkHold(now, v.parkSince,
+						v.retreatCorridor.lastActiveRepairAt, v.parkCount,
+						engineerClaimActive, nearestPadDist < 600.0f, padCooldownGrace);
+				if (parkAction == EmpiresVehicleRetreat::RetreatParkHoldAction::ABORT_RETREAT)
+				{
+					v.retreatCorridor.RecordParkExit(origin.x, origin.y, now);
 					end = "retreat-abort";
-				else
+				}
+				else if (parkAction == EmpiresVehicleRetreat::RetreatParkHoldAction::PARK_RETRY)
 				{
 					v.parkValid = false;
+					v.retreatCorridor.RecordParkExit(origin.x, origin.y, now);
 					v.stuckReverses = 0;
 					v.nextReplan = 0.0f;
 					v.padStation = -1;
@@ -733,8 +748,8 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 						v.SkipCrate(v.crateIndex, now);
 						v.crateIndex = -1;
 					}
-					RCBOT_DIAG("[RCBOT2] vehicle park-retry userid=%d veh=%d parks=%d pos=(%.0f %.0f)\n", userId,
-						v.vehicleIndex, v.parkCount, origin.x, origin.y);
+					RCBOT_DIAG("[RCBOT2] vehicle park-retry userid=%d veh=%d parks=%d pos=(%.0f %.0f) elapsed=%.1f\n",
+						userId, v.vehicleIndex, v.parkCount, origin.x, origin.y, now - v.parkSince);
 				}
 			}
 			if (end != nullptr)
@@ -797,6 +812,9 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 				v.retreating = false;
 				v.retreatReverseUntil = 0.0f;
 				v.retreatThreatValid = false;
+				v.retreatCorridor.active = false;
+				v.retreatCorridor.until = 0.0f;
+				v.retreatCorridor.corridorPivotBlocks = 0;
 				v.parkValid = false;
 				v.homeParkValid = false;
 				v.padGiveUp = false;
@@ -1153,11 +1171,13 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 		}
 		else
 			EmpiresAmmoRequestClear(team, v.vehicleIndex); // a crate or a near pad answers the call
+		ctx.ammoWaiting = ammoWait && !v.parkValid;
 		if (ammoWait && !v.parkValid)
 		{
 			driveTo = origin;
 			arrive = 400.0f;
 			// Waiting counts as progress (trip timeout, no-pad abort after 30 s).
+			v.retreatCorridor.lastActiveRepairAt = (std::max)(v.retreatCorridor.lastActiveRepairAt, now - 20.0f);
 			v.lastHealthRise = (std::max)(v.lastHealthRise, now - 20.0f);
 		}
 		else if (v.parkValid)
@@ -1475,12 +1495,56 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 				}
 				if (!v.homeParkValid)
 				{
-					v.parkValid = true;
-					v.park = origin;
-					v.parkSince = now;
-					++v.parkCount;
-					RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle stage=1 reason=no-home-park userid=%d veh=%d parks=%d\n",
-						userId, v.vehicleIndex, v.parkCount);
+					float leftClr = 360.0f, rightClr = 360.0f;
+					MeasureVehicleSideClearance(vehicle, origin, heading, 420.0f, leftClr, rightClr);
+					edict_t* ownVf = nullptr;
+					Vector ownVfOrigin;
+					int ownVfTeam = -1;
+					const bool inOwnBay = v.exitUntil > 0.0f ||
+						(findEmpiresVehicleFactory(team, ownVf, ownVfOrigin, ownVfTeam) &&
+						 IsNearFactoryBay(ownVf, origin, 400.0f));
+					const float distToGate = v.ctxNarrow ? Dist2D(origin, v.ctxGatePoint) : 9999.0f;
+					const bool tightCorridor = EmpiresVehicleRetreat::IsInTightGateOrCorridor(
+						false, v.ctxNarrow, distToGate, v.width, leftClr, rightClr, inOwnBay);
+					const bool rearClear = SafeHeading(origin, heading + 180.0f, 220.0f) &&
+						DriveLineClear(origin, origin + YawDir(heading + 180.0f) * 180.0f, v.width * 0.45f, vehicle);
+					EmpiresVehicleRetreat::RetreatParkEntryInput peIn;
+					peIn.now = now;
+					peIn.posX = origin.x;
+					peIn.posY = origin.y;
+					peIn.parkCount = v.parkCount;
+					peIn.inTightCorridor = tightCorridor;
+					peIn.rearSafe = rearClear;
+					peIn.rearLineClear = rearClear;
+					const EmpiresVehicleRetreat::RetreatParkEntryAction peAction =
+						EmpiresVehicleRetreat::EvaluateRetreatParkEntry(v.retreatCorridor, peIn);
+					if (peAction == EmpiresVehicleRetreat::RetreatParkEntryAction::ALLOW_PARK)
+					{
+						v.parkValid = true;
+						v.park = origin;
+						v.parkSince = now;
+						++v.parkCount;
+						RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle stage=1 reason=no-home-park userid=%d veh=%d parks=%d\n",
+							userId, v.vehicleIndex, v.parkCount);
+					}
+					else if (peAction == EmpiresVehicleRetreat::RetreatParkEntryAction::START_REVERSE_RETREAT)
+					{
+						EmpiresVehicleRetreat::StartReverseRetreat(v.retreatCorridor, now, origin.x, origin.y, false);
+						RCBOT_DIAG("[RCBOT2] vehicle reverse-retreat start userid=%d veh=%d trigger=no-home-park pos=(%.0f %.0f)\n",
+							userId, v.vehicleIndex, origin.x, origin.y);
+					}
+					else
+					{
+						v.retreating = false;
+						v.parkValid = false;
+						v.homeParkValid = false;
+						v.retreatReverseUntil = 0.0f;
+						v.retreatCorridor.active = false;
+						v.retreatCooldownUntil = now + 60.0f;
+						v.nextReplan = 0.0f;
+						RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle stage=2 reason=no-home-park-tight userid=%d veh=%d pos=(%.0f %.0f)\n",
+							userId, v.vehicleIndex, origin.x, origin.y);
+					}
 				}
 			}
 			driveTo = v.homeParkValid ? v.homePark : origin;

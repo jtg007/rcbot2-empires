@@ -212,8 +212,10 @@ bool CBotEmpires::tickEmpiresVehicleDriveGoal(EmpiresVehicleTickContext& ctx)
 	v.fightMove = false;
 	throttle = 1.0f;
 	ram = false;
-	// The front support spot is a chosen stand: arrive close to it, then hold there.
-	arrive = v.goalKind == 2 ? 250.0f : 600.0f;
+	// Unified arrival radius contract (bot_empires_vehicle_push_contract.h):
+	// goalKind == 2 (front) and goalKind == 3 with verified pushHold both arrive tightly (~250 HU)
+	// so tanks never pull the handbrake 400-600 HU behind cover before reaching their firing slot.
+	arrive = EmpiresVehiclePushContract::StrategicGoalArriveRadius(v.goalKind, v.pushHoldKnown);
 	spawnApcHold = IsApcChassis(chassis) && !EmpiresLawlietIsCrew(team, client) && !v.billNye &&
 		rcbot_empires_apc_cover_park.GetBool();
 	if (IsApcChassis(chassis) && v.goalValid && v.goalKind == 2 && !EmpiresLawlietIsCrew(team, client))
@@ -302,7 +304,8 @@ bool CBotEmpires::tickEmpiresVehicleDriveGoal(EmpiresVehicleTickContext& ctx)
 				std::strcmp(target->GetClassName(), "emp_eng_walls") == 0);
 		const float distance = Dist2D(origin, targetAt);
 		if (HasClearFireLine(m_pEdict, vehicle, cannonEye, target, nullptr, nullptr, nullptr, nullptr,
-			targetIsBuilding || IsClass(target, "emp_vehicle")))
+			targetIsBuilding || IsClass(target, "emp_vehicle"),
+			ctx.targetAimPointValid ? &ctx.targetAimPoint : nullptr))
 			v.fightSight = now;
 		const bool sight = now - v.fightSight < 3.0f;
 		if (now < v.pitchLimitUntil && v.pitchLimitDown &&
@@ -615,11 +618,42 @@ bool CBotEmpires::tickEmpiresVehicleRoute(EmpiresVehicleTickContext& ctx)
 					v.wallBrakeUntil = now + 1.5f;
 				v.nextWallCheck = now + 1.5f; // the new route may still touch it: no plan every frame
 			}
+			else
+			{
+				// Etappe B2 (V3): If a newly quarantined wedged vehicle now blocks our active route
+				// ahead (e.g. West Gate), break corridor hysteresis and replan immediately onto a free gate.
+				EmpiresRefreshVehicleQuarantineLive(now);
+				const auto& qReg = EmpiresGetVehicleQuarantineRegistry();
+				if (qReg.ActiveCount(now) > 0 && v.routeIndex < v.route.size())
+				{
+					constexpr std::size_t kMaxCheckPts = 64;
+					float ptsX[kMaxCheckPts];
+					float ptsY[kMaxCheckPts];
+					std::size_t nPts = 0;
+					ptsX[nPts] = origin.x;
+					ptsY[nPts++] = origin.y;
+					for (std::size_t ri = v.routeIndex; ri < v.route.size() && nPts < kMaxCheckPts; ++ri)
+					{
+						ptsX[nPts] = v.route[ri].x;
+						ptsY[nPts++] = v.route[ri].y;
+					}
+					if (qReg.RouteTouchesQuarantine(ptsX, ptsY, nPts, v.vehicleIndex, now))
+					{
+						v.nextReplan = now;
+						v.nextWallCheck = now + 1.5f;
+					}
+				}
+			}
 		}
-		if ((now >= v.nextReplan || Dist2D(v.routeGoal, driveTo) > 500.0f) &&
-			EmpiresHeavyBudgetCanStart(v.route.empty() && Dist2D(origin, driveTo) <= 600.0f, Dist2D(origin, driveTo)))
+		const float originToGoalDist = Dist2D(origin, driveTo);
+		const float routeGoalShift = Dist2D(v.routeGoal, driveTo);
+		if ((now >= v.nextReplan ||
+			 EmpiresVehicleCorridor::ShouldTriggerGoalMoveReplan(v.goalKind, originToGoalDist, routeGoalShift)) &&
+			EmpiresHeavyBudgetCanStart(v.route.empty() && originToGoalDist <= 600.0f, originToGoalDist))
 		{
-			const bool sameGoal = Dist2D(v.routeGoal, driveTo) <= 500.0f;
+			const bool sameGoal = !EmpiresVehicleCorridor::ShouldTriggerGoalMoveReplan(
+				v.goalKind, originToGoalDist, routeGoalShift);
+			const Vector prevRouteGoal = v.routeGoal;
 			v.nextManeuver = 0.0f;
 			v.nextReplan = now + 4.0f;
 			v.routeGoal = driveTo;
@@ -689,14 +723,101 @@ bool CBotEmpires::tickEmpiresVehicleRoute(EmpiresVehicleTickContext& ctx)
 			}
 			else
 			{
-				v.routePartial = ok && path.partial;
-				v.routeResult = static_cast<int>(result);
-				v.routeFailed = !ok;
-				v.route = ok ? path.points : std::vector<Vector>();
-				v.routePrecise = ok ? path.precisePoints : std::vector<Vector>();
-				v.preciseIndex = static_cast<std::size_t>(-1);
-				v.routeAreas = ok ? path.areaIds : std::vector<unsigned int>();
-				v.routeIndex = 1;
+				// Etappe B2 (V2): Macro gate / corridor hysteresis for moving far goals (e.g. kind=cv).
+				// A 500-750 HU lateral jiggle of a distant enemy CV must not flip an unblocked active
+				// exit corridor (East Gate <-> West Gate) unless the new path brings a large genuine savings.
+				bool keepCommittedCorridor = false;
+				if (ok && !drivingToPad && !v.route.empty() && v.routeIndex < v.route.size() &&
+					!v.routeFailed && !v.routePartial && originToGoalDist > 2200.0f)
+				{
+					auto sampleCorridorAnchor = [](const Vector& from, const std::vector<Vector>& pts,
+						std::size_t startIdx, float targetArc, float& outRemainingLen) -> Vector {
+						Vector anchor = pts.back();
+						bool picked = false;
+						float acc = 0.0f;
+						Vector prev = from;
+						for (std::size_t k = startIdx; k < pts.size(); ++k)
+						{
+							const float seg = Dist2D(prev, pts[k]);
+							acc += seg;
+							if (!picked && acc >= targetArc)
+							{
+								anchor = pts[k];
+								picked = true;
+							}
+							prev = pts[k];
+						}
+						outRemainingLen = acc;
+						return anchor;
+					};
+					float oldRemLen = 0.0f;
+					Vector oldAnchor = sampleCorridorAnchor(origin, v.route, v.routeIndex, 2000.0f, oldRemLen);
+					if (v.ctxNarrow && Dist2D(origin, v.ctxGatePoint) < 3500.0f &&
+						Dist2D(origin, v.ctxGatePoint) > 120.0f)
+					{
+						oldAnchor = v.ctxGatePoint;
+					}
+					float newPathLen = 0.0f;
+					const Vector newAnchor = sampleCorridorAnchor(origin, path.points, 1, 2000.0f, newPathLen);
+					float wallAheadTmp = 0.0f;
+					bool routeQuarantined = false;
+					{
+						const auto& qReg = EmpiresGetVehicleQuarantineRegistry();
+						if (qReg.ActiveCount(now) > 0)
+						{
+							constexpr std::size_t kMaxCheckPts = 64;
+							float ptsX[kMaxCheckPts];
+							float ptsY[kMaxCheckPts];
+							std::size_t nPts = 0;
+							ptsX[nPts] = origin.x;
+							ptsY[nPts++] = origin.y;
+							for (std::size_t ri = v.routeIndex; ri < v.route.size() && nPts < kMaxCheckPts; ++ri)
+							{
+								ptsX[nPts] = v.route[ri].x;
+								ptsY[nPts++] = v.route[ri].y;
+							}
+							routeQuarantined = qReg.RouteTouchesQuarantine(ptsX, ptsY, nPts, v.vehicleIndex, now);
+						}
+					}
+					const bool currentBlocked = (v.stuckReverses > 0) || routeQuarantined ||
+						(v.routeResult == static_cast<int>(RCBotNavMesh::PathResult::VEHICLE_CLIP_BLOCKED)) ||
+						RCBotNavMesh::HasBlockedVehicleEdgeOnAreas(v.routeAreas) ||
+						(EngineerWallOnRoute(origin, v.route, v.routeIndex, v.width * 0.5f, 1400.0f, wallAheadTmp) != 0);
+					EmpiresVehicleCorridor::CorridorHysteresisInput hIn;
+					hIn.originX = origin.x;
+					hIn.originY = origin.y;
+					hIn.oldAnchorX = oldAnchor.x;
+					hIn.oldAnchorY = oldAnchor.y;
+					hIn.newAnchorX = newAnchor.x;
+					hIn.newAnchorY = newAnchor.y;
+					hIn.oldRemainingLen = oldRemLen;
+					hIn.newPathLen = path.length > 1.0f ? path.length : newPathLen;
+					hIn.goalShiftDist = Dist2D(prevRouteGoal, driveTo);
+					hIn.currentCorridorBlocked = currentBlocked;
+					hIn.hasCommittedCorridor = oldRemLen > 800.0f;
+					const EmpiresVehicleCorridor::CorridorHysteresisDecision hDec =
+						EmpiresVehicleCorridor::EvaluateCorridorHysteresis(hIn);
+					if (hDec.keepCurrentCorridor)
+					{
+						keepCommittedCorridor = true;
+						v.routeGoal = prevRouteGoal;
+						RCBOT_DIAG("[RCBOT2] vehicle corridor-hold userid=%d veh=%d goal_kind=%d angle=%.0f sep=%.0f "
+							"savings=%.0f old_rem=%.0f new_len=%.0f\n",
+							userId, v.vehicleIndex, v.goalKind, hDec.anchorAngleDiffDeg,
+							hDec.anchorSeparation, hDec.expectedSavings, oldRemLen, hIn.newPathLen);
+					}
+				}
+				if (!keepCommittedCorridor)
+				{
+					v.routePartial = ok && path.partial;
+					v.routeResult = static_cast<int>(result);
+					v.routeFailed = !ok;
+					v.route = ok ? path.points : std::vector<Vector>();
+					v.routePrecise = ok ? path.precisePoints : std::vector<Vector>();
+					v.preciseIndex = static_cast<std::size_t>(-1);
+					v.routeAreas = ok ? path.areaIds : std::vector<unsigned int>();
+					v.routeIndex = 1;
+				}
 			}
 		}
 		clipBlockedRoute = v.routeResult == static_cast<int>(RCBotNavMesh::PathResult::VEHICLE_CLIP_BLOCKED);
@@ -1095,9 +1216,10 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 		}
 	}
 	atPassageNow = false;
+	bool headingObstacleClose = false;
 	// Context steering (rcbot_empires_vehicle_context_steer): gate run 20261127-104131, a BE Heavy came in
 	// at -150 for a -83 gate, chased the gate point and pressed its nose into the wall beside it for 10 s.
-	if (rcbot_empires_vehicle_context_steer.GetBool() && onRoute && found && target == nullptr && !v.billNye &&
+	if (rcbot_empires_vehicle_context_steer.GetBool() && onRoute && found && !v.billNye &&
 		!ram && enginetrace != nullptr && v.routeIndex < v.route.size())
 	{
 		namespace CS = EmpiresContextSteer;
@@ -1113,27 +1235,58 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 			return hit.startsolid ? 0.0f : CtxWallFraction(hit);
 		};
 		const float reach = (std::max)(300.0f, (std::min)(700.0f, 250.0f + speed * 0.6f));
-		// Danger along one yaw: the centre line plus both front corners swept along it (corner start
-		// pulled in a little so a hull already touching a wall does not start inside it).
+		// Etappe B2 (V2): Fix startsolid blindness at TOOLSBLOCKLIGHT gate pillars and prop_dynamic
+		// trees. Probe eye -> front corner first: if a front corner is already touching/penetrating
+		// a wall on side s, any candidate yaw continuing into/along side s reports frac = 0 (blocked),
+		// while candidate yaws steering away from side s trace from a clean inset origin.
 		const Vector hullDir = YawDir(heading);
 		const Vector hullLeft(-hullDir.y, hullDir.x, 0.0f);
+		const Vector cornerPts[2] = {
+			origin + hullDir * 150.0f - hullLeft * (halfWidth - 16.0f),
+			origin + hullDir * 150.0f + hullLeft * (halfWidth - 16.0f)
+		};
+		const float cornerSigns[2] = {-1.0f, 1.0f};
+		bool cornerBlocked[2] = {false, false};
+		for (int ci = 0; ci < 2; ++ci)
+		{
+			trace_t cHit;
+			Ray_t cRay;
+			cRay.Init(eye, cornerPts[ci] + Vector(0, 0, traceLift));
+			enginetrace->TraceRay(cRay, MASK_PLAYERSOLID, &solids, &cHit);
+			cornerBlocked[ci] = cHit.startsolid || CtxWallFraction(cHit) < 0.99f;
+		}
 		auto traceFrom = [&](const Vector& from, const Vector& to) {
 			trace_t hit;
 			Ray_t ray;
 			ray.Init(from + Vector(0, 0, traceLift), to + Vector(0, 0, traceLift));
 			enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &solids, &hit);
-			return hit.startsolid ? 1.0f : CtxWallFraction(hit); // inside: that corner says nothing
+			return hit.startsolid ? 0.0f : CtxWallFraction(hit);
 		};
 		auto dangerAt = [&](float yaw) {
 			const Vector dir = YawDir(yaw);
 			float frac = traceFrac(origin + dir * reach);
-			for (const float s : {-1.0f, 1.0f})
+			for (int ci = 0; ci < 2; ++ci)
 			{
-				const Vector corner = origin + hullDir * 150.0f + hullLeft * (s * (halfWidth - 20.0f));
-				frac = (std::min)(frac, traceFrom(corner, corner + dir * reach));
+				const float intoBlockedSide = (dir.x * hullLeft.x + dir.y * hullLeft.y) * cornerSigns[ci];
+				if (cornerBlocked[ci])
+				{
+					if (intoBlockedSide >= -0.15f)
+						frac = 0.0f;
+					else
+					{
+						const Vector inset = origin + hullDir * 60.0f;
+						frac = (std::min)(frac, traceFrom(inset, inset + dir * reach));
+					}
+				}
+				else
+				{
+					frac = (std::min)(frac, traceFrom(cornerPts[ci], cornerPts[ci] + dir * reach));
+				}
 			}
 			return 1.0f - frac;
 		};
+		const float headingDangerNow = dangerAt(heading);
+		headingObstacleClose = headingDangerNow > 0.62f;
 		// Tight passage detected ahead by the cached route scan (above): line up early onto its axis
 		// and actively brake if arriving off-axis or off-centre.
 		float want = chosen;
@@ -1141,61 +1294,69 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 		const float toGate = Dist2D(origin, gate);
 		const bool atPassage = v.ctxNarrow && toGate < CS::kPassagePreview;
 		atPassageNow = atPassage;
-		if (atPassage)
+		if (target == nullptr)
 		{
-			const float entryYaw = CS::EntryAim(origin.x, origin.y, gate.x, gate.y, v.ctxAxis, TurnRadius(chassis, speed));
-			// The corner traces still guard the blended heading. Keep following the route on
-			// earlier segments if the line onto the passage axis cuts through a blind corner.
-			if (v.ctxGateRouteIndex == v.routeIndex || dangerAt(entryYaw) < CS::kDesiredSafe)
-				want = CS::BlendPassageAim(chosen, entryYaw, toGate);
-			const CS::TurnProfile passProfile = CS::ProfileForChassis(chassis);
-			const float passCap = CS::PassageApproachSpeed(origin.x, origin.y, heading, gate.x, gate.y, v.ctxAxis,
-				v.ctxGateFree, passProfile, precisionBraking ? passProfile.brakeDecel : CS::kBrakeDecel);
-			if (passCap > 0.0f)
-				curveSpeed = curveSpeed > 0.0f ? (std::min)(curveSpeed, passCap) : passCap;
-			// Fallback throttle moderation if already close and misaligned.
-			const float off = std::fabs(NormalizeYaw(want - heading));
-			if (off > 25.0f && toGate < 300.0f + speed * 0.8f)
-				throttle = (std::min)(throttle, speed > 250.0f ? 0.0f : 0.5f);
+			if (atPassage)
+			{
+				const float entryYaw = CS::EntryAim(origin.x, origin.y, gate.x, gate.y, v.ctxAxis, TurnRadius(chassis, speed));
+				// The corner traces still guard the blended heading. Keep following the route on
+				// earlier segments if the line onto the passage axis cuts through a blind corner.
+				if (v.ctxGateRouteIndex == v.routeIndex || dangerAt(entryYaw) < CS::kDesiredSafe)
+					want = CS::BlendPassageAim(chosen, entryYaw, toGate);
+				const CS::TurnProfile passProfile = CS::ProfileForChassis(chassis);
+				const float passCap = CS::PassageApproachSpeed(origin.x, origin.y, heading, gate.x, gate.y, v.ctxAxis,
+					v.ctxGateFree, passProfile, precisionBraking ? passProfile.brakeDecel : CS::kBrakeDecel);
+				if (passCap > 0.0f)
+					curveSpeed = curveSpeed > 0.0f ? (std::min)(curveSpeed, passCap) : passCap;
+				// Fallback throttle moderation if already close and misaligned.
+				const float off = std::fabs(NormalizeYaw(want - heading));
+				if (off > 25.0f && toGate < 300.0f + speed * 0.8f)
+					throttle = (std::min)(throttle, speed > 250.0f ? 0.0f : 0.5f);
+			}
+			// Only at tight passages (or when heading directly into an imminent prop/pillar obstacle):
+			// in open ground the route already bends around buildings.
+			if (!atPassage && !headingObstacleClose)
+			{
+				v.ctxSlot = -2;
+				v.ctxHasPrev = false;
+			}
+			else if (now >= v.ctxNextEval)
+			{
+				v.ctxNextEval = now + 0.1f;
+				const float wantDanger = dangerAt(want);
+				const bool headingHazard = std::fabs(NormalizeYaw(want - heading)) > 15.0f &&
+					headingDangerNow >= CS::kDesiredSafe;
+				CS::Result r;
+				if (wantDanger < CS::kDesiredSafe && !headingHazard)
+					r.yaw = want;
+				else
+				{
+					float danger[CS::kSlots];
+					for (int i = 0; i < CS::kSlots; ++i)
+						danger[i] = std::fabs(CS::SlotOffset(i)) <= CS::kForwardLimit ? dangerAt(CS::SlotYaw(heading, i)) : 1.0f;
+					r = CS::Choose(heading, want, danger, (std::max)(wantDanger, headingHazard ? headingDangerNow : 0.0f),
+						v.ctxHasPrev, v.ctxPrevYaw);
+				}
+				v.ctxYaw = r.blocked ? chosen : r.yaw;
+				v.ctxSlot = r.blocked ? -2 : r.slot;
+				if (now >= v.ctxNextLog)
+				{
+					v.ctxNextLog = now + 0.25f;
+					RCBOT_DIAG("[RCBOT2] vehicle ctx-steer userid=%d veh=%d pos=(%.0f %.0f) heading=%.0f route_yaw=%.0f want=%.0f "
+						"yaw=%.0f slot=%d danger=%.2f h_danger=%.2f narrow=%d gate_free=%.0f axis=%.0f to_gate=%.0f speed=%.0f\n",
+						userId, v.vehicleIndex, origin.x, origin.y, heading, chosen, want, v.ctxYaw, v.ctxSlot, wantDanger,
+						headingDangerNow, v.ctxNarrow ? 1 : 0, v.ctxGateFree, v.ctxAxis, toGate, speed);
+				}
+			}
+			if (v.ctxSlot != -2 && SafeHeading(origin, v.ctxYaw, lookAhead))
+			{
+				chosen = v.ctxYaw;
+				v.ctxPrevYaw = chosen;
+				v.ctxHasPrev = true;
+			}
 		}
-		// Only at tight passages: in open ground the route already bends around buildings, and slot
-		// scoring against them pushed drivers off it (crossroads A/B 20261127-105737: 55 reversals vs 25).
-		if (!atPassage)
-		{
-			v.ctxSlot = -2;
+		else
 			v.ctxHasPrev = false;
-		}
-		else if (now >= v.ctxNextEval)
-		{
-			v.ctxNextEval = now + 0.1f;
-			const float wantDanger = dangerAt(want);
-			CS::Result r;
-			if (wantDanger < CS::kDesiredSafe)
-				r.yaw = want;
-			else
-			{
-				float danger[CS::kSlots];
-				for (int i = 0; i < CS::kSlots; ++i)
-					danger[i] = std::fabs(CS::SlotOffset(i)) <= CS::kForwardLimit ? dangerAt(CS::SlotYaw(heading, i)) : 1.0f;
-				r = CS::Choose(heading, want, danger, wantDanger, v.ctxHasPrev, v.ctxPrevYaw);
-			}
-			v.ctxYaw = r.blocked ? chosen : r.yaw;
-			v.ctxSlot = r.blocked ? -2 : r.slot;
-			if (now >= v.ctxNextLog)
-			{
-				v.ctxNextLog = now + 0.25f;
-				RCBOT_DIAG("[RCBOT2] vehicle ctx-steer userid=%d veh=%d pos=(%.0f %.0f) heading=%.0f route_yaw=%.0f want=%.0f "
-					"yaw=%.0f slot=%d danger=%.2f narrow=%d gate_free=%.0f axis=%.0f to_gate=%.0f speed=%.0f\n", userId, v.vehicleIndex,
-					origin.x, origin.y, heading, chosen, want, v.ctxYaw, v.ctxSlot, wantDanger, v.ctxNarrow ? 1 : 0,
-					v.ctxGateFree, v.ctxAxis, toGate, speed);
-			}
-		}
-		if (v.ctxSlot != -2 && SafeHeading(origin, v.ctxYaw, lookAhead))
-		{
-			chosen = v.ctxYaw;
-			v.ctxPrevYaw = chosen;
-			v.ctxHasPrev = true;
-		}
 	}
 	else
 		v.ctxHasPrev = false;
@@ -1446,17 +1607,42 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 	// light tank, AFV, APC, jeep), forwardmove exactly 0, speed <= 20 mph.
 	pivots = chassis == 3 || chassis == 4 || chassis == 5 || chassis == 11 || chassis == 12 ||
 		chassis == 13;
-	const float pivotMinErr = (v.retreating && v.padInside) ? 75.0f : 50.0f;
-	if (pivots && std::fabs(err) > pivotMinErr)
+	const float basePivotMinErr = (v.retreating && v.padInside) ? 75.0f : 50.0f;
+	const float pivotMinErr = EmpiresVehicleCorridor::EffectivePivotMinErrDeg(
+		basePivotMinErr, now < v.corridorReverse.postReverseAlignUntil, atPassageNow, headingObstacleClose);
+	if (pivots && !v.retreatCorridor.active && std::fabs(err) > pivotMinErr)
 	{
 		side = err > 0.0f ? -kMaxMove : kMaxMove;
 		forward = forwardSpeed > 150.0f ? -kMaxMove * 0.6f : forwardSpeed < -150.0f ? kMaxMove * 0.6f : 0.0f;
 	}
-	approachingHold = rcbot_empires_vehicle_hold_brake.GetBool() && holdArrive > 0.0f &&
-		target == nullptr && !v.commanderCV && !v.retreating && !v.padInside && !lawlietHold &&
-		!v.billNye && !applyManeuver;
-	const float toHold = approachingHold ? Dist2D(origin, holdGoal) : 0.0f;
-	holdBrake = approachingHold && toHold < holdArrive;
+	else if (!pivots && !v.retreatCorridor.active && headingObstacleClose && std::fabs(err) > 22.0f && forward > 0.0f)
+	{
+		// Non-pivot chassis (e.g. NF APC approaching east-edge prop_dynamic trees at err=50..69 deg):
+		// brake/moderate forward speed instead of slamming full-throttle straight into the trunk.
+		forward = forwardSpeed > 140.0f ? -kMaxMove * 0.45f : (std::min)(forward, kMaxMove * 0.35f);
+	}
+	EmpiresVehiclePushContract::PushHoldStateInput holdIn;
+	holdIn.goalKind = v.goalKind;
+	holdIn.goalValid = v.goalValid;
+	holdIn.pushHoldKnown = v.pushHoldKnown;
+	holdIn.holdBrakeEnabled = rcbot_empires_vehicle_hold_brake.GetBool();
+	holdIn.escalateEnabled = rcbot_empires_vehicle_push_hold_escalate.GetBool();
+	holdIn.hasTarget = (target != nullptr);
+	holdIn.commanderCV = v.commanderCV;
+	holdIn.retreating = v.retreating;
+	holdIn.padInside = v.padInside;
+	holdIn.lawlietHold = lawlietHold;
+	holdIn.billNye = v.billNye;
+	holdIn.applyManeuver = applyManeuver;
+	holdIn.crowdedFallback = v.pushHoldState.crowdedFallback;
+	holdIn.speed = speed;
+	holdIn.holdArriveOverride = holdArrive;
+	holdIn.distToHoldGoal = Dist2D(origin, holdGoal);
+	const EmpiresVehiclePushContract::PushHoldStateResult holdRes =
+		EmpiresVehiclePushContract::EvaluatePushHoldState(holdIn);
+	approachingHold = holdRes.approachingHold;
+	const float toHold = approachingHold ? holdIn.distToHoldGoal : 0.0f;
+	holdBrake = holdRes.holdBrake;
 
 	// Vehicles that cannot pivot: from a slow start facing away they crept forward at 0.4
 	// throttle (CV: stuck-reverse every hunt start, run 155839), or toward an edge while
@@ -1635,7 +1821,7 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 	if (v.billNye && targetIsVehicle && !v.ramming && goalDistance < 1500.0f && forwardSpeed > 550.0f)
 		forward = -kMaxMove;
 	// Heading toward an edge: no creeping on (brake from 60 u/s, run 170711), unless backing up.
-	if ((!found || (!headingSafe && forwardSpeed > 60.0f)) && v.cvBackUntil == 0.0f)
+	if ((!found || (!headingSafe && forwardSpeed > 60.0f)) && v.cvBackUntil == 0.0f && !v.retreatCorridor.active)
 	{
 		forward = -kMaxMove; // brake hard (reverse throttle brakes first)
 		if (forwardSpeed < -80.0f)
@@ -1650,7 +1836,8 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 		}
 	}
 
-	haltedByEdge = !headingSafe && !v.billNye && !pivots && forward >= 0.0f && v.cvBackUntil == 0.0f;
+	haltedByEdge = !headingSafe && !v.billNye && !pivots && forward >= 0.0f && v.cvBackUntil == 0.0f &&
+		!v.retreatCorridor.active;
 	if (haltedByEdge)
 	{
 		// Never creep or coast downhill toward a cliff/water edge while waiting for the next back-turn.
@@ -1665,75 +1852,54 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 		else if (forwardSpeed > 260.0f)
 			forward = 0.0f;
 	}
-	// TODO 21 / 3.16b: Column spacing & unidirectional moving-leader gate queue yield.
-	// On open road ease off/brake when rolling behind a friendly vehicle; at a tight passage
-	// yield up to 6 s behind a same-direction moving leader so trailing tanks do not ram and
-	// trigger mutual stuck-reverses (never yields to stationary/empty or opposing vehicles).
+	// Etappe B2 (V3): Unified friendly vehicle encounter contract — preserves strict leader
+	// right-of-way in same-direction columns (including slow/pivoting leaders in dev_gate) and
+	// enforces strict asymmetric total order (1 winner, 1 reverse-lateral yielder) on head-on
+	// or crossing encounters (including retreating vehicles).
 	friendlyAheadClose = false;
 	ctx.gateQueueYielding = false;
-	if (rcbot_empires_vehicle_spread_push.GetBool() && !v.commanderCV && !v.billNye && !v.retreating &&
-		!lawlietHold && !holdBrake && !facing && v.exitUntil <= 0.0f && forward > 0.0f)
+	if (rcbot_empires_vehicle_spread_push.GetBool() && !v.commanderCV && !v.billNye &&
+		!lawlietHold && !holdBrake && !facing && v.exitUntil <= 0.0f &&
+		!v.retreatCorridor.active && now >= v.reverseUntil)
 	{
-		const Vector fwdDir = YawDir(heading);
+		int peerIdx = -1;
 		float nearestAhead = 1.0e9f;
-		bool movingLeaderAtGate = false;
-		for (int oi = gpGlobals->maxClients + 1; oi < gpGlobals->maxEntities; ++oi)
-		{
-			if (oi == v.vehicleIndex)
-				continue;
-			edict_t* oe = engine->PEntityOfEntIndex(oi);
-			if (!IsClass(oe, "emp_vehicle") ||
-				EmpiresVehicleReadInt(this, oe, "m_iTeamNum", -1) != team ||
-				!EmpiresVehicleAlive(this, oe))
-				continue;
-			Vector rel = CBotGlobals::entityOrigin(oe) - origin;
-			rel.z = 0.0f;
-			const float d = rel.Length2D();
-			if (d < 1.0f || d >= 500.0f)
-				continue;
-			const float fwdDot = (rel.x * fwdDir.x + rel.y * fwdDir.y) / d;
-			if (fwdDot > 0.85f && d < nearestAhead)
-				nearestAhead = d;
-			if (atPassageNow && !movingLeaderAtGate && now >= v.gateQueueYieldCooldownUntil && d < 440.0f && fwdDot > 0.85f)
-			{
-				Vector oVel(0, 0, 0);
-				CClassInterface::getVelocity(oe, &oVel);
-				const float oSpeed = oVel.Length2D();
-				float alignDot = 0.0f;
-				if (oSpeed > 35.0f)
-				{
-					alignDot = (oVel.x * fwdDir.x + oVel.y * fwdDir.y) / oSpeed;
-				}
-				const float yieldedFor = v.gateQueueYieldSince > 0.0f ? (now - v.gateQueueYieldSince) : 0.0f;
-				if (EmpiresContextSteer::ShouldYieldAtGateQueue(atPassageNow, d, fwdDot, alignDot, oSpeed, yieldedFor))
-					movingLeaderAtGate = true;
-			}
-		}
-		if (movingLeaderAtGate)
+		const EmpiresVehicleQuarantine::EncounterAction encAct =
+			evaluateFriendlyVehicleEncounter(ctx, false, &peerIdx, &nearestAhead);
+		if (encAct.suppressStuckTimer)
 		{
 			if (v.gateQueueYieldSince <= 0.0f)
 				v.gateQueueYieldSince = now;
 			ctx.gateQueueYielding = true;
-			friendlyAheadClose = true;
-			forward = forwardSpeed > 40.0f ? -kMaxMove * 0.45f : 0.0f;
 		}
 		else
 		{
-			if (v.gateQueueYieldSince > 0.0f)
+			v.gateQueueYieldSince = 0.0f;
+		}
+		if (encAct.overrideControls)
+		{
+			friendlyAheadClose = true;
+			forward = encAct.forwardMove;
+			if (encAct.kind == EmpiresVehicleQuarantine::EncounterActionKind::YIELDER_REVERSE_LATERAL ||
+				encAct.kind == EmpiresVehicleQuarantine::EncounterActionKind::YIELDER_HOLD_ASIDE)
 			{
-				if (now - v.gateQueueYieldSince >= EmpiresContextSteer::kGateQueueYieldMaxSeconds)
-					v.gateQueueYieldCooldownUntil = now + EmpiresContextSteer::kGateQueueYieldCooldown;
-				v.gateQueueYieldSince = 0.0f;
+				side = encAct.sideMove;
 			}
-			if (forwardSpeed > 60.0f)
-			{
-				if (nearestAhead < 500.0f)
-					friendlyAheadClose = true;
-				if (nearestAhead < 260.0f)
-					forward = -kMaxMove * 0.45f;
-				else if (nearestAhead < 380.0f && forwardSpeed > 180.0f)
-					forward = 0.0f;
-			}
+		}
+		else if (encAct.kind == EmpiresVehicleQuarantine::EncounterActionKind::WINNER_PROCEED)
+		{
+			friendlyAheadClose = nearestAhead < 500.0f;
+			if (encAct.speedCap > 0.0f && forward > 0.0f && forwardSpeed > encAct.speedCap)
+				forward = forwardSpeed > encAct.speedCap + 80.0f ? -kMaxMove * 0.4f : 0.0f;
+		}
+		else if (forward > 0.0f && forwardSpeed > 60.0f)
+		{
+			if (nearestAhead < 500.0f)
+				friendlyAheadClose = true;
+			if (nearestAhead < 260.0f)
+				forward = -kMaxMove * 0.45f;
+			else if (nearestAhead < 380.0f && forwardSpeed > 180.0f)
+				forward = 0.0f;
 		}
 	}
 	else
@@ -1767,10 +1933,99 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 			forward = 0.0f;
 	}
 
-	// Wave 3 (Task 3): Initial reverse disengage from combat — back up ~320 HU while keeping
-	// the stronger front armor aimed toward the threat before turning around for the pad.
+	// Wave 3 (Task 3) & Etappe B2 (V1): Reverse disengage and controlled Reverse-Retreat out
+	// of tight gate/corridor throats along the retreat route until turn clearance is restored.
+	MeasureVehicleSideClearance(vehicle, origin, heading, 420.0f, ctx.sideClearLeft, ctx.sideClearRight);
+	{
+		edict_t* ownVf = nullptr;
+		Vector ownVfOrigin;
+		int ownVfTeam = -1;
+		const bool inOwnBay = v.exitUntil > 0.0f ||
+			(findEmpiresVehicleFactory(team, ownVf, ownVfOrigin, ownVfTeam) &&
+			 IsNearFactoryBay(ownVf, origin, 400.0f));
+		const float distToGateNow = v.ctxNarrow ? Dist2D(origin, v.ctxGatePoint) : 9999.0f;
+		ctx.inTightCorridorNow = EmpiresVehicleRetreat::IsInTightGateOrCorridor(
+			atPassageNow, v.ctxNarrow, distToGateNow, v.width, ctx.sideClearLeft, ctx.sideClearRight, inOwnBay);
+	}
 	retreatReversing = false;
-	if (v.retreating && v.retreatReverseUntil > 0.0f && !v.padInside && !v.parkValid && !lawlietDrive)
+	if (v.retreating && !v.commanderCV && !v.padInside && !v.parkValid && !lawlietDrive && !v.billNye)
+	{
+		const bool rearLineClearNow = rearSafe &&
+			DriveLineClear(origin, origin + YawDir(heading + 180.0f) * 180.0f, v.width * 0.45f, vehicle);
+		if (!v.retreatCorridor.active && v.retreatReverseUntil <= 0.0f &&
+			EmpiresVehicleRetreat::ShouldStartReverseRetreat(v.retreatCorridor, now, v.retreating,
+				v.commanderCV, v.padInside, v.parkValid, false, ctx.inTightCorridorNow,
+				NormalizeYaw(chosen - heading), rearSafe, rearLineClearNow))
+		{
+			EmpiresVehicleRetreat::StartReverseRetreat(v.retreatCorridor, now, origin.x, origin.y, false);
+			RCBOT_DIAG("[RCBOT2] vehicle reverse-retreat start userid=%d veh=%d trigger=tight-corridor "
+				"pos=(%.0f %.0f) err=%.0f clr=(%.0f %.0f)\n",
+				userId, v.vehicleIndex, origin.x, origin.y, NormalizeYaw(chosen - heading),
+				ctx.sideClearLeft, ctx.sideClearRight);
+		}
+		if (v.retreatCorridor.active)
+		{
+			// Pick a retreat corridor lookahead point 240..420 HU ahead on v.route.
+			Vector rearTarget = driveTo;
+			if (onRoute && v.routeIndex < v.route.size())
+			{
+				rearTarget = v.route[v.routeIndex];
+				float acc = Dist2D(origin, rearTarget);
+				for (std::size_t ri = v.routeIndex + 1; ri < v.route.size() && acc < 260.0f; ++ri)
+				{
+					acc += Dist2D(v.route[ri - 1], v.route[ri]);
+					rearTarget = v.route[ri];
+					if (acc >= 420.0f)
+						break;
+				}
+			}
+			EmpiresVehicleRetreat::ReverseRetreatStepInput rIn;
+			rIn.now = now;
+			rIn.posX = origin.x;
+			rIn.posY = origin.y;
+			rIn.headingDeg = heading;
+			rIn.forwardSpeed = forwardSpeed;
+			rIn.maxMove = kMaxMove;
+			rIn.rearTargetX = rearTarget.x;
+			rIn.rearTargetY = rearTarget.y;
+			rIn.routeYawErrDeg = NormalizeYaw(chosen - heading);
+			rIn.vehicleWidth = v.width;
+			rIn.chassisMinTurnRadius = EmpiresContextSteer::ProfileForChassis(chassis).minRadius;
+			rIn.leftClear = ctx.sideClearLeft;
+			rIn.rightClear = ctx.sideClearRight;
+			rIn.inTightGate = ctx.inTightCorridorNow;
+			rIn.retreating = v.retreating;
+			rIn.arrivedAtGoal = arrive > 0.0f && goalDistance < arrive;
+			rIn.rearSafe = rearSafe;
+			rIn.rearLineClear = rearLineClearNow;
+			const EmpiresVehicleRetreat::ReverseRetreatStepResult rRes =
+				EmpiresVehicleRetreat::StepReverseRetreat(v.retreatCorridor, rIn);
+			if (rRes.keepActive)
+			{
+				retreatReversing = true;
+				forward = rRes.forwardMove;
+				side = rRes.sideMove;
+				v.slowSince = 0.0f;
+			}
+			else
+			{
+				RCBOT_DIAG("[RCBOT2] vehicle reverse-retreat end userid=%d veh=%d dist=%.0f reason=%s\n",
+					userId, v.vehicleIndex, rRes.backedDist,
+					EmpiresVehicleRetreat::ReverseEndReasonName(rRes.endReason));
+				if (rRes.escalate)
+					RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle stage=1 reason=reverse-retreat-blocked "
+						"userid=%d veh=%d dist=%.0f end=%s pos=(%.0f %.0f)\n",
+						userId, v.vehicleIndex, rRes.backedDist,
+						EmpiresVehicleRetreat::ReverseEndReasonName(rRes.endReason), origin.x, origin.y);
+				v.nextReplan = 0.0f;
+			}
+		}
+	}
+	else if (v.retreatCorridor.active)
+	{
+		v.retreatCorridor.active = false;
+	}
+	if (!retreatReversing && v.retreating && v.retreatReverseUntil > 0.0f && !v.padInside && !v.parkValid && !lawlietDrive)
 	{
 		const float backedDist = Dist2D(origin, v.retreatReverseStart);
 		const bool rearClear = rearSafe &&
@@ -1866,8 +2121,11 @@ void CBotEmpires::tickEmpiresVehicleControls(EmpiresVehicleTickContext& ctx)
 		buttons |= 0x08000000;
 		side = 0.0f;
 	}
-	if (v.retreating && forward == 0.0f && std::fabs(forwardSpeed) < 120.0f)
-		buttons |= 0x08000000; // parked for repairs
+	const bool arrivedAtRepairGoal = ctx.arrive > 0.0f && ctx.goalDistance < ctx.arrive &&
+		(v.padInside || (v.homeParkValid && v.padStation <= 0 && v.crateIndex < 0));
+	if (EmpiresVehicleRetreat::ShouldApplyRetreatHandbrake(v.retreating, v.parkValid, ctx.ammoWaiting,
+		arrivedAtRepairGoal, ctx.retreatReversing, forward, side, forwardSpeed))
+		buttons |= 0x08000000; // parked for repairs (never during mid-route Neutral-Turn pivots!)
 	if (holdBrake && std::fabs(forwardSpeed) < 120.0f)
 		buttons |= 0x08000000; // holding at the stand
 	if (v.cvArrived)

@@ -868,6 +868,71 @@ inline float ScoreSiteDriveGoalCandidate(const SiteDriveGoalCandidate& in)
 	return 1000.0f + in.dotTowardCv * 300.0f - distErr * 0.25f - in.maxRingDrop * 2.0f +
 		(in.minRingNormalZ - 0.85f) * 400.0f;
 }
+
+// Etappe B1 (1/3): Honest NO_SPOT rejection diagnosis for commander placement.
+// Ensures reason=no-clear-exit is emitted ONLY when at least one candidate actually
+// reached the directed exit check and failed (exitSkipped > 0), preserving the true
+// primary rejection reason (search-empty, factory-reserve, drive-lane, building-gap).
+enum class NoSpotReason
+{
+	None = 0,
+	SearchEmpty,
+	NoClearExit,
+	FactoryReserve,
+	DriveLane,
+	BuildingGap,
+};
+
+struct NoSpotRejectionInput
+{
+	bool directedBuilding = false;
+	bool laneFree = false;
+	bool haveFirst = false;
+	bool haveExitValid = false;
+	bool fallbackInReserve = false;
+	bool fallbackBlocksLane = false;
+	int reserveSkipped = 0;
+	int gapSkipped = 0;
+	int laneSkipped = 0;
+	int exitSkipped = 0;
+};
+
+inline const char* NoSpotReasonName(NoSpotReason reason)
+{
+	switch (reason)
+	{
+	case NoSpotReason::SearchEmpty: return "search-empty";
+	case NoSpotReason::NoClearExit: return "no-clear-exit";
+	case NoSpotReason::FactoryReserve: return "factory-reserve";
+	case NoSpotReason::DriveLane: return "drive-lane";
+	case NoSpotReason::BuildingGap: return "building-gap";
+	default: return "none";
+	}
+}
+
+inline NoSpotReason ClassifyNoSpotRejection(const NoSpotRejectionInput& in)
+{
+	if (in.laneFree)
+		return NoSpotReason::None;
+	if (!in.haveFirst)
+		return NoSpotReason::SearchEmpty;
+	if (in.directedBuilding && !in.haveExitValid && in.exitSkipped > 0)
+		return NoSpotReason::NoClearExit;
+	if (in.fallbackInReserve)
+		return NoSpotReason::FactoryReserve;
+	if (in.fallbackBlocksLane)
+		return NoSpotReason::DriveLane;
+	if (in.directedBuilding && !in.haveExitValid)
+	{
+		if (in.laneSkipped > 0)
+			return NoSpotReason::DriveLane;
+		if (in.gapSkipped > 0)
+			return NoSpotReason::BuildingGap;
+		if (in.reserveSkipped > 0)
+			return NoSpotReason::FactoryReserve;
+	}
+	return NoSpotReason::None;
+}
 }
 
 #endif

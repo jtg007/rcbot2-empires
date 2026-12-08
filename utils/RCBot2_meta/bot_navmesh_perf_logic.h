@@ -63,6 +63,17 @@ inline float DetourLocalCeiling(const float localFloorZ, const float spawnCeilin
 inline float DetourCoarseStep() { return 32.0f; }
 inline float DetourFineStep() { return 8.0f; }
 
+// When inside a building whose floor slab blocks localFloorZ and whose doorway lintel blocks
+// localCeil (e.g. NF barracks: floor +16, lintel +112 -> valid standing Z in [+16..+39], while
+// localCeil - localFloorZ == 32), step with a finer interval so the open doorway band is not skipped.
+inline float DetourInsideFallbackStep(const float localFloorZ, const float localCeil)
+{
+	const float span = localCeil - localFloorZ;
+	if (span <= DetourCoarseStep() + 0.1f)
+		return DetourFineStep();
+	return DetourCoarseStep() * 0.5f;
+}
+
 // Early termination for PlanDetourFast when target lies inside the padded building box.
 // Replaces the old 0-heuristic full-grid Dijkstra flood with guided A* that stops once
 // it reaches the target (non-solid) or the closest reachable building perimeter (solid).
