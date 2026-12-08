@@ -38,8 +38,17 @@ void TestSnapshotClassificationAndTracker()
 	Expect(ClassifyEntityClass("emp_eng_crate") == SnapshotCategory::Crate, "ammo crate");
 	Expect(ClassifyEntityClass("prop_dynamic") == SnapshotCategory::PropDynamic, "prop_dynamic");
 	Expect(ClassifyEntityClass("func_vehicleclip") == SnapshotCategory::VehicleClip, "func_vehicleclip");
+	Expect(ClassifyEntityClass("func_movelinear") == SnapshotCategory::MovableGate, "func_movelinear is MovableGate");
+	Expect(ClassifyEntityClass("func_door") == SnapshotCategory::MovableGate, "func_door is MovableGate");
+	Expect(ClassifyEntityClass("func_door_rotating") == SnapshotCategory::MovableGate, "func_door_rotating is MovableGate");
+	Expect(ClassifyEntityClass("func_brush") == SnapshotCategory::MovableGate, "func_brush classified as MovableGate candidate");
+	Expect(ClassifyEntityClass("emp_eng_map_brush") == SnapshotCategory::MapWall, "emp_eng_map_brush is MapWall");
 	Expect(ClassifyEntityClass("env_sprite") == SnapshotCategory::None, "env_sprite ignored");
 	Expect(ClassifyEntityClass(nullptr) == SnapshotCategory::None, "nullptr ignored");
+	Expect(IsLockGateBrushName("be_east_gate_lock"), "gate lock brush matches");
+	Expect(IsLockGateBrushName("DoorBlocker_1"), "case-insensitive door/block brush matches");
+	Expect(!IsLockGateBrushName("bridge_abutment"), "ordinary func_brush is not a lock gate");
+	Expect(!IsLockGateBrushName(nullptr), "nullptr targetname is not a lock gate");
 
 	TickSnapshotTracker tr;
 	Expect(tr.NeedsRefresh(100), "initial tick needs refresh");
@@ -236,6 +245,192 @@ void TestRepairAimAndVehicleLookaheadCaches()
 	Expect(!lc.Matches(50.05f, 1000.0f, 2000.0f, 0.0f, -178.0f, 5, 20),
 		"vehicle lookahead cache invalidates when routeIndex changes");
 }
+
+void TestOccupiedEpochCacheEquivalenceAndLru()
+{
+	using namespace EmpiresPerf;
+
+	struct SyntheticArea
+	{
+		unsigned id;
+		float cx, cy, cz;
+	};
+	std::vector<SyntheticArea> areas;
+	unsigned nextId = 1;
+	for (int gx = 0; gx < 24; ++gx)
+		for (int gy = 0; gy < 24; ++gy)
+			areas.push_back({ nextId++, gx * 64.0f, gy * 64.0f, 0.0f });
+
+	struct SynthBox
+	{
+		int entIndex;
+		int serial;
+		float mnX, mnY, mnZ;
+		float mxX, mxY, mxZ;
+		int solidFlags;
+	};
+
+	auto computeBoxEntry = [&](const SynthBox& b, const int tightHalf, const bool forVehicle) -> ObstacleAreaEntry {
+		ObstacleAreaEntry e;
+		const float nearMargin = static_cast<float>(tightHalf) + 64.0f;
+		for (const SyntheticArea& a : areas)
+		{
+			const bool inNarrow = a.cx >= b.mnX - 16.0f && a.cx <= b.mxX + 16.0f &&
+				a.cy >= b.mnY - 16.0f && a.cy <= b.mxY + 16.0f;
+			const bool inWide = a.cx >= b.mnX - static_cast<float>(tightHalf) &&
+				a.cx <= b.mxX + static_cast<float>(tightHalf) &&
+				a.cy >= b.mnY - static_cast<float>(tightHalf) &&
+				a.cy <= b.mxY + static_cast<float>(tightHalf);
+			if (inNarrow)
+				e.narrow.push_back({ a.id, a.cx, a.cy, a.cz });
+			else if (inWide)
+				e.wide.push_back({ a.id, a.cx, a.cy, a.cz });
+			else if (forVehicle &&
+				a.cx >= b.mnX - nearMargin && a.cx <= b.mxX + nearMargin &&
+				a.cy >= b.mnY - nearMargin && a.cy <= b.mxY + nearMargin)
+			{
+				e.nearIds.push_back(a.id);
+			}
+		}
+		return e;
+	};
+
+	// Boxes 0 and 1 are within 16 HU (merged into 1 connected group); box 2 sits across a narrow
+	// gap (~140 HU) from box 1 so areas between them MUST trigger hotCost gap penalties.
+	std::vector<SynthBox> world = {
+		{ 301, 1, 200.0f, 200.0f, 0.0f, 300.0f, 300.0f, 96.0f, 0 },
+		{ 302, 2, 310.0f, 200.0f, 0.0f, 410.0f, 300.0f, 96.0f, 0 }, // 10 HU from box 0 -> same group
+		{ 303, 3, 550.0f, 200.0f, 0.0f, 650.0f, 300.0f, 96.0f, 0 }, // 140 HU from box 1 -> distinct group (gap!)
+		{ 304, 4, 900.0f, 700.0f, 0.0f, 1020.0f, 820.0f, 96.0f, 0 },
+	};
+
+	IncrementalObstacleCache boxCache;
+	OccupiedEpochCache epochCache;
+
+	auto runAndCompare = [&](const int tightHalf, const bool forVehicle, const bool wantGaps,
+		const unsigned startId, const unsigned goalId,
+		const float fromX, const float fromY, const float toX, const float toY,
+		const bool startBoxedIn, const float keepOutNearEnds, bool* outEpochHit)
+	{
+		// Build legacy ground truth directly (no epoch cache).
+		std::set<unsigned> legacyOcc;
+		std::set<unsigned> legacyGap;
+		const float keepOutSq = keepOutNearEnds * keepOutNearEnds;
+		std::vector<ObstacleAreaEntry> legEntries;
+		legEntries.reserve(world.size());
+		for (const SynthBox& b : world)
+			legEntries.push_back(computeBoxEntry(b, tightHalf, forVehicle));
+		for (const ObstacleAreaEntry& e : legEntries)
+		{
+			for (const CachedAreaHit& h : e.narrow)
+				if (h.areaId != startId && h.areaId != goalId)
+					legacyOcc.insert(h.areaId);
+			for (const CachedAreaHit& h : e.wide)
+			{
+				if (h.areaId == startId || h.areaId == goalId)
+					continue;
+				const float dFrom = (h.cx - fromX) * (h.cx - fromX) + (h.cy - fromY) * (h.cy - fromY);
+				const float dTo = (h.cx - toX) * (h.cx - toX) + (h.cy - toY) * (h.cy - toY);
+				const bool nearEnd = (startBoxedIn && dFrom < keepOutSq) || (dTo < keepOutSq);
+				if (!nearEnd)
+					legacyOcc.insert(h.areaId);
+			}
+		}
+		if (forVehicle && wantGaps && world.size() >= 2)
+		{
+			std::vector<int> grp(world.size());
+			for (std::size_t a = 0; a < world.size(); ++a) grp[a] = static_cast<int>(a);
+			for (std::size_t a = 0; a < world.size(); ++a)
+				for (std::size_t b = a + 1; b < world.size(); ++b)
+					if (world[a].mnX <= world[b].mxX + 16.0f && world[b].mnX <= world[a].mxX + 16.0f &&
+						world[a].mnY <= world[b].mxY + 16.0f && world[b].mnY <= world[a].mxY + 16.0f)
+					{
+						const int fromG = grp[b], toG = grp[a];
+						for (int& g : grp) if (g == fromG) g = toG;
+					}
+			std::unordered_map<unsigned, int> firstG;
+			for (std::size_t a = 0; a < world.size(); ++a)
+				for (const unsigned id : legEntries[a].nearIds)
+				{
+					if (id == startId || id == goalId || legacyOcc.count(id) != 0)
+						continue;
+					auto it = firstG.find(id);
+					if (it == firstG.end())
+						firstG.emplace(id, grp[a]);
+					else if (it->second != grp[a])
+						legacyGap.insert(id);
+				}
+		}
+
+		// Build via OccupiedEpochCache + StampOccupiedEpochEntry.
+		std::vector<OccupiedEpochBoxInput> inputs;
+		inputs.reserve(world.size());
+		for (const SynthBox& b : world)
+		{
+			OccupiedEpochBoxInput in;
+			in.key = ObstacleCacheKey::Make(b.entIndex, b.serial, b.mnX, b.mnY, b.mnZ,
+				b.mxX, b.mxY, b.mxZ, b.solidFlags, static_cast<float>(tightHalf));
+			in.minsX = b.mnX; in.minsY = b.mnY; in.maxsX = b.mxX; in.maxsY = b.mxY;
+			inputs.push_back(in);
+		}
+		bool epochHit = false;
+		const OccupiedEpochEntry& entry = epochCache.GetOrBuild(
+			inputs, tightHalf, forVehicle, forVehicle && wantGaps,
+			[&](const std::size_t idx) -> const ObstacleAreaEntry& {
+				return boxCache.GetOrCompute(inputs[idx].key, [&]() {
+					return computeBoxEntry(world[idx], tightHalf, forVehicle);
+				});
+			},
+			&epochHit);
+		if (outEpochHit != nullptr)
+			*outEpochHit = epochHit;
+
+		std::set<unsigned> cachedOcc;
+		std::set<unsigned> cachedGap;
+		StampOccupiedEpochEntry(entry, startId, goalId, fromX, fromY, toX, toY,
+			startBoxedIn, keepOutNearEnds, forVehicle && wantGaps,
+			[&](const unsigned id) { cachedOcc.insert(id); },
+			[&](const unsigned id) { return cachedOcc.count(id) != 0; },
+			[&](const unsigned id) { cachedGap.insert(id); });
+
+		Expect(cachedOcc == legacyOcc, "OccupiedEpochCache occupied set matches legacy 100%");
+		Expect(cachedGap == legacyGap, "OccupiedEpochCache gap hotCost set matches legacy 100%");
+		return !cachedGap.empty();
+	};
+
+	// First build without gaps, then upgrade same epoch to include gaps -> must match legacy & find gaps.
+	bool hit = false;
+	runAndCompare(96, true, false, 1, 500, 100.0f, 100.0f, 580.0f, 250.0f, false, 200.0f, &hit);
+	Expect(!hit, "first epoch lookup is a miss");
+	const bool foundGaps = runAndCompare(96, true, true, 1, 500, 100.0f, 100.0f, 1200.0f, 1200.0f, false, 200.0f, &hit);
+	Expect(!hit, "upgrading entry with gap data counts as miss once");
+	Expect(foundGaps, "true inter-group gap between boxes (0,1) and box 2 is detected");
+
+	// Different query endpoints + startBoxedIn on unchanged world -> MUST be epoch HIT!
+	runAndCompare(96, true, true, 10, 200, 260.0f, 250.0f, 950.0f, 750.0f, true, 240.0f, &hit);
+	Expect(hit, "changed start/goal/startBoxedIn reuses cached epoch with 0 divergence");
+
+	// Cycle 5 vehicle widths (64, 80, 96, 112, 128) across 4 rounds -> 4 new misses, then 100% hits (no LRU thrash).
+	const int widths[5] = { 64, 80, 96, 112, 128 };
+	const std::uint64_t missesBefore = epochCache.Misses();
+	for (int round = 0; round < 4; ++round)
+	{
+		for (int w : widths)
+		{
+			runAndCompare(w, true, true, 1, 500, 100.0f, 100.0f, 1200.0f, 1200.0f, false, 200.0f, &hit);
+			if (round >= 1)
+				Expect(hit, "multi-width vehicle LRU hits on repeated rounds without thrashing");
+		}
+	}
+	Expect(epochCache.Misses() == missesBefore + 4, "exact 4 misses for 4 unseen vehicle widths");
+
+	// Mutate box 2 (moves away, breaking gap) -> automatic cache miss & exact updated result.
+	world[2].mnX = 1200.0f;
+	world[2].mxX = 1300.0f;
+	const bool gapsAfterMove = runAndCompare(96, true, true, 1, 500, 100.0f, 100.0f, 1200.0f, 1200.0f, false, 200.0f, &hit);
+	Expect(!hit, "obstacle movement invalidates epoch signature cleanly");
+	Expect(!gapsAfterMove, "moving box 2 away clears gap penalty (boxes 0+1 remain 1 merged group)");
+}
 } // namespace
 
 int main()
@@ -244,6 +439,7 @@ int main()
 	TestIncrementalObstacleCacheEquivalence();
 	TestFrameHeavyBudget();
 	TestRepairAimAndVehicleLookaheadCaches();
+	TestOccupiedEpochCacheEquivalenceAndLru();
 
 	if (g_failures > 0)
 	{

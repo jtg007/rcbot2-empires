@@ -62,11 +62,16 @@ struct EmpiresSnapshotWall
 	const char* className = nullptr;
 	int team = -1;
 	int health = 0;
+	int maxHealth = 0;
 	bool isMapWall = false;
+	bool isMapBrush = false;
 	bool isBuiltMapWall = false;
+	bool fullyBuilt = false;
+	bool noDraw = false;
 	bool solid = false;
 	int solidFlags = 0;
 	float height = 0.0f;
+	char targetName[64] = {};
 	Vector origin = Vector(0.0f, 0.0f, 0.0f);
 	Vector worldMins = Vector(0.0f, 0.0f, 0.0f);
 	Vector worldMaxs = Vector(0.0f, 0.0f, 0.0f);
@@ -168,6 +173,7 @@ struct EmpiresWorldSnapshot
 	std::vector<EmpiresSnapshotBox> physboxes;
 	std::vector<EmpiresSnapshotBox> propDynamics;
 	std::vector<EmpiresSnapshotBox> vehicleClips;
+	std::vector<EmpiresSnapshotBox> movableGates;
 	std::vector<EmpiresSnapshotPlayer> players;
 };
 

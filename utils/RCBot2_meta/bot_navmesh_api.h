@@ -117,6 +117,12 @@ int BlockSteepBrushEdges(edict_t *brush, const Vector &mins, const Vector &maxs,
 // dam ramps or as_escort bridges before an engineer builds them), while leaving flat road
 // areas under unbuilt Crossroads gate ramps open.
 int BlockUnsupportedBrushEdges(const Vector &mins, const Vector &maxs, float seconds, bool learned = false);
+// Etappe B3: Tracks unbuilt emp_eng_map_brush entities currently blocking unsupported navmesh
+// areas and immediately unblocks timed edges + bumps BlockGeneration() when one finishes building.
+void SetMapBrushUnbuiltBlocked(int entIndex, bool blocked);
+bool IsMapBrushUnbuiltBlocked(int entIndex);
+int ClearTimedBlocksInBox(const Vector &mins, const Vector &maxs);
+void NotifyMapBrushBuilt(edict_t *brush);
 // Team-only no-go circle (2D), e.g. a hostile turret's range: routes of that team's
 // bots never enter an area whose centre lies inside it (leaving it stays allowed).
 // radius <= 0 clears it. Cleared with the map.

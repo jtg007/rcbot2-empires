@@ -223,6 +223,9 @@ bool AreaDeepWater(CNavArea* area)
 	return AreaWaterDepth(area) >= 64.0f;
 }
 
+// Etappe B3: Unbuilt emp_eng_map_brush entity indices currently blocking unsupported nav areas.
+std::unordered_set<int> s_mapBrushUnbuiltBlocked;
+
 unsigned s_blockGeneration = 0;
 
 unsigned BlockGeneration()
@@ -721,6 +724,78 @@ int BlockUnsupportedBrushEdges(const Vector &mins, const Vector &maxs, const flo
 	return count;
 }
 
+void SetMapBrushUnbuiltBlocked(const int entIndex, const bool blocked)
+{
+	if (entIndex <= 0)
+		return;
+	if (blocked)
+		s_mapBrushUnbuiltBlocked.insert(entIndex);
+	else
+		s_mapBrushUnbuiltBlocked.erase(entIndex);
+}
+
+bool IsMapBrushUnbuiltBlocked(const int entIndex)
+{
+	return entIndex > 0 && s_mapBrushUnbuiltBlocked.count(entIndex) != 0;
+}
+
+int ClearTimedBlocksInBox(const Vector &mins, const Vector &maxs)
+{
+	if (!IsLoaded())
+		return 0;
+	std::unordered_set<unsigned> boxAreas;
+	FOR_EACH_VEC(TheNavAreas, i)
+	{
+		CNavArea *area = TheNavAreas[i];
+		if (area == nullptr)
+			continue;
+		const Vector &nw = area->GetCorner(NORTH_WEST);
+		const Vector &se = area->GetCorner(SOUTH_EAST);
+		if (se.x < mins.x || nw.x > maxs.x || se.y < mins.y || nw.y > maxs.y)
+			continue;
+		const float cz = area->GetCenter().z;
+		if (cz < mins.z - 64.0f || cz > maxs.z + 64.0f)
+			continue;
+		boxAreas.insert(area->GetID());
+	}
+	int cleared = 0;
+	if (!boxAreas.empty())
+	{
+		for (auto it = s_timedBlockedEdges.begin(); it != s_timedBlockedEdges.end(); )
+		{
+			if (boxAreas.count(it->first.first) != 0 || boxAreas.count(it->first.second) != 0)
+			{
+				it = s_timedBlockedEdges.erase(it);
+				++cleared;
+			}
+			else
+			{
+				++it;
+			}
+		}
+	}
+	if (cleared > 0)
+		++s_blockGeneration;
+	return cleared;
+}
+
+void NotifyMapBrushBuilt(edict_t *brush)
+{
+	if (brush == nullptr || brush->IsFree() || engine == nullptr)
+		return;
+	const int entIndex = engine->IndexOfEdict(brush);
+	const bool wasUnbuiltBlocked = s_mapBrushUnbuiltBlocked.erase(entIndex) > 0;
+	int cleared = 0;
+	if (ICollideable *col = brush->GetCollideable())
+	{
+		Vector mins, maxs;
+		col->WorldSpaceSurroundingBounds(&mins, &maxs);
+		cleared = ClearTimedBlocksInBox(mins - Vector(32.0f, 32.0f, 32.0f), maxs + Vector(32.0f, 32.0f, 32.0f));
+	}
+	if (wasUnbuiltBlocked && cleared == 0)
+		++s_blockGeneration;
+}
+
 int BlockEdgesThroughBox(const Vector &mins, const Vector &maxs, const float seconds, const bool learned,
 	const Vector *keepEscapeFrom, const int keepFromArea, const bool infantryOnly)
 {
@@ -951,6 +1026,7 @@ void ClearBlockedEdges()
 	s_infantryBlockedEdges.clear();
 	s_infantryPermanentBlockedEdges.clear();
 	s_vehicleBlockedEdges.clear();
+	s_mapBrushUnbuiltBlocked.clear();
 	s_waterDepthVec.clear();
 	s_areaInclineVec.clear();
 	s_vehicleNarrowByBucket.clear();
@@ -1584,16 +1660,7 @@ bool IsSolidMovableGateForVehicle(edict_t* edict, const char* name)
 		const datamap_t* map = base != nullptr ? CBaseEntity_GetDataDescMap(base) : nullptr;
 		const unsigned offset = map != nullptr ? UTIL_FindInDataMap(map, "m_iName") : 0;
 		const char* tn = offset != 0 ? *reinterpret_cast<const char* const*>(reinterpret_cast<char*>(base) + offset) : nullptr;
-		if (tn != nullptr && tn[0] != '\0')
-		{
-			char buf[128] = {};
-			size_t n = 0;
-			for (; tn[n] != '\0' && n + 1 < sizeof(buf); ++n)
-				buf[n] = static_cast<char>(std::tolower(static_cast<unsigned char>(tn[n])));
-			buf[n] = '\0';
-			isLockBrush = std::strstr(buf, "lock") != nullptr || std::strstr(buf, "gate") != nullptr ||
-				std::strstr(buf, "door") != nullptr || std::strstr(buf, "block") != nullptr;
-		}
+		isLockBrush = EmpiresPerf::IsLockGateBrushName(tn);
 	}
 	if (!isGateDoor && !isLockBrush)
 		return false;
@@ -1709,26 +1776,19 @@ std::vector<BuildingBox> CollectSolidBuildings(const edict_t* drivenVehicle = nu
 				boxes.push_back(box);
 				++props;
 			}
-			// Movable map gates/doors/lock brushes (e.g. emp_dmz) for vehicle pathing.
-			for (int index = gpGlobals->maxClients + 1; index < gpGlobals->maxEntities; ++index)
+			// Movable map gates/doors/lock brushes (e.g. emp_dmz) from the per-tick world snapshot.
+			for (const EmpiresSnapshotBox& mg : snap.movableGates)
 			{
-				edict_t* ge = engine->PEntityOfEntIndex(index);
-				if (ge == nullptr || ge->IsFree() || ge == drivenVehicle)
-					continue;
-				const char* gname = ge->GetClassName();
-				if (!IsSolidMovableGateForVehicle(ge, gname))
-					continue;
-				ICollideable* col = ge->GetCollideable();
-				IServerEntity* se = ge->GetIServerEntity();
-				if (col == nullptr || se == nullptr)
+				if (mg.handle == nullptr || mg.edict == drivenVehicle)
 					continue;
 				BuildingBox box;
-				box.handle = se;
-				box.className = gname;
-				box.entIndex = index;
-				box.serial = static_cast<int>(ge->m_NetworkSerialNumber);
-				box.solidFlags = col->GetSolidFlags();
-				col->WorldSpaceSurroundingBounds(&box.mins, &box.maxs);
+				box.handle = mg.handle;
+				box.className = mg.className;
+				box.entIndex = mg.entIndex;
+				box.serial = mg.serial;
+				box.solidFlags = mg.solidFlags;
+				box.mins = mg.worldMins;
+				box.maxs = mg.worldMaxs;
 				boxes.push_back(box);
 			}
 		}
@@ -4332,7 +4392,6 @@ std::unordered_set<unsigned> AreasUnderBuildingsLegacy(const std::vector<Buildin
 // legacy scan skips the latter within 400 units of the route ends). Map change or a new mesh clears the cache.
 namespace
 {
-	struct OccupiedAreaHit { unsigned id; Vector center; };
 	struct OccupiedBoxKey
 	{
 		const void* handle;
@@ -4348,15 +4407,10 @@ namespace
 			return half < o.half;
 		}
 	};
-	struct OccupiedBoxEntry
-	{
-		std::vector<OccupiedAreaHit> narrow; // blocked for the 16-unit hull
-		std::vector<OccupiedAreaHit> wide;   // clear for 16, blocked for the vehicle hull
-		std::vector<unsigned> nearIds;       // drivable, centre within half width + kGapBand (TODO 28 gap test)
-	};
 	constexpr float kGapBand = 150.0f;
-	std::map<OccupiedBoxKey, OccupiedBoxEntry> s_occupiedCache;
+	std::map<OccupiedBoxKey, EmpiresPerf::ObstacleAreaEntry> s_occupiedCache;
 	EmpiresPerf::IncrementalObstacleCache s_incrementalObstacleCache;
+	EmpiresPerf::OccupiedEpochCache s_occupiedEpochCache;
 	std::string s_occupiedCacheMap;
 	int s_occupiedCacheAreas = -1;
 
@@ -4453,7 +4507,7 @@ namespace
 		});
 	}
 
-	const OccupiedBoxEntry& OccupiedAreasForBox(const BuildingBox& box, float tightHalf)
+	const EmpiresPerf::ObstacleAreaEntry& OccupiedAreasForBox(const BuildingBox& box, float tightHalf)
 	{
 		OccupiedBoxKey key;
 		key.handle = box.handle;
@@ -4466,7 +4520,7 @@ namespace
 			return found->second;
 		if (s_occupiedCache.size() > 1024)
 			s_occupiedCache.clear(); // moving commander vehicles leave stale keys behind
-		OccupiedBoxEntry& entry = s_occupiedCache[key];
+		EmpiresPerf::ObstacleAreaEntry& entry = s_occupiedCache[key];
 		FOR_EACH_VEC(TheNavAreas, i)
 		{
 			CNavArea* area = TheNavAreas[i];
@@ -4484,12 +4538,12 @@ namespace
 			const Vector probe(center.x, center.y, center.z + 12.0f);
 			g_detourHalf = 16.0f;
 			if (!HullClearOfBuilding(probe, probe, box))
-				entry.narrow.push_back({ area->GetID(), center });
+				entry.narrow.push_back({ area->GetID(), center.x, center.y, center.z });
 			else
 			{
 				g_detourHalf = tightHalf;
 				if (!HullClearOfBuilding(probe, probe, box))
-					entry.wide.push_back({ area->GetID(), center });
+					entry.wide.push_back({ area->GetID(), center.x, center.y, center.z });
 				else
 					entry.nearIds.push_back(area->GetID());
 			}
@@ -4497,29 +4551,100 @@ namespace
 		}
 		return entry;
 	}
+
+	inline bool IsFlatOccupiedArea(const unsigned areaId)
+	{
+		return static_cast<std::size_t>(areaId) < s_vehOccupiedGen.size() &&
+			s_vehOccupiedGen[areaId] == s_vehOccupiedEpoch;
+	}
+
+	inline void StampFlatOccupiedArea(const unsigned areaId)
+	{
+		if (static_cast<std::size_t>(areaId) >= s_vehOccupiedGen.size())
+			s_vehOccupiedGen.resize(static_cast<std::size_t>(areaId) + 256u, 0u);
+		s_vehOccupiedGen[areaId] = s_vehOccupiedEpoch;
+	}
 }
 
-std::unordered_set<unsigned> AreasUnderBuildings(const edict_t* drivenVehicle, const Vector& from, const Vector& to,
-	const CNavArea* startArea, unsigned goalId, float vehicleHalf, std::unordered_set<unsigned>* gapAreas = nullptr)
+// Etappe B3: Epoch-cached AreasUnderBuildings stamped directly into the flat generation
+// array (s_vehOccupiedGen/s_vehOccupiedEpoch) and hotCost without per-call hash-set
+// allocations, N-box map lookups, or O(B^2) gap union-find while the solid obstacle set
+// is unchanged. Mode 0 retains the legacy scan; mode >= 2 verifies 0 divergence vs legacy.
+std::size_t StampAreasUnderBuildingsFlat(const edict_t* drivenVehicle, const Vector& from, const Vector& to,
+	const CNavArea* startArea, unsigned goalId, float vehicleHalf, float gapCost,
+	std::unordered_map<unsigned, float>& hotCost)
 {
 	EmpiresCpuProfile::Scope cpuScope(EmpiresCpuProfile::Subsystem::WallWreckDetour);
+	if (++s_vehOccupiedEpoch == 0)
+	{
+		std::fill(s_vehOccupiedGen.begin(), s_vehOccupiedGen.end(), 0u);
+		s_vehOccupiedEpoch = 1;
+	}
 	const std::vector<BuildingBox> boxes = CollectSolidBuildings(drivenVehicle);
+	if (boxes.empty())
+		return 0;
 	const int mode = rcbot_empires_nav_occupied_cache.GetInt();
-	if (mode <= 0 || boxes.empty())
-		return AreasUnderBuildingsLegacy(boxes, from, to, startArea, goalId, vehicleHalf);
+	if (mode <= 0)
+	{
+		const std::unordered_set<unsigned> legacy =
+			AreasUnderBuildingsLegacy(boxes, from, to, startArea, goalId, vehicleHalf);
+		for (unsigned id : legacy)
+			StampFlatOccupiedArea(id);
+		return legacy.size();
+	}
 	const char* map = gpGlobals != nullptr ? STRING(gpGlobals->mapname) : nullptr;
 	if (map == nullptr || s_occupiedCacheMap != map || s_occupiedCacheAreas != TheNavAreas.Count())
 	{
 		s_occupiedCache.clear();
 		s_incrementalObstacleCache.Clear();
+		s_occupiedEpochCache.Clear();
 		s_occupiedCacheMap = map != nullptr ? map : "";
 		s_occupiedCacheAreas = TheNavAreas.Count();
 	}
-	const bool useIncremental = rcbot_empires_nav_wall_wreck_cache.GetBool();
-	if (useIncremental)
-		s_incrementalObstacleCache.BeginEpoch();
 	constexpr float kKeepOutNearEnds = 400.0f;
 	const float tightHalf = (std::max)(16.0f, vehicleHalf);
+	const int tightHalfInt = static_cast<int>(tightHalf);
+	const bool forVehicle = drivenVehicle != nullptr;
+	const bool wantGaps = gapCost > 0.0f && boxes.size() >= 2;
+	const bool useIncremental = rcbot_empires_nav_wall_wreck_cache.GetBool();
+
+	std::vector<EmpiresPerf::OccupiedEpochBoxInput> epochBoxes;
+	epochBoxes.reserve(boxes.size());
+	for (const BuildingBox& box : boxes)
+	{
+		EmpiresPerf::OccupiedEpochBoxInput in;
+		in.key = EmpiresPerf::ObstacleCacheKey::Make(
+			box.entIndex, box.serial,
+			box.mins.x, box.mins.y, box.mins.z,
+			box.maxs.x, box.maxs.y, box.maxs.z,
+			box.solidFlags, tightHalf);
+		in.minsX = box.mins.x;
+		in.minsY = box.mins.y;
+		in.maxsX = box.maxs.x;
+		in.maxsY = box.maxs.y;
+		epochBoxes.push_back(in);
+	}
+
+	bool epochHit = false;
+	bool incrementalBegun = false;
+	const EmpiresPerf::OccupiedEpochEntry& epochEntry = s_occupiedEpochCache.GetOrBuild(
+		epochBoxes, tightHalfInt, forVehicle, wantGaps,
+		[&](const std::size_t idx) -> const EmpiresPerf::ObstacleAreaEntry& {
+			if (useIncremental)
+			{
+				if (!incrementalBegun)
+				{
+					s_incrementalObstacleCache.BeginEpoch();
+					incrementalBegun = true;
+				}
+				return IncrementalOccupiedAreasForBox(boxes[idx], tightHalf);
+			}
+			return OccupiedAreasForBox(boxes[idx], tightHalf);
+		},
+		&epochHit);
+	if (incrementalBegun)
+		s_incrementalObstacleCache.PruneStale(64);
+
 	const unsigned startId = startArea->GetID();
 	bool startBoxedIn = false;
 	{
@@ -4533,93 +4658,30 @@ std::unordered_set<unsigned> AreasUnderBuildings(const edict_t* drivenVehicle, c
 			}
 		g_detourHalf = 16.0f;
 	}
-	std::unordered_set<unsigned> occupied;
-	for (const BuildingBox& box : boxes)
-	{
-		if (useIncremental)
-		{
-			const EmpiresPerf::ObstacleAreaEntry& entry = IncrementalOccupiedAreasForBox(box, tightHalf);
-			for (const EmpiresPerf::CachedAreaHit& hit : entry.narrow)
-				if (hit.areaId != startId && hit.areaId != goalId)
-					occupied.insert(hit.areaId);
-			for (const EmpiresPerf::CachedAreaHit& hit : entry.wide)
-			{
-				if (hit.areaId == startId || hit.areaId == goalId)
-					continue;
-				const Vector hc(hit.cx, hit.cy, hit.cz);
-				const bool nearEnd = (startBoxedIn && (hc - from).Length2D() < kKeepOutNearEnds) ||
-					(hc - to).Length2D() < kKeepOutNearEnds;
-				if (!nearEnd)
-					occupied.insert(hit.areaId);
-			}
-		}
-		else
-		{
-			const OccupiedBoxEntry& entry = OccupiedAreasForBox(box, tightHalf);
-			for (const OccupiedAreaHit& hit : entry.narrow)
-				if (hit.id != startId && hit.id != goalId)
-					occupied.insert(hit.id);
-			for (const OccupiedAreaHit& hit : entry.wide)
-			{
-				if (hit.id == startId || hit.id == goalId)
-					continue;
-				const bool nearEnd = (startBoxedIn && (hit.center - from).Length2D() < kKeepOutNearEnds) ||
-					(hit.center - to).Length2D() < kKeepOutNearEnds;
-				if (!nearEnd)
-					occupied.insert(hit.id);
-			}
-		}
-	}
-	if (useIncremental)
-		s_incrementalObstacleCache.PruneStale(32);
-	// TODO 28 (user 29.11., screenshot playtest 184942: vehicles bunched between CV, barracks and hangar): an
-	// area near two different buildings is a gap. A building and its own vehicle physbox overlap and count as
-	// one (boxes that touch within 16 units share a group).
-	if (gapAreas != nullptr && boxes.size() >= 2)
-	{
-		std::vector<int> group(boxes.size());
-		for (std::size_t a = 0; a < boxes.size(); ++a)
-			group[a] = static_cast<int>(a);
-		std::function<int(int)> root = [&](int x) { return group[x] == x ? x : (group[x] = root(group[x])); };
-		for (std::size_t a = 0; a < boxes.size(); ++a)
-			for (std::size_t b = a + 1; b < boxes.size(); ++b)
-				if (boxes[a].mins.x <= boxes[b].maxs.x + 16.0f && boxes[b].mins.x <= boxes[a].maxs.x + 16.0f &&
-					boxes[a].mins.y <= boxes[b].maxs.y + 16.0f && boxes[b].mins.y <= boxes[a].maxs.y + 16.0f)
-					group[root(static_cast<int>(a))] = root(static_cast<int>(b));
-		std::unordered_map<unsigned, int> firstGroup;
-		for (std::size_t a = 0; a < boxes.size(); ++a)
-		{
-			const int g = root(static_cast<int>(a));
-			const std::vector<unsigned>& nearIds = useIncremental ?
-				IncrementalOccupiedAreasForBox(boxes[a], tightHalf).nearIds :
-				OccupiedAreasForBox(boxes[a], tightHalf).nearIds;
-			for (unsigned id : nearIds)
-			{
-				if (id == startId || id == goalId || occupied.count(id) != 0)
-					continue;
-				auto it = firstGroup.find(id);
-				if (it == firstGroup.end())
-					firstGroup.emplace(id, g);
-				else if (it->second != g)
-					gapAreas->insert(id);
-			}
-		}
-	}
+
+	const std::size_t occupiedCount = EmpiresPerf::StampOccupiedEpochEntry(
+		epochEntry, startId, goalId, from.x, from.y, to.x, to.y,
+		startBoxedIn, kKeepOutNearEnds, wantGaps,
+		[](const unsigned id) { StampFlatOccupiedArea(id); },
+		[](const unsigned id) { return IsFlatOccupiedArea(id); },
+		[&](const unsigned id) { hotCost[id] += gapCost; });
+
 	if (mode >= 2)
 	{
-		const std::unordered_set<unsigned> legacy = AreasUnderBuildingsLegacy(boxes, from, to, startArea, goalId, vehicleHalf);
+		const std::unordered_set<unsigned> legacy =
+			AreasUnderBuildingsLegacy(boxes, from, to, startArea, goalId, vehicleHalf);
 		std::size_t missing = 0;
-		std::size_t extra = 0;
 		for (unsigned id : legacy)
-			if (occupied.count(id) == 0)
+			if (!IsFlatOccupiedArea(id))
 				++missing;
-		for (unsigned id : occupied)
-			if (legacy.count(id) == 0)
-				++extra;
-		RCBOT_DIAG("[RCBOT2] vehicle-nav occupied-verify cached=%zu legacy=%zu missing=%zu extra=%zu boxes=%zu cache=%zu\n",
-			occupied.size(), legacy.size(), missing, extra, boxes.size(), s_occupiedCache.size());
+		const std::size_t matched = legacy.size() - missing;
+		const std::size_t extra = occupiedCount >= matched ? (occupiedCount - matched) : 0;
+		RCBOT_DIAG("[RCBOT2] vehicle-nav occupied-verify cached=%zu legacy=%zu missing=%zu extra=%zu boxes=%zu epoch_hit=%d epoch_hits=%llu epoch_misses=%llu\n",
+			occupiedCount, legacy.size(), missing, extra, boxes.size(), epochHit ? 1 : 0,
+			static_cast<unsigned long long>(s_occupiedEpochCache.Hits()),
+			static_cast<unsigned long long>(s_occupiedEpochCache.Misses()));
 	}
-	return occupied;
+	return occupiedCount;
 }
 
 // Exits of the start area whose first route leg (vehicle position to the portal point, as BuildVehiclePath
@@ -5181,14 +5243,11 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 	const std::vector<BuildingBox> clips = CollectVehicleClips();
 	CNavArea *closestArea = nullptr;
 	const auto occupiedStarted = std::chrono::steady_clock::now();
-	std::unordered_set<unsigned> gapAreas;
-	const float gapCost = drivenVehicle != nullptr ? rcbot_empires_vehicle_gap_cost.GetFloat() : 0.0f;
-	const std::unordered_set<unsigned> occupied = AreasUnderBuildings(drivenVehicle, from, to, startArea,
-		goalArea->GetID(), width * 0.5f, gapCost > 0.0f ? &gapAreas : nullptr);
 	// TODO 28 hot zones (user 29.11.): passable but poor places for a vehicle cost extra, never block.
 	std::unordered_map<unsigned, float> hotCost;
-	for (unsigned id : gapAreas)
-		hotCost[id] += gapCost;
+	const float gapCost = drivenVehicle != nullptr ? rcbot_empires_vehicle_gap_cost.GetFloat() : 0.0f;
+	const std::size_t occupiedCount = StampAreasUnderBuildingsFlat(drivenVehicle, from, to, startArea,
+		goalArea->GetID(), width * 0.5f, gapCost, hotCost);
 	const float clutterCost = drivenVehicle != nullptr ? rcbot_empires_vehicle_clutter_cost.GetFloat() : 0.0f;
 	if (clutterCost > 0.0f)
 		for (const auto& entry : StaticClutterCounts(width * 0.5f))
@@ -5253,8 +5312,8 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 	} hotScope(hotCost.empty() ? nullptr : &hotCost);
 	const auto occupiedMicros = std::chrono::duration_cast<std::chrono::microseconds>(
 		std::chrono::steady_clock::now() - occupiedStarted).count();
-	if (!occupied.empty() && drivenVehicle != nullptr)
-		RCBOT_DIAG("[RCBOT2] vehicle-nav occupied-areas=%zu us=%lld\n", occupied.size(), static_cast<long long>(occupiedMicros));
+	if (occupiedCount > 0 && drivenVehicle != nullptr)
+		RCBOT_DIAG("[RCBOT2] vehicle-nav occupied-areas=%zu us=%lld\n", occupiedCount, static_cast<long long>(occupiedMicros));
 	const std::unordered_set<unsigned> blockedStartExits = drivenVehicle != nullptr ?
 		StartExitsThroughBuildings(drivenVehicle, from, startArea, width) : std::unordered_set<unsigned>();
 	// AP 3: AreasUnderBuildings exempts goalId itself, so a target inside a building (e.g.
@@ -5263,11 +5322,11 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 	// passes (25-55 ms spikes in Crossroads 24b 20261206-202500).
 	bool snappedOutOfOccupied = false;
 	Vector astarTarget = to;
-	if (startArea != goalArea && !occupied.empty())
+	if (startArea != goalArea && occupiedCount > 0)
 	{
 		const auto areaCanEnterGoal = [&](const CNavArea* pred, const CNavArea* dest)
 		{
-			if (pred == nullptr || dest == nullptr || occupied.count(pred->GetID()) != 0)
+			if (pred == nullptr || dest == nullptr || IsFlatOccupiedArea(pred->GetID()))
 				return false;
 			if ((pred->GetAttributes() & (NAV_MESH_CROUCH | NAV_MESH_JUMP)) != 0)
 				return false;
@@ -5322,7 +5381,7 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 							continue;
 						if ((nb->GetCenter() - to).Length2D() > 650.0f)
 							continue;
-						if (occupied.count(nb->GetID()) == 0)
+						if (!IsFlatOccupiedArea(nb->GetID()))
 						{
 							if ((nb->GetAttributes() & (NAV_MESH_CROUCH | NAV_MESH_JUMP)) == 0)
 							{
@@ -5374,23 +5433,8 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 		return false;
 	};
 
-	// Stamp flat generation arrays once per BuildVehiclePath so VehicleNavMeshCost does
-	// O(1) L1-cache array loads instead of unordered_set/unordered_map hashing on every edge.
-	const bool useFlatOccupied = !occupied.empty();
-	if (useFlatOccupied)
-	{
-		if (++s_vehOccupiedEpoch == 0)
-		{
-			std::fill(s_vehOccupiedGen.begin(), s_vehOccupiedGen.end(), 0u);
-			s_vehOccupiedEpoch = 1;
-		}
-		for (unsigned id : occupied)
-		{
-			if (static_cast<std::size_t>(id) >= s_vehOccupiedGen.size())
-				s_vehOccupiedGen.resize(static_cast<std::size_t>(id) + 256u, 0u);
-			s_vehOccupiedGen[id] = s_vehOccupiedEpoch;
-		}
-	}
+	// Occupied areas are already stamped directly into s_vehOccupiedGen by StampAreasUnderBuildingsFlat().
+	const bool useFlatOccupied = occupiedCount > 0;
 	const bool useFlatHot = !hotCost.empty();
 	if (useFlatHot)
 	{
@@ -5420,7 +5464,7 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 	// actually encountered a strict-narrow block do we fall back to Pass 2 (soft narrow penalties).
 	if (!blockedStartExits.empty())
 	{
-		VehicleNavMeshCost cost1(width, maxWaterDepth, clips, &occupied,
+		VehicleNavMeshCost cost1(width, maxWaterDepth, clips, nullptr,
 			startArea, &blockedStartExits, true, from, astarTarget, useFlatOccupied, useFlatHot);
 		++passesRun;
 		full = NavAreaBuildPathHeap(startArea, goalArea, &astarTarget, cost1, &closestArea) && closestArea == goalArea;
@@ -5430,7 +5474,7 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 	if (!full && (blockedStartExits.empty() ||
 		RCBotNavPerf::ShouldRetryWithoutStartBlocks(true, anyBlockedStartExitUnvisited())))
 	{
-		VehicleNavMeshCost cost2(width, maxWaterDepth, clips, &occupied,
+		VehicleNavMeshCost cost2(width, maxWaterDepth, clips, nullptr,
 			startArea, nullptr, true, from, astarTarget, useFlatOccupied, useFlatHot);
 		++passesRun;
 		full = NavAreaBuildPathHeap(startArea, goalArea, &astarTarget, cost2, &closestArea) && closestArea == goalArea;
@@ -5442,7 +5486,7 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 	{
 		if (!blockedStartExits.empty())
 		{
-			VehicleNavMeshCost cost3(width, maxWaterDepth, clips, &occupied,
+			VehicleNavMeshCost cost3(width, maxWaterDepth, clips, nullptr,
 				startArea, &blockedStartExits, false, from, astarTarget, useFlatOccupied, useFlatHot);
 			++passesRun;
 			full = NavAreaBuildPathHeap(startArea, goalArea, &astarTarget, cost3, &closestArea) && closestArea == goalArea;
@@ -5452,7 +5496,7 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 		if (!full && (blockedStartExits.empty() ||
 			RCBotNavPerf::ShouldRetryWithoutStartBlocks(true, anyBlockedStartExitUnvisited())))
 		{
-			VehicleNavMeshCost cost4(width, maxWaterDepth, clips, &occupied,
+			VehicleNavMeshCost cost4(width, maxWaterDepth, clips, nullptr,
 				startArea, nullptr, false, from, astarTarget, useFlatOccupied, useFlatHot);
 			++passesRun;
 			full = NavAreaBuildPathHeap(startArea, goalArea, &astarTarget, cost4, &closestArea) && closestArea == goalArea;
@@ -5841,6 +5885,7 @@ void ResetWave5NavCaches()
 	s_unreachableRegions.clear();
 	s_occupiedCache.clear();
 	s_incrementalObstacleCache.Clear();
+	s_occupiedEpochCache.Clear();
 	s_occupiedCacheMap.clear();
 	s_occupiedCacheAreas = -1;
 	s_navAreaGrid.clear();

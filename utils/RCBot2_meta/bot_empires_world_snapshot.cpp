@@ -220,6 +220,7 @@ void RefreshWorldSnapshot(const int currentTick)
 	g_snapshot.vehicles.clear();
 	g_snapshot.crates.clear();
 	g_snapshot.physboxes.clear();
+	g_snapshot.movableGates.clear();
 	g_snapshot.players.clear();
 	if (slowRefresh)
 	{
@@ -353,6 +354,7 @@ void RefreshWorldSnapshot(const int currentTick)
 			w.className = cls;
 			w.origin = CBotGlobals::entityOrigin(e);
 			w.isMapWall = (cat == EmpiresPerf::SnapshotCategory::MapWall);
+			w.isMapBrush = w.isMapWall && std::strcmp(cls, "emp_eng_map_brush") == 0;
 			w.isBuiltMapWall = w.isMapWall && RCBotNavMesh::IsBuiltEmpiresMapObject(e);
 			int wTeam = CClassInterface::getTeam(e);
 			if (wTeam != EMP_TEAM_NF && wTeam != EMP_TEAM_BE)
@@ -360,11 +362,42 @@ void RefreshWorldSnapshot(const int currentTick)
 			w.team = wTeam;
 			if (!EmpiresPropCache::ReadEntityInt(e, "m_iHealth", w.health))
 				w.health = 0;
+			if (!EmpiresPropCache::ReadEntityInt(e, "m_iMaxHealth", w.maxHealth))
+				w.maxHealth = 0;
+			if (w.isMapWall)
+			{
+				bool builtProp = false;
+				if (EmpiresPropCache::ReadEntityBool(e, "m_bFullyBuilt", builtProp))
+					w.fullyBuilt = builtProp || w.isBuiltMapWall;
+				else
+					w.fullyBuilt = w.isBuiltMapWall;
+				CBaseEntity* mapBase = GetBaseEntitySafe(e);
+				if (mapBase != nullptr)
+				{
+					const unsigned fxOff = LookupDataMapOffset(mapBase, "m_fEffects");
+					if (fxOff != 0)
+					{
+						const int fx = *reinterpret_cast<const int*>(
+							reinterpret_cast<const char*>(mapBase) + fxOff);
+						w.noDraw = (fx & 0x20) != 0; // EF_NODRAW
+					}
+					const unsigned nameOff = LookupDataMapOffset(mapBase, "m_iName");
+					if (nameOff != 0)
+					{
+						const char* tn = *reinterpret_cast<const char* const*>(
+							reinterpret_cast<const char*>(mapBase) + nameOff);
+						if (tn != nullptr && tn[0] != '\0')
+							snprintf(w.targetName, sizeof(w.targetName), "%s", tn);
+					}
+				}
+			}
 			if (col != nullptr)
 			{
 				w.solid = col->GetSolid() != SOLID_NONE && (col->GetSolidFlags() & FSOLID_NOT_SOLID) == 0;
 				w.solidFlags = col->GetSolidFlags();
 				col->WorldSpaceSurroundingBounds(&w.worldMins, &w.worldMaxs);
+				if (w.isMapWall)
+					w.origin = (w.worldMins + w.worldMaxs) * 0.5f;
 				const Vector colOrg = col->GetCollisionOrigin();
 				w.height = (std::max)(w.worldMaxs.z - w.worldMins.z, w.worldMaxs.z - colOrg.z);
 				if (!w.isMapWall)
@@ -412,6 +445,14 @@ void RefreshWorldSnapshot(const int currentTick)
 			pt.edict = e;
 			pt.className = cls;
 			pt.origin = CBotGlobals::entityOrigin(e);
+			if (col != nullptr && col->GetCollisionModelIndex() >= 0)
+			{
+				Vector cmins, cmaxs;
+				col->WorldSpaceSurroundingBounds(&cmins, &cmaxs);
+				if (cmins.IsValid() && cmaxs.IsValid() &&
+					cmaxs.x >= cmins.x && cmaxs.y >= cmins.y && cmaxs.z >= cmins.z)
+					pt.origin = (cmins + cmaxs) * 0.5f;
+			}
 			pt.team = CClassInterface::getTeam(e);
 			g_snapshot.capPoints.push_back(pt);
 			break;
@@ -512,6 +553,42 @@ void RefreshWorldSnapshot(const int currentTick)
 				box.origin = col->GetCollisionOrigin();
 				col->WorldSpaceSurroundingBounds(&box.worldMins, &box.worldMaxs);
 				g_snapshot.vehicleClips.push_back(box);
+			}
+			break;
+		}
+		case EmpiresPerf::SnapshotCategory::MovableGate:
+		{
+			if (se == nullptr || col == nullptr || col->GetSolid() == SOLID_NONE ||
+				(col->GetSolidFlags() & FSOLID_NOT_SOLID) != 0)
+				break;
+			bool accept = true;
+			if (std::strcmp(cls, "func_brush") == 0)
+			{
+				accept = false;
+				CBaseEntity* gateBase = GetBaseEntitySafe(e);
+				if (gateBase != nullptr)
+				{
+					const unsigned nameOff = LookupDataMapOffset(gateBase, "m_iName");
+					if (nameOff != 0)
+					{
+						const char* tn = *reinterpret_cast<const char* const*>(
+							reinterpret_cast<const char*>(gateBase) + nameOff);
+						accept = EmpiresPerf::IsLockGateBrushName(tn);
+					}
+				}
+			}
+			if (accept)
+			{
+				EmpiresSnapshotBox box;
+				box.entIndex = i;
+				box.serial = serial;
+				box.edict = e;
+				box.handle = se;
+				box.className = cls;
+				box.solidFlags = col->GetSolidFlags();
+				box.origin = col->GetCollisionOrigin();
+				col->WorldSpaceSurroundingBounds(&box.worldMins, &box.worldMaxs);
+				g_snapshot.movableGates.push_back(box);
 			}
 			break;
 		}
@@ -847,6 +924,7 @@ void EmpiresWorldSnapshotLevelReset()
 	g_snapshot.physboxes.clear();
 	g_snapshot.propDynamics.clear();
 	g_snapshot.vehicleClips.clear();
+	g_snapshot.movableGates.clear();
 	g_snapshot.players.clear();
 	g_heavyBudget.Reset();
 }

@@ -276,15 +276,26 @@ inline bool IsInVehicleLaneExclusion(BuildingSurfaceKind kind, const BuildingObb
 	return false;
 }
 
-inline bool IsStandElevationValid(BuildingSurfaceKind kind, float buildingBaseZ,
+inline bool IsStandElevationValidForSpan(BuildingSurfaceKind kind, float buildingMinZ, float buildingMaxZ,
 	float groundZ, float groundNormalZ, bool inWater)
 {
 	if (inWater || groundNormalZ < kMinStandGroundNormalZ)
 		return false;
-	const float dz = groundZ - buildingBaseZ;
 	if (kind == BuildingSurfaceKind::MapObject)
-		return dz >= -96.0f && dz <= 64.0f;
+	{
+		const float loZ = (std::min)(buildingMinZ, buildingMaxZ);
+		const float hiZ = (std::max)(buildingMinZ, buildingMaxZ);
+		return groundZ >= loZ - 96.0f && groundZ <= hiZ + 64.0f;
+	}
+	const float dz = groundZ - buildingMinZ;
 	return dz >= -kMaxStandSpotDrop && dz <= kMaxStandSpotRise;
+}
+
+inline bool IsStandElevationValid(BuildingSurfaceKind kind, float buildingBaseZ,
+	float groundZ, float groundNormalZ, bool inWater)
+{
+	return IsStandElevationValidForSpan(kind, buildingBaseZ, buildingBaseZ,
+		groundZ, groundNormalZ, inWater);
 }
 
 inline PerimeterLocation ClassifyPerimeterLocation(const BuildingObb& obb, const Point3D& worldPos)
@@ -483,9 +494,9 @@ inline StandSpotSelectionResult SelectBestSurfaceStandSpot(
 		if (req.kind != BuildingSurfaceKind::MapObject &&
 			IsInsideBuildingFootprint(req.obb, ev.probe.standPos, 16.0f))
 			continue;
-		ev.elevationValid = IsStandElevationValid(
-			req.kind, req.buildingBaseZ, ev.probe.standPos.z,
-			ev.probe.groundNormalZ, ev.probe.inWater);
+		ev.elevationValid = IsStandElevationValidForSpan(
+			req.kind, req.buildingBaseZ, req.obb.originZ + req.obb.maxZ,
+			ev.probe.standPos.z, ev.probe.groundNormalZ, ev.probe.inWater);
 		if (!ev.elevationValid)
 			continue;
 
@@ -1135,8 +1146,8 @@ inline ShelterResolutionResult SelectBestLeewardSurfaceSpot(
 		if (req.kind != BuildingSurfaceKind::MapObject &&
 			IsInsideBuildingFootprint(req.obb, ev.probe.stand.standPos, 16.0f))
 			continue;
-		if (!IsStandElevationValid(req.kind, req.buildingBaseZ, ev.probe.stand.standPos.z,
-				ev.probe.stand.groundNormalZ, ev.probe.stand.inWater))
+		if (!IsStandElevationValidForSpan(req.kind, req.buildingBaseZ, req.obb.originZ + req.obb.maxZ,
+				ev.probe.stand.standPos.z, ev.probe.stand.groundNormalZ, ev.probe.stand.inWater))
 			continue;
 
 		ev.exposureDot = cand.normalWorldX * toThreatX + cand.normalWorldY * toThreatY;

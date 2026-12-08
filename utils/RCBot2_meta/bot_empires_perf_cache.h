@@ -2,10 +2,12 @@
 #define __RCBOT_EMPIRES_PERF_CACHE_H__
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -28,8 +30,22 @@ enum class SnapshotCategory : std::uint8_t
 	Crate,
 	VehiclePhysbox,
 	PropDynamic,
-	VehicleClip
+	VehicleClip,
+	MovableGate
 };
+
+inline bool IsLockGateBrushName(const char* targetName)
+{
+	if (targetName == nullptr || targetName[0] == '\0')
+		return false;
+	char buf[128] = {};
+	std::size_t n = 0;
+	for (; targetName[n] != '\0' && n + 1 < sizeof(buf); ++n)
+		buf[n] = static_cast<char>(std::tolower(static_cast<unsigned char>(targetName[n])));
+	buf[n] = '\0';
+	return std::strstr(buf, "lock") != nullptr || std::strstr(buf, "gate") != nullptr ||
+		std::strstr(buf, "door") != nullptr || std::strstr(buf, "block") != nullptr;
+}
 
 inline SnapshotCategory ClassifyEntityClass(const char* cls)
 {
@@ -55,6 +71,9 @@ inline SnapshotCategory ClassifyEntityClass(const char* cls)
 		return SnapshotCategory::PropDynamic;
 	if (std::strcmp(cls, "func_vehicleclip") == 0)
 		return SnapshotCategory::VehicleClip;
+	if (std::strcmp(cls, "func_movelinear") == 0 || std::strcmp(cls, "func_door") == 0 ||
+		std::strcmp(cls, "func_door_rotating") == 0 || std::strcmp(cls, "func_brush") == 0)
+		return SnapshotCategory::MovableGate;
 	if (std::strncmp(cls, "emp_building_", 13) == 0)
 	{
 		if (std::strstr(cls, "physbox") != nullptr)
@@ -203,9 +222,9 @@ public:
 	}
 
 	// Prune entries not touched for more than maxStaleEpochs (avoids full cache wipes on moving CVs/rebuilt walls).
-	std::size_t PruneStale(const std::uint64_t maxStaleEpochs = 32)
+	std::size_t PruneStale(const std::uint64_t maxStaleEpochs = 64)
 	{
-		if (m_entries.size() <= 512)
+		if (m_entries.size() <= 1024)
 			return 0;
 		std::size_t removed = 0;
 		for (auto it = m_entries.begin(); it != m_entries.end(); )
@@ -247,6 +266,307 @@ private:
 	std::uint64_t m_hits = 0;
 	std::uint64_t m_misses = 0;
 };
+
+// ---------------------------------------------------------------------------
+// 2b. Etappe B3: Composite AreasUnderBuildings Epoch Cache (SDK-free)
+//     Caches the deduplicated union of (narrowIds, wideOnlyHits, rawGapIds)
+//     across the entire solid-obstacle set per (exact obstacle keys, tightHalf,
+//     forVehicle) epoch. Avoids N-box std::map lookups, per-call hash-set
+//     allocations, and O(B^2) gap union-find on every BuildVehiclePath() call
+//     while remaining 100% equivalent to AreasUnderBuildingsLegacy().
+// ---------------------------------------------------------------------------
+struct OccupiedEpochBoxInput
+{
+	ObstacleCacheKey key;
+	float minsX = 0.0f;
+	float minsY = 0.0f;
+	float maxsX = 0.0f;
+	float maxsY = 0.0f;
+};
+
+struct OccupiedEpochEntry
+{
+	std::uint64_t signatureHash = 0;
+	int tightHalf = 16;
+	bool forVehicle = false;
+	bool hasGapData = false;
+	std::vector<ObstacleCacheKey> boxKeys;   // exact collision-free key list
+	std::vector<unsigned> narrowIds;         // always blocked (except startId/goalId)
+	std::vector<CachedAreaHit> wideOnlyHits; // blocked unless nearEnd / startId / goalId
+	std::vector<unsigned> rawGapIds;         // areas in nearIds of >= 2 connected box groups, minus narrowIds
+	std::uint64_t lastUsedSeq = 0;
+};
+
+inline std::uint64_t MixFnv1a64(std::uint64_t h, const std::uint64_t v)
+{
+	h ^= v;
+	return h * 1099511628211ULL;
+}
+
+inline std::uint64_t ComputeOccupiedEpochSignature(
+	const std::vector<OccupiedEpochBoxInput>& boxes, const int tightHalf, const bool forVehicle)
+{
+	std::uint64_t h = 14695981039346656037ULL;
+	h = MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(tightHalf)));
+	h = MixFnv1a64(h, forVehicle ? 1ULL : 0ULL);
+	h = MixFnv1a64(h, static_cast<std::uint64_t>(boxes.size()));
+	for (const OccupiedEpochBoxInput& b : boxes)
+	{
+		h = MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(b.key.entIndex)));
+		h = MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(b.key.serial)));
+		h = MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(b.key.solidFlags)));
+		for (int i = 0; i < 3; ++i)
+			h = MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(b.key.mins[i])));
+		for (int i = 0; i < 3; ++i)
+			h = MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(b.key.maxs[i])));
+	}
+	return h;
+}
+
+class OccupiedEpochCache
+{
+public:
+	static constexpr std::size_t kMaxSlots = 12;
+
+	template <typename BoxLookupFn>
+	const OccupiedEpochEntry& GetOrBuild(
+		const std::vector<OccupiedEpochBoxInput>& boxes,
+		const int tightHalf,
+		const bool forVehicle,
+		const bool needGapData,
+		BoxLookupFn&& lookupBox,
+		bool* outCacheHit = nullptr)
+	{
+		const std::uint64_t sig = ComputeOccupiedEpochSignature(boxes, tightHalf, forVehicle);
+		int partialMatchIndex = -1;
+		for (std::size_t s = 0; s < m_slots.size(); ++s)
+		{
+			OccupiedEpochEntry& slot = m_slots[s];
+			if (slot.signatureHash != sig || slot.tightHalf != tightHalf ||
+				slot.forVehicle != forVehicle || slot.boxKeys.size() != boxes.size())
+				continue;
+			bool exact = true;
+			for (std::size_t i = 0; i < boxes.size(); ++i)
+			{
+				if (!(slot.boxKeys[i] == boxes[i].key))
+				{
+					exact = false;
+					break;
+				}
+			}
+			if (!exact)
+				continue;
+			if (!needGapData || slot.hasGapData)
+			{
+				slot.lastUsedSeq = ++m_useSeq;
+				++m_hits;
+				if (outCacheHit != nullptr)
+					*outCacheHit = true;
+				return slot;
+			}
+			partialMatchIndex = static_cast<int>(s);
+			break;
+		}
+
+		++m_misses;
+		if (outCacheHit != nullptr)
+			*outCacheHit = false;
+
+		OccupiedEpochEntry* target = nullptr;
+		if (partialMatchIndex >= 0)
+		{
+			target = &m_slots[static_cast<std::size_t>(partialMatchIndex)];
+		}
+		else if (m_slots.size() < kMaxSlots)
+		{
+			m_slots.emplace_back();
+			target = &m_slots.back();
+		}
+		else
+		{
+			std::size_t lru = 0;
+			for (std::size_t s = 1; s < m_slots.size(); ++s)
+				if (m_slots[s].lastUsedSeq < m_slots[lru].lastUsedSeq)
+					lru = s;
+			target = &m_slots[lru];
+		}
+
+		const std::size_t n = boxes.size();
+		std::vector<const ObstacleAreaEntry*> boxEntries(n, nullptr);
+		for (std::size_t i = 0; i < n; ++i)
+			boxEntries[i] = &lookupBox(i);
+
+		if (partialMatchIndex < 0)
+		{
+			target->signatureHash = sig;
+			target->tightHalf = tightHalf;
+			target->forVehicle = forVehicle;
+			target->hasGapData = false;
+			target->boxKeys.resize(n);
+			for (std::size_t i = 0; i < n; ++i)
+				target->boxKeys[i] = boxes[i].key;
+			target->narrowIds.clear();
+			target->wideOnlyHits.clear();
+			target->rawGapIds.clear();
+
+			std::unordered_set<unsigned> narrowSet;
+			for (std::size_t i = 0; i < n; ++i)
+			{
+				for (const CachedAreaHit& h : boxEntries[i]->narrow)
+				{
+					if (narrowSet.insert(h.areaId).second)
+						target->narrowIds.push_back(h.areaId);
+				}
+			}
+			std::unordered_set<unsigned> wideSet;
+			for (std::size_t i = 0; i < n; ++i)
+			{
+				for (const CachedAreaHit& h : boxEntries[i]->wide)
+				{
+					if (narrowSet.count(h.areaId) != 0)
+						continue;
+					if (wideSet.insert(h.areaId).second)
+						target->wideOnlyHits.push_back(h);
+				}
+			}
+		}
+
+		if (needGapData && !target->hasGapData)
+		{
+			target->rawGapIds.clear();
+			if (n >= 2)
+			{
+				std::unordered_set<unsigned> narrowSet(target->narrowIds.begin(), target->narrowIds.end());
+				std::vector<int> group(n);
+				for (std::size_t a = 0; a < n; ++a)
+					group[a] = static_cast<int>(a);
+				auto findRoot = [&](int x) {
+					int r = x;
+					while (group[static_cast<std::size_t>(r)] != r)
+						r = group[static_cast<std::size_t>(r)];
+					while (group[static_cast<std::size_t>(x)] != r)
+					{
+						const int next = group[static_cast<std::size_t>(x)];
+						group[static_cast<std::size_t>(x)] = r;
+						x = next;
+					}
+					return r;
+				};
+				for (std::size_t a = 0; a < n; ++a)
+				{
+					for (std::size_t b = a + 1; b < n; ++b)
+					{
+						if (boxes[a].minsX <= boxes[b].maxsX + 16.0f && boxes[b].minsX <= boxes[a].maxsX + 16.0f &&
+							boxes[a].minsY <= boxes[b].maxsY + 16.0f && boxes[b].minsY <= boxes[a].maxsY + 16.0f)
+						{
+							group[static_cast<std::size_t>(findRoot(static_cast<int>(a)))] = findRoot(static_cast<int>(b));
+						}
+					}
+				}
+				std::unordered_map<unsigned, int> firstGroup;
+				std::unordered_set<unsigned> emittedGap;
+				for (std::size_t a = 0; a < n; ++a)
+				{
+					const int g = findRoot(static_cast<int>(a));
+					for (const unsigned id : boxEntries[a]->nearIds)
+					{
+						if (narrowSet.count(id) != 0)
+							continue;
+						auto it = firstGroup.find(id);
+						if (it == firstGroup.end())
+							firstGroup.emplace(id, g);
+						else if (it->second != g && emittedGap.insert(id).second)
+							target->rawGapIds.push_back(id);
+					}
+				}
+			}
+			target->hasGapData = true;
+		}
+
+		target->lastUsedSeq = ++m_useSeq;
+		return *target;
+	}
+
+	void Clear()
+	{
+		m_slots.clear();
+		m_useSeq = 0;
+		m_hits = 0;
+		m_misses = 0;
+	}
+
+	std::size_t Size() const { return m_slots.size(); }
+	std::uint64_t Hits() const { return m_hits; }
+	std::uint64_t Misses() const { return m_misses; }
+
+private:
+	std::vector<OccupiedEpochEntry> m_slots;
+	std::uint64_t m_useSeq = 0;
+	std::uint64_t m_hits = 0;
+	std::uint64_t m_misses = 0;
+};
+
+template <typename EmitOccupiedFn, typename IsOccupiedFn, typename EmitGapFn>
+inline std::size_t StampOccupiedEpochEntry(
+	const OccupiedEpochEntry& entry,
+	const unsigned startId,
+	const unsigned goalId,
+	const float fromX,
+	const float fromY,
+	const float toX,
+	const float toY,
+	const bool startBoxedIn,
+	const float keepOutNearEnds,
+	const bool wantGaps,
+	EmitOccupiedFn&& emitOccupied,
+	IsOccupiedFn&& isOccupied,
+	EmitGapFn&& emitGap)
+{
+	const float keepOutSq = keepOutNearEnds * keepOutNearEnds;
+	std::size_t count = 0;
+	for (const unsigned id : entry.narrowIds)
+	{
+		if (id == startId || id == goalId)
+			continue;
+		emitOccupied(id);
+		++count;
+	}
+	for (const CachedAreaHit& hit : entry.wideOnlyHits)
+	{
+		if (hit.areaId == startId || hit.areaId == goalId)
+			continue;
+		bool nearEnd = false;
+		if (startBoxedIn)
+		{
+			const float dx = hit.cx - fromX;
+			const float dy = hit.cy - fromY;
+			if (dx * dx + dy * dy < keepOutSq)
+				nearEnd = true;
+		}
+		if (!nearEnd)
+		{
+			const float dx = hit.cx - toX;
+			const float dy = hit.cy - toY;
+			if (dx * dx + dy * dy < keepOutSq)
+				nearEnd = true;
+		}
+		if (!nearEnd)
+		{
+			emitOccupied(hit.areaId);
+			++count;
+		}
+	}
+	if (wantGaps && entry.hasGapData)
+	{
+		for (const unsigned id : entry.rawGapIds)
+		{
+			if (id == startId || id == goalId || isOccupied(id))
+				continue;
+			emitGap(id);
+		}
+	}
+	return count;
+}
 
 // ---------------------------------------------------------------------------
 // 3. Global Per-Tick Heavy Frame Budget (Token Bucket)

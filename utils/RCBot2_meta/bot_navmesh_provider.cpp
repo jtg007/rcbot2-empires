@@ -417,7 +417,15 @@ void UpdateInputOnlyDoorBlocks()
 				stateLabel = "unbuilt-blocked";
 			}
 		}
-		if (s_closed[index] != newState)
+		const int prevState = s_closed[index];
+		RCBotNavMesh::SetMapBrushUnbuiltBlocked(index, newState == 2);
+		if (prevState == 2 && newState != 2)
+		{
+			const int cleared = RCBotNavMesh::ClearTimedBlocksInBox(
+				mins - Vector(32.0f, 32.0f, 32.0f), maxs + Vector(32.0f, 32.0f, 32.0f));
+			RCBOT_DIAG("[RCBOT2] navmesh-map-brush brush=%d unlocked cleared_links=%d\n", index, cleared);
+		}
+		if (prevState != newState)
 			RCBOT_DIAG("[RCBOT2] navmesh-map-brush brush=%d state=%s links=%d\n", index, stateLabel, links);
 		s_closed[index] = newState;
 	}

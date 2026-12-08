@@ -2460,8 +2460,15 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 
 	edict_t* pBuilding = const_cast<edict_t*>(
 		m_engRepairAction.building);
-	if (pBuilding->IsFree() || pBuilding->GetClassName() == nullptr ||
-		CClassInterface::getTeam(pBuilding) != m_engRepairAction.team)
+	const char* buildingClass = (pBuilding != nullptr && !pBuilding->IsFree()) ?
+		pBuilding->GetClassName() : nullptr;
+	const bool isMapObj = buildingClass != nullptr &&
+		(std::strcmp(buildingClass, "emp_eng_map_brush") == 0 ||
+		 std::strcmp(buildingClass, "emp_eng_map_model") == 0);
+	const int buildingTeam = (pBuilding != nullptr && !pBuilding->IsFree()) ?
+		CClassInterface::getTeam(pBuilding) : -1;
+	if (pBuilding->IsFree() || buildingClass == nullptr ||
+		(buildingTeam != m_engRepairAction.team && !(isMapObj && buildingTeam == 0)))
 	{
 		failEmpiresEngineerRepairAction("building-invalid-or-team-changed");
 		return;
@@ -2514,6 +2521,11 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 		failEmpiresEngineerRepairAction("building-health-properties-unavailable");
 		return;
 	}
+	if (isMapObj && health <= 0)
+	{
+		failEmpiresEngineerRepairAction("map-object-disabled");
+		return;
+	}
 	if (recyclingKnown && recycling)
 	{
 		failEmpiresEngineerRepairAction("building-recycling");
@@ -2549,16 +2561,28 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 	// the world/prop line only and let the kit's own normal trace resolve the
 	// building hit.  No production target selection or weapon scoring uses it.
 	const Vector eye = getEyePosition();
-	const Vector centerAim = getAimVector(pBuilding);
-	const ICollideable* pBuildingCollision = pBuilding->GetCollideable();
-	const Vector surfaceAim = pBuildingCollision != nullptr ?
-		pBuildingCollision->GetCollisionOrigin() +
-		Vector(0.0f, 0.0f, pBuildingCollision->OBBMaxs().z * 0.5f) :
-		centerAim;
-	const Vector topAim = pBuildingCollision != nullptr ?
-		pBuildingCollision->GetCollisionOrigin() +
-		Vector(0.0f, 0.0f, pBuildingCollision->OBBMaxs().z) :
-		centerAim;
+	ICollideable* const pBuildingCollision = pBuilding->GetCollideable();
+	Vector centerAim = getAimVector(pBuilding);
+	Vector surfaceAim = centerAim;
+	Vector topAim = centerAim;
+	if (pBuildingCollision != nullptr)
+	{
+		if (isMapObj)
+		{
+			Vector bmins, bmaxs;
+			pBuildingCollision->WorldSpaceSurroundingBounds(&bmins, &bmaxs);
+			centerAim = (bmins + bmaxs) * 0.5f;
+			surfaceAim = centerAim;
+			topAim = Vector(centerAim.x, centerAim.y, bmaxs.z);
+		}
+		else
+		{
+			surfaceAim = pBuildingCollision->GetCollisionOrigin() +
+				Vector(0.0f, 0.0f, pBuildingCollision->OBBMaxs().z * 0.5f);
+			topAim = pBuildingCollision->GetCollisionOrigin() +
+				Vector(0.0f, 0.0f, pBuildingCollision->OBBMaxs().z);
+		}
+	}
 	const bool centerVisible = CBotGlobals::isVisible(
 		m_pEdict, eye, centerAim);
 	const bool surfaceVisible = pBuildingCollision != nullptr &&
@@ -2923,7 +2947,11 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 	step.z = 0.0f;
 	const bool roomInside = barracksCollision == nullptr ||
 		(!kitAimFound && InsideBarracks(*barracksCollision, getOrigin() + step * 24.0f));
-	if (roomInside && viewHitDistance > 85.0f && (repairAim - eye).Length2D() > 40.0f)
+	// Etappe B3: When building an emp_eng_map_brush/model (bridges, dam ramps over chasms)
+	// and findEmpiresKitAim already has a verified hit within kKitReach (92 HU), stand firm
+	// on the verified abutment instead of stepping forward off the ledge into the gap.
+	const bool allowCloseInStep = !(isMapObj && kitAimFound);
+	if (allowCloseInStep && roomInside && viewHitDistance > 85.0f && (repairAim - eye).Length2D() > 40.0f)
 	{
 		m_fForwardSpeed = 250.0f;
 		// Keep the action alive while the distance shrinks.
@@ -3104,8 +3132,6 @@ void CBotEmpires::handleEmpiresEngineerRepairAction()
 		!EmpiresTeamDirector::EngibotBuildDutyActive(now, rcbot_empires_engibot_build_rate.GetFloat());
 	if (!engibotDutyOff)
 	{
-		const bool isMapObj = EmpiresEngineerSurface::ClassifyBuildingSurfaceKind(
-			pBuilding->GetClassName()) == EmpiresEngineerSurface::BuildingSurfaceKind::MapObject;
 		const bool currentRayHitsBuilding =
 			((viewRayHit == pBuilding) || (isMapObj && kitAimFound)) &&
 			viewRayFraction >= 0.0f &&

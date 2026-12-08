@@ -11,6 +11,7 @@
 #include "bot_empires_build_request.h"
 #include "bot_empires_commander_economy.h"
 #include "bot_empires_engineer_surface.h"
+#include "bot_empires_map_brush.h"
 #include "bot_empires_placement_fallback.h"
 #include "bot_empires_vehicle_loadout.h"
 #include "bot_empires_vehicle_context_steer.h"
@@ -899,6 +900,7 @@ public:
 	bool tickEngibotRecycleOrder(int team, int order, int targetEnt); // bot_empires_engibot.cpp
 	void applyEmpiresTeamClassName(); // bot_empires_engibot.cpp
 	void tickEmpiresBuildAssignment();
+	bool handleEmpiresMapBrushObjective();
 	void tickEmpiresGuardOrder();
 	struct EmpiresGuardOrderState
 	{
@@ -930,6 +932,9 @@ public:
 		int activeSector = -1;
 		float nextLog = 0.0f;
 		Vector kitAim = Vector(0.0f, 0.0f, 0.0f);
+		// Etappe B3: Autonomous emp_eng_map_brush objective scan timer & bounded failure cooldowns.
+		float mapBrushScanAt = 0.0f;
+		EmpiresMapBrush::MapBrushCooldownTable mapBrushCooldowns;
 		// Etappe B1 (3/3): Under-fire building shelter state (Barracks interior or leeward backside).
 		struct CoverRelocationState
 		{

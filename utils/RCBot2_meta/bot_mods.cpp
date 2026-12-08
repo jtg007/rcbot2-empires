@@ -762,8 +762,7 @@ void CEmpiresMod::updateCapturePoints()
 					const char* cls = ed->GetClassName();
 					if (std::strcmp(cls, "emp_eng_map_brush") == 0)
 					{
-						ICollideable* col = ed->GetCollideable();
-						return col != nullptr && (col->GetSolidFlags() & FSOLID_NOT_SOLID) == 0;
+						return RCBotNavMesh::IsBuiltEmpiresMapObject(ed);
 					}
 					return false;
 				}

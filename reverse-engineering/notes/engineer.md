@@ -223,3 +223,11 @@ Static analysis; not measured. Also covers camera/radar (items 4/5).
 - Collision (local): origin at one end, long side along local Y (0..256). `mins/maxs` for `team=2` in the test server:
   (-38 0 -64)-(40 259 207); `team=3`: (-16 0 -64)-(16 256 172).
 - `Spawn()` 0x638d60 assigns team 2/3 only for the class names `emp_building_nf_wall` / `emp_building_imp_wall`.
+
+## `emp_eng_map_brush` (`CEngineerMapBrush`) and `emp_eng_restrict` (`CEmpEngRestrict`)
+
+Verified in `server_srv.so` (08.12.2026):
+- `CEngineerMapBrush::Spawn()` (`0x630470`) reads `initialOwner` (`+0x36c`): `0` disables the brush via `InputDisable()` (`0x62f4b0`: `m_iHealth = 0`, `EF_NODRAW`, `FSOLID_NOT_SOLID`, `m_bFullyBuilt = 0`, `team = 0`); `1` calls `InputNFEnable()` (`0x62f6f0`) then sets `team = 0` (neutral buildable); `2` = NF; `3` = BE.
+- Enabled unbuilt holograms clear `EF_NODRAW` and `FSOLID_NOT_SOLID` (`SOLID_BSP`, traceable by `MASK_SHOT`), set `m_nRenderMode = 4`, `m_bFullyBuilt = 0`, and destroy VPhysics collision; finished brushes set `m_nRenderMode = 0`, `m_bFullyBuilt = 1`, and restore VPhysics. World brush models (`*N`) leave `entityOrigin == (0, 0, 0)`, so real bounds come from `ICollideable::WorldSpaceSurroundingBounds()`.
+- `CWeaponNFEngineerKit::PrimaryAttack()` (`0x3cf625..0x3d0448`) builds/heals `emp_eng_map_brush` when `health > 0 && health < maxHealth && kitClip > 0 && (team == 0 || InSameTeam)` and `CEngineerMapBrush::CanBeHealed()` (`0x62e510`) passes (blocks completion only when a vehicle obstructs a non-`m_bSolidOnSpawn` brush). `IsUseable()` (`0x62d3e0`) is enemy Scout sabotage only — non-engineers cannot `+use`-build map brushes.
+- `CEmpEngRestrict::Spawn()` (`0x636a20`) calls `SetSolidFlags(old | FSOLID_TRIGGER)` (`0x0008`), `SetSolid(SOLID_VPHYSICS)` (`6`), `VPhysicsInitStatic()` (`0x6369b0`), and `m_pPhysicsObject->EnableCollisions(false)` without setting `FSOLID_NOT_SOLID`. Custom `CTraceFilter` subclasses must therefore reject `(GetSolidFlags() & (FSOLID_NOT_SOLID | FSOLID_TRIGGER)) != 0` so `MASK_PLAYERSOLID` ground/hull traces do not `startsolid` inside deployable-restriction volumes (such as around `emp_mvalley` `dam_ramp_*_buildable`).

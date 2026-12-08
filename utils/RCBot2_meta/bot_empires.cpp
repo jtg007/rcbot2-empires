@@ -81,9 +81,10 @@ namespace
 		const IHandleEntity* m_passEntity;
 	};
 
-	// A building's vehicle-only collision proxy or a resource node's trigger/placement volume
-	// (emp_coast Res_Point_1/3: all 64 ground probes startsolid inside emp_resource_point, TODO 5.8e)
-	// may surround a valid infantry work spot.
+	// A building's vehicle-only collision proxy, non-solid volume, or trigger brush
+	// (emp_coast Res_Point_1/3: emp_resource_point, TODO 5.8e; emp_mvalley dam ramp:
+	// emp_eng_restrict sets FSOLID_TRIGGER without FSOLID_NOT_SOLID, causing ground probes
+	// to startsolid) may surround a valid infantry work spot.
 	class CBuildStandTraceFilter : public CCommanderEntryTraceFilter
 	{
 	public:
@@ -92,6 +93,13 @@ namespace
 		{
 			if (!CCommanderEntryTraceFilter::ShouldHitEntity(entity, mask))
 				return false;
+			if (enginetrace != nullptr)
+			{
+				const ICollideable* col = enginetrace->GetCollideable(entity);
+				if (col != nullptr &&
+					(col->GetSolidFlags() & (FSOLID_NOT_SOLID | FSOLID_TRIGGER)) != 0)
+					return false;
+			}
 			IServerUnknown* unknown = static_cast<IServerUnknown*>(entity);
 			IServerNetworkable* net = unknown != nullptr ? unknown->GetNetworkable() : nullptr;
 			edict_t* edict = net != nullptr ? net->GetEdict() : nullptr;
@@ -125,6 +133,88 @@ namespace
 			return TRACE_EVERYTHING;
 		}
 	};
+
+	// Etappe B3: Ground/hull trace filter for emp_eng_map_brush stand-spot probing.
+	// Skips the target unbuilt hologram, any other unbuilt map brush/model, and
+	// func_vehicleclip (e.g. emp_mvalley dam_ramp_*_vehicleclip), while still hitting
+	// worldspawn, solid func_brush bridge abutments, solid props, and real buildings.
+	class CMapBrushStandTraceFilter : public CBuildStandTraceFilter
+	{
+	public:
+		CMapBrushStandTraceFilter(const IHandleEntity* selfEntity, const IHandleEntity* targetBrush)
+			: CBuildStandTraceFilter(selfEntity), m_targetBrush(targetBrush) {}
+		bool ShouldHitEntity(IHandleEntity* entity, int mask) override
+		{
+			if (entity == m_targetBrush)
+				return false;
+			if (!CBuildStandTraceFilter::ShouldHitEntity(entity, mask))
+				return false;
+			if (enginetrace != nullptr)
+			{
+				const ICollideable* collideable = enginetrace->GetCollideable(entity);
+				if (collideable != nullptr &&
+					collideable->GetCollisionGroup() == COLLISION_GROUP_VEHICLE_CLIP)
+					return false;
+			}
+			IServerUnknown* unknown = static_cast<IServerUnknown*>(entity);
+			IServerNetworkable* net = unknown != nullptr ? unknown->GetNetworkable() : nullptr;
+			edict_t* edict = net != nullptr ? net->GetEdict() : nullptr;
+			const char* name = edict != nullptr && !edict->IsFree() ? edict->GetClassName() : nullptr;
+			if (name != nullptr &&
+				(std::strcmp(name, "emp_eng_map_brush") == 0 || std::strcmp(name, "emp_eng_map_model") == 0) &&
+				!RCBotNavMesh::IsBuiltEmpiresMapObject(edict))
+				return false;
+			return true;
+		}
+	private:
+		const IHandleEntity* m_targetBrush;
+	};
+
+	bool EmpiresIsMapBuildableClass(const char* className)
+	{
+		return className != nullptr &&
+			(std::strcmp(className, "emp_eng_map_brush") == 0 ||
+			 std::strcmp(className, "emp_eng_map_model") == 0);
+	}
+
+	// All emp_eng_map_brush brush entities in Empires maps have entityOrigin == (0,0,0);
+	// their true world location exists only in WorldSpaceSurroundingBounds.
+	Vector EmpiresBuildingWorldPos(edict_t* building)
+	{
+		if (building == nullptr || building->IsFree())
+			return vec3_origin;
+		if (EmpiresIsMapBuildableClass(building->GetClassName()))
+		{
+			ICollideable* col = building->GetCollideable();
+			if (col != nullptr)
+			{
+				Vector bmins, bmaxs;
+				col->WorldSpaceSurroundingBounds(&bmins, &bmaxs);
+				return (bmins + bmaxs) * 0.5f;
+			}
+		}
+		return CBotGlobals::entityOrigin(building);
+	}
+
+	// For map brushes/models (e.g. 2720-HU emp_slaughtered Bridge), returns 2D distance
+	// to the brush AABB rather than its center or (0,0,0) entity origin.
+	float EmpiresBuildingDistance2D(edict_t* building, const Vector& from)
+	{
+		if (building == nullptr || building->IsFree())
+			return 1.0e9f;
+		if (EmpiresIsMapBuildableClass(building->GetClassName()))
+		{
+			ICollideable* col = building->GetCollideable();
+			if (col != nullptr)
+			{
+				Vector bmins, bmaxs;
+				col->WorldSpaceSurroundingBounds(&bmins, &bmaxs);
+				return EmpiresMapBrush::DistanceToAabb2D(
+					bmins.x, bmins.y, bmaxs.x, bmaxs.y, from.x, from.y);
+			}
+		}
+		return (CBotGlobals::entityOrigin(building) - from).Length2D();
+	}
 
 	bool BuildEmpiresSurfaceObb(edict_t* building, EmpiresEngineerSurface::BuildingObb& outObb,
 		float& outBaseZ, EmpiresEngineerSurface::BuildingSurfaceKind& outKind)
@@ -1821,7 +1911,7 @@ bool CBotEmpires::hurt(edict_t* pAttacker, const int iHealthNow,
 				haveThreat = true;
 			}
 			const float now = engine->Time();
-			const float distToBldg = (CBotGlobals::entityOrigin(coverBuilding) - getOrigin()).Length2D();
+			const float distToBldg = EmpiresBuildingDistance2D(coverBuilding, getOrigin());
 			const float threatDist = haveThreat ? (threatPos - getOrigin()).Length2D() : 1.0e9f;
 			const bool sprintingNow = (m_buildAssign.stage == 1 && m_buildAssign.cover.sprintingToShelter);
 			const bool inShelterNow = (m_buildAssign.stage > 0 &&
@@ -5414,7 +5504,7 @@ bool CBotEmpires::handleEmpiresCommanderMoveProviderNeutral()
 		{
 			edict_t* guardEnt = engine->PEntityOfEntIndex(m_commanderMove.orderTargetEnt);
 			if (guardEnt != nullptr && !guardEnt->IsFree())
-				leashOrigin = CBotGlobals::entityOrigin(guardEnt);
+				leashOrigin = EmpiresBuildingWorldPos(guardEnt);
 		}
 		// A bot on its way to buy or drive a vehicle is not pulled back: the leash reset its walk to
 		// the factory every few seconds (Coast, run 20261120-164515: 8x other-owner, no tank).
@@ -6597,6 +6687,10 @@ void CBotEmpires::getTasks(const unsigned iIgnore)
 		if (handleEmpiresJoinFight())
 			return;
 
+		// Etappe B3: Autonomous objective emp_eng_map_brush construction (bridges, dam ramps, tower stairs).
+		if (handleEmpiresMapBrushObjective())
+			return;
+
 		if (handleEmpiresRefineryTurret())
 			return;
 
@@ -7349,7 +7443,7 @@ void CBotEmpires::modThink()
 				if (m_revive.target == 0)
 					handleEmpiresHeal();
 				if (!handleEmpiresAmmoRequest() && !handleEmpiresWreckDeconstruct() &&
-					!engibot && !handleEmpiresRefineryTurret())
+					!engibot && !handleEmpiresMapBrushObjective() && !handleEmpiresRefineryTurret())
 					handleEmpiresEngineerDeployables();
 			}
 		}
@@ -8228,7 +8322,7 @@ bool CBotEmpires::requestEmpiresBuildAssignment(edict_t* building, int tier)
 	queueEmpiresBuildAssignRoute();
 	RCBOT_DIAG("[RCBOT2] build-assign stage=approach userid=%d building=%d distance=%.1f spot=(%.0f %.0f %.0f) tier=%s\n",
 		engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(building),
-		distanceFrom(building), spot.x, spot.y, spot.z, EmpiresPriority::TierName(tier));
+		EmpiresBuildingDistance2D(building, getOrigin()), spot.x, spot.y, spot.z, EmpiresPriority::TierName(tier));
 	return true;
 }
 
@@ -8251,18 +8345,18 @@ bool CBotEmpires::findEmpiresKitAim(edict_t* building, const Vector& eye, Vector
 	const bool isMapBrush = cls != nullptr && std::strcmp(cls, "emp_eng_map_brush") == 0;
 	const bool isMapObject = isMapBrush || (cls != nullptr && std::strcmp(cls, "emp_eng_map_model") == 0);
 	ICollideable* const collide = building->GetCollideable();
+	Vector mapMins = vec3_origin, mapMaxs = vec3_origin;
+	bool haveMapBounds = false;
 	if (isMapObject && collide != nullptr)
 	{
-		Vector bmins, bmaxs;
-		collide->WorldSpaceSurroundingBounds(&bmins, &bmaxs);
-		center = (bmins + bmaxs) * 0.5f;
+		collide->WorldSpaceSurroundingBounds(&mapMins, &mapMaxs);
+		center = (mapMins + mapMaxs) * 0.5f;
+		haveMapBounds = true;
 	}
 	CBaseEntity* const buildingBase = building->GetUnknown() != nullptr ?
 		building->GetUnknown()->GetBaseEntity() : nullptr;
 	CKitAimShotFilter shotFilter(m_pEdict->GetUnknown());
-	CTraceFilterWorldOnly worldOnly;
-	ITraceFilter* const blockerFilter = isMapBrush ?
-		static_cast<ITraceFilter*>(&worldOnly) : static_cast<ITraceFilter*>(&shotFilter);
+	ITraceFilter* const blockerFilter = static_cast<ITraceFilter*>(&shotFilter);
 
 	auto rayHitsBuildingUnblocked = [&](const Vector& dir, float maxDist, float& outDist) -> bool {
 		Ray_t ray;
@@ -8307,9 +8401,28 @@ bool CBotEmpires::findEmpiresKitAim(edict_t* building, const Vector& eye, Vector
 		probeVec(Vector(std::cos(direction), std::sin(direction), rise));
 	};
 
-	// 1. Primary: probe directly toward the closest point on the building's OBB so long walls
-	//    (VF, Barracks) aim straight perpendicular into the nearest wall face.
-	if (collide != nullptr && !isMapObject)
+	// 1. Primary: probe directly toward the closest point on the building's OBB (or world AABB
+	//    for emp_eng_map_brush / emp_eng_map_model) so long walls, bridge decks below eye level,
+	//    and sloped dam ramps aim cleanly into the nearest hittable brush face.
+	if (haveMapBounds)
+	{
+		const EmpiresMapBrush::Point3D closest = EmpiresMapBrush::ClosestPointOnAabb3D(
+			mapMins.x, mapMins.y, mapMins.z, mapMaxs.x, mapMaxs.y, mapMaxs.z,
+			eye.x, eye.y, eye.z);
+		const Vector toClosest(closest.x - eye.x, closest.y - eye.y, closest.z - eye.z);
+		const Vector aimTarget = toClosest.LengthSqr() > 4.0f ? toClosest : (center - eye);
+		if (aimTarget.LengthSqr() > 4.0f)
+		{
+			probeVec(aimTarget);
+			const float closestYaw = std::atan2(aimTarget.y, aimTarget.x);
+			const float horiz = aimTarget.Length2D();
+			const float baseRise = horiz > 4.0f ? (aimTarget.z / horiz) : (aimTarget.z < 0.0f ? -1.0f : 0.0f);
+			for (const float yawOffset : {0.0f, -0.3f, 0.3f, -0.65f, 0.65f})
+				for (const float riseDelta : {0.0f, -0.35f, 0.35f, -0.8f, 0.8f, -1.25f, 1.25f})
+					probe(closestYaw + yawOffset, baseRise + riseDelta);
+		}
+	}
+	else if (collide != nullptr)
 	{
 		const matrix3x4_t& toWorld = collide->CollisionToWorldTransform();
 		Vector localEye, localClosest, worldClosest;
@@ -8466,8 +8579,8 @@ bool CBotEmpires::resolveEmpiresBuildingCoverShelter(edict_t* building, const Ve
 	const bool isMapObject = (kind == EmpiresEngineerSurface::BuildingSurfaceKind::MapObject);
 	CBaseEntity* const buildingEntity = building->GetUnknown()->GetBaseEntity();
 	CBuildStandTraceFilter filter(m_pEdict->GetUnknown());
-	CTraceFilterWorldOnly worldOnly;
-	ITraceFilter* const traceFilter = isMapBrush ? static_cast<ITraceFilter*>(&worldOnly) : &filter;
+	CMapBrushStandTraceFilter mapBrushFilter(m_pEdict->GetUnknown(), building->GetUnknown());
+	ITraceFilter* const traceFilter = isMapBrush ? static_cast<ITraceFilter*>(&mapBrushFilter) : &filter;
 	ICollideable* const collide = building->GetCollideable();
 
 	const auto standHullClearAt = [&](float x, float y, float groundZ) -> bool
@@ -8608,7 +8721,8 @@ bool CBotEmpires::resolveEmpiresBuildingCoverShelter(edict_t* building, const Ve
 			if (ground.startsolid || ground.fraction >= 1.0f || ground.m_pEnt == buildingEntity)
 				return false;
 			const bool inWater = (enginetrace->GetPointContents(ground.endpos + Vector(0.0f, 0.0f, 24.0f)) & MASK_WATER) != 0;
-			if (!EmpiresEngineerSurface::IsStandElevationValid(kind, baseZ, ground.endpos.z, ground.plane.normal.z, inWater))
+			if (!EmpiresEngineerSurface::IsStandElevationValidForSpan(kind, baseZ, obb.originZ + obb.maxZ,
+					ground.endpos.z, ground.plane.normal.z, inWater))
 				return false;
 			if (insideFootprint(ground.endpos))
 				return false;
@@ -8898,11 +9012,12 @@ bool CBotEmpires::findEmpiresBuildStandSpot(edict_t* building, Vector& spot,
 		std::strcmp(building->GetClassName(), "emp_eng_map_brush") == 0;
 	const bool isMapObject = (kind == EmpiresEngineerSurface::BuildingSurfaceKind::MapObject);
 	ICollideable* const collide = building->GetCollideable();
-	const Vector eyeOffset = getEyePosition() - getOrigin();
+	const Vector here = getOrigin();
+	const Vector eyeOffset = getEyePosition() - here;
 	CBaseEntity* const buildingEntity = building->GetUnknown()->GetBaseEntity();
 	CBuildStandTraceFilter filter(m_pEdict->GetUnknown());
-	CTraceFilterWorldOnly worldOnly;
-	ITraceFilter* const traceFilter = isMapBrush ? static_cast<ITraceFilter*>(&worldOnly) : &filter;
+	CMapBrushStandTraceFilter mapBrushFilter(m_pEdict->GetUnknown(), building->GetUnknown());
+	ITraceFilter* const traceFilter = isMapBrush ? static_cast<ITraceFilter*>(&mapBrushFilter) : &filter;
 
 	int noSurface = 0, noGround = 0, blocked = 0, noAim = 0, inside = 0, badElev = 0;
 	int ngSolid = 0, ngMiss = 0, ngSelf = 0;
@@ -8949,7 +9064,8 @@ bool CBotEmpires::findEmpiresBuildStandSpot(edict_t* building, Vector& spot,
 			return false;
 		}
 		const bool inWater = (enginetrace->GetPointContents(ground.endpos + Vector(0.0f, 0.0f, 24.0f)) & MASK_WATER) != 0;
-		if (!EmpiresEngineerSurface::IsStandElevationValid(kind, baseZ, ground.endpos.z, ground.plane.normal.z, inWater))
+		if (!EmpiresEngineerSurface::IsStandElevationValidForSpan(kind, baseZ, obb.originZ + obb.maxZ,
+				ground.endpos.z, ground.plane.normal.z, inWater))
 		{
 			if (countStats)
 				++badElev;
@@ -8971,6 +9087,18 @@ bool CBotEmpires::findEmpiresBuildStandSpot(edict_t* building, Vector& spot,
 			if (countStats)
 				++blocked;
 			return false;
+		}
+		if (isMapObject && RCBotNavMesh::IsLoaded())
+		{
+			Vector meshPt;
+			if (!RCBotNavMesh::ClosestPointOnMesh(ground.endpos, 96.0f, meshPt) ||
+				std::fabs(meshPt.z - ground.endpos.z) > 64.0f ||
+				!RCBotNavMesh::CanReachComponent(here, meshPt))
+			{
+				if (countStats)
+					++blocked;
+				return false;
+			}
 		}
 		Vector aim = vec3_origin;
 		if (!findEmpiresKitAim(building, ground.endpos + eyeOffset, aim))
@@ -8999,6 +9127,7 @@ bool CBotEmpires::findEmpiresBuildStandSpot(edict_t* building, Vector& spot,
 		const Vector outDir(cand.normalWorldX, cand.normalWorldY, 0.0f);
 		const float inwardDepth = (cand.face == 0 || cand.face == 2) ? depthX : depthY;
 		bool anySurface = false;
+		const int surfaceMask = isMapObject ? MASK_SHOT : MASK_PLAYERSOLID;
 		for (int h = 0; h < 3; ++h)
 		{
 			const float z = isMapObject ?
@@ -9008,7 +9137,7 @@ bool CBotEmpires::findEmpiresBuildStandSpot(edict_t* building, Vector& spot,
 			Ray_t inward;
 			inward.Init(wallPt + outDir * 96.0f, wallPt - outDir * inwardDepth);
 			trace_t wall;
-			enginetrace->ClipRayToEntity(inward, MASK_PLAYERSOLID, building->GetIServerEntity(), &wall);
+			enginetrace->ClipRayToEntity(inward, surfaceMask, building->GetIServerEntity(), &wall);
 			if (wall.startsolid || wall.fraction >= 1.0f)
 				continue;
 			anySurface = true;
@@ -9019,10 +9148,17 @@ bool CBotEmpires::findEmpiresBuildStandSpot(edict_t* building, Vector& spot,
 					return res;
 			}
 		}
-		// Fallback right outside the OBB face (handles aprons/recessed frames where the physical
-		// surface lies just inside the OBB boundary but still within 92 HU kit reach).
+		// Fallback right outside the OBB face (handles aprons/recessed frames and bridge abutments
+		// where the physical surface lies just inside the OBB boundary but still within 92 HU kit reach).
+		if (isMapObject)
+		{
+			const Vector topEdgeStand(cand.wallWorld.x + outDir.x * 26.0f,
+				cand.wallWorld.y + outDir.y * 26.0f, obb.originZ + obb.maxZ - 8.0f);
+			if (validateStandPoint(topEdgeStand, !anySurface, res))
+				return res;
+		}
 		const Vector obbEdgeStand(cand.wallWorld.x + outDir.x * 26.0f, cand.wallWorld.y + outDir.y * 26.0f, baseZ + 24.0f);
-		if (validateStandPoint(obbEdgeStand, !anySurface, res))
+		if (validateStandPoint(obbEdgeStand, !anySurface && !isMapObject, res))
 			return res;
 		if (!anySurface)
 			++noSurface;
@@ -9044,7 +9180,6 @@ bool CBotEmpires::findEmpiresBuildStandSpot(edict_t* building, Vector& spot,
 	EmpiresEngineerSurface::StandSpotSelectionRequest req;
 	req.obb = obb;
 	req.kind = kind;
-	const Vector here = getOrigin();
 	req.approachPos = { here.x, here.y, here.z };
 	req.buildingBaseZ = baseZ;
 	req.vehicleActiveInLane = HasActiveVehicleInBuildingLane(kind, obb);
@@ -9073,20 +9208,20 @@ bool CBotEmpires::findEmpiresBuildStandSpot(edict_t* building, Vector& spot,
 	{
 		const Vector center(obb.originX, obb.originY, obb.originZ);
 		const float outer = std::sqrt(obb.maxX * obb.maxX + obb.maxY * obb.maxY) + 200.0f;
-		const float radialZ[2] = { obb.originZ + obb.maxZ - 8.0f, obb.originZ };
+		const float radialZ[3] = { obb.originZ + obb.maxZ - 8.0f, obb.originZ, baseZ + 24.0f };
 		float bestDist = (std::numeric_limits<float>::max)();
 		bool radialFound = false;
 		for (int i = 0; i < 32; ++i)
 		{
 			const float angle = i * (6.28318530718f / 32.0f);
 			const Vector dir(std::cos(angle), std::sin(angle), 0.0f);
-			for (int h = 0; h < 2; ++h)
+			for (int h = 0; h < 3; ++h)
 			{
 				Ray_t inward;
 				inward.Init(Vector(center.x + dir.x * outer, center.y + dir.y * outer, radialZ[h]),
 					Vector(center.x, center.y, radialZ[h]));
 				trace_t wall;
-				enginetrace->ClipRayToEntity(inward, MASK_PLAYERSOLID, building->GetIServerEntity(), &wall);
+				enginetrace->ClipRayToEntity(inward, MASK_SHOT, building->GetIServerEntity(), &wall);
 				if (wall.startsolid || wall.fraction >= 1.0f)
 					continue;
 				for (int s = 0; s < 3; ++s)
@@ -9211,7 +9346,7 @@ void CBotEmpires::tickEmpiresGuardOrder()
 	bool anchorValid = false;
 	if (primaryTarget != nullptr && !primaryTarget->IsFree())
 	{
-		anchor = CBotGlobals::entityOrigin(primaryTarget);
+		anchor = EmpiresBuildingWorldPos(primaryTarget);
 		anchorValid = anchor.IsValid();
 	}
 	else if (readEmpiresEntityVectorProperty(m_pEdict, "m_vCommandLocation", anchor) &&
@@ -9240,7 +9375,7 @@ void CBotEmpires::tickEmpiresGuardOrder()
 			return false;
 		return readEmpiresEntityIntProperty(cand, "m_iHealth", outHp) &&
 			readEmpiresEntityIntProperty(cand, "m_iMaxHealth", outMax) &&
-			outMax > 0 && outHp < outMax;
+			outMax > 0 && outHp < outMax && (!isMapBuildable || outHp > 0);
 	};
 
 	const EmpiresPriority::GuardLeashProfile guardProfile =
@@ -9263,7 +9398,7 @@ void CBotEmpires::tickEmpiresGuardOrder()
 			int h = -1, mh = -1;
 			if (!isRepairableFriendlyInLeash(cand, h, mh))
 				continue;
-			const float d = (CBotGlobals::entityOrigin(cand) - anchor).Length2D();
+			const float d = EmpiresBuildingDistance2D(cand, anchor);
 			if (d <= guardRepairLeash && d < bestDist)
 			{
 				bestDist = d;
@@ -9286,7 +9421,7 @@ void CBotEmpires::tickEmpiresGuardOrder()
 		// unless the primary guarded target itself now needs repair.
 		edict_t* cur = m_buildAssign.building.get();
 		if (target != primaryTarget && cur != nullptr && !cur->IsFree() &&
-			(CBotGlobals::entityOrigin(cur) - anchor).Length2D() <= guardRepairLeash)
+			EmpiresBuildingDistance2D(cur, anchor) <= guardRepairLeash)
 			return;
 		RCBOT_DIAG("[RCBOT2] guard-order replaces userid=%d old=%d new=%d\n", engine->GetPlayerUserId(m_pEdict),
 			cur != nullptr ? engine->IndexOfEdict(cur) : -1, chosenIndex);
@@ -9318,12 +9453,33 @@ void CBotEmpires::tickEmpiresBuildAssignment()
 	const bool readable = building != nullptr && !building->IsFree() &&
 		readEmpiresEntityIntProperty(building, "m_iHealth", health) &&
 		readEmpiresEntityIntProperty(building, "m_iMaxHealth", maxHealth);
+	const char* const bClass = building != nullptr && !building->IsFree() ? building->GetClassName() : nullptr;
+	const bool isMapBrush = bClass != nullptr && std::strcmp(bClass, "emp_eng_map_brush") == 0;
+	const bool isMapObj = EmpiresIsMapBuildableClass(bClass);
 
 	const auto finish = [&](const char* result)
 	{
+		const float endDist = building != nullptr && !building->IsFree() ?
+			EmpiresBuildingDistance2D(building, getOrigin()) : -1.0f;
 		RCBOT_DIAG("[RCBOT2] build-assign result=%s userid=%d elapsed=%.1f attempts=%d health=%d max_health=%d distance=%.1f\n",
-			result, engine->GetPlayerUserId(m_pEdict), elapsed, m_buildAssign.attempts, health, maxHealth,
-			building != nullptr ? distanceFrom(building) : -1.0f);
+			result, engine->GetPlayerUserId(m_pEdict), elapsed, m_buildAssign.attempts, health, maxHealth, endDist);
+		if (isMapBrush && building != nullptr && !building->IsFree())
+		{
+			if (std::strcmp(result, "COMPLETE") == 0)
+			{
+				RCBotNavMesh::NotifyMapBrushBuilt(building);
+				RCBOT_DIAG("[RCBOT2] map-brush built userid=%d brush=%d hp=%d/%d\n",
+					engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(building), health, maxHealth);
+			}
+			else if (std::strcmp(result, "FAIL_STALL") == 0 ||
+				std::strcmp(result, "FAIL_THREAT") == 0 ||
+				std::strcmp(result, "FAIL_ATTEMPTS") == 0 ||
+				std::strcmp(result, "FAIL_TIMEOUT") == 0 ||
+				std::strcmp(result, "FAIL_DISABLED") == 0)
+			{
+				m_buildAssign.mapBrushCooldowns.Record(engine->IndexOfEdict(building), now);
+			}
+		}
 		if (isEmpiresEngineerRepairActionActive())
 			failEmpiresEngineerRepairAction("build-assign-ended");
 		completeEmpiresRefineryTurretHandoff(building, std::strcmp(result, "COMPLETE") == 0, health, maxHealth);
@@ -9335,6 +9491,11 @@ void CBotEmpires::tickEmpiresBuildAssignment()
 	if (!readable)
 	{
 		finish("FAIL_INVALID");
+		return;
+	}
+	if (isMapObj && health <= 0)
+	{
+		finish("FAIL_DISABLED");
 		return;
 	}
 	if (!isAlive())
@@ -9396,7 +9557,7 @@ void CBotEmpires::tickEmpiresBuildAssignment()
 	{
 		const Vector here = getOrigin();
 		++m_buildAssign.escalations;
-		const Vector buildingAt = CBotGlobals::entityOrigin(building);
+		const Vector buildingAt = EmpiresBuildingWorldPos(building);
 		const float vehicleHere = checkVehicleThreat ? EmpiresThreatAt(getTeam(), here, true) : 0.0f;
 		const float vehicleSite = checkVehicleThreat ? EmpiresThreatAt(getTeam(), buildingAt, true) : 0.0f;
 		const bool vehicleBlock = checkVehicleThreat &&
@@ -9638,7 +9799,7 @@ void CBotEmpires::tickEmpiresBuildAssignment()
 	{
 		const Vector enemyPos = CBotGlobals::entityOrigin(m_pEnemy.get());
 		const float enemyDist = (enemyPos - getOrigin()).Length2D();
-		const float bldgDist = (CBotGlobals::entityOrigin(building) - getOrigin()).Length2D();
+		const float bldgDist = EmpiresBuildingDistance2D(building, getOrigin());
 		if (enemyDist <= 2800.0f && bldgDist <= EmpiresEngineerSurface::kCoverRelocationBuildingDist)
 		{
 			const bool exposed = !isPointShieldedFromThreat(
@@ -9685,7 +9846,7 @@ void CBotEmpires::tickEmpiresBuildAssignment()
 	const bool interiorShelterActive =
 		m_buildAssign.cover.mode == EmpiresEngineerSurface::CoverShelterKind::BarracksInterior &&
 		!m_buildAssign.cover.sprintingToShelter;
-	const float distance = distanceFrom(building);
+	const float distance = EmpiresBuildingDistance2D(building, getOrigin());
 	const Vector toSpot = m_buildAssign.spot - getOrigin();
 	Vector aim = m_buildAssign.kitAim;
 	// Arrived means the kit can actually reach the building from here (after a stall: from the new spot).
@@ -9786,6 +9947,195 @@ void CBotEmpires::tickEmpiresBuildAssignment()
 	const bool started = requestEmpiresEngineerRepairOnce(engine->IndexOfEdict(building), true);
 	RCBOT_DIAG("[RCBOT2] build-assign stage=work attempt=%d started=%d health=%d/%d distance=%.1f\n",
 		m_buildAssign.attempts, started ? 1 : 0, health, maxHealth, distance);
+}
+
+// Etappe B3: Autonomous objective emp_eng_map_brush construction (dam ramps, bridges,
+// tower stairs/legs, map repair pads). Routes through BUILD_ASSIGNMENT / TIER_MAP so
+// action-owner arbitration stays clean and ground-supported base gate ramps stay OptionalTactical.
+bool CBotEmpires::handleEmpiresMapBrushObjective()
+{
+	if (gpGlobals == nullptr || engine == nullptr || m_pEdict == nullptr ||
+		!isAlive() || !isEmpiresEngineerClass() || EmpiresIsEngibot(m_pEdict) ||
+		commanderDutyBlocksSideTasks() || m_buildAssign.stage != 0 ||
+		hasActiveHumanCommanderOrder() || hasActiveEmpiresMoveAnchor() ||
+		ownsEmpiresSquadSpatialMovement() ||
+		empiresVehicleOwnsBot() || commanderVehicleEntryActive() ||
+		EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0 ||
+		m_engRepairAction.barracks.get() != nullptr || isEmpiresEngineerRepairActionActive() ||
+		m_revive.target != 0 || m_ammoCrate.stage != 0 ||
+		m_deploy.stage >= 2 || m_turretBuild.armed || m_turretBuild.building != 0 ||
+		(rcbot_empires_commander_refinery_wait_engineer.GetBool() && m_commanderMove.testActive) ||
+		!EmpiresPriority::Preempts(EmpiresPriority::TIER_MAP, empiresEngineerJob()))
+		return false;
+
+	const int team = getTeam();
+	if (team != EMP_TEAM_NF && team != EMP_TEAM_BE)
+		return false;
+
+	const float now = engine->Time();
+	if (now < m_buildAssign.mapBrushScanAt)
+		return false;
+	m_buildAssign.mapBrushScanAt = now + 2.0f;
+
+	const EmpiresWorldSnapshot& snap = GetEmpiresWorldSnapshot();
+	bool hasAnyMapBrush = false;
+	for (const EmpiresSnapshotWall& w : snap.walls)
+	{
+		if (w.isMapBrush)
+		{
+			hasAnyMapBrush = true;
+			break;
+		}
+	}
+	if (!hasAnyMapBrush)
+		return false;
+
+	const EmpiresTeamDirector::Board* board = EmpiresTeamDirectorBoard(team);
+	const bool baseAlertActive = board != nullptr &&
+		board->phase == EmpiresTeamDirector::PHASE_BASE_ALERT && board->alert.valid();
+	if (baseAlertActive)
+		return false;
+
+	bool hasLivingCv = false;
+	for (const EmpiresSnapshotVehicle& v : snap.vehicles)
+	{
+		if (v.team == team && v.isCV && v.alive)
+		{
+			hasLivingCv = true;
+			break;
+		}
+	}
+	bool hasFinishedBarracks = false;
+	for (const EmpiresSnapshotBuilding& b : snap.buildings)
+	{
+		if (b.team == team && b.isBarracks && b.fullyBuilt && b.health > 0)
+		{
+			hasFinishedBarracks = true;
+			break;
+		}
+	}
+
+	const Vector here = getOrigin();
+	EmpiresMapBrush::AutonomousSelectionContext ctx;
+	ctx.botTeam = team;
+	ctx.botX = here.x;
+	ctx.botY = here.y;
+	ctx.botZ = here.z;
+	ctx.hasLivingCv = hasLivingCv;
+	ctx.baseOpeningReady = !hasLivingCv || hasFinishedBarracks || gpGlobals->curtime >= 60.0f;
+	ctx.baseAlertActive = baseAlertActive;
+
+	std::vector<EmpiresMapBrush::MapBrushCandidate> candidates;
+	std::vector<edict_t*> candidateEdicts;
+	candidates.reserve(snap.walls.size());
+	candidateEdicts.reserve(snap.walls.size());
+
+	for (const EmpiresSnapshotWall& w : snap.walls)
+	{
+		if (!w.isMapBrush || w.edict == nullptr || w.edict->IsFree())
+			continue;
+
+		EmpiresMapBrush::MapBrushDescriptor desc;
+		desc.entIndex = w.entIndex;
+		desc.team = w.team;
+		desc.health = w.health;
+		desc.maxHealth = w.maxHealth;
+		desc.isMapBrush = true;
+		desc.fullyBuilt = w.fullyBuilt;
+		desc.solid = w.solid;
+		desc.notSolid = (w.solidFlags & FSOLID_NOT_SOLID) != 0;
+		desc.noDraw = w.noDraw;
+		desc.unbuiltBlocksNav = RCBotNavMesh::IsMapBrushUnbuiltBlocked(w.entIndex);
+		desc.targetName = w.targetName;
+		desc.minsX = w.worldMins.x;
+		desc.minsY = w.worldMins.y;
+		desc.minsZ = w.worldMins.z;
+		desc.maxsX = w.worldMaxs.x;
+		desc.maxsY = w.worldMaxs.y;
+		desc.maxsZ = w.worldMaxs.z;
+
+		for (const EmpiresSnapshotPoint& cp : snap.capPoints)
+		{
+			const float d = EmpiresMapBrush::DistanceToAabb2D(
+				desc.minsX, desc.minsY, desc.maxsX, desc.maxsY, cp.origin.x, cp.origin.y);
+			if (d <= EmpiresMapBrush::kCaptureObjectiveRadius)
+			{
+				desc.nearCapturePoint = true;
+				break;
+			}
+		}
+		for (const EmpiresSnapshotBox& gate : snap.movableGates)
+		{
+			if (gate.className == nullptr ||
+				(std::strcmp(gate.className, "func_movelinear") != 0 &&
+				 std::strcmp(gate.className, "func_door") != 0))
+				continue;
+			const float d = EmpiresMapBrush::DistanceToAabb2D(
+				desc.minsX, desc.minsY, desc.maxsX, desc.maxsY, gate.origin.x, gate.origin.y);
+			if (d <= EmpiresMapBrush::kBaseGateProximityRadius)
+			{
+				desc.nearBaseGate = true;
+				break;
+			}
+		}
+
+		const EmpiresMapBrush::MapBrushRole quickRole =
+			EmpiresMapBrush::ClassifyMapBrushRole(desc, team);
+		if (quickRole == EmpiresMapBrush::MapBrushRole::None ||
+			quickRole == EmpiresMapBrush::MapBrushRole::OptionalTactical)
+			continue;
+
+		EmpiresMapBrush::MapBrushCandidate cand;
+		cand.desc = desc;
+		cand.onCooldown = m_buildAssign.mapBrushCooldowns.IsBlocked(w.entIndex, now);
+		cand.enemyVehicleBlocked =
+			EmpiresThreatAt(team, w.origin, true) >= EmpiresThreatMap::kVehicleBlockThreshold;
+		cand.navReachable = true;
+
+		int activeBuilders = 0;
+		for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
+		{
+			CBot* bot = CBots::getBot(slot);
+			if (bot == nullptr || bot == this || !bot->inUse() || !bot->isAlive() ||
+				bot->getTeam() != team)
+				continue;
+			const CBotEmpires* other = static_cast<const CBotEmpires*>(bot);
+			if ((other->m_buildAssign.stage > 0 &&
+				 const_cast<MyEHandle&>(other->m_buildAssign.building).get() != nullptr &&
+				 engine->IndexOfEdict(const_cast<MyEHandle&>(other->m_buildAssign.building).get()) == w.entIndex) ||
+				(other->isEmpiresEngineerRepairActionActive() &&
+				 other->m_engRepairAction.buildingIndex == w.entIndex))
+			{
+				++activeBuilders;
+			}
+		}
+		cand.activeBuilders = activeBuilders;
+
+		candidates.push_back(cand);
+		candidateEdicts.push_back(w.edict);
+	}
+
+	if (candidates.empty())
+		return false;
+
+	const EmpiresMapBrush::SelectionResult sel =
+		EmpiresMapBrush::SelectBestAutonomousMapBrush(ctx, candidates.data(), candidates.size());
+	if (sel.chosenIndex < 0 || static_cast<std::size_t>(sel.chosenIndex) >= candidateEdicts.size())
+		return false;
+
+	const EmpiresMapBrush::MapBrushCandidate& chosen = candidates[static_cast<std::size_t>(sel.chosenIndex)];
+	edict_t* const brushEdict = candidateEdicts[static_cast<std::size_t>(sel.chosenIndex)];
+	if (requestEmpiresBuildAssignment(brushEdict, EmpiresPriority::TIER_MAP))
+	{
+		RCBOT_DIAG("[RCBOT2] map-brush assign userid=%d brush=%d name=%s role=%s hp=%d/%d dist=%.0f\n",
+			engine->GetPlayerUserId(m_pEdict), chosen.desc.entIndex,
+			chosen.desc.targetName != nullptr && chosen.desc.targetName[0] != '\0' ? chosen.desc.targetName : "-",
+			EmpiresMapBrush::RoleName(sel.role), chosen.desc.health, chosen.desc.maxHealth, sel.dist2D);
+		return true;
+	}
+
+	m_buildAssign.mapBrushCooldowns.Record(chosen.desc.entIndex, now);
+	return false;
 }
 
 bool CBotEmpires::requestCommanderVehicleEntryOnce()
@@ -13018,14 +13368,17 @@ bool CBotEmpires::handleEmpiresFollowHumanSquadLeader(const bool regroupOnly)
 			const char* cls = e->GetClassName();
 			const bool isBld = std::strncmp(cls, "emp_building", 12) == 0 &&
 				std::strstr(cls, "physbox") == nullptr && std::strstr(cls, "panel") == nullptr;
+			const bool isMap = EmpiresIsMapBuildableClass(cls);
 			const bool isWall = std::strcmp(cls, "emp_eng_walls") == 0;
-			if ((!isBld && !isWall) || CClassInterface::getTeam(e) != team)
+			const int cTeam = CClassInterface::getTeam(e);
+			if ((!isBld && !isWall && !isMap) || (cTeam != team && !(isMap && cTeam == 0)))
 				continue;
 			int hp = -1, mh = -1;
 			if (!readEmpiresEntityIntProperty(e, "m_iHealth", hp) ||
-				!readEmpiresEntityIntProperty(e, "m_iMaxHealth", mh) || mh <= 0 || hp >= mh)
+				!readEmpiresEntityIntProperty(e, "m_iMaxHealth", mh) || mh <= 0 || hp >= mh ||
+				(isMap && hp <= 0))
 				continue;
-			const float d = (CBotGlobals::entityOrigin(e) - leaderOrigin).Length2D();
+			const float d = EmpiresBuildingDistance2D(e, leaderOrigin);
 			if (d < bestDist)
 			{
 				bestDist = d;
@@ -14650,12 +15003,13 @@ bool CBotEmpires::requestEmpiresEngineerRepairOnce(const int buildingIndex,
 		int health = -1;
 		int maxHealth = -1;
 		if (!readEmpiresEntityIntProperty(pCandidate, "m_iHealth", health) ||
-			!readEmpiresEntityIntProperty(pCandidate, "m_iMaxHealth", maxHealth))
+			!readEmpiresEntityIntProperty(pCandidate, "m_iMaxHealth", maxHealth) ||
+			(mapBuildable && health <= 0))
 		{
 			continue;
 		}
 
-		const float distance = distanceFrom(pCandidate);
+		const float distance = EmpiresBuildingDistance2D(pCandidate, getOrigin());
 		if (health < maxHealth && distance < selectedDistance)
 		{
 			pSelectedBuilding = pCandidate;
@@ -17235,6 +17589,8 @@ void CBotEmpires::freeMapMemory()
 	m_buildAssign.nextLog = 0.0f;
 	m_buildAssign.kitAim = Vector(0.0f, 0.0f, 0.0f);
 	m_buildAssign.resetSectorState();
+	m_buildAssign.mapBrushScanAt = 0.0f;
+	m_buildAssign.mapBrushCooldowns.Clear();
 	m_revive.target = 0;
 	m_revive.retries.clear();
 	m_revive.until = 0.0f;
@@ -17544,7 +17900,7 @@ bool CBotEmpires::hasActiveHumanCommanderOrder(int* outType, int* outTargetEnt, 
 						return false;
 				}
 			}
-			targetPos = CBotGlobals::entityOrigin(e);
+			targetPos = EmpiresBuildingWorldPos(e);
 		}
 		else if (cmdType == EmpiresPriority::kOrderGuard &&
 			readEmpiresEntityVectorProperty(m_pEdict, "m_vCommandLocation", targetPos) &&
@@ -17637,9 +17993,10 @@ bool CBotEmpires::handleEmpiresMoveAnchorHold()
 				continue;
 			int hp = -1, mh = -1;
 			if (!readEmpiresEntityIntProperty(e, "m_iHealth", hp) ||
-				!readEmpiresEntityIntProperty(e, "m_iMaxHealth", mh) || mh <= 0 || hp >= mh)
+				!readEmpiresEntityIntProperty(e, "m_iMaxHealth", mh) || mh <= 0 || hp >= mh ||
+				(isMap && hp <= 0))
 				continue;
-			const float d = (CBotGlobals::entityOrigin(e) - m_moveAnchor.pos).Length2D();
+			const float d = EmpiresBuildingDistance2D(e, m_moveAnchor.pos);
 			if (d <= EmpiresPriority::kMoveAnchorRadius && d < bestDist)
 			{
 				bestDist = d;

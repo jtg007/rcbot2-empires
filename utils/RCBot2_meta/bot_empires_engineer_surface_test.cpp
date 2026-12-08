@@ -228,6 +228,44 @@ void TestBeRaxElevationRejectionAndPadVehicleLane()
 		"ELEV-3 steep sloped strut (normalZ=0.60) fails IsStandElevationValid");
 	Require(IsStandElevationValid(BuildingSurfaceKind::Barracks, 256.0f, 286.0f, 0.92f, false),
 		"ELEV-4 gentle terrain slope (+30 HU, normalZ=0.92) passes");
+	// Etappe B3: Tall emp_eng_map_brush span (e.g. emp_slaughtered Bridge z=[640..824],
+	// emp_mvalley dam_ramp z=[-4409..-4160], emp_isle bridge z=[-120..+296]) accepts
+	// abutments along the full [minZ - 96, maxZ + 64] vertical span, while standard buildings
+	// still reject +80 HU roof ledges regardless of buildingMaxZ.
+	Require(IsStandElevationValidForSpan(BuildingSurfaceKind::MapObject, 640.0f, 824.0f, 824.0f, 1.0f, false),
+		"ELEV-MAP-1 bridge top abutment at bmaxs.z (+184 HU above bmins.z) passes");
+	Require(IsStandElevationValidForSpan(BuildingSurfaceKind::MapObject, -4409.0f, -4160.0f, -4160.0f, 1.0f, false),
+		"ELEV-MAP-2 dam ramp top abutment (+249 HU above bmins.z) passes");
+	Require(IsStandElevationValidForSpan(BuildingSurfaceKind::MapObject, -120.0f, 296.0f, 296.0f, 1.0f, false),
+		"ELEV-MAP-3 emp_isle bridge abutment (+416 HU above bmins.z) passes");
+	Require(IsStandElevationValidForSpan(BuildingSurfaceKind::MapObject, -4409.0f, -4160.0f, -4440.0f, 1.0f, false),
+		"ELEV-MAP-4 dam ramp bottom stand spot (-31 HU below bmins.z) passes");
+	Require(!IsStandElevationValidForSpan(BuildingSurfaceKind::MapObject, 640.0f, 824.0f, 920.0f, 1.0f, false),
+		"ELEV-MAP-5 +96 HU above bridge top still fails");
+	Require(!IsStandElevationValidForSpan(BuildingSurfaceKind::MapObject, 640.0f, 824.0f, 520.0f, 1.0f, false),
+		"ELEV-MAP-6 -120 HU below bridge bottom still fails");
+	Require(!IsStandElevationValidForSpan(BuildingSurfaceKind::Barracks, 256.0f, 476.0f, 336.0f, 1.0f, false),
+		"ELEV-MAP-7 standard Barracks still rejects +80 HU roof even with maxZ=476");
+
+	// SelectBestSurfaceStandSpot for tall bridge MapObject picks the abutment at bmaxs.z.
+	{
+		BuildingObb bridge;
+		bridge.originX = 0.0f; bridge.originY = 0.0f; bridge.originZ = 732.0f;
+		bridge.minX = -384.0f; bridge.maxX = 384.0f;
+		bridge.minY = -1360.0f; bridge.maxY = 1360.0f;
+		bridge.minZ = -92.0f; bridge.maxZ = 92.0f; // world Z [640..824]
+		StandSpotSelectionRequest bridgeReq;
+		bridgeReq.obb = bridge;
+		bridgeReq.kind = BuildingSurfaceKind::MapObject;
+		bridgeReq.approachPos = { 0.0f, -1800.0f, 824.0f };
+		bridgeReq.buildingBaseZ = 640.0f;
+		auto abutmentProbe = [&](const SurfaceCandidate& c) {
+			return FlatClearProbe(c, 824.0f);
+		};
+		const StandSpotSelectionResult bridgeRes = SelectBestSurfaceStandSpot(bridgeReq, abutmentProbe);
+		Require(bridgeRes.found && std::fabs(bridgeRes.standPos.z - 824.0f) < 1.0f,
+			"ELEV-MAP-8 SelectBestSurfaceStandSpot accepts bridge abutment at z=824");
+	}
 
 	// Repair Pad with active vehicle in +/-Y drive-through: engineer avoids +/-Y ends and moves to +/-X flank.
 	BuildingObb pad;
