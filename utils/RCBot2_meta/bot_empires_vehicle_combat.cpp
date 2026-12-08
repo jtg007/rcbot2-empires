@@ -792,7 +792,7 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 										++rejFoot;
 										continue;
 									}
-									if (RCBotNavMesh::BuildVehiclePath(origin, mesh, drive, v.width, false, v.waterDepth) != RCBotNavMesh::PathResult::SUCCESS)
+									if (RCBotNavMesh::BuildVehiclePath(origin, mesh, drive, v.width, false, v.waterDepth, vehicle, 0.0f, v.clearanceHeight) != RCBotNavMesh::PathResult::SUCCESS)
 									{
 										++rejDrive;
 										continue;
@@ -882,7 +882,7 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 								RCBotNavMesh::ClosestPointOnMesh(front, 1500.0f, routeGoal);
 								RCBotNavMesh::Path route;
 								const RCBotNavMesh::PathResult result =
-									RCBotNavMesh::BuildVehiclePath(origin, routeGoal, route, v.width, true, v.waterDepth);
+									RCBotNavMesh::BuildVehiclePath(origin, routeGoal, route, v.width, true, v.waterDepth, vehicle, 0.0f, v.clearanceHeight);
 								const float frontDist = Dist2D(origin, front);
 								if (result == RCBotNavMesh::PathResult::SUCCESS && route.points.size() >= 2)
 								{

@@ -10,6 +10,7 @@
 #ifndef BOT_NAVMESH_STUCK_BLOCK_H
 #define BOT_NAVMESH_STUCK_BLOCK_H
 
+#include <cmath>
 #include <cstring>
 
 namespace RCBotNavStuckBlock
@@ -189,6 +190,80 @@ inline bool ShouldTriggerWallBreach(bool isEnemyWall, bool wallSolidTall, bool h
 	WallBreachRole role)
 {
 	return isEnemyWall && wallSolidTall && !hasShortDetour && role != WallBreachRole::NONE;
+}
+
+// Unified non-player-solid entity filter for infantry horizontal AND vertical stuck traces.
+// Previously, vertical floor/ceiling stuck traces only skipped self and players, so standing inside
+// a vehicle-only func_vehicleclip on emp_mvalley (20261208-133439 #6 at (-7797 -1802 -4913)) produced
+// start_solid=1 hit=func_vehicleclip and suppressed buried-waypoint floor blocking for 490 s.
+inline bool IsNonPlayerSolidStuckClass(const char* name, bool isBuiltMapObject)
+{
+	if (name == nullptr)
+		return false;
+	if ((std::strcmp(name, "emp_eng_map_brush") == 0 || std::strcmp(name, "emp_eng_map_model") == 0) &&
+		!isBuiltMapObject)
+		return true;
+	return std::strcmp(name, "emp_eng_restrict") == 0 ||
+		std::strcmp(name, "emp_comm_restrict") == 0 ||
+		std::strcmp(name, "emp_building_vehicle_physbox") == 0 ||
+		std::strcmp(name, "emp_resource_point") == 0 ||
+		std::strcmp(name, "func_vehicleclip") == 0 ||
+		std::strcmp(name, "player") == 0;
+}
+
+enum class BuriedFloorOutcome
+{
+	NONE = 0,
+	BUILDING_BLOCKED,
+	WORLD_FLOOR_BLOCKED
+};
+
+// Classifies a stuck step whose target lies directly below the bot's feet through solid ground or
+// a building roof/floor (e.g. emp_mvalley #6: drop=50 HU, dist2d=5.1 HU). Once non-player-solid
+// volumes have been filtered from the downward player-hull trace, BOTH fraction < 1.0 AND startsolid
+// mean the bot cannot drop through the floor to reach the buried waypoint.
+inline BuriedFloorOutcome ClassifyBuriedFloorStuck(float dropZ, float dist2d, float belowPointReach,
+	bool traceStartSolid, float traceFraction, const char* hitClassName)
+{
+	if (dropZ <= belowPointReach || dist2d >= 64.0f)
+		return BuriedFloorOutcome::NONE;
+	if (!traceStartSolid && traceFraction >= 1.0f)
+		return BuriedFloorOutcome::NONE;
+	if (hitClassName != nullptr && std::strncmp(hitClassName, "emp_building", 12) == 0)
+		return BuriedFloorOutcome::BUILDING_BLOCKED;
+	if (IsEngineerWallClass(hitClassName))
+		return BuriedFloorOutcome::NONE;
+	return BuriedFloorOutcome::WORLD_FLOOR_BLOCKED;
+}
+
+// When a detour start overlaps a building's widened detour hull (startOverlaps == true), the first
+// leg from actualEntry to startCell must NEVER cross a solid wall or interior baffle of ANY solid
+// building (previously only emp_eng_walls was checked, letting emp_building_imp_barracks pick a
+// startCell on the far side of its interior partition wall: emp_coast 20261208-141000 #29, 360 s).
+inline bool ShouldCheckDetourStartWallCrossing(const char* className)
+{
+	return className != nullptr && className[0] != '\0';
+}
+
+// Tests whether a navigation goal genuinely belongs to a blocking building in its rotated local OBB
+// (instead of the oversized world AABB + 150 HU pad, which misclassified the BE CV parked outside a
+// rotated BE barracks on emp_coast (20261208-141000 #29) as goal_at_building=1).
+inline bool IsGoalAtRotatedBuildingObb(float goalX, float goalY,
+	float orgX, float orgY, float yawDeg,
+	float obbMinX, float obbMaxX, float obbMinY, float obbMaxY,
+	float padXY = 80.0f)
+{
+	if (obbMaxX <= obbMinX || obbMaxY <= obbMinY)
+		return false;
+	const float rad = yawDeg * 0.017453292519943295f;
+	const float cs = std::cos(rad);
+	const float sn = std::sin(rad);
+	const float dx = goalX - orgX;
+	const float dy = goalY - orgY;
+	const float lx = dx * cs + dy * sn;
+	const float ly = -dx * sn + dy * cs;
+	return lx >= obbMinX - padXY && lx <= obbMaxX + padXY &&
+		ly >= obbMinY - padXY && ly <= obbMaxY + padXY;
 }
 
 } // namespace RCBotNavStuckBlock

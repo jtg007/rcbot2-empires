@@ -419,6 +419,14 @@ void TestSmoothSteeringPushFreeAndBackTurnHysteresis()
 		"EDGE-6 releases handbrake during stuck-reverse from standstill at a wall when rear is safe");
 	Expect(ShouldHoldEdgeHandbrake(true, false, false, true, false, true, -368.0f, 0.0f),
 		"EDGE-7 keeps handbrake when activeReverse has unsafe rear");
+	Expect(!ShouldHoldEdgeHandbrake(true, false, true, true, false, false, 0.0f, 0.0f, true),
+		"EDGE-8 releases handbrake during stationary neutral turn when ground found (#80)");
+	Expect(ShouldHoldEdgeHandbrake(true, false, true, true, false, false, 0.0f, 25.0f, true),
+		"EDGE-9 keeps handbrake when creeping downhill (>12 HU/s) even if activeNeutralTurn is set");
+	Expect(!ShouldHoldEdgeHandbrake(true, false, false, true, false, false, 0.0f, 0.0f, true),
+		"EDGE-10 lets stationary grounded neutral turn pivot away even when !rearSafe (pure rotation)");
+	Expect(ShouldHoldEdgeHandbrake(true, false, false, false, false, false, 0.0f, 0.0f, true),
+		"EDGE-11 keeps handbrake when ungrounded (!found) even if activeNeutralTurn is set");
 
 	// AP 5 (3.16b): Unidirectional moving-leader gate queue yield.
 	Expect(ShouldYieldAtGateQueue(true, 320.0f, 0.94f, 0.85f, 120.0f, 1.0f),

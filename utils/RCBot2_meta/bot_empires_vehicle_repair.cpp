@@ -540,6 +540,8 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 				v.nextReplan = 0.0f;
 				v.parkCount = 0;
 				v.padEntryAttempt = 0;
+				v.padNoPathCount = 0;
+				v.nextHomeParkScan = 0.0f;
 				RCBOT_DIAG("[RCBOT2] vehicle retreat userid=%d veh=%d reason=%s weapons=%s pos=(%.0f %.0f %.0f)\n",
 					userId, v.vehicleIndex, v.ammoTrip ? "ammo" : "loadout", v.weaponSummary, origin.x, origin.y, origin.z);
 			}
@@ -644,6 +646,7 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 			v.retreatCorridor.ResetForRetreatStart(now, health, total);
 			v.padDamageWaitLogged = false;
 			v.padNoPathCount = 0;
+			v.nextHomeParkScan = 0.0f;
 			v.nextReplan = 0.0f;
 			v.parkCount = 0;
 			v.padEntryAttempt = 0;
@@ -836,6 +839,8 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 				v.refitStep = 0;
 				v.padStation = -1;
 				v.padInside = false;
+				v.padNoPathCount = 0;
+				v.nextHomeParkScan = 0.0f;
 				v.nextReplan = 0.0f;
 				// A failed loadout trip is held off by loadoutRetryAt; damage retreats stay allowed.
 				if (std::strcmp(end, "repaired") != 0 && !wasLoadout)
@@ -1085,8 +1090,7 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 			}
 		}
 		float best = 1.0e9f;
-		edict_t* fallbackSkippedPad = nullptr;
-		float fallbackSkippedDist = 1.0e9f;
+		const std::uint64_t navEpoch = RCBotNavMesh::VehicleNavWorldEpoch();
 		for (edict_t* e : stations)
 		{
 			const Vector at = CBotGlobals::entityOrigin(e);
@@ -1100,25 +1104,15 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 				continue;
 			const float d = Dist2D(origin, at);
 			const int eIdx = engine->IndexOfEdict(e);
-			if (eIdx == v.skipPadStation && now < v.skipPadUntil)
-			{
-				if (d < fallbackSkippedDist)
-				{
-					fallbackSkippedDist = d;
-					fallbackSkippedPad = e;
-				}
+			// P0-b: Hard-filter skipped repair pads BEFORE pad selection / A* ranking (never re-select
+			// a skipped unreachable pad as fallback; fall through cleanly to crate/homePark/abort).
+			if (v.padSkip.IsSkipped(eIdx, now, origin.x, origin.y, navEpoch))
 				continue;
-			}
 			if (d < best)
 			{
 				best = d;
 				station = e;
 			}
-		}
-		if (station == nullptr && fallbackSkippedPad != nullptr)
-		{
-			station = fallbackSkippedPad;
-			best = fallbackSkippedDist;
 		}
 		// Ammo only: a crate nearer than the pad (or no pad) is enough; not once the refit has begun.
 		edict_t* crate = nullptr;
@@ -1253,6 +1247,7 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 			// station under the vehicle.
 			const Vector pad = CBotGlobals::entityOrigin(station);
 			const int stationIndex = engine->IndexOfEdict(station);
+			bool stationSkippedNow = false;
 			if (v.padStation != stationIndex)
 			{
 				v.padStation = stationIndex;
@@ -1260,35 +1255,67 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 				v.padInside = false;
 				char why[512];
 				const std::vector<Vector> entries = RepairPadEntrances(station, origin.z, why, sizeof(why));
-				// Shortest vehicle route first (station next to the factory: the
-				// nearer entrance by air sat behind the gap between both, run
-				// 20261112-120808); after each failed try the next one.
+				// Shortest reachable vehicle route first (station next to the factory: the
+				// nearer entrance by air sat behind the gap between both, run 20261112-120808);
+				// P0-b: when the navmesh is loaded and NO open entrance has a vehicle path, skip
+				// the pad immediately in v.padSkip instead of handing an unreachable entry to drive.
+				const bool meshLoaded = RCBotNavMesh::IsLoaded();
 				std::vector<std::pair<float, Vector>> ranked;
+				int reachableCount = 0;
 				for (const Vector& entry : entries)
 				{
-					float length = Dist2D(origin, entry) * 3.0f;
-					if (RCBotNavMesh::IsLoaded())
+					if (meshLoaded)
 					{
 						RCBotNavMesh::Path route;
-						if (RCBotNavMesh::BuildVehiclePath(origin, entry, route, v.width > 0.0f ? v.width : 150.0f, false, v.waterDepth, vehicle) ==
+						if (RCBotNavMesh::BuildVehiclePath(origin, entry, route, v.width > 0.0f ? v.width : 150.0f, false, v.waterDepth, vehicle, 0.0f, v.clearanceHeight) ==
 							RCBotNavMesh::PathResult::SUCCESS)
-							length = route.length;
+						{
+							++reachableCount;
+							ranked.push_back({route.length, entry});
+						}
 					}
-					ranked.push_back({length, entry});
+					else
+					{
+						ranked.push_back({Dist2D(origin, entry) * 3.0f, entry});
+					}
 				}
-				std::sort(ranked.begin(), ranked.end(),
-					[](const std::pair<float, Vector>& a, const std::pair<float, Vector>& b) { return a.first < b.first; });
-				std::vector<Vector> sorted;
-				for (const auto& r : ranked)
-					sorted.push_back(r.second);
-				v.padEntryValid = !sorted.empty();
-				if (v.padEntryValid)
-					v.padEntry = sorted[static_cast<size_t>(v.padEntryAttempt) % sorted.size()];
-				RCBOT_DIAG("[RCBOT2] vehicle pad-entry userid=%d station=%d open=%zu entry=(%.0f %.0f) route=%.0f/%.0f try=%d %s\n",
-					userId, stationIndex, entries.size(), v.padEntry.x, v.padEntry.y,
-					ranked.empty() ? -1.0f : ranked[0].first, ranked.size() > 1 ? ranked[1].first : -1.0f,
-					v.padEntryAttempt, why);
+				if (meshLoaded && reachableCount == 0 && Dist2D(origin, pad) >= 220.0f)
+				{
+					v.padSkip.MarkSkipped(stationIndex, now,
+						EmpiresPerf::VehiclePadCooldownTable::kDefaultSkipSeconds,
+						origin.x, origin.y, RCBotNavMesh::VehicleNavWorldEpoch());
+					v.padStation = -1;
+					v.padEntryValid = false;
+					v.padNoPathCount = 0;
+					v.nextReplan = now + 0.5f;
+					drivingToPad = false;
+					stationSkippedNow = true;
+					RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle stage=2 reason=pad-entry-no-path userid=%d veh=%d station=%d skip=60s\n",
+						userId, v.vehicleIndex, stationIndex);
+				}
+				else
+				{
+					std::sort(ranked.begin(), ranked.end(),
+						[](const std::pair<float, Vector>& a, const std::pair<float, Vector>& b) { return a.first < b.first; });
+					std::vector<Vector> sorted;
+					for (const auto& r : ranked)
+						sorted.push_back(r.second);
+					v.padEntryValid = !sorted.empty();
+					if (v.padEntryValid)
+						v.padEntry = sorted[static_cast<size_t>(v.padEntryAttempt) % sorted.size()];
+					RCBOT_DIAG("[RCBOT2] vehicle pad-entry userid=%d station=%d open=%zu reachable=%d entry=(%.0f %.0f) route=%.0f/%.0f try=%d %s\n",
+						userId, stationIndex, entries.size(), reachableCount, v.padEntry.x, v.padEntry.y,
+						ranked.empty() ? -1.0f : ranked[0].first, ranked.size() > 1 ? ranked[1].first : -1.0f,
+						v.padEntryAttempt, why);
+				}
 			}
+			if (stationSkippedNow)
+			{
+				driveTo = origin;
+				arrive = 400.0f;
+			}
+			else
+			{
 			drivingToPad = Dist2D(origin, pad) >= 145.0f;
 			if (v.padEntryValid && !v.padInside &&
 				EmpiresContextSteer::PadEntryAligned(origin.x, origin.y, pad.x, pad.y, v.padEntry.x, v.padEntry.y,
@@ -1439,6 +1466,7 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 						v.vehicleIndex, health, armor[0], armor[1], armor[2], armor[3], Dist2D(origin, pad));
 				}
 			}
+			}
 		}
 		else if (v.loadoutRefit && (!haveHome || now - v.lastHealthRise > (v.ammoTrip ? 60.0f : 30.0f)))
 		{
@@ -1463,8 +1491,9 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 		{
 			// Park in front of the CV, not on it: an engineer's stand spot
 			// inside the CV box has no route (run 215310, nav-detour no-exit).
-			if (!v.homeParkValid || Dist2D(v.homeParkFor, home) > 300.0f)
+			if ((!v.homeParkValid || Dist2D(v.homeParkFor, home) > 300.0f) && now >= v.nextHomeParkScan)
 			{
+				v.nextHomeParkScan = now + 4.0f;
 				Vector away = origin - home;
 				away.z = 0.0f;
 				away = away.Length() > 1.0f ? away.Normalized() : Vector(1, 0, 0);
@@ -1482,7 +1511,7 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 						continue;
 					RCBotNavMesh::Path path;
 					if (RCBotNavMesh::PointNearBuilding(candidate, 200.0f) ||
-						RCBotNavMesh::BuildVehiclePath(origin, candidate, path, v.width, false, v.waterDepth) !=
+						RCBotNavMesh::BuildVehiclePath(origin, candidate, path, v.width, false, v.waterDepth, vehicle, 0.0f, v.clearanceHeight) !=
 							RCBotNavMesh::PathResult::SUCCESS ||
 						path.points.empty() || (path.points.back() - candidate).Length() > 250.0f)
 						continue;

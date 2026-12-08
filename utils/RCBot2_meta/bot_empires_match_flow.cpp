@@ -94,7 +94,10 @@ struct Flow
 	float matchLiveNextCheck = -1.0f;
 	bool matchLiveCached = true;
 	bool preGameCountdownCached = false;
+	bool phaseKnownCached = false;
 	int gamePhaseCached = 4;
+	bool commanderExistsKnownCached = false;
+	bool commanderExistsCached = false;
 	float voteRemainingCached = 0.0f;
 	float matchLiveSince = -1.0f;
 	bool loggedPreGameGate = false;
@@ -155,6 +158,19 @@ bool ReadParamsFloatProp(edict_t* e, const char* propName, float& outValue)
 	return true;
 }
 
+bool ReadParamsBoolProp(edict_t* e, const char* propName, bool& outValue)
+{
+	if (e == nullptr || e->IsFree() || e->GetNetworkable() == nullptr || e->GetUnknown() == nullptr)
+		return false;
+	const ServerClass* sc = e->GetNetworkable()->GetServerClass();
+	CBaseEntity* base = e->GetUnknown()->GetBaseEntity();
+	unsigned offset = 0;
+	if (sc == nullptr || base == nullptr || !UTIL_FindSendPropInfo(sc, propName, &offset) || offset == 0)
+		return false;
+	outValue = reinterpret_cast<const unsigned char*>(base)[offset] != 0;
+	return true;
+}
+
 void RefreshEmpiresMatchGate()
 {
 	if (gpGlobals == nullptr || engine == nullptr)
@@ -169,6 +185,9 @@ void RefreshEmpiresMatchGate()
 	const bool phaseKnown = params != nullptr && ReadParamsIntProp(params, "m_iGamePhase", gamePhase);
 	float voteEnd = -1.0f;
 	const bool voteEndKnown = params != nullptr && ReadParamsFloatProp(params, "m_flCommanderVoteEnd", voteEnd);
+	bool commanderExists = false;
+	const bool commanderExistsKnown = params != nullptr &&
+		ReadParamsBoolProp(params, "m_bCommanderExists", commanderExists);
 
 	const bool live = EmpiresCommanderEconomy::IsEmpiresMatchLiveState(
 		phaseKnown, gamePhase, voteEndKnown, voteEnd, now);
@@ -178,8 +197,9 @@ void RefreshEmpiresMatchGate()
 	if (preGame && !s_flow.loggedPreGameGate)
 	{
 		s_flow.loggedPreGameGate = true;
-		RCBOT_DIAG("[RCBOT2] pregame-gate hold phase=%d vote_rem=%.1f curtime=%.1f\n",
-			gamePhase, voteEndKnown && voteEnd > now ? (voteEnd - now) : 0.0f, now);
+		RCBOT_DIAG("[RCBOT2] pregame-gate hold phase=%d comm_exists=%d vote_rem=%.1f curtime=%.1f\n",
+			gamePhase, commanderExistsKnown ? (commanderExists ? 1 : 0) : -1,
+			voteEndKnown && voteEnd > now ? (voteEnd - now) : 0.0f, now);
 	}
 	else if (live && s_flow.matchLiveSince < 0.0f)
 	{
@@ -190,7 +210,10 @@ void RefreshEmpiresMatchGate()
 
 	s_flow.matchLiveCached = live;
 	s_flow.preGameCountdownCached = preGame;
+	s_flow.phaseKnownCached = phaseKnown;
 	s_flow.gamePhaseCached = gamePhase;
+	s_flow.commanderExistsKnownCached = commanderExistsKnown;
+	s_flow.commanderExistsCached = commanderExists;
 	s_flow.voteRemainingCached = voteEndKnown && voteEnd > now ? (voteEnd - now) : 0.0f;
 }
 
@@ -229,6 +252,17 @@ bool EmpiresIsPreGameCountdown()
 {
 	RefreshEmpiresMatchGate();
 	return s_flow.preGameCountdownCached;
+}
+
+void EmpiresReadCommanderVotePhase(bool& phaseKnown, int& gamePhase,
+	bool& commanderExistsKnown, bool& commanderExists, float& voteRemaining)
+{
+	RefreshEmpiresMatchGate();
+	phaseKnown = s_flow.phaseKnownCached;
+	gamePhase = s_flow.gamePhaseCached;
+	commanderExistsKnown = s_flow.commanderExistsKnownCached;
+	commanderExists = s_flow.commanderExistsCached;
+	voteRemaining = s_flow.voteRemainingCached;
 }
 
 void CBotEmpires::tickEmpiresMatchFlow()

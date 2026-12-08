@@ -52,7 +52,7 @@ While commanding, type `/buildengibot` or `!buildengibot` in chat (or `buildengi
 
 ### How do I limit bot vehicles, classes, or disable `!votebots`?
 - **Auto-fill & quota:** Edit `addons/rcbot2/config/bot_quota.ini`, or use `rcbot_min_bots` / `rcbot_max_bots` (`rcbot_wait_for_human_team 1` waits until a human joins a team; `rcbot_ignore_spectators 1` ignores spectators).
-- **Disable `!votebots`:** Set `sm_rcbot_votebots_enabled 0` in `cfg/sourcemod/rcbot2_empires.cfg`. To keep `!votebots` enabled but require a popup vote even with 1 player online, set `sm_rcbot_votebots_solo_instant 0`.
+- **Disable `!votebots`:** Set `sm_rcbot_votebots_enabled 0` in `cfg/sourcemod/rcbot2_empires.cfg`. By default `!votebots` always opens a native SourceMod majority vote (`Yes > No`, ending immediately once all eligible humans vote, including solo); set `sm_rcbot_votebots_solo_instant 1` for the legacy instant solo toggle.
 - **Vehicles & classes:**
   - `rcbot_empires_vehicles 0` disables bot vehicle purchases.
   - `rcbot_empires_vehicle_drivers <-1..16>` sets the combat-vehicle driver cap per team (`-1` = automatic ~30 % cap keeping at least 50 % infantry, `0` = no combat-vehicle drivers, `1..16` = fixed cap).

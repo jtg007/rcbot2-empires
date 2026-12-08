@@ -682,6 +682,11 @@ enum FlankSide
 	FLANK_C   // center along the base axis
 };
 constexpr float kFlankMinOffset = 1000.0f;
+constexpr float kFlankMinGoalSeparation = 1600.0f;
+constexpr float kSquadLaneHysteresisSeconds = 30.0f;
+constexpr float kLaneRefineryMinFraction = 0.15f;
+constexpr float kLaneRefineryMinDist = 2200.0f;
+constexpr float kLaneOwnHalfResourceMinShare = 0.20f;
 constexpr int kFlankMinFree = 3;
 constexpr int kFlankThreeLaneMinFree = 6;
 
@@ -777,6 +782,119 @@ inline int SquadMapLaneByRank(int botSquadRank, bool humanLed, const int* lanes,
 	if (botSquadRank < 0 || humanLed || laneCount <= 0 || lanes == nullptr)
 		return FLANK_NONE;
 	return lanes[botSquadRank % laneCount];
+}
+
+// Persistent squad-to-lane binding with hysteresis (P1-b):
+// - Pure-bot squads keep their bound lane while that lane remains active so temporary vehicle
+//   boarding or deaths never cause Flank A and Flank B to swap/collapse mid-match.
+// - Newly active squads bind to the least-occupied active lane (ensuring >= 1 squad per active
+//   lane whenever enough squads exist).
+// - Only if an active lane becomes empty while another holds >= 2 squads AND a squad's hysteresis
+//   window has elapsed (or it was never previously held) does one excess squad migrate.
+inline void AssignSquadLanesWithHysteresis(const bool activeBotSquad[kMaxClients],
+	const bool humanLed[kMaxClients], const int* lanes, int laneCount, float now,
+	int squadLane[kMaxClients], float squadLaneSince[kMaxClients])
+{
+	auto laneActive = [&](int side) {
+		for (int l = 0; l < laneCount; ++l)
+			if (lanes[l] == side)
+				return true;
+		return false;
+	};
+	int laneLoad[4] = {};
+	for (int sq = 1; sq < kMaxClients; ++sq)
+	{
+		if (!activeBotSquad[sq] || humanLed[sq] || laneCount < 2 || !laneActive(squadLane[sq]))
+		{
+			squadLane[sq] = FLANK_NONE;
+			squadLaneSince[sq] = 0.0f;
+			continue;
+		}
+		if (squadLane[sq] >= FLANK_A && squadLane[sq] <= FLANK_C)
+			++laneLoad[squadLane[sq]];
+	}
+	if (laneCount < 2)
+		return;
+	// Bind newly active pure-bot squads to the least-occupied active lane (in canonical A, B, C order).
+	for (int sq = 1; sq < kMaxClients; ++sq)
+	{
+		if (!activeBotSquad[sq] || humanLed[sq] || squadLane[sq] != FLANK_NONE)
+			continue;
+		int bestLane = lanes[0];
+		for (int l = 1; l < laneCount; ++l)
+			if (laneLoad[lanes[l]] < laneLoad[bestLane])
+				bestLane = lanes[l];
+		squadLane[sq] = bestLane;
+		squadLaneSince[sq] = now;
+		++laneLoad[bestLane];
+	}
+	// Anti-collapse rebalance: if any active lane has 0 squads while another lane has >= 2,
+	// migrate one excess squad once its hysteresis window has elapsed.
+	for (int l = 0; l < laneCount; ++l)
+	{
+		const int emptyLane = lanes[l];
+		if (laneLoad[emptyLane] > 0)
+			continue;
+		int donorSq = -1;
+		int donorLoad = 1;
+		float oldestSince = 1.0e30f;
+		for (int sq = 1; sq < kMaxClients; ++sq)
+		{
+			if (!activeBotSquad[sq] || humanLed[sq])
+				continue;
+			const int cur = squadLane[sq];
+			if (cur < FLANK_A || cur > FLANK_C || laneLoad[cur] < 2)
+				continue;
+			const bool expired = (squadLaneSince[sq] <= 0.0f) || ((now - squadLaneSince[sq]) >= kSquadLaneHysteresisSeconds);
+			if (!expired)
+				continue;
+			if (laneLoad[cur] > donorLoad || (laneLoad[cur] == donorLoad && squadLaneSince[sq] < oldestSince))
+			{
+				donorSq = sq;
+				donorLoad = laneLoad[cur];
+				oldestSince = squadLaneSince[sq];
+			}
+		}
+		if (donorSq > 0)
+		{
+			--laneLoad[squadLane[donorSq]];
+			squadLane[donorSq] = emptyLane;
+			squadLaneSince[donorSq] = now;
+			++laneLoad[emptyLane];
+		}
+	}
+}
+
+// Compute a corridor staging/advance point on a specific canonical flank (A/B/C) at `fraction`
+// along home -> enemyBase, guaranteed to map back to `laneSide` under FlankSideOf().
+inline bool ComputeLaneCorridorPoint(const float home[3], const float enemyBase[3],
+	int laneSide, float lateralMagnitude, float fraction, float outPos[3])
+{
+	const float dx = enemyBase[0] - home[0];
+	const float dy = enemyBase[1] - home[1];
+	const float dz = enemyBase[2] - home[2];
+	const float len = std::sqrt(dx * dx + dy * dy);
+	if (len < 250.0f)
+		return false;
+	const bool flip = (enemyBase[0] < home[0]) || (enemyBase[0] == home[0] && enemyBase[1] < home[1]);
+	const float* const base0 = flip ? enemyBase : home;
+	const float* const base1 = flip ? home : enemyBase;
+	const float ax = base1[0] - base0[0];
+	const float ay = base1[1] - base0[1];
+	// Canonical lateral unit vector pointing toward FLANK_A (lateral > 0 in FlankSideOf).
+	const float perpX = -ay / len;
+	const float perpY = ax / len;
+	const float lat = (laneSide == FLANK_A) ? (std::max)(lateralMagnitude, kFlankMinOffset + 250.0f)
+		: (laneSide == FLANK_B ? -(std::max)(lateralMagnitude, kFlankMinOffset + 250.0f) : 0.0f);
+	float t = fraction;
+	if (t < 0.25f)
+		t = 0.25f;
+	else if (t > 0.70f)
+		t = 0.70f;
+	outPos[0] = home[0] + dx * t + perpX * lat;
+	outPos[1] = home[1] + dy * t + perpY * lat;
+	outPos[2] = home[2] + dz * t;
+	return true;
 }
 
 // TODO 39: Never pull a lane-assigned squad across the map to sit on another lane's single
@@ -1020,6 +1138,131 @@ inline int FlankGoal(const int* goalSide, int goalCount, int botSide)
 		if (goalSide[g] == botSide)
 			return g;
 	return -1;
+}
+
+// Spatially separated flank goal selection (P1-b): enforces minimum 2D separation between picked
+// corridor goals so Flank A and Flank B never collapse onto neighboring points near the centerline,
+// and prevents fallback picks from stacking two duplicate goals right beside each other.
+inline int PickSeparatedFlankGoals(const PushCandidateSummary* cands, const int* side, int count,
+	bool flanks, bool threeLanes, float minGoalSep, int* pick)
+{
+	if (cands == nullptr || side == nullptr || count <= 0 || pick == nullptr)
+		return 0;
+	auto dist2D = [&](int i, int j) {
+		const float dx = cands[i].pos[0] - cands[j].pos[0];
+		const float dy = cands[i].pos[1] - cands[j].pos[1];
+		return std::sqrt(dx * dx + dy * dy);
+	};
+	if (flanks)
+	{
+		int a = -1, b = -1, c = -1;
+		for (int i = 0; i < count; ++i)
+		{
+			if (side[i] == FLANK_A && a < 0)
+				a = i;
+		}
+		// Pick best FLANK_B separated from A by >= minGoalSep (fallback to first B if all closer).
+		int firstB = -1;
+		for (int i = 0; i < count; ++i)
+		{
+			if (side[i] != FLANK_B)
+				continue;
+			if (firstB < 0)
+				firstB = i;
+			if (a < 0 || dist2D(i, a) >= minGoalSep)
+			{
+				b = i;
+				break;
+			}
+		}
+		if (b < 0)
+			b = firstB;
+
+		if (threeLanes)
+		{
+			const float centerSep = minGoalSep * 0.6f;
+			int firstC = -1;
+			for (int i = 0; i < count; ++i)
+			{
+				if (side[i] != FLANK_C)
+					continue;
+				if (firstC < 0)
+					firstC = i;
+				const bool farA = (a < 0 || dist2D(i, a) >= centerSep);
+				const bool farB = (b < 0 || dist2D(i, b) >= centerSep);
+				if (farA && farB)
+				{
+					c = i;
+					break;
+				}
+			}
+			if (c < 0)
+				c = firstC;
+
+			int lanes[3];
+			int n = 0;
+			if (a >= 0) lanes[n++] = a;
+			if (b >= 0) lanes[n++] = b;
+			if (c >= 0) lanes[n++] = c;
+			if (n >= 2)
+			{
+				for (int i = 0; i < n; ++i)
+					for (int j = i + 1; j < n; ++j)
+						if (lanes[j] < lanes[i])
+						{
+							const int tmp = lanes[i];
+							lanes[i] = lanes[j];
+							lanes[j] = tmp;
+						}
+				for (int i = 0; i < n; ++i)
+					pick[i] = lanes[i];
+				return n;
+			}
+		}
+		if (a >= 0 && b >= 0)
+		{
+			pick[0] = a < b ? a : b;
+			pick[1] = a < b ? b : a;
+			return 2;
+		}
+	}
+	// Fallback: always take top-ranked goal, and only take a second goal if spatially distinct.
+	pick[0] = 0;
+	for (int i = 1; i < count; ++i)
+	{
+		if (dist2D(i, 0) >= minGoalSep)
+		{
+			pick[1] = i;
+			return 2;
+		}
+	}
+	return 1;
+}
+
+// Corridor-bound goal choice for a squad/bot:
+// - Converges onto goal 0 when only a single final endgame target remains (e.g. enemy CV/base).
+// - Keeps Flank A on A and Flank B on B; if a flank temporarily lacks a goal while multiple exist,
+//   prefers Center (FLANK_C) before crossing over to the opposite outer flank.
+inline int SelectGoalForFlank(int botFlank, const int* goalSide, int goalCount,
+	const int* goalCounts, bool singleEndgameTarget = false)
+{
+	if (goalCount <= 0)
+		return -1;
+	if (singleEndgameTarget || goalCount == 1)
+		return 0;
+	if (botFlank != FLANK_NONE && goalSide != nullptr)
+	{
+		const int exact = FlankGoal(goalSide, goalCount, botFlank);
+		if (exact >= 0)
+			return exact;
+		if (botFlank == FLANK_A || botFlank == FLANK_B)
+		{
+			const int center = FlankGoal(goalSide, goalCount, FLANK_C);
+			if (center >= 0)
+				return center;
+		}
+	}
+	return PickLeastPopulatedGoal(goalCounts, goalCount);
 }
 
 // Infantry opening (rcbot_empires_vehicle_vf_grace): the first time a team owns a finished vehicle

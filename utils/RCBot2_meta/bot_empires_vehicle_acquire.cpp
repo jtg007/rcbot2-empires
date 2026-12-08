@@ -1960,7 +1960,8 @@ bool CBotEmpires::tickEmpiresVehicleFactoryExit(EmpiresVehicleTickContext& ctx)
 				RCBOT_DIAG("[RCBOT2] vehicle factory-exit drive userid=%d pos=(%.0f %.0f %.0f) heading=%.0f speed=%.0f fwd=%.0f safe=%d drop_ahead=%d\n",
 					userId, origin.x, origin.y, origin.z, heading, speed, v.forward, safe ? 1 : 0, dropBeyondExit ? 1 : 0);
 				if (rcbot_empires_debug_log.GetBool())
-					LogFactoryExitHull(userId, m_pEdict, vehicle, origin, heading, look);
+					LogFactoryExitHull(userId, m_pEdict, vehicle, origin, heading, look,
+						"factory-exit", nullptr, nullptr, nullptr, nullptr, ctx.chassis);
 			}
 			return true;
 		}

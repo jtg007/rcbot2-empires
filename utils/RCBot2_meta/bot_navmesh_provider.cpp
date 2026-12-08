@@ -1084,45 +1084,37 @@ void Frame()
 				bool embeddedLow = false;
 				bool embeddedHigh = false;
 				edict_t* embeddingVehicle = nullptr;
+				class SkipNonPlayerSolid : public CTraceFilter
+				{
+				public:
+					explicit SkipNonPlayerSolid(const IHandleEntity* self) : m_self(self) {}
+					bool ShouldHitEntity(IHandleEntity* entity, int) override
+					{
+						if (entity == m_self)
+							return false;
+						IServerUnknown* unknown = static_cast<IServerUnknown*>(entity);
+						CBaseEntity* base = unknown != nullptr ? unknown->GetBaseEntity() : nullptr;
+						edict_t* e = base != nullptr && servergameents != nullptr ?
+							servergameents->BaseEntityToEdict(base) : nullptr;
+						const char* name = e != nullptr ? e->GetClassName() : nullptr;
+						const bool isBuiltMapObj = (name != nullptr &&
+							(std::strcmp(name, "emp_eng_map_brush") == 0 || std::strcmp(name, "emp_eng_map_model") == 0)) ?
+							RCBotNavMesh::IsBuiltEmpiresMapObject(e) : true;
+						return !RCBotNavStuckBlock::IsNonPlayerSolidStuckClass(name, isBuiltMapObj);
+					}
+				private:
+					const IHandleEntity* m_self;
+				};
 				// What blocks the bot: sweep its hull toward the target at two heights.
 				if (enginetrace != nullptr && bot->getEdict() != nullptr)
 				{
+					SkipNonPlayerSolid skip(bot->getEdict()->GetIServerEntity());
 					for (const float lift : {2.0f, 20.0f})
 					{
 						Ray_t ray;
 						ray.Init(here + Vector(0, 0, lift), Vector(target.x, target.y, here.z + lift),
 							Vector(-16, -16, 0), Vector(16, 16, 72));
 						trace_t hit;
-						class SkipSelf : public CTraceFilter
-						{
-						public:
-							explicit SkipSelf(const IHandleEntity* self) : m_self(self) {}
-							bool ShouldHitEntity(IHandleEntity* entity, int) override
-							{
-								if (entity == m_self)
-									return false;
-								// Volumes the player does not collide with would hide the real blocker.
-								// Players too: two bots stuck at the same wall overlap, and the
-								// start-solid hit on the teammate hid the wall (crossroads (-217 -9552)).
-								IServerUnknown* unknown = static_cast<IServerUnknown*>(entity);
-								CBaseEntity* base = unknown != nullptr ? unknown->GetBaseEntity() : nullptr;
-								edict_t* e = base != nullptr && servergameents != nullptr ?
-									servergameents->BaseEntityToEdict(base) : nullptr;
-								const char* name = e != nullptr ? e->GetClassName() : nullptr;
-								if (name != nullptr &&
-									(strcmp(name, "emp_eng_map_brush") == 0 || strcmp(name, "emp_eng_map_model") == 0) &&
-									!RCBotNavMesh::IsBuiltEmpiresMapObject(e))
-									return false;
-								return name == nullptr || (strcmp(name, "emp_eng_restrict") != 0 &&
-									strcmp(name, "emp_comm_restrict") != 0 &&
-									strcmp(name, "emp_building_vehicle_physbox") != 0 &&
-									strcmp(name, "emp_resource_point") != 0 &&
-									strcmp(name, "func_vehicleclip") != 0 &&
-									strcmp(name, "player") != 0);
-							}
-						private:
-							const IHandleEntity* m_self;
-						} skip(bot->getEdict()->GetIServerEntity());
 						enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &skip, &hit);
 						const bool worldHit = !hit.startsolid && hit.fraction < 1.0f && hit.m_pEnt != nullptr &&
 							servergameents != nullptr &&
@@ -1245,52 +1237,54 @@ void Frame()
 				}
 				// Target straight below through a floor or building: the mesh dropped from an
 				// upper level through solid ground (as_escort (4488 2612), coast bunker rim
-				// 20261128-172232 where a 0-width line ray slipped past the lip while the player
-				// hull could not fall) or the bot stands on top of a building above the point.
-				if (!worldBlocked && enginetrace != nullptr && here.z - target.z > 48.0f &&
-					(target - here).Length2D() < 64.0f)
+				// 20261128-172232, mvalley 20261208-133439 #6 where func_vehicleclip caused
+				// start_solid=1 and hid the buried drop for 490 s).
+				const float dropZ = here.z - target.z;
+				const float targetDist2D = (target - here).Length2D();
+				if (!worldBlocked && enginetrace != nullptr && dropZ > kBelowPointReach &&
+					targetDist2D < 64.0f)
 				{
 					Ray_t ray;
 					ray.Init(here + Vector(0, 0, 2), Vector(target.x, target.y, target.z + 2),
 						Vector(-16, -16, 0), Vector(16, 16, 72));
-					SkipSelfAndPlayers skipPlayers(bot->getEdict() != nullptr ? bot->getEdict()->GetIServerEntity() : nullptr);
+					SkipNonPlayerSolid skipNonSolid(bot->getEdict() != nullptr ? bot->getEdict()->GetIServerEntity() : nullptr);
 					trace_t down;
-					enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &skipPlayers, &down);
+					enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &skipNonSolid, &down);
 					edict_t* downEdict = down.m_pEnt != nullptr && servergameents != nullptr ?
 						servergameents->BaseEntityToEdict(down.m_pEnt) : nullptr;
 					const char* downName = downEdict != nullptr ? downEdict->GetClassName() : "-";
-					RCBOT_DIAG("[RCBOT2] navmesh-stuck-floor drop=%.0f frac=%.2f hit=%s\n",
-						here.z - target.z, down.fraction, downName != nullptr ? downName : "-");
-					if (!down.startsolid && down.fraction < 1.0f)
+					RCBOT_DIAG("[RCBOT2] navmesh-stuck-floor drop=%.0f frac=%.2f start_solid=%d hit=%s\n",
+						dropZ, down.fraction, down.startsolid ? 1 : 0, downName != nullptr ? downName : "-");
+					const RCBotNavStuckBlock::BuriedFloorOutcome floorOutcome =
+						RCBotNavStuckBlock::ClassifyBuriedFloorStuck(
+							dropZ, targetDist2D, kBelowPointReach, down.startsolid, down.fraction, downName);
+					if (floorOutcome == RCBotNavStuckBlock::BuriedFloorOutcome::BUILDING_BLOCKED)
 					{
-						if (downName != nullptr && std::strncmp(downName, "emp_building", 12) == 0)
-						{
-							buildingBlocked = true;
-							blockingBuilding = downEdict;
-						}
-						else if (!RCBotNavStuckBlock::IsEngineerWallClass(downName))
-						{
-							worldBlocked = true;
-							// The roof edge carries several such links side by side (as_escort
-							// (4488 2612) then (4500 2575)): block them all at once.
-							const int blockedLinks = RCBotNavMesh::BlockDropsUnderFloor(here, 128.0f);
-							RCBOT_DIAG("[RCBOT2] navmesh-drop-under-floor links=%d\n", blockedLinks);
-						}
+						buildingBlocked = true;
+						blockingBuilding = downEdict;
+					}
+					else if (floorOutcome == RCBotNavStuckBlock::BuriedFloorOutcome::WORLD_FLOOR_BLOCKED)
+					{
+						worldBlocked = true;
+						// The roof edge carries several such links side by side (as_escort
+						// (4488 2612) then (4500 2575)): block them all at once.
+						const int blockedLinks = RCBotNavMesh::BlockDropsUnderFloor(here, 128.0f);
+						RCBOT_DIAG("[RCBOT2] navmesh-drop-under-floor links=%d\n", blockedLinks);
 					}
 				}
 				// Symmetric case: target straight above through a ceiling or unreachable ledge
 				// (emp_coast bunker ceiling (725 1798 824) while bot stands below at z=664).
 				if (!worldBlocked && enginetrace != nullptr && target.z - here.z > 64.0f &&
-					(target - here).Length2D() < 64.0f)
+					targetDist2D < 64.0f)
 				{
 					const bool climbLadder = isLadderPoint(target) && route.point > 0 &&
 						target.z > route.path.points[route.point - 1].z + 24.0f;
 					Ray_t ray;
 					ray.Init(here + Vector(0, 0, 2), Vector(target.x, target.y, target.z + 2),
 						Vector(-16, -16, 0), Vector(16, 16, 72));
-					SkipSelfAndPlayers skipPlayers(bot->getEdict() != nullptr ? bot->getEdict()->GetIServerEntity() : nullptr);
+					SkipNonPlayerSolid skipNonSolid(bot->getEdict() != nullptr ? bot->getEdict()->GetIServerEntity() : nullptr);
 					trace_t upTrace;
-					enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &skipPlayers, &upTrace);
+					enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &skipNonSolid, &upTrace);
 					RCBOT_DIAG("[RCBOT2] navmesh-stuck-ceiling rise=%.0f frac=%.2f ladder=%d\n",
 						target.z - here.z, upTrace.fraction, climbLadder ? 1 : 0);
 					if (!climbLadder || upTrace.startsolid || upTrace.fraction < 1.0f)
@@ -1345,11 +1339,26 @@ void Frame()
 				if (buildingBlocked && !worldBlocked && blockingBuilding != nullptr &&
 					blockingBuilding->GetCollideable() != nullptr)
 				{
-					Vector bmins, bmaxs;
-					blockingBuilding->GetCollideable()->WorldSpaceSurroundingBounds(&bmins, &bmaxs);
+					ICollideable* bCol = blockingBuilding->GetCollideable();
+					const Vector bOrg = bCol->GetCollisionOrigin();
+					const Vector bObbMin = bCol->OBBMins();
+					const Vector bObbMax = bCol->OBBMaxs();
+					const float bYaw = bCol->GetCollisionAngles().y;
 					const Vector& goal = route.goal;
-					const bool goalAtBuilding = goal.x >= bmins.x - 150.0f && goal.x <= bmaxs.x + 150.0f &&
-						goal.y >= bmins.y - 150.0f && goal.y <= bmaxs.y + 150.0f;
+					bool goalAtBuilding = false;
+					if (bObbMax.x > bObbMin.x && bObbMax.y > bObbMin.y)
+					{
+						goalAtBuilding = RCBotNavStuckBlock::IsGoalAtRotatedBuildingObb(
+							goal.x, goal.y, bOrg.x, bOrg.y, bYaw,
+							bObbMin.x, bObbMax.x, bObbMin.y, bObbMax.y, 80.0f);
+					}
+					else
+					{
+						Vector bmins, bmaxs;
+						bCol->WorldSpaceSurroundingBounds(&bmins, &bmaxs);
+						goalAtBuilding = goal.x >= bmins.x - 150.0f && goal.x <= bmaxs.x + 150.0f &&
+							goal.y >= bmins.y - 150.0f && goal.y <= bmaxs.y + 150.0f;
+					}
 					RCBOT_DIAG("[RCBOT2] navmesh-building-blocked building=%s index=%d goal_at_building=%d\n",
 						blockingBuilding->GetClassName(), engine->IndexOfEdict(blockingBuilding), goalAtBuilding ? 1 : 0);
 					if (!goalAtBuilding)

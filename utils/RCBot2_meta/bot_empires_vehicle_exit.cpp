@@ -318,7 +318,8 @@ bool CBotEmpires::tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& c
 	bool pivotStalled = false;
 	if (pushFree)
 	{
-		pivotStalled = v.pivotWatch.update(pivots && forward == 0.0f && std::fabs(side) > 0.9f * kMaxMove && speed < 40.0f &&
+		pivotStalled = v.pivotWatch.update(pivots && !ctx.kTurnActive && forward == 0.0f &&
+			std::fabs(side) > 0.9f * kMaxMove && speed < 40.0f &&
 			!holdBrake && !lawlietHold && !retreatReversing && now >= v.reverseUntil && now >= v.pushUntil, heading, now);
 		if (pivotStalled)
 		{
@@ -348,6 +349,46 @@ bool CBotEmpires::tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& c
 					return false;
 				}
 			}
+			// P0-b (#80): Non-retreating pivot-blocked breaks out via bidirectional 3-point K-Turn
+			// instead of neutral-turn standstill (fwd=0, side=0) or blind forward push-free.
+			if (!v.retreating && !v.commanderCV && !v.padInside && !v.billNye &&
+				!holdBrake && !lawlietHold && !facing && !applyManeuver && !v.retreatCorridor.active &&
+				!(ctx.arrive > 0.0f && ctx.goalDistance < ctx.arrive) &&
+				!v.kTurn.active && now >= v.kTurn.cooldownUntil)
+			{
+				MeasureVehicleLongitudinalClearance(vehicle, origin, heading, v.width, 420.0f,
+					ctx.frontClearHU, ctx.rearClearHU, ctx.chassis);
+				EmpiresVehicleKTurn::KTurnStartInput sIn;
+				sIn.now = now;
+				sIn.posX = origin.x;
+				sIn.posY = origin.y;
+				sIn.errDeg = err;
+				sIn.forwardSpeed = forwardSpeed;
+				sIn.maxMove = kMaxMove;
+				sIn.frontSafe = headingSafe;
+				sIn.rearSafe = rearSafe;
+				sIn.frontClearHU = ctx.frontClearHU;
+				sIn.rearClearHU = ctx.rearClearHU;
+				const EmpiresVehicleKTurn::KTurnStartResult sRes =
+					EmpiresVehicleKTurn::StartKTurn(v.kTurn, sIn);
+				if (sRes.started)
+				{
+					ctx.kTurnActive = true;
+					forward = sRes.forwardMove;
+					side = sRes.sideMove;
+					v.slowSince = 0.0f;
+					v.reverseUntil = 0.0f;
+					v.pushUntil = 0.0f;
+					v.corridorReverse.postReverseAlignUntil = 0.0f;
+					if (precisionBraking)
+						v.ctxHasPrev = false;
+					RCBOT_DIAG("[RCBOT2] vehicle kturn-start userid=%d veh=%d trigger=pivot-blocked leg=%s "
+						"err=%.0f front=%.0f rear=%.0f clr=(%.0f %.0f)\n",
+						userId, v.vehicleIndex, EmpiresVehicleKTurn::LegName(sRes.initialLeg), err,
+						ctx.frontClearHU, ctx.rearClearHU, ctx.sideClearLeft, ctx.sideClearRight);
+					return false;
+				}
+			}
 		}
 	}
 
@@ -358,6 +399,11 @@ bool CBotEmpires::tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& c
 		v.reverseUntil = 0.0f;
 		v.pushUntil = 0.0f;
 		v.cvBackUntil = 0.0f;
+		v.kTurn.Cancel();
+		v.slowSince = 0.0f;
+	}
+	else if (ctx.kTurnActive)
+	{
 		v.slowSince = 0.0f;
 	}
 	else if (pushFree && now < v.pushUntil)
@@ -426,12 +472,12 @@ bool CBotEmpires::tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& c
 	{
 		v.slowSince = 0.0f;
 	}
-	else if (!lawlietHold && !retreatReversing && (padStalled || backTurnStalled || routeStalled || pivotStalled || (speed < 40.0f &&
+	else if (!lawlietHold && !retreatReversing && (padStalled || backTurnStalled || routeStalled || pivotStalled || ctx.kTurnStalled || (speed < 40.0f &&
 		(applyManeuver || ((forward > 0.0f || haltedByEdge) && !facing && !(v.billNye && v.ramming))))))
 	{
-		if (!padStalled && !backTurnStalled && !routeStalled && !pivotStalled && v.slowSince == 0.0f)
+		if (!padStalled && !backTurnStalled && !routeStalled && !pivotStalled && !ctx.kTurnStalled && v.slowSince == 0.0f)
 			v.slowSince = now;
-		else if (padStalled || backTurnStalled || routeStalled || pivotStalled || now - v.slowSince > 2.5f)
+		else if (padStalled || backTurnStalled || routeStalled || pivotStalled || ctx.kTurnStalled || now - v.slowSince > 2.5f)
 		{
 			v.slowSince = 0.0f;
 			++v.stuckReverses;
@@ -601,7 +647,7 @@ bool CBotEmpires::tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& c
 				Vector aheadHitNormal(0, 0, 0);
 				Vector aheadHitPos(0, 0, 0);
 				const char* ahead = pushFree ? LogFactoryExitHull(userId, m_pEdict, vehicle, origin, heading, 80.0f,
-					"stuck-front", &aheadNormalZ, &aheadHit, &aheadHitNormal, &aheadHitPos) : "";
+					"stuck-front", &aheadNormalZ, &aheadHit, &aheadHitNormal, &aheadHitPos, ctx.chassis) : "";
 				// TODO 44: Never push forward into vertical walls (normal_z < 0.5), buildings/physboxes,
 				// prop_dynamic pillars, or other vehicles — immediately reverse free instead of grinding.
 				const bool aheadIsVehicle = std::strcmp(ahead, "emp_vehicle") == 0;
@@ -732,7 +778,8 @@ bool CBotEmpires::tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& c
 					RCBOT_DIAG("[RCBOT2] vehicle stuck-reverse userid=%d pos=(%.0f %.0f %.0f) n=%d tick=%d\n", userId,
 						origin.x, origin.y, origin.z, v.stuckReverses, gpGlobals->tickcount);
 					// What holds the vehicle (TODO 3.26: Palmbay tanks gave up on open mesh between palms).
-					LogFactoryExitHull(userId, m_pEdict, vehicle, origin, heading, 80.0f, "stuck-front");
+					LogFactoryExitHull(userId, m_pEdict, vehicle, origin, heading, 80.0f, "stuck-front",
+						nullptr, nullptr, nullptr, nullptr, ctx.chassis);
 				}
 				else
 					RCBOT_DIAG("[RCBOT2] vehicle stuck-no-rear userid=%d pos=(%.0f %.0f %.0f) n=%d\n", userId,
@@ -757,6 +804,7 @@ bool CBotEmpires::tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& c
 		v.stuckReverses = 0;
 		v.clearBeforeExit = false;
 		v.corridorReverse.attempt = 0;
+		v.corridorReverse.lastPillarAt = -100.0f;
 		ClearBotVehicleAbandonIfMoved(vehicle, v.vehicleIndex, origin);
 	}
 	if (speed > 200.0f)
@@ -768,6 +816,7 @@ bool CBotEmpires::tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& c
 			v.stuckReverses = 0;
 			v.clearBeforeExit = false;
 			v.corridorReverse.attempt = 0;
+			v.corridorReverse.lastPillarAt = -100.0f;
 			ClearBotVehicleAbandonIfMoved(vehicle, v.vehicleIndex, origin);
 		}
 	}
@@ -810,12 +859,27 @@ void CBotEmpires::tickEmpiresVehicleDrivingFinalize(EmpiresVehicleTickContext& c
 	const QAngle& view = ctx.view;
 
 	const float clipLook = (std::min)(goalDistance, lookAhead);
-	const bool clipAhead = forward > 0.0f && RCBotNavMesh::VehicleClipBlocks(origin,
-		origin + YawDir(chosen) * clipLook, v.width);
-	if (clipBlockedRoute || clipAhead)
+	const bool activeReverse = (v.cvBackUntil > 0.0f) || (now < v.reverseUntil) || ctx.retreatReversing ||
+		(ctx.kTurnActive && v.kTurn.leg == EmpiresVehicleKTurn::Leg::REVERSE_ARC);
+	const bool activeNeutralTurn = ctx.pivots && !ctx.kTurnActive && forward == 0.0f &&
+		std::fabs(side) > 1.0f && !ctx.holdBrake && !ctx.lawlietHold;
+	// Use a center-line probe at short imminent distance so parallel sidewalk func_vehicleclip
+	// brushes beside a valid city street (emp_streetsoffire) never freeze forward or reverse driving.
+	const float clipProbeWidth = (std::max)(64.0f, v.width * 0.48f);
+	const float clipProbeFwd = (std::min)(150.0f, (std::max)(80.0f, clipLook));
+	const bool clipAheadHeading = forward > 0.0f && RCBotNavMesh::VehicleClipBlocks(origin,
+		origin + YawDir(heading) * clipProbeFwd, clipProbeWidth);
+	const bool clipBehindHeading = forward < 0.0f && RCBotNavMesh::VehicleClipBlocks(origin,
+		origin + YawDir(heading + 180.0f) * 105.0f, (std::max)(56.0f, v.width * 0.40f));
+	if (EmpiresVehicleKTurn::ShouldClampVehicleClip(clipBlockedRoute, !v.route.empty(),
+		clipAheadHeading, clipBehindHeading, ctx.kTurnActive, activeReverse, activeNeutralTurn, forward))
 	{
-		forward = side = 0.0f;
-		buttons |= 0x08000000;
+		forward = 0.0f;
+		if (std::fabs(err) <= 25.0f || ctx.forwardSpeed > 30.0f)
+		{
+			side = 0.0f;
+			buttons |= 0x08000000;
+		}
 	}
 	v.forward = forward;
 	v.side = side;

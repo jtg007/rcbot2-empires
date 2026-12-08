@@ -781,6 +781,127 @@ int main()
 		}
 	}
 
+	// Etappe P1-b: Per-lane coupled buildout (1. outer lane refinery -> 2. max 1 nearby forward
+	// barracks per lane) with strict Home-Base Bootstrap protection (MATCH_FLOW M1-M5 / R1-R5).
+	{
+		// Start refinery sitting laterally beside the CV (frac 0.01, dist 1500) must NOT spoof an outer lane.
+		Require(!IsOuterLaneRefinery(0.01f, 1500.0f), "PLB-1 home start refinery does not count as outer lane refinery");
+		Require(IsOuterLaneRefinery(0.44f, 8000.0f), "PLB-2 outer lane refinery counts once >= 15% and >= 2200 HU");
+		Require(ForwardBarracksCapForLanes(2) == 2 && ForwardBarracksCapForLanes(3) == 3 && ForwardBarracksCapForLanes(1) == 0,
+			"PLB-3 forward barracks cap is strictly 1 per active lane (2 on 2-lane, 3 on 3-lane)");
+
+		// Anchor scoring strongly prefers assignable engineers and proximity to the lane's own outer refinery.
+		const float sEngNearRef = ScoreLaneBarracksAnchor(0.47f, 400.0f, true);
+		const float sEngFarRef = ScoreLaneBarracksAnchor(0.47f, 3500.0f, true);
+		const float sRifleNearRef = ScoreLaneBarracksAnchor(0.47f, 400.0f, false);
+		Require(sEngNearRef > sEngFarRef && sEngNearRef > sRifleNearRef,
+			"PLB-4 lane forward barracks anchor prefers assignable engineer near own lane refinery");
+
+		// Tight round-start budget: Radar not built yet -> home bootstrap protected (returns None -> NextBuild builds Radar).
+		PerLaneBuildInput in;
+		in.inventory = AllSites();
+		in.inventory.count[Refinery] = 2;
+		in.inventory.count[Barracks] = 1;
+		in.inventory.count[Radar] = 0;
+		in.inventory.count[VehicleFactory] = 0;
+		in.researchUnlocked = false;
+		in.resources = 450.0f;
+		in.activeLaneCount = 2;
+		in.lanes[1].active = true;
+		in.lanes[1].hasOuterRefinery = true;
+		in.lanes[1].hasForwardBarracksSpot = true;
+		in.lanes[1].forwardBarracksSpotHasEngineer = true;
+		in.lanes[1].bestBarracksRefDist = 500.0f;
+		in.lanes[2].active = true;
+		in.lanes[2].hasOuterRefinery = false;
+		in.lanes[2].hasReadyRefinerySite = false;
+		Require(DecidePerLaneBuildout(in).action == PerLaneAction::None,
+			"PLB-5 tight early budget protects Home Radar bootstrap over lane forward barracks");
+
+		// VF unlocked with tight 550 budget -> Home VF (500) MUST NOT be starved by a 300 lane forward barracks!
+		in.inventory.count[Radar] = 1;
+		in.researchUnlocked = true;
+		in.resources = 550.0f;
+		Require(DecidePerLaneBuildout(in).action == PerLaneAction::None,
+			"PLB-6 tight post-research budget protects Home VF bootstrap (MATCH_FLOW M2)");
+
+		// Unrefined active Lane B has a ready refinery site and ample funds (650 >= VF 500 + Ref 100) -> Lane B Refinery first!
+		in.resources = 650.0f;
+		in.lanes[2].hasReadyRefinerySite = true;
+		in.lanes[2].bestRefineryScore = 0.8f;
+		const PerLaneBuildDecision dRef = DecidePerLaneBuildout(in);
+		Require(dRef.action == PerLaneAction::BuildLaneRefinery && dRef.lane == 2,
+			"PLB-7 unrefined active Lane B prioritizes its outer refinery ahead of secondary builds");
+
+		// Post-VF with 0 living vehicles and tight 400 res (< 300 + 250) -> protect first vehicle rollout (M4/R3)!
+		in.inventory.count[VehicleFactory] = 1;
+		in.inventory.count[Repair] = 1;
+		in.lanes[2].hasOuterRefinery = true;
+		in.lanes[2].hasReadyRefinerySite = false;
+		in.lanes[2].hasForwardBarracksSpot = true;
+		in.lanes[2].forwardBarracksSpotHasEngineer = true;
+		in.lanes[2].bestBarracksRefDist = 900.0f;
+		in.livingVehicles = 0;
+		in.resources = 400.0f;
+		Require(DecidePerLaneBuildout(in).action == PerLaneAction::None,
+			"PLB-8 post-VF with 0 living vehicles protects 250 first-tank rollout (MATCH_FLOW M4/R3)");
+
+		// Once a vehicle is alive (or ample funds >= 550) and Lane A has its refinery -> coupled Forward Barracks on Lane A!
+		in.livingVehicles = 1;
+		in.resources = 350.0f;
+		const PerLaneBuildDecision dBarA = DecidePerLaneBuildout(in);
+		Require(dBarA.action == PerLaneAction::BuildLaneBarracks && dBarA.lane == 1,
+			"PLB-9 refined Lane A immediately gets its coupled forward barracks (closer to refinery than B)");
+
+		// Once Lane A already has its 1 forward barracks, Lane A is never duplicated -> Lane B gets its 1 forward barracks!
+		in.lanes[1].hasForwardBarracks = true;
+		in.totalForwardBarracks = 1;
+		const PerLaneBuildDecision dBarB = DecidePerLaneBuildout(in);
+		Require(dBarB.action == PerLaneAction::BuildLaneBarracks && dBarB.lane == 2,
+			"PLB-10 after Lane A has 1 forward barracks, Lane B gets its coupled forward barracks");
+
+		// Once both lanes have 1 forward barracks each -> returns None (no 2nd forward barracks on same lane!).
+		in.lanes[2].hasForwardBarracks = true;
+		in.totalForwardBarracks = 2;
+		Require(DecidePerLaneBuildout(in).action == PerLaneAction::None,
+			"PLB-11 max 1 forward barracks per lane enforced; falls through to NextBuild once pairs complete");
+
+		// When home bootstrap (Radar+VF+Repair) + vehicle are live and resources = 200 (< 300),
+		// save for the missing lane forward barracks instead of spending on Armory/Turrets!
+		in.lanes[2].hasForwardBarracks = false;
+		in.totalForwardBarracks = 1;
+		in.resources = 200.0f;
+		const PerLaneBuildDecision dSave = DecidePerLaneBuildout(in);
+		Require(dSave.action == PerLaneAction::SaveForLaneBarracks && dSave.lane == 2,
+			"PLB-12 post-bootstrap saves for missing lane forward barracks ahead of secondary Armory/Turrets");
+
+		// Pre-VF surplus allows at most 1 forward barracks, leaving the 2nd for post-VF (M5).
+		PerLaneBuildInput preVf = in;
+		preVf.inventory.count[VehicleFactory] = 0;
+		preVf.inventory.count[Repair] = 0;
+		preVf.researchUnlocked = false;
+		preVf.resources = 900.0f;
+		preVf.lanes[1].hasForwardBarracks = false;
+		preVf.lanes[2].hasForwardBarracks = false;
+		preVf.totalForwardBarracks = 0;
+		Require(DecidePerLaneBuildout(preVf).action == PerLaneAction::BuildLaneBarracks,
+			"PLB-13 pre-VF with ample surplus during research allows 1st lane forward barracks");
+		preVf.lanes[1].hasForwardBarracks = true;
+		preVf.totalForwardBarracks = 1;
+		Require(DecidePerLaneBuildout(preVf).action == PerLaneAction::None,
+			"PLB-14 pre-VF caps at 1 forward barracks so VF budget and post-VF M5 slot stay intact");
+
+		// Distant refinery readiness excludes engineers actively welding another building (m_buildAssign.stage > 0).
+		Require(IsEngineerReadyForDistantRefinery(true, false, false, false, 0, false, false, false, false),
+			"PLB-15a free on-foot bot engineer marks distant refinery site Ready");
+		Require(!IsEngineerReadyForDistantRefinery(true, false, false, false, 2, false, false, false, false),
+			"PLB-15b engineer busy welding forward barracks does not mark distant refinery site Ready");
+		Require(!IsEngineerReadyForDistantRefinery(true, false, false, false, 0, true, false, false, false),
+			"PLB-15c deploying engineer does not mark distant refinery site Ready");
+		Require(!IsEngineerReadyForDistantRefinery(true, true, false, false, 0, false, false, false, false),
+			"PLB-15d base EngiBot does not mark distant refinery site Ready");
+	}
+
 	std::cout << "PASS commander economy policy\n";
 	return 0;
 }

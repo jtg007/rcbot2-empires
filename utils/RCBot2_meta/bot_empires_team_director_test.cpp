@@ -700,6 +700,97 @@ int main()
 			snappedTest[0].pos[0] == -400.0f && snappedTest[0].pos[1] == 220.0f && snappedTest[0].pos[2] == 310.0f,
 			"snapped walkable rally coordinate is preserved");
 	}
+	// Etappe P1-b: Spatial flank separation with hysteresis (2-lane & 3-lane maps like emp_coast)
+	// and endgame convergence on the final enemy-cv objective.
+	{
+		// Symmetric 2-flank map geometry (NF north-west, BE south-east; resources on A & B, center bunker on C).
+		const float nfHome[3] = { -7480.0f, 7600.0f, 130.0f };
+		const float beHome[3] = { 9152.0f, -4080.0f, 130.0f };
+		int sidePoints[4] = { 0, 10, 10, 1 }; // A: 5 res (w=2), B: 5 res (w=2), C: 1 cap (w=1)
+		int twoLanes[3] = {};
+		Check(PickMapLanes(sidePoints, 2, twoLanes) == 2 && twoLanes[0] == FLANK_A && twoLanes[1] == FLANK_B,
+			"P1B-1 2 bot squads on 2-flank + center-flag map pick outer flanks A and B");
+		int threeLanesOut[3] = {};
+		Check(PickMapLanes(sidePoints, 3, threeLanesOut) == 3 &&
+			threeLanesOut[0] == FLANK_A && threeLanesOut[1] == FLANK_B && threeLanesOut[2] == FLANK_C,
+			"P1B-2 3 bot squads split across A, B, and C instead of stacking 2 on A");
+
+		// Persistent squad-lane binding with hysteresis prevents mid-match side flipping.
+		bool activeSq[kMaxClients] = {};
+		bool humanSq[kMaxClients] = {};
+		int sqLane[kMaxClients] = {};
+		float sqSince[kMaxClients] = {};
+		activeSq[1] = true;
+		activeSq[2] = true;
+		AssignSquadLanesWithHysteresis(activeSq, humanSq, twoLanes, 2, 10.0f, sqLane, sqSince);
+		Check(sqLane[1] == FLANK_A && sqLane[2] == FLANK_B,
+			"P1B-3 Squad 1 and Squad 2 separate onto Flank A and Flank B");
+
+		// Squad 1 briefly disappears (e.g. hops into vehicles); Squad 2 MUST NOT flip from B to A!
+		activeSq[1] = false;
+		AssignSquadLanesWithHysteresis(activeSq, humanSq, twoLanes, 2, 20.0f, sqLane, sqSince);
+		Check(sqLane[2] == FLANK_B, "P1B-4 Squad 2 holds Flank B when Squad 1 temporarily drops out");
+
+		// Squad 1 returns -> binds directly to empty Flank A; both flanks covered again.
+		activeSq[1] = true;
+		AssignSquadLanesWithHysteresis(activeSq, humanSq, twoLanes, 2, 25.0f, sqLane, sqSince);
+		Check(sqLane[1] == FLANK_A && sqLane[2] == FLANK_B,
+			"P1B-5 returning Squad 1 fills empty Flank A while Squad 2 stays on Flank B");
+
+		// ComputeLaneCorridorPoint lands strictly on canonical FLANK_A / FLANK_B from both teams' perspectives.
+		float posA_nf[3] = {}, posB_nf[3] = {}, posA_be[3] = {}, posB_be[3] = {};
+		Check(ComputeLaneCorridorPoint(nfHome, beHome, FLANK_A, 3200.0f, 0.48f, posA_nf) &&
+			FlankSideOf(nfHome, beHome, posA_nf) == FLANK_A,
+			"P1B-6a NF Flank A corridor point maps to canonical FLANK_A");
+		Check(ComputeLaneCorridorPoint(nfHome, beHome, FLANK_B, 3200.0f, 0.48f, posB_nf) &&
+			FlankSideOf(nfHome, beHome, posB_nf) == FLANK_B,
+			"P1B-6b NF Flank B corridor point maps to canonical FLANK_B");
+		Check(ComputeLaneCorridorPoint(beHome, nfHome, FLANK_A, 3200.0f, 0.48f, posA_be) &&
+			FlankSideOf(beHome, nfHome, posA_be) == FLANK_A,
+			"P1B-6c BE Flank A corridor point maps to same canonical FLANK_A");
+		Check(ComputeLaneCorridorPoint(beHome, nfHome, FLANK_B, 3200.0f, 0.48f, posB_be) &&
+			FlankSideOf(beHome, nfHome, posB_be) == FLANK_B,
+			"P1B-6d BE Flank B corridor point maps to same canonical FLANK_B");
+
+		// PickSeparatedFlankGoals enforces spatial separation and avoids stacked same-side duplicates.
+		PushCandidateSummary sepCands[3];
+		sepCands[0] = { 101, { posA_nf[0], posA_nf[1], 130.0f }, "resource", 1.0f };
+		sepCands[1] = { 102, { posA_nf[0] + 400.0f, posA_nf[1] + 200.0f, 130.0f }, "resource", 2.0f }; // same-side near 0
+		sepCands[2] = { 103, { posB_nf[0], posB_nf[1], 130.0f }, "resource", 3.0f }; // opposite flank B
+		int sepSides[3] = {
+			FlankSideOf(nfHome, beHome, sepCands[0].pos),
+			FlankSideOf(nfHome, beHome, sepCands[1].pos),
+			FlankSideOf(nfHome, beHome, sepCands[2].pos)
+		};
+		int sepPick[kMaxGoals] = {};
+		const int sepN = PickSeparatedFlankGoals(sepCands, sepSides, 3, true, false, kFlankMinGoalSeparation, sepPick);
+		Check(sepN == 2 && sepPick[0] == 0 && sepPick[1] == 2,
+			"P1B-7 PickSeparatedFlankGoals picks Flank A (0) and Flank B (2), never collapsing to two A goals");
+
+		// Same-side fallback refuses to pick two clustered points < kFlankMinGoalSeparation apart.
+		PushCandidateSummary clustered[2];
+		clustered[0] = { 201, { 1000.0f, 3000.0f, 0.0f }, "own-refinery", 1.0f };
+		clustered[1] = { 202, { 1400.0f, 3200.0f, 0.0f }, "own-refinery", 2.0f }; // dist ~ 447 < 1600
+		int clSides[2] = { FLANK_A, FLANK_A };
+		Check(PickSeparatedFlankGoals(clustered, clSides, 2, true, false, kFlankMinGoalSeparation, sepPick) == 1,
+			"P1B-8 clustered same-side fallback collapses to 1 distinct goal instead of duplicate pair");
+
+		// SelectGoalForFlank keeps A on A and B on B; converges both only on single final endgame target.
+		const int goalSides2[2] = { FLANK_A, FLANK_B };
+		const int goalPop2[2] = { 4, 0 };
+		Check(SelectGoalForFlank(FLANK_A, goalSides2, 2, goalPop2, false) == 0 &&
+			SelectGoalForFlank(FLANK_B, goalSides2, 2, goalPop2, false) == 1,
+			"P1B-9 Flank A takes goal A and Flank B takes goal B");
+		const int goalSidesAC[2] = { FLANK_A, FLANK_C };
+		const int goalPopAC[2] = { 0, 5 };
+		Check(SelectGoalForFlank(FLANK_B, goalSidesAC, 2, goalPopAC, false) == 1,
+			"P1B-10 when Flank B temporarily lacks a goal, prefers Center (C) over crossing onto Flank A");
+		const int endgameSides[1] = { FLANK_C };
+		const int endgamePop[1] = { 4 };
+		Check(SelectGoalForFlank(FLANK_A, endgameSides, 1, endgamePop, true) == 0 &&
+			SelectGoalForFlank(FLANK_B, endgameSides, 1, endgamePop, true) == 0,
+			"P1B-11 final endgame enemy-cv target converges both Flank A and Flank B cleanly");
+	}
 	if (g_failures == 0)
 		std::printf("team director tests PASS\n");
 	return g_failures == 0 ? 0 : 1;

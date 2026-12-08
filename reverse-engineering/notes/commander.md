@@ -45,3 +45,16 @@ not leave for ~10 minutes. The bot now keeps the CV drive goal 150 away from bui
 - Two occurrences observed in Palmbay logs (`20261207-125129`):
   1. `Bad SetLocalAngles(nan,nan,0.000000)` inside `CEmpTank::EnterVehicle` (`0x695020` -> `0x695191`) calling `CEmpPlayer::CommanderInterface(true)` (`0x661d10` -> `0x661d41` `SetAbsAngles(0,0,0)`) while the entering player is still parented to the CV seat. This occurs inside `server_srv.so` itself.
   2. `Bad SetLocalAngles(1.249147,90.994858,-nan)` at `cv-drive start` (`Command_emp_comm_exit` `0x64bc20` -> `GetInVehicle(sv, 0)`): calling `IBotController::SetAbsAngles` in `updateCommanderCamera` / `debugAfterRunPlayerMove` while seated/parented to the tilted CV caused `MatrixInvert` + `MatrixAngles` to emit `-nan` roll. Because only `SetAbsOrigin` is needed to keep the commander RTS camera off `(0,0,0)`, skipping `SetAbsAngles` and re-verifying `m_bInCommanderInterface` in `debugAfterRunPlayerMove` eliminates the bot-induced `-nan` roll.
+
+## Pre-round commander voting (2026-12-08)
+
+- **Game-DLL `ConCommand`s (`_GLOBAL__sub_I__Z19Command_emp_ungriefRK8CCommand` `0x2cbaa6..0x2cbbd9`):**
+  - `emp_commander_vote_add_in` (`Command_emp_commander_vote_add_in` `0x64dc20`): no args; sets `CEmpPlayer + 0x1439 = 1` (`WantsCommand()`). No `IsBot()` check.
+  - `emp_commander_vote_drop_out` (`Command_emp_commander_vote_drop_out` `0x64df30`): no args; calls `CEmpParams::RemoveCommanderVotes(playerEntIndex)` (`0x643c40`) resetting all same-team votes pointing to `playerEntIndex - 1` back to `-1`, then clears `CEmpPlayer + 0x1439 = 0`.
+  - `emp_commander_vote <ent_index>` (`Command_emp_commander_vote` `0x64c580`): requires `argc == 2`; parses 1-based player entity index (`1..maxClients`), calls `CEmpParams::CastCommanderVote(voterIdx, targetIdx)` (`0x643ac0`), overwriting `m_iCommanderVotes[team-2][voterIdx-1] = targetIdx - 1` and firing game event `"commander_vote"` (`team`, 0-based `voter_id`, 0-based `player_id`). No `IsBot()` check.
+- **Portable SendProps:**
+  - `emp_info_params` (`DT_EmpParams`): `m_bCommanderExists` (`+0x370`, `SendPropBool`, set in `CEmpTank::BuildCommandVehicle`), `m_iGamePhase` (`+0xbc4`, `2` = `GAME_PHASE_VOTE`, `4` = `GAME_PHASE_GAME`), `m_flCommanderVoteEnd` (`+0x394`, `SendPropFloat`).
+  - `emp_player_manager` (`DT_PlayerResource`): `m_bWantsCommand` (`+0x15c0`, `SendPropArray3` of 4-byte `int`, updated in `CPlayerResource::UpdatePlayerData()` `0x80178f..0x8017df` from `WantsCommand()` vtable `+0x758`).
+- **Tally & Direct CV Spawn:**
+  - At vote end (`SetGamePhase(4)` -> `CEmpParams::EndCommanderVote()` `0x644040`), the player with strictly most votes (`> 0`, lowest ent index breaks ties) gets `CEmpPlayer + 0x1448 = 1` and fires `"commander_elected_player"`. No `IsBot()` check.
+  - On next `CEmpPlayer::Spawn()` (`0x66b024..0x66bbd5`, no `IsBot()` check), if `+0x1448 != 0` and CV seats 0 & 1 are empty, the player is teleported to the team CV and `cv->Use(player, player, USE_TOGGLE, 1.0f)` seats them straight into CV seat 1 (`m_bCommander = 1`, `m_bInCommanderInterface = 1`, `m_hVehicle = 4095`). Bots spawning directly into CV seat 1 are adopted into `m_commanderEntry.stage = 4` on spawn.

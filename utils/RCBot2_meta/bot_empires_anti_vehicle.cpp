@@ -4,6 +4,7 @@
 // through the refinery-turret job with the enemy vehicle as its key. Rockets and sticky grenades have their own
 // handlers (bot_empires_objective.cpp) that run before this one.
 #include "bot_empires.h"
+#include "bot_empires_fire_line.h"
 #include "bot_empires_internal.h"
 #include "bot_empires_anti_vehicle.h"
 #include "bot_empires_binary.h"
@@ -72,7 +73,7 @@ bool GunLine(const Vector& from, const Vector& to)
 	Ray_t ray;
 	trace_t hit;
 	ray.Init(from, to);
-	enginetrace->TraceRay(ray, MASK_SHOT, &filter, &hit);
+	enginetrace->TraceRay(ray, static_cast<int>(EmpiresFireLine::kMaskEmpiresBullet), &filter, &hit);
 	return hit.fraction > 0.97f && !hit.startsolid;
 }
 

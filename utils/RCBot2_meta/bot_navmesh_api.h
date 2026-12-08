@@ -2,6 +2,7 @@
 #ifndef __RCBOT_NAVMESH_API_H__
 #define __RCBOT_NAVMESH_API_H__
 
+#include <cstdint>
 #include <vector>
 
 #include "vector.h"
@@ -154,16 +155,22 @@ bool PointNearBuilding(const Vector &point, float pad);
 // maxWaterDepth: deepest water over the area floor the vehicle may drive through (body centre dry).
 // drivenVehicle: exclude the vehicle itself from the building detour checks.
 // maxClimbDeg: no climbing into areas steeper than this (0 = no limit; commander CV, 9.8).
+// requiredHeight: chassis hull+turret+pad vertical clearance above floor (0 = ignore ceiling height).
 PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, float width,
-	bool allowPartial = false, float maxWaterDepth = 32.0f, const edict_t* drivenVehicle = nullptr, float maxClimbDeg = 0.0f);
+	bool allowPartial = false, float maxWaterDepth = 32.0f, const edict_t* drivenVehicle = nullptr,
+	float maxClimbDeg = 0.0f, float requiredHeight = 0.0f);
 // Vehicle distance field toward goal (TODO 27): one reverse Dijkstra per slot (team), rebuilt when the goal moved
 // > 500, the width changed or it is older than maxAge. aim = the area centre about `lead` along the cheapest
 // vehicle way from `from` (or goal if nearer). False without mesh or when `from` cannot reach the goal.
 bool VehicleFieldLeg(int slot, const Vector& goal, const Vector& from, float lead, float width, float maxAge, Vector& aim);
 // Closes the path link the vehicle is stuck on, for vehicles only. Returns its
-// index in areaIds or -1.
-int BlockVehicleEdgeAt(const Vector &position, const std::vector<unsigned int> &areaIds, float seconds);
-bool HasBlockedVehicleEdgeOnAreas(const std::vector<unsigned int> &areaIds);
+// index in areaIds or -1. When minBlockedHeight > 0, only vehicles requiring at least
+// that vertical clearance are blocked (shorter chassis such as Jeeps keep passing).
+int BlockVehicleEdgeAt(const Vector &position, const std::vector<unsigned int> &areaIds, float seconds,
+	float minBlockedHeight = 0.0f);
+bool HasBlockedVehicleEdgeOnAreas(const std::vector<unsigned int> &areaIds, float requiredHeight = 0.0f);
+// Composite 64-bit world obstacle/gate/clip/block epoch for vehicle pad-skip & replan invalidation.
+std::uint64_t VehicleNavWorldEpoch();
 
 struct GroundSample
 {

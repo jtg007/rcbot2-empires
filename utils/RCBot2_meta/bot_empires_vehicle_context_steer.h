@@ -732,8 +732,15 @@ inline bool ShouldHardBlockVehicleStep(const VehicleNavStepCheck& in)
 // (!headingSafe) while not actively reversing (back-turn, stuck-reverse, or retreat-reverse),
 // even if rearSafe is true (e.g. during cvBackNext cooldown on a Palmbay cliff slope).
 inline bool ShouldHoldEdgeHandbrake(bool edgeHandbrakeEnabled, bool headingSafe, bool rearSafe,
-	bool found, bool billNye, bool activeReverse, float forwardCmd, float forwardSpeed)
+	bool found, bool billNye, bool activeReverse, float forwardCmd, float forwardSpeed,
+	bool activeNeutralTurn = false)
 {
+	// A stationary neutral turn on grounded terrain rotates in place without translating over
+	// an edge, letting a tank pivot its nose away from danger instead of freezing at fwd=0, side=0.
+	// Any downhill creep (> 12 HU/s) or ungrounded state still engages the handbrake immediately.
+	if (activeNeutralTurn && found && forwardCmd == 0.0f &&
+		forwardSpeed >= -10.0f && forwardSpeed <= 12.0f)
+		return false;
 	if (forwardCmd == 0.0f && std::fabs(forwardSpeed) < 80.0f && !rearSafe && (!found || !headingSafe))
 		return true;
 	if (!edgeHandbrakeEnabled || billNye || (activeReverse && rearSafe))

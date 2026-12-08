@@ -10,6 +10,7 @@
 //     fights + asymmetric fire-alignment gate + long-range automatic bursts.
 #include "bot_empires.h"
 #include "bot_empires_binary.h"
+#include "bot_empires_fire_line.h"
 #include "bot_empires_look_logic.h"
 #include "bot_buttons.h"
 #include "in_buttons.h"
@@ -31,6 +32,7 @@ extern IVEngineServer* engine;
 extern IEngineTrace* enginetrace;
 extern CGlobalVars* gpGlobals;
 extern IPlayerInfoManager* playerinfomanager;
+extern IServerGameEnts* servergameents;
 
 namespace
 {
@@ -730,6 +732,164 @@ bool CBotEmpires::empiresCombatFireReady(edict_t* pEnemy, CBotWeapon* pWeapon)
 		return false;
 
 	return true;
+}
+
+namespace
+{
+
+class CFootFireLineFilter : public CTraceFilter
+{
+public:
+	explicit CFootFireLineFilter(const IHandleEntity* self)
+		: m_self(self)
+	{
+	}
+
+	bool ShouldHitEntity(IHandleEntity* entity, int) override
+	{
+		if (entity == nullptr || entity == m_self)
+			return false;
+		if (servergameents != nullptr)
+		{
+			IServerUnknown* unk = static_cast<IServerUnknown*>(entity);
+			CBaseEntity* base = unk != nullptr ? unk->GetBaseEntity() : nullptr;
+			edict_t* ed = base != nullptr ? servergameents->BaseEntityToEdict(base) : nullptr;
+			if (ed != nullptr && ed->GetClassName() != nullptr &&
+				std::strstr(ed->GetClassName(), "_physbox") != nullptr)
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+private:
+	const IHandleEntity* m_self;
+};
+
+} // namespace
+
+bool CBotEmpires::empiresHasClearFireLine(edict_t* pEnemy, CBotWeapon* pWeapon, int* outVerdict)
+{
+	if (outVerdict != nullptr)
+		*outVerdict = static_cast<int>(EmpiresFireLine::FireLineVerdict::CLEAR);
+	if (pEnemy == nullptr || pEnemy->IsFree() || enginetrace == nullptr || engine == nullptr)
+		return true;
+
+	const bool isMelee = pWeapon != nullptr && pWeapon->isMelee();
+	const bool isExplosive = pWeapon != nullptr && pWeapon->isExplosive();
+	const bool isGrenade = pWeapon != nullptr && pWeapon->getWeaponInfo() != nullptr &&
+		pWeapon->getWeaponInfo()->isGrenade();
+	const EmpiresFireLine::DeliveryMode mode =
+		EmpiresFireLine::ClassifyWeaponDelivery(isMelee, isExplosive, isGrenade);
+	const unsigned traceMask = EmpiresFireLine::TraceMaskForDelivery(mode);
+	const float now = engine->Time();
+
+	if (m_footCombat.fireLineTarget.get() == pEnemy &&
+		m_footCombat.fireLineMask == traceMask &&
+		m_footCombat.fireLineCheckedAt >= 0.0f &&
+		(now - m_footCombat.fireLineCheckedAt) < EmpiresFireLine::kFireLineCacheTtlSec)
+	{
+		if (outVerdict != nullptr)
+			*outVerdict = m_footCombat.fireLineVerdict;
+		return m_footCombat.fireLineVerdict == static_cast<int>(EmpiresFireLine::FireLineVerdict::CLEAR);
+	}
+
+	const Vector eye = getEyePosition();
+	const Vector targetOrigin = CBotGlobals::entityOrigin(pEnemy);
+	CBaseEntity* targetBase = pEnemy->GetUnknown() != nullptr ? pEnemy->GetUnknown()->GetBaseEntity() : nullptr;
+	CBaseEntity* targetVehicleBase = nullptr;
+	const int enemyIdx = engine->IndexOfEdict(pEnemy);
+	const bool isPlayerTarget = enemyIdx > 0 && gpGlobals != nullptr && enemyIdx <= gpGlobals->maxClients;
+	if (isPlayerTarget)
+	{
+		const int vehIdx = EmpiresVehiclePlayerVehicle(this, pEnemy);
+		if (vehIdx > 0)
+		{
+			edict_t* veh = engine->PEntityOfEntIndex(vehIdx);
+			if (veh != nullptr && !veh->IsFree() && veh->GetUnknown() != nullptr)
+				targetVehicleBase = veh->GetUnknown()->GetBaseEntity();
+		}
+	}
+
+	CFootFireLineFilter filter(m_pEdict != nullptr ? m_pEdict->GetIServerEntity() : nullptr);
+	EmpiresFireLine::LineTraceSample samples[3];
+	int sampleCount = 0;
+
+	if (isPlayerTarget && targetVehicleBase == nullptr)
+	{
+		const bool targetDucking = (CClassInterface::getFlags(pEnemy) & FL_DUCKING) != 0;
+		float zOffsets[3];
+		EmpiresFireLine::PlayerProbeOffsets(targetDucking, zOffsets);
+		for (int i = 0; i < 3; ++i)
+		{
+			const Vector aimPt = targetOrigin + Vector(0.0f, 0.0f, zOffsets[i]);
+			Ray_t ray;
+			trace_t tr;
+			ray.Init(eye, aimPt);
+			enginetrace->TraceRay(ray, static_cast<int>(traceMask), &filter, &tr);
+			samples[i].startSolid = tr.startsolid;
+			samples[i].allSolid = tr.allsolid;
+			samples[i].fraction = tr.fraction;
+			samples[i].hitContents = static_cast<unsigned>(tr.contents);
+			samples[i].hitTarget = tr.m_pEnt != nullptr && targetBase != nullptr && tr.m_pEnt == targetBase;
+			++sampleCount;
+			if (EmpiresFireLine::EvaluateSample(samples[i]) == EmpiresFireLine::FireLineVerdict::CLEAR)
+				break;
+		}
+	}
+	else
+	{
+		Vector aimPt = targetOrigin + Vector(0.0f, 0.0f, 36.0f);
+		if (ICollideable* col = pEnemy->GetCollideable())
+			aimPt = targetOrigin + (col->OBBMins() + col->OBBMaxs()) * 0.5f;
+		Ray_t ray;
+		trace_t tr;
+		ray.Init(eye, aimPt);
+		enginetrace->TraceRay(ray, static_cast<int>(traceMask), &filter, &tr);
+		samples[0].startSolid = tr.startsolid;
+		samples[0].allSolid = tr.allsolid;
+		samples[0].fraction = tr.fraction;
+		samples[0].hitContents = static_cast<unsigned>(tr.contents);
+		samples[0].hitTarget = tr.m_pEnt != nullptr &&
+			((targetBase != nullptr && tr.m_pEnt == targetBase) ||
+			 (targetVehicleBase != nullptr && tr.m_pEnt == targetVehicleBase));
+		sampleCount = 1;
+	}
+
+	const EmpiresFireLine::FireLineVerdict verdict = EmpiresFireLine::EvaluateMultiPoint(samples, sampleCount);
+	m_footCombat.fireLineTarget = pEnemy;
+	m_footCombat.fireLineCheckedAt = now;
+	m_footCombat.fireLineMask = traceMask;
+	m_footCombat.fireLineVerdict = static_cast<int>(verdict);
+	if (outVerdict != nullptr)
+		*outVerdict = m_footCombat.fireLineVerdict;
+	return verdict == EmpiresFireLine::FireLineVerdict::CLEAR;
+}
+
+bool CBotEmpires::empiresGrenadeLineClear(const Vector& targetPos, edict_t* pTarget) const
+{
+	if (enginetrace == nullptr || m_pEdict == nullptr)
+		return true;
+
+	const Vector eye = getEyePosition();
+	const Vector aimPt = targetPos + Vector(0.0f, 0.0f, 36.0f);
+	CBaseEntity* targetBase = (pTarget != nullptr && !pTarget->IsFree() && pTarget->GetUnknown() != nullptr) ?
+		pTarget->GetUnknown()->GetBaseEntity() : nullptr;
+
+	CFootFireLineFilter filter(m_pEdict->GetIServerEntity());
+	Ray_t ray;
+	trace_t tr;
+	ray.Init(eye, aimPt);
+	enginetrace->TraceRay(ray, static_cast<int>(EmpiresFireLine::kMaskEmpiresGrenade), &filter, &tr);
+
+	EmpiresFireLine::LineTraceSample sample;
+	sample.startSolid = tr.startsolid;
+	sample.allSolid = tr.allsolid;
+	sample.fraction = tr.fraction;
+	sample.hitContents = static_cast<unsigned>(tr.contents);
+	sample.hitTarget = tr.m_pEnt != nullptr && targetBase != nullptr && tr.m_pEnt == targetBase;
+	return EmpiresFireLine::EvaluateSample(sample) == EmpiresFireLine::FireLineVerdict::CLEAR;
 }
 
 // combat_v2 1/3: BendLineOfSightToCorner costs up to ~129 traces a call and runs every frame while a

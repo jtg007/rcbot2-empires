@@ -7,6 +7,7 @@
 #include "bot_navmesh_perf_logic.h"
 #include "bot_navmesh_stuck_block.h"
 #include "bot_empires_building_exit.h"
+#include "bot_empires_vehicle_clearance.h"
 #include "bot_empires_vehicle_context_steer.h"
 #include "bot_empires_vehicle_corridor.h"
 #include "bot_empires_vehicle_quarantine.h"
@@ -110,6 +111,7 @@ unsigned s_componentAreaCount = 0;
 std::unordered_map<unsigned, int> s_areaComponent;
 std::unordered_map<unsigned, int> s_areaDenseIdx;
 RCBotNavPerf::DirectedMainReachability s_directedReach;
+RCBotNavPerf::DirectedMainReachability s_vehicleDirectedReach;
 std::set<std::pair<unsigned, unsigned>> s_loggedIslandSnaps;
 std::set<std::pair<unsigned, unsigned>> s_crouchJumpRescueEdges;
 
@@ -120,6 +122,7 @@ void ResetNavComponents()
 	s_areaComponent.clear();
 	s_areaDenseIdx.clear();
 	s_directedReach = RCBotNavPerf::DirectedMainReachability{};
+	s_vehicleDirectedReach = RCBotNavPerf::DirectedMainReachability{};
 	s_loggedIslandSnaps.clear();
 	s_crouchJumpRescueEdges.clear();
 }
@@ -180,13 +183,21 @@ std::map<std::pair<unsigned, unsigned>, float> s_infantryBlockedEdges;
 // Links permanently blocked for infantry only (e.g. <20 HU steep pedestrian curbs where infantry has
 // on_ground=0 and cannot jump, while vehicles roll right over them; never closes vehicle base gates).
 std::set<std::pair<unsigned, unsigned>> s_infantryPermanentBlockedEdges;
-// Links a vehicle got stuck on (infantry may still use them).
-std::map<std::pair<unsigned, unsigned>, float> s_vehicleBlockedEdges;
+// Links a vehicle got stuck on (infantry may still use them). When minHeight > 0,
+// the block is height-scoped (low-clearance overhang) so shorter chassis like Jeeps keep passing.
+struct VehicleEdgeBlock
+{
+	float expireAt = 0.0f;
+	float minHeight = 0.0f;
+};
+std::map<std::pair<unsigned, unsigned>, VehicleEdgeBlock> s_vehicleBlockedEdges;
 // Areas whose water reaches head height (a player there swims and can drown; palmbay
 // flag 131: bots drowned on a route over the sea floor). Flat area-ID vector (-1 = unknown).
 std::vector<float> s_waterDepthVec;
 // Flat area-ID vector of AreaInclineTan (-1 = unknown), cached once per map.
 std::vector<float> s_areaInclineVec;
+// Flat area-ID vector of static worldspawn ceiling clearance above area floor (-1 = unknown), cached once per map.
+std::vector<float> s_areaCeilingClearanceVec;
 // Areas where a vehicle of a given width bucket (20-HU steps) does not fit on the mesh around the
 // area centre: flat area-ID byte vectors (-1 = unknown, 0 = wide, 1 = narrow) per width bucket.
 std::unordered_map<int, std::vector<signed char>> s_vehicleNarrowByBucket;
@@ -227,6 +238,12 @@ bool AreaDeepWater(CNavArea* area)
 std::unordered_set<int> s_mapBrushUnbuiltBlocked;
 
 unsigned s_blockGeneration = 0;
+unsigned s_vehicleBlockGen = 0;
+unsigned s_mapBrushBuiltGen = 0;
+unsigned s_vehicleObstacleRemovedGen = 0;
+std::unordered_set<std::uint64_t> s_knownVehicleObstacles;
+int s_knownVehicleObstaclesTick = -1;
+std::uint64_t s_cachedVehicleNavWorldEpoch = 1ULL;
 
 unsigned BlockGeneration()
 {
@@ -759,6 +776,7 @@ int ClearTimedBlocksInBox(const Vector &mins, const Vector &maxs)
 		boxAreas.insert(area->GetID());
 	}
 	int cleared = 0;
+	int vehCleared = 0;
 	if (!boxAreas.empty())
 	{
 		for (auto it = s_timedBlockedEdges.begin(); it != s_timedBlockedEdges.end(); )
@@ -773,9 +791,23 @@ int ClearTimedBlocksInBox(const Vector &mins, const Vector &maxs)
 				++it;
 			}
 		}
+		for (auto it = s_vehicleBlockedEdges.begin(); it != s_vehicleBlockedEdges.end(); )
+		{
+			if (boxAreas.count(it->first.first) != 0 || boxAreas.count(it->first.second) != 0)
+			{
+				it = s_vehicleBlockedEdges.erase(it);
+				++vehCleared;
+			}
+			else
+			{
+				++it;
+			}
+		}
 	}
 	if (cleared > 0)
 		++s_blockGeneration;
+	if (vehCleared > 0)
+		++s_vehicleBlockGen;
 	return cleared;
 }
 
@@ -794,6 +826,7 @@ void NotifyMapBrushBuilt(edict_t *brush)
 	}
 	if (wasUnbuiltBlocked && cleared == 0)
 		++s_blockGeneration;
+	++s_mapBrushBuiltGen;
 }
 
 int BlockEdgesThroughBox(const Vector &mins, const Vector &maxs, const float seconds, const bool learned,
@@ -1027,8 +1060,10 @@ void ClearBlockedEdges()
 	s_infantryPermanentBlockedEdges.clear();
 	s_vehicleBlockedEdges.clear();
 	s_mapBrushUnbuiltBlocked.clear();
+	++s_vehicleBlockGen;
 	s_waterDepthVec.clear();
 	s_areaInclineVec.clear();
+	s_areaCeilingClearanceVec.clear();
 	s_vehicleNarrowByBucket.clear();
 	s_vehOccupiedGen.clear();
 	s_vehOccupiedEpoch = 0;
@@ -1306,7 +1341,7 @@ long long s_learnedCostCalls = 0;
 template<typename CostFunctor>
 bool NavAreaBuildPathHeap(CNavArea *startArea, CNavArea *goalArea, const Vector *goalPos,
 	const CostFunctor &costFunc, CNavArea **closestArea = nullptr, float maxPathLength = 0.0f,
-	int teamID = TEAM_ANY, bool ignoreNavBlockers = false)
+	int teamID = TEAM_ANY, bool ignoreNavBlockers = false, float heuristicWeight = 1.0f)
 {
 	if (closestArea != nullptr)
 		*closestArea = startArea;
@@ -1329,7 +1364,7 @@ bool NavAreaBuildPathHeap(CNavArea *startArea, CNavArea *goalArea, const Vector 
 		return false;
 	const float startH = (startArea->GetCenter() - actualGoalPos).Length();
 	startArea->SetCostSoFar(initCost);
-	startArea->SetTotalCost(initCost + startH);
+	startArea->SetTotalCost(initCost + startH * heuristicWeight);
 	startArea->SetPathLengthSoFar(0.0f);
 
 	struct HeapEntry
@@ -1427,7 +1462,7 @@ bool NavAreaBuildPathHeap(CNavArea *startArea, CNavArea *goalArea, const Vector 
 
 			s_seenGen[nid] = s_gen;
 			newArea->SetCostSoFar(newCostSoFar);
-			newArea->SetTotalCost(newCostSoFar + newCostRemaining);
+			newArea->SetTotalCost(newCostSoFar + newCostRemaining * heuristicWeight);
 			newArea->SetParent(area, how);
 			s_heap.push_back({newArea->GetTotalCost(), newArea});
 			std::push_heap(s_heap.begin(), s_heap.end(), HeapGreater{});
@@ -1954,15 +1989,28 @@ BuildingBox JoinedWallBox(const BuildingBox& first, const std::vector<BuildingBo
 	return joined;
 }
 
-// A start pressed against a building overlaps it with the detour hull and the planner ignores that building for the
-// first leg; a wall is thin enough to find its first cell on the far side then. The centre line must stay clear.
+// A start pressed against a building overlaps it with the widened detour hull and the planner
+// cannot run a full hull sweep from that start; however, the center line at chest height MUST
+// still stay clear of ALL solid walls/baffles of that building (not only emp_eng_walls), so
+// startCell is never placed on the far side of a barracks interior partition (emp_coast #29).
 bool LineCrossesWall(const Vector& a, const Vector& b, const BuildingBox& box)
 {
-	if (!RCBotNavStuckBlock::IsEngineerWallClass(box.className))
+	if (!RCBotNavStuckBlock::ShouldCheckDetourStartWallCrossing(box.className))
 		return false;
+	const float z = (std::max)(a.z, b.z) + 22.0f;
 	Ray_t ray;
-	ray.Init(a, b);
+	ray.Init(Vector(a.x, a.y, z), Vector(b.x, b.y, z));
 	trace_t hit;
+	if (!box.parts.empty())
+	{
+		for (IHandleEntity* part : box.parts)
+		{
+			enginetrace->ClipRayToEntity(ray, MASK_PLAYERSOLID, part, &hit);
+			if (!hit.startsolid && hit.fraction < 1.0f)
+				return true;
+		}
+		return false;
+	}
 	enginetrace->ClipRayToEntity(ray, MASK_PLAYERSOLID, box.handle, &hit);
 	return !hit.startsolid && hit.fraction < 1.0f;
 }
@@ -2183,7 +2231,8 @@ bool PlanDetourLegacy(const Vector& from, const Vector& target, float planeZ,
 				continue;
 			bool reachable = true;
 			for (size_t i = 0; i < boxes.size() && reachable; ++i)
-				if (!startOverlaps[i] && !HullClearOfBuilding(actualEntry, cellPoint(x, y), boxes[i]))
+				if (startOverlaps[i] ? LineCrossesWall(actualEntry, cellPoint(x, y), boxes[i]) :
+					!HullClearOfBuilding(actualEntry, cellPoint(x, y), boxes[i]))
 					reachable = false;
 			if (!reachable) continue;
 			const float distance = (cellPoint(x, y) - entry).Length();
@@ -3239,8 +3288,39 @@ void EnsureNavComponents()
 			rescuedEdges, s_directedReach.mainSccSize);
 	}
 
-	RCBOT_DIAG("[RCBOT2] navmesh-components areas=%d components=%d largest=%d islands_small=%d main_scc=%d sccs=%d\n",
-		static_cast<int>(count), components, largest, small, s_directedReach.mainSccSize, s_directedReach.sccCount);
+	// P0-b: Static vehicle-passable directed reachability (superset of all BuildVehiclePath passes:
+	// no crouch/jump areas, no ladders/elevators, dh in [-160, +30]). Proves pure topological
+	// separation in O(1) so BuildVehiclePath never floods disconnected islands across 2-4 passes.
+	std::vector<std::vector<int>> vehDirAdj(denseAreas.size());
+	for (std::size_t idx = 0; idx < denseAreas.size(); ++idx)
+	{
+		CNavArea* area = denseAreas[idx];
+		if ((area->GetAttributes() & (NAV_MESH_CROUCH | NAV_MESH_JUMP)) != 0)
+			continue;
+		for (int d = 0; d < NUM_DIRECTIONS; ++d)
+		{
+			const int n = area->GetAdjacentCount(static_cast<NavDirType>(d));
+			for (int k = 0; k < n; ++k)
+			{
+				CNavArea* other = area->GetAdjacentArea(static_cast<NavDirType>(d), k);
+				if (other == nullptr || (other->GetAttributes() & (NAV_MESH_CROUCH | NAV_MESH_JUMP)) != 0)
+					continue;
+				const float dh = area->ComputeAdjacentConnectionHeightChange(other);
+				if (dh <= 30.0f && dh >= -160.0f)
+				{
+					const auto it = s_areaDenseIdx.find(other->GetID());
+					if (it != s_areaDenseIdx.end() && it->second != static_cast<int>(idx))
+						vehDirAdj[idx].push_back(it->second);
+				}
+			}
+		}
+	}
+	s_vehicleDirectedReach = RCBotNavPerf::ComputeDirectedMainReachability(
+		static_cast<int>(denseAreas.size()), vehDirAdj);
+
+	RCBOT_DIAG("[RCBOT2] navmesh-components areas=%d components=%d largest=%d islands_small=%d main_scc=%d sccs=%d veh_main_scc=%d\n",
+		static_cast<int>(count), components, largest, small, s_directedReach.mainSccSize, s_directedReach.sccCount,
+		s_vehicleDirectedReach.mainSccSize);
 }
 
 int ComponentOf(const CNavArea* area)
@@ -4142,18 +4222,131 @@ float AreaInclineTan(const CNavArea* area)
 	return tanVal;
 }
 
+// P0-b: Exact epoch-keyed func_vehicleclip edge cache + per-area clip proximity bitset
+// + allocation-free vehicle unreachable / strict-bypass / partial-frontier caches.
+struct VehicleClipEdgeCache
+{
+	struct WidthEntry
+	{
+		std::unordered_map<std::uint64_t, bool> edges;
+		std::vector<std::uint8_t> areaNearClip;
+		bool areaNearClipBuilt = false;
+	};
+	std::string mapName;
+	int areaCount = -1;
+	std::uint64_t clipsSig = 0;
+	std::unordered_map<int, WidthEntry> byWidth;
+
+	void Clear()
+	{
+		mapName.clear();
+		areaCount = -1;
+		clipsSig = 0;
+		byWidth.clear();
+	}
+
+	WidthEntry& ForWidth(const char* map, const int areas,
+		const std::uint64_t sig, const int widthInt)
+	{
+		const char* safeMap = map != nullptr ? map : "";
+		if (mapName != safeMap || areaCount != areas || clipsSig != sig)
+		{
+			byWidth.clear();
+			mapName = safeMap;
+			areaCount = areas;
+			clipsSig = sig;
+		}
+		else if (byWidth.size() > 16 && byWidth.find(widthInt) == byWidth.end())
+		{
+			byWidth.clear();
+		}
+		return byWidth[widthInt];
+	}
+};
+
+VehicleClipEdgeCache s_vehicleClipEdgeCache;
+EmpiresPerf::VehicleUnreachableCache s_vehicleUnreachableCache;
+EmpiresPerf::VehicleUnreachableCache s_vehicleStrictBypassCache;
+EmpiresPerf::VehicleUnreachableCache s_vehiclePartialTargetCache;
+std::string s_vehicleUnreachableMap;
+int s_vehicleUnreachableAreas = -1;
+
+std::uint64_t ComputeBuildingBoxesSignature(const std::vector<BuildingBox>& boxes)
+{
+	std::uint64_t h = 14695981039346656037ULL;
+	h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(boxes.size()));
+	for (const BuildingBox& b : boxes)
+	{
+		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(b.entIndex)));
+		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(b.serial)));
+		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(b.solidFlags)));
+		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(EmpiresPerf::ObstacleCacheKey::QuantizeCoord(b.mins.x))));
+		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(EmpiresPerf::ObstacleCacheKey::QuantizeCoord(b.mins.y))));
+		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(EmpiresPerf::ObstacleCacheKey::QuantizeCoord(b.mins.z))));
+		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(EmpiresPerf::ObstacleCacheKey::QuantizeCoord(b.maxs.x))));
+		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(EmpiresPerf::ObstacleCacheKey::QuantizeCoord(b.maxs.y))));
+		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(EmpiresPerf::ObstacleCacheKey::QuantizeCoord(b.maxs.z))));
+	}
+	return h;
+}
+
 // Vehicles: no ladders, no jump steps, no crouch holes, no deep drops; narrow
 // links cost extra; links a vehicle got stuck on are closed for vehicles only.
+// Cached static worldspawn ceiling height above the area floor (ignores entities such as
+// func_door gates and buildings so only permanent map overhangs/arches/tunnels are cached).
+float AreaCeilingClearanceCached(const CNavArea* area)
+{
+	if (area == nullptr || enginetrace == nullptr)
+		return EmpiresVehicleClearance::kMaxCeilingProbeHeight;
+	const unsigned id = area->GetID();
+	if (static_cast<std::size_t>(id) < s_areaCeilingClearanceVec.size() &&
+		s_areaCeilingClearanceVec[id] >= 0.0f)
+	{
+		return s_areaCeilingClearanceVec[id];
+	}
+	const Vector center = area->GetCenter();
+	CTraceFilterWorldOnly worldOnly;
+	float clearance = EmpiresVehicleClearance::kMaxCeilingProbeHeight;
+	for (const float startLift : {24.0f, 44.0f})
+	{
+		Ray_t ray;
+		trace_t hit;
+		const Vector start = center + Vector(0.0f, 0.0f, startLift);
+		const Vector end = center + Vector(0.0f, 0.0f, EmpiresVehicleClearance::kMaxCeilingProbeHeight);
+		ray.Init(start, end);
+		enginetrace->TraceRay(ray, MASK_PLAYERSOLID_BRUSHONLY, &worldOnly, &hit);
+		if (hit.startsolid)
+			continue;
+		if (hit.fraction < 1.0f)
+			clearance = (std::max)(0.0f, hit.endpos.z - center.z);
+		else
+			clearance = EmpiresVehicleClearance::kMaxCeilingProbeHeight;
+		break;
+	}
+	if (static_cast<std::size_t>(id) >= s_areaCeilingClearanceVec.size())
+		s_areaCeilingClearanceVec.resize(static_cast<std::size_t>(id) + 256u, -1.0f);
+	s_areaCeilingClearanceVec[id] = clearance;
+	return clearance;
+}
+
 class VehicleNavMeshCost
 {
 public:
+	static constexpr std::size_t kMaxStrictBlockedTrack = 256;
+
 	VehicleNavMeshCost(float width, float maxWaterDepth, const std::vector<BuildingBox>& clips,
 		const std::unordered_set<unsigned>* occupied,
 		const CNavArea* startArea = nullptr, const std::unordered_set<unsigned>* blockedStartExits = nullptr,
 		bool strictNarrow = false, const Vector& from = Vector(0, 0, 0), const Vector& to = Vector(0, 0, 0),
-		bool useFlatOccupied = false, bool useFlatHot = false)
+		bool useFlatOccupied = false, bool useFlatHot = false,
+		std::unordered_map<std::uint64_t, bool>* clipEdgeCache = nullptr,
+		const Vector* clipsUnionMin = nullptr, const Vector* clipsUnionMax = nullptr,
+		std::vector<CNavArea*>* strictBlockedTargets = nullptr,
+		const std::vector<std::uint8_t>* areaNearClip = nullptr,
+		float requiredHeight = 0.0f)
 		: m_width(width),
 		  m_maxWaterDepth(maxWaterDepth),
+		  m_requiredHeight(requiredHeight),
 		  m_clips(clips),
 		  m_occupied(occupied),
 		  m_startArea(startArea),
@@ -4169,14 +4362,24 @@ public:
 		  m_hasBlocked(!s_blockedEdges.empty()),
 		  m_hasTimed(!s_timedBlockedEdges.empty()),
 		  m_hasVehBlocked(!s_vehicleBlockedEdges.empty()),
-		  m_hasClips(!clips.empty())
+		  m_hasClips(!clips.empty()),
+		  m_clipEdgeCache(clipEdgeCache),
+		  m_hasClipsUnion(clipsUnionMin != nullptr && clipsUnionMax != nullptr),
+		  m_clipsUnionMin(clipsUnionMin != nullptr ? *clipsUnionMin : Vector(0, 0, 0)),
+		  m_clipsUnionMax(clipsUnionMax != nullptr ? *clipsUnionMax : Vector(0, 0, 0)),
+		  m_strictBlockedTargets(strictBlockedTargets),
+		  m_areaNearClip(areaNearClip)
 	{
 		const int bucket = static_cast<int>(std::lround((std::max)(80.0f, width) / 20.0f));
 		m_narrowBucketWidth = static_cast<float>(bucket) * 20.0f;
 		m_narrowCache = &s_vehicleNarrowByBucket[bucket];
+		if (m_strictBlockedTargets != nullptr)
+			m_strictBlockedTargets->clear();
 	}
 
 	bool SawStrictNarrowBlock() const { return m_sawStrictNarrowBlock; }
+	bool StrictBlockedOverflow() const { return m_strictBlockedOverflow; }
+	bool SawTimedBlock() const { return m_sawTimedBlock; }
 
 	float operator()(CNavArea* area, CNavArea* fromArea, const CNavLadder* ladder,
 		const CFuncElevator* elevator, const float length) const
@@ -4215,12 +4418,29 @@ public:
 			{
 				const auto timed = s_timedBlockedEdges.find(key);
 				if (timed != s_timedBlockedEdges.end() && m_now < timed->second)
+				{
+					m_sawTimedBlock = true;
 					return -1.0f;
+				}
 			}
 			if (m_hasVehBlocked)
 			{
 				const auto vehicle = s_vehicleBlockedEdges.find(key);
-				if (vehicle != s_vehicleBlockedEdges.end() && m_now < vehicle->second)
+				if (vehicle != s_vehicleBlockedEdges.end() && m_now < vehicle->second.expireAt &&
+					EmpiresVehicleClearance::EdgeBlockAppliesToHeight(vehicle->second.minHeight, m_requiredHeight))
+				{
+					m_sawTimedBlock = true;
+					return -1.0f;
+				}
+			}
+		}
+		if (m_requiredHeight > 0.0f)
+		{
+			const float toCeil = AreaCeilingClearanceCached(area);
+			if (toCeil < m_requiredHeight)
+			{
+				const float fromCeil = AreaCeilingClearanceCached(fromArea);
+				if (EmpiresVehicleClearance::NavEdgeBlockedByCeiling(fromCeil, toCeil, m_requiredHeight))
 					return -1.0f;
 			}
 		}
@@ -4231,6 +4451,72 @@ public:
 		const float climbIncline = climbing ? AreaInclineTan(area) : 0.0f;
 		if (s_vehicleMaxClimbTan > 0.0f && climbing && climbIncline > s_vehicleMaxClimbTan)
 			return -1.0f;
+		// P0-b: Check func_vehicleclip via exact epoch-keyed edge cache BEFORE m_strictNarrow so
+		// clip-sealed boundaries never falsely set m_sawStrictNarrowBlock and wide roads away from
+		// clips never pay FindDirectionTo / ComputePortal / 202-clip scan overhead.
+		bool havePortal = false;
+		float cachedHalfWidth = 0.0f;
+		if (m_hasClips)
+		{
+			bool mayHitClips = true;
+			if (m_areaNearClip != nullptr)
+			{
+				const unsigned fromId = fromArea->GetID();
+				const bool fromNear = static_cast<std::size_t>(fromId) < m_areaNearClip->size() && (*m_areaNearClip)[fromId] != 0;
+				const bool toNear = static_cast<std::size_t>(areaId) < m_areaNearClip->size() && (*m_areaNearClip)[areaId] != 0;
+				mayHitClips = fromNear || toNear;
+			}
+			else if (m_hasClipsUnion)
+			{
+				const Vector& fNw = fromArea->GetCorner(NORTH_WEST);
+				const Vector& fSe = fromArea->GetCorner(SOUTH_EAST);
+				const Vector& tNw = area->GetCorner(NORTH_WEST);
+				const Vector& tSe = area->GetCorner(SOUTH_EAST);
+				const float padXY = m_width * 0.5f + 16.0f;
+				const float minX = (std::min)(fNw.x, tNw.x);
+				const float maxX = (std::max)(fSe.x, tSe.x);
+				const float minY = (std::min)(fNw.y, tNw.y);
+				const float maxY = (std::max)(fSe.y, tSe.y);
+				if (maxX < m_clipsUnionMin.x - padXY || minX > m_clipsUnionMax.x + padXY ||
+					maxY < m_clipsUnionMin.y - padXY || minY > m_clipsUnionMax.y + padXY)
+				{
+					mayHitClips = false;
+				}
+			}
+			if (mayHitClips)
+			{
+				const std::uint64_t edgeKey =
+					(static_cast<std::uint64_t>(fromArea->GetID()) << 32) | static_cast<std::uint64_t>(areaId);
+				bool clipBlocked = false;
+				bool foundClip = false;
+				if (m_clipEdgeCache != nullptr)
+				{
+					const auto it = m_clipEdgeCache->find(edgeKey);
+					if (it != m_clipEdgeCache->end())
+					{
+						clipBlocked = it->second;
+						foundClip = true;
+					}
+				}
+				if (!foundClip)
+				{
+					NavDirType dir;
+					if (FindDirectionTo(fromArea, area, dir))
+					{
+						Vector center;
+						fromArea->ComputePortal(area, dir, &center, &cachedHalfWidth);
+						havePortal = true;
+						clipBlocked =
+							ClipsBlockSegment(m_clips, fromArea->GetCenter(), center, m_width) ||
+							ClipsBlockSegment(m_clips, center, area->GetCenter(), m_width);
+					}
+					if (m_clipEdgeCache != nullptr)
+						(*m_clipEdgeCache)[edgeKey] = clipBlocked;
+				}
+				if (clipBlocked)
+					return -1.0f;
+			}
+		}
 		const bool areaNarrow = AreaVehicleNarrowCached(area, m_narrowBucketWidth, *m_narrowCache);
 		// TODO 45: Strict primary pass hard-blocks narrow infantry ramps / prop-choked gaps and
 		// steep > 33 deg walls; BuildVehiclePath() falls back to soft costs only if no wide route exists.
@@ -4245,6 +4531,13 @@ public:
 			if (EmpiresContextSteer::ShouldHardBlockVehicleStep(step))
 			{
 				m_sawStrictNarrowBlock = true;
+				if (m_strictBlockedTargets != nullptr && !area->IsMarked())
+				{
+					if (m_strictBlockedTargets->size() < kMaxStrictBlockedTrack)
+						m_strictBlockedTargets->push_back(area);
+					else
+						m_strictBlockedOverflow = true;
+				}
 				return -1.0f;
 			}
 		}
@@ -4257,24 +4550,22 @@ public:
 			else if (climbIncline > 0.364f) // > 20 deg
 				cost += dist * 6.0f * m_slopeCost;
 		}
-		// ComputePortal is needed for narrow-portal penalty or vehicle clips; skip FindDirectionTo
-		// when there are no clips and both areas are wide enough that the shared edge cannot be tight.
-		if (m_hasClips || (std::min)(fromArea->GetSizeX(), fromArea->GetSizeY()) < m_width ||
+		// ComputePortal is needed only for narrow-portal penalty when either area is narrower than m_width.
+		if ((std::min)(fromArea->GetSizeX(), fromArea->GetSizeY()) < m_width ||
 			(std::min)(area->GetSizeX(), area->GetSizeY()) < m_width)
 		{
-			NavDirType dir;
-			if (FindDirectionTo(fromArea, area, dir))
+			if (!havePortal)
 			{
-				Vector center;
-				float halfWidth = 0.0f;
-				fromArea->ComputePortal(area, dir, &center, &halfWidth);
-				if (m_hasClips &&
-					(ClipsBlockSegment(m_clips, fromArea->GetCenter(), center, m_width) ||
-					 ClipsBlockSegment(m_clips, center, area->GetCenter(), m_width)))
-					return -1.0f;
-				if (2.0f * halfWidth < m_width)
-					cost += dist * 4.0f;
+				NavDirType dir;
+				if (FindDirectionTo(fromArea, area, dir))
+				{
+					Vector center;
+					fromArea->ComputePortal(area, dir, &center, &cachedHalfWidth);
+					havePortal = true;
+				}
 			}
+			if (havePortal && 2.0f * cachedHalfWidth < m_width)
+				cost += dist * 4.0f;
 		}
 		// Small areas mean clutter (generated meshes cut around props and walls).
 		if ((std::min)(area->GetSizeX(), area->GetSizeY()) < m_width * 0.6f)
@@ -4304,6 +4595,7 @@ private:
 	static constexpr float kVehicleMaxDrop = 160.0f;
 	float m_width;
 	float m_maxWaterDepth;
+	float m_requiredHeight = 0.0f;
 	const std::vector<BuildingBox>& m_clips;
 	const std::unordered_set<unsigned>* m_occupied;
 	const CNavArea* m_startArea;
@@ -4320,9 +4612,17 @@ private:
 	bool m_hasTimed = false;
 	bool m_hasVehBlocked = false;
 	bool m_hasClips = false;
+	std::unordered_map<std::uint64_t, bool>* m_clipEdgeCache = nullptr;
+	bool m_hasClipsUnion = false;
+	Vector m_clipsUnionMin = Vector(0, 0, 0);
+	Vector m_clipsUnionMax = Vector(0, 0, 0);
+	std::vector<CNavArea*>* m_strictBlockedTargets = nullptr;
+	const std::vector<std::uint8_t>* m_areaNearClip = nullptr;
 	float m_narrowBucketWidth = 100.0f;
 	std::vector<signed char>* m_narrowCache = nullptr;
 	mutable bool m_sawStrictNarrowBlock = false;
+	mutable bool m_strictBlockedOverflow = false;
+	mutable bool m_sawTimedBlock = false;
 };
 
 // Areas the vehicle cannot use because of a building (real collision model, the box only filters):
@@ -4572,9 +4872,14 @@ namespace
 // is unchanged. Mode 0 retains the legacy scan; mode >= 2 verifies 0 divergence vs legacy.
 std::size_t StampAreasUnderBuildingsFlat(const edict_t* drivenVehicle, const Vector& from, const Vector& to,
 	const CNavArea* startArea, unsigned goalId, float vehicleHalf, float gapCost,
-	std::unordered_map<unsigned, float>& hotCost)
+	std::unordered_map<unsigned, float>& hotCost,
+	std::uint64_t* outOccupiedSig = nullptr, bool* outStartBoxedIn = nullptr)
 {
 	EmpiresCpuProfile::Scope cpuScope(EmpiresCpuProfile::Subsystem::WallWreckDetour);
+	if (outOccupiedSig != nullptr)
+		*outOccupiedSig = 0;
+	if (outStartBoxedIn != nullptr)
+		*outStartBoxedIn = false;
 	if (++s_vehOccupiedEpoch == 0)
 	{
 		std::fill(s_vehOccupiedGen.begin(), s_vehOccupiedGen.end(), 0u);
@@ -4586,6 +4891,8 @@ std::size_t StampAreasUnderBuildingsFlat(const edict_t* drivenVehicle, const Vec
 	const int mode = rcbot_empires_nav_occupied_cache.GetInt();
 	if (mode <= 0)
 	{
+		if (outOccupiedSig != nullptr)
+			*outOccupiedSig = ComputeBuildingBoxesSignature(boxes);
 		const std::unordered_set<unsigned> legacy =
 			AreasUnderBuildingsLegacy(boxes, from, to, startArea, goalId, vehicleHalf);
 		for (unsigned id : legacy)
@@ -4658,6 +4965,11 @@ std::size_t StampAreasUnderBuildingsFlat(const edict_t* drivenVehicle, const Vec
 			}
 		g_detourHalf = 16.0f;
 	}
+
+	if (outOccupiedSig != nullptr)
+		*outOccupiedSig = epochEntry.signatureHash;
+	if (outStartBoxedIn != nullptr)
+		*outStartBoxedIn = startBoxedIn;
 
 	const std::size_t occupiedCount = EmpiresPerf::StampOccupiedEpochEntry(
 		epochEntry, startId, goalId, from.x, from.y, to.x, to.y,
@@ -5192,7 +5504,7 @@ bool VehicleClipBlocks(const Vector& from, const Vector& to, float width)
 	InitVehicleClipSweep(ray, from, to, width);
 	trace_t hit;
 	enginetrace->TraceRay(ray, MASK_SOLID, &filter, &hit);
-	return hit.DidHit() && (!hit.startsolid || hit.allsolid);
+	return EmpiresDoors::VehicleClipHitBlocks(hit.DidHit(), hit.startsolid, hit.allsolid, hit.plane.normal.z);
 }
 
 bool IsVehicleAreaNarrowAt(const Vector &point, float width)
@@ -5206,7 +5518,7 @@ bool IsVehicleAreaNarrowAt(const Vector &point, float width)
 }
 
 PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, float width, bool allowPartial,
-	float maxWaterDepth, const edict_t* drivenVehicle, float maxClimbDeg)
+	float maxWaterDepth, const edict_t* drivenVehicle, float maxClimbDeg, float requiredHeight)
 {
 	EmpiresCpuProfile::Scope cpuScope(EmpiresCpuProfile::Subsystem::NavAStar);
 	const auto heavyStart = std::chrono::steady_clock::now();
@@ -5240,14 +5552,85 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 		return PathResult::GOAL_AREA_NOT_FOUND;
 	path.goalAreaId = static_cast<int>(goalArea->GetID());
 
+	EnsureNavComponents();
+	const int startDenseIdx = DenseIndexOf(startArea);
+	const int goalDenseIdx = DenseIndexOf(goalArea);
+	const int startVehScc = (startDenseIdx >= 0 &&
+		static_cast<std::size_t>(startDenseIdx) < s_vehicleDirectedReach.sccOf.size())
+		? s_vehicleDirectedReach.sccOf[startDenseIdx] : -1;
+	bool staticTopologicallyUnreachable =
+		startArea != goalArea &&
+		s_vehicleDirectedReach.IsDefinitelyUnreachable(startDenseIdx, goalDenseIdx);
+	if (staticTopologicallyUnreachable && !allowPartial)
+		return PathResult::NO_PATH;
+
 	const std::vector<BuildingBox> clips = CollectVehicleClips();
+	const std::uint64_t clipsEpochSig = ComputeBuildingBoxesSignature(clips);
+	Vector clipsUnionMin(1.0e9f, 1.0e9f, 1.0e9f);
+	Vector clipsUnionMax(-1.0e9f, -1.0e9f, -1.0e9f);
+	for (const BuildingBox& c : clips)
+	{
+		clipsUnionMin.x = (std::min)(clipsUnionMin.x, c.mins.x);
+		clipsUnionMin.y = (std::min)(clipsUnionMin.y, c.mins.y);
+		clipsUnionMin.z = (std::min)(clipsUnionMin.z, c.mins.z);
+		clipsUnionMax.x = (std::max)(clipsUnionMax.x, c.maxs.x);
+		clipsUnionMax.y = (std::max)(clipsUnionMax.y, c.maxs.y);
+		clipsUnionMax.z = (std::max)(clipsUnionMax.z, c.maxs.z);
+	}
+	const bool haveClipsUnion = !clips.empty();
+
 	CNavArea *closestArea = nullptr;
 	const auto occupiedStarted = std::chrono::steady_clock::now();
 	// TODO 28 hot zones (user 29.11.): passable but poor places for a vehicle cost extra, never block.
 	std::unordered_map<unsigned, float> hotCost;
 	const float gapCost = drivenVehicle != nullptr ? rcbot_empires_vehicle_gap_cost.GetFloat() : 0.0f;
+	std::uint64_t occupiedEpochSig = 0;
+	bool startBoxedIn = false;
 	const std::size_t occupiedCount = StampAreasUnderBuildingsFlat(drivenVehicle, from, to, startArea,
-		goalArea->GetID(), width * 0.5f, gapCost, hotCost);
+		goalArea->GetID(), width * 0.5f, gapCost, hotCost, &occupiedEpochSig, &startBoxedIn);
+
+	// P0-b: Epoch-coupled O(1) negative/unreachable cache lookup BEFORE hotCost scans,
+	// StartExitsThroughBuildings, and multi-pass A*. 100% faithful: invalidates immediately on
+	// any change in occupiedEpochSig (buildings/walls/gates/CVs), clipsEpochSig (func_vehicleclip),
+	// or blockGen (learned/timed/vehicle edge blocks).
+	const float nowCur = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
+	const float negCacheCfg = UnreachableSeconds();
+	const char* mapNameNow = gpGlobals != nullptr ? STRING(gpGlobals->mapname) : "";
+	if (negCacheCfg > 0.0f && gpGlobals != nullptr &&
+		(s_vehicleUnreachableMap != (mapNameNow != nullptr ? mapNameNow : "") ||
+		 s_vehicleUnreachableAreas != TheNavAreas.Count()))
+	{
+		s_vehicleUnreachableCache.Clear();
+		s_vehicleStrictBypassCache.Clear();
+		s_vehiclePartialTargetCache.Clear();
+		s_vehicleUnreachableMap = mapNameNow != nullptr ? mapNameNow : "";
+		s_vehicleUnreachableAreas = TheNavAreas.Count();
+	}
+	EmpiresPerf::VehicleUnreachableKey negKey;
+	negKey.startArea = startArea->GetID();
+	negKey.goalArea = goalArea->GetID();
+	negKey.widthBucket = EmpiresPerf::QuantizeVehicleWidthBucket(width);
+	negKey.heightBucket = EmpiresVehicleClearance::QuantizeHeightBucket(requiredHeight);
+	negKey.waterDepthBucket = EmpiresPerf::QuantizeVehicleWaterBucket(maxWaterDepth);
+	negKey.maxClimbBucket = EmpiresPerf::QuantizeVehicleClimbBucket(maxClimbDeg);
+	negKey.flags = EmpiresPerf::VehicleUnreachableKey::PackFlags(allowPartial, startBoxedIn, drivenVehicle != nullptr);
+	negKey.occupiedEpoch = occupiedEpochSig;
+	negKey.clipsEpoch = clipsEpochSig;
+	negKey.blockGen = s_blockGeneration ^ (s_vehicleBlockGen * 2654435761u);
+	if (negCacheCfg > 0.0f && startArea != goalArea)
+	{
+		int cachedFail = 0;
+		if (s_vehicleUnreachableCache.Lookup(negKey, nowCur, from.x, from.y, to.x, to.y, &cachedFail))
+		{
+			return static_cast<PathResult>(cachedFail);
+		}
+	}
+	const auto rememberNegResult = [&](const PathResult res, const bool sawTimed) {
+		if (negCacheCfg <= 0.0f || startArea == goalArea)
+			return;
+		const float ttl = sawTimed ? (std::min)(2.0f, negCacheCfg) : (std::max)(negCacheCfg, 8.0f);
+		s_vehicleUnreachableCache.Remember(negKey, static_cast<int>(res), nowCur, ttl, from.x, from.y, to.x, to.y);
+	};
 	const float clutterCost = drivenVehicle != nullptr ? rcbot_empires_vehicle_clutter_cost.GetFloat() : 0.0f;
 	if (clutterCost > 0.0f)
 		for (const auto& entry : StaticClutterCounts(width * 0.5f))
@@ -5356,7 +5739,10 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 		if (!hasIncomingFree)
 		{
 			if (!allowPartial)
+			{
+				rememberNegResult(PathResult::NO_PATH, false);
 				return PathResult::NO_PATH;
+			}
 			// BFS outward up to 4 hops through occupied areas (within 650 HU) to find the closest
 			// free perimeter area so A* terminates cleanly in 1 fast pass instead of 4 map floods.
 			std::vector<std::pair<CNavArea*, int>> q;
@@ -5407,11 +5793,18 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 				Vector nearPt;
 				bestPerimeter->GetClosestPointOnArea(to, &nearPt);
 				if ((nearPt - to).Length2D() > (from - to).Length2D() - 800.0f)
+				{
+					rememberNegResult(PathResult::NO_PATH, false);
 					return PathResult::NO_PATH;
+				}
 				goalArea = bestPerimeter;
 				astarTarget = nearPt;
 				path.goalAreaId = static_cast<int>(goalArea->GetID());
 				snappedOutOfOccupied = true;
+				const int snappedGoalDense = DenseIndexOf(goalArea);
+				staticTopologicallyUnreachable =
+					startArea != goalArea &&
+					s_vehicleDirectedReach.IsDefinitelyUnreachable(startDenseIdx, snappedGoalDense);
 			}
 		}
 	}
@@ -5456,52 +5849,236 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 		}
 	}
 
+	std::unordered_map<std::uint64_t, bool>* clipEdgeCache = nullptr;
+	const std::vector<std::uint8_t>* areaNearClip = nullptr;
+	if (haveClipsUnion)
+	{
+		VehicleClipEdgeCache::WidthEntry& clipEntry = s_vehicleClipEdgeCache.ForWidth(
+			mapNameNow, TheNavAreas.Count(), clipsEpochSig,
+			static_cast<int>(std::lround((std::max)(80.0f, width))));
+		if (!clipEntry.areaNearClipBuilt)
+		{
+			unsigned maxId = 0;
+			for (int ai = 0; ai < TheNavAreas.Count(); ++ai)
+			{
+				CNavArea* a = TheNavAreas[ai];
+				if (a != nullptr && a->GetID() > maxId)
+					maxId = a->GetID();
+			}
+			clipEntry.areaNearClip.assign(static_cast<std::size_t>(maxId) + 1u, 0u);
+			const float clipPad = width * 0.5f + 24.0f;
+			for (const BuildingBox& c : clips)
+			{
+				ForEachNavAreaInPaddedBox(c, clipPad, [&](CNavArea* a) {
+					if (a != nullptr && static_cast<std::size_t>(a->GetID()) < clipEntry.areaNearClip.size())
+						clipEntry.areaNearClip[a->GetID()] = 1u;
+				});
+			}
+			clipEntry.areaNearClipBuilt = true;
+		}
+		clipEdgeCache = &clipEntry.edges;
+		areaNearClip = &clipEntry.areaNearClip;
+	}
+	// On very large valley navmeshes (> 25k areas, e.g. emp_mvalley 65k areas), slight Weighted A*
+	// (1.35x Euclidean heuristic) focuses the heap along drivable roads instead of Dijkstra-flooding
+	// tens of thousands of penalized hillside areas, while preserving 100% completeness.
+	const float vehHeuristicWeight = (TheNavAreas.Count() > 25000) ? 1.35f : 1.0f;
+	static std::vector<CNavArea*> s_strictBlockedTargets;
+	const auto anyStrictTargetUnvisited = [&](const bool sawStrict, const bool overflow) -> bool
+	{
+		if (!sawStrict)
+			return false;
+		if (overflow)
+			return true;
+		for (CNavArea* blocked : s_strictBlockedTargets)
+			if (blocked != nullptr && !blocked->IsMarked())
+				return true;
+		return false;
+	};
+
 	bool full = false;
 	bool sawStrictNarrowBlock = false;
+	bool sawAnyStrictUnvisited = false;
+	bool sawTimedBlock = false;
 	int passesRun = 0;
-	// TODO 45: Pass 1 (strictNarrow = true) hard-blocks narrow infantry ramps / prop-choked gaps so
-	// vehicles take real vehicle gates even on long detours. Only if Pass 1 fails completely AND
-	// actually encountered a strict-narrow block do we fall back to Pass 2 (soft narrow penalties).
-	if (!blockedStartExits.empty())
-	{
-		VehicleNavMeshCost cost1(width, maxWaterDepth, clips, nullptr,
-			startArea, &blockedStartExits, true, from, astarTarget, useFlatOccupied, useFlatHot);
-		++passesRun;
-		full = NavAreaBuildPathHeap(startArea, goalArea, &astarTarget, cost1, &closestArea) && closestArea == goalArea;
-		sawStrictNarrowBlock = sawStrictNarrowBlock || cost1.SawStrictNarrowBlock();
-		RCBOT_DIAG("[RCBOT2] vehicle-nav start-exits-blocked=%zu full=%d strict=1\n", blockedStartExits.size(), full ? 1 : 0);
-	}
-	if (!full && (blockedStartExits.empty() ||
-		RCBotNavPerf::ShouldRetryWithoutStartBlocks(true, anyBlockedStartExitUnvisited())))
-	{
-		VehicleNavMeshCost cost2(width, maxWaterDepth, clips, nullptr,
-			startArea, nullptr, true, from, astarTarget, useFlatOccupied, useFlatHot);
-		++passesRun;
-		full = NavAreaBuildPathHeap(startArea, goalArea, &astarTarget, cost2, &closestArea) && closestArea == goalArea;
-		sawStrictNarrowBlock = sawStrictNarrowBlock || cost2.SawStrictNarrowBlock();
-	}
-	// Emergency fallback when no wide vehicle path exists on the map between start and goal.
+	const bool hadBlockedStart = !blockedStartExits.empty();
 	bool usedNarrowFallback = false;
-	if (!full && RCBotNavPerf::ShouldRetryRelaxedNarrow(sawStrictNarrowBlock))
+	bool usedCachedPartialFrontier = false;
+	CNavArea* const origGoalArea = goalArea;
+	const Vector origAstarTarget = astarTarget;
+
+	// Epoch-coupled component-wide strict-bypass & partial-frontier keys: avoid repeating
+	// full-map floods across 65k nav areas for the same unreachable/narrow-choked destination.
+	EmpiresPerf::VehicleUnreachableKey sccKey = negKey;
+	sccKey.startArea = startVehScc >= 0 ? static_cast<unsigned>(startVehScc) : 0u;
+	sccKey.goalArea = origGoalArea->GetID();
+	sccKey.flags = EmpiresPerf::VehicleUnreachableKey::PackFlags(allowPartial, false, drivenVehicle != nullptr);
+
+	// 1. Cached partial frontier fast-path (e.g. disconnected base plateau with allowPartial=true):
+	// aim directly at the previously discovered closest reachable frontier area instead of flooding the map.
+	if (negCacheCfg > 0.0f && allowPartial && !hadBlockedStart && startVehScc >= 0 &&
+		startArea != origGoalArea && (from - to).Length2D() > 1200.0f)
 	{
-		if (!blockedStartExits.empty())
+		int cachedFrontierId = 0;
+		if (s_vehiclePartialTargetCache.Lookup(sccKey, nowCur, 0.0f, 0.0f, to.x, to.y, &cachedFrontierId) &&
+			cachedFrontierId > 0)
 		{
-			VehicleNavMeshCost cost3(width, maxWaterDepth, clips, nullptr,
-				startArea, &blockedStartExits, false, from, astarTarget, useFlatOccupied, useFlatHot);
+			CNavArea* frontier = TheNavMesh->GetNavAreaByID(static_cast<unsigned>(cachedFrontierId));
+			if (frontier != nullptr && frontier != startArea &&
+				(!useFlatOccupied || !IsFlatOccupiedArea(frontier->GetID())) &&
+				(frontier->GetCenter() - to).Length2D() < (from - to).Length2D() - 800.0f)
+			{
+				Vector frontierPt;
+				frontier->GetClosestPointOnArea(to, &frontierPt);
+				VehicleNavMeshCost costFrontier(width, maxWaterDepth, clips, nullptr,
+					startArea, nullptr, true, from, frontierPt, useFlatOccupied, useFlatHot,
+					clipEdgeCache, haveClipsUnion ? &clipsUnionMin : nullptr, haveClipsUnion ? &clipsUnionMax : nullptr,
+					nullptr, areaNearClip, requiredHeight);
+				++passesRun;
+				if (NavAreaBuildPathHeap(startArea, frontier, &frontierPt, costFrontier, &closestArea,
+					0.0f, TEAM_ANY, false, vehHeuristicWeight) && closestArea == frontier)
+				{
+					goalArea = frontier;
+					astarTarget = frontierPt;
+					path.goalAreaId = static_cast<int>(frontier->GetID());
+					full = true;
+					usedCachedPartialFrontier = true;
+					sawTimedBlock = sawTimedBlock || costFrontier.SawTimedBlock();
+				}
+			}
+		}
+	}
+
+	// 2. Cached strict-narrow bypass fast-path: if Pass 1 (strictNarrow=true) already proved
+	// unreachable for (startVehScc -> goalArea) in this exact epoch while Pass 2 succeeded, go
+	// straight to Pass 2 instead of paying a wasted full-map Pass-1 flood every replan.
+	bool bypassedStrictPass = false;
+	if (!full && negCacheCfg > 0.0f && !hadBlockedStart && !snappedOutOfOccupied &&
+		!staticTopologicallyUnreachable && startVehScc >= 0 && startArea != goalArea &&
+		(from - astarTarget).Length2D() > 700.0f)
+	{
+		EmpiresPerf::VehicleUnreachableKey strictKey = sccKey;
+		strictKey.occupiedEpoch = VehicleNavWorldEpoch();
+		strictKey.flags = EmpiresPerf::VehicleUnreachableKey::PackFlags(false, false, drivenVehicle != nullptr);
+		int dummyVal = 0;
+		if (s_vehicleStrictBypassCache.Lookup(strictKey, nowCur, 0.0f, 0.0f, astarTarget.x, astarTarget.y, &dummyVal))
+		{
+			VehicleNavMeshCost costBypass(width, maxWaterDepth, clips, nullptr,
+				startArea, nullptr, false, from, astarTarget, useFlatOccupied, useFlatHot,
+				clipEdgeCache, haveClipsUnion ? &clipsUnionMin : nullptr, haveClipsUnion ? &clipsUnionMax : nullptr,
+				nullptr, areaNearClip, requiredHeight);
 			++passesRun;
-			full = NavAreaBuildPathHeap(startArea, goalArea, &astarTarget, cost3, &closestArea) && closestArea == goalArea;
+			full = NavAreaBuildPathHeap(startArea, goalArea, &astarTarget, costBypass, &closestArea,
+				0.0f, TEAM_ANY, false, vehHeuristicWeight) && closestArea == goalArea;
+			sawTimedBlock = sawTimedBlock || costBypass.SawTimedBlock();
+			bypassedStrictPass = true;
 			if (full)
 				usedNarrowFallback = true;
 		}
-		if (!full && (blockedStartExits.empty() ||
-			RCBotNavPerf::ShouldRetryWithoutStartBlocks(true, anyBlockedStartExitUnvisited())))
+	}
+
+	// TODO 45 + P0-b: Pass 1 (strictNarrow = true) hard-blocks narrow infantry ramps / prop-choked gaps.
+	// EvaluateVehiclePassEscalation short-circuits immediately after Pass 1 on pure topological separation
+	// (statically disconnected island or no unvisited relaxable start/narrow edges), while preserving
+	// normal Pass 2/3 escalation whenever building-blocked start exits or narrow edges can open a path.
+	if (!full && !bypassedStrictPass)
+	{
+		if (hadBlockedStart)
 		{
-			VehicleNavMeshCost cost4(width, maxWaterDepth, clips, nullptr,
-				startArea, nullptr, false, from, astarTarget, useFlatOccupied, useFlatHot);
+			VehicleNavMeshCost cost1(width, maxWaterDepth, clips, nullptr,
+				startArea, &blockedStartExits, true, from, astarTarget, useFlatOccupied, useFlatHot,
+				clipEdgeCache, haveClipsUnion ? &clipsUnionMin : nullptr, haveClipsUnion ? &clipsUnionMax : nullptr,
+				&s_strictBlockedTargets, areaNearClip, requiredHeight);
 			++passesRun;
-			full = NavAreaBuildPathHeap(startArea, goalArea, &astarTarget, cost4, &closestArea) && closestArea == goalArea;
-			if (full)
-				usedNarrowFallback = true;
+			full = NavAreaBuildPathHeap(startArea, goalArea, &astarTarget, cost1, &closestArea,
+				0.0f, TEAM_ANY, false, vehHeuristicWeight) && closestArea == goalArea;
+			sawStrictNarrowBlock = cost1.SawStrictNarrowBlock();
+			sawAnyStrictUnvisited = anyStrictTargetUnvisited(sawStrictNarrowBlock, cost1.StrictBlockedOverflow());
+			sawTimedBlock = sawTimedBlock || cost1.SawTimedBlock();
+			RCBOT_DIAG("[RCBOT2] vehicle-nav start-exits-blocked=%zu full=%d strict=1\n", blockedStartExits.size(), full ? 1 : 0);
+		}
+		else
+		{
+			VehicleNavMeshCost cost2(width, maxWaterDepth, clips, nullptr,
+				startArea, nullptr, true, from, astarTarget, useFlatOccupied, useFlatHot,
+				clipEdgeCache, haveClipsUnion ? &clipsUnionMin : nullptr, haveClipsUnion ? &clipsUnionMax : nullptr,
+				&s_strictBlockedTargets, areaNearClip, requiredHeight);
+			++passesRun;
+			full = NavAreaBuildPathHeap(startArea, goalArea, &astarTarget, cost2, &closestArea,
+				0.0f, TEAM_ANY, false, vehHeuristicWeight) && closestArea == goalArea;
+			sawStrictNarrowBlock = cost2.SawStrictNarrowBlock();
+			sawAnyStrictUnvisited = anyStrictTargetUnvisited(sawStrictNarrowBlock, cost2.StrictBlockedOverflow());
+			sawTimedBlock = sawTimedBlock || cost2.SawTimedBlock();
+		}
+
+		EmpiresPerf::VehiclePassEscalationInput escIn;
+		escIn.passSucceeded = full;
+		escIn.staticTopologicallyUnreachable = staticTopologicallyUnreachable;
+		escIn.hasBlockedStartExits = hadBlockedStart;
+		escIn.anyBlockedStartExitUnvisited = hadBlockedStart && !full && anyBlockedStartExitUnvisited();
+		escIn.sawStrictNarrowBlock = sawStrictNarrowBlock;
+		escIn.anyStrictNarrowTargetUnvisited = sawAnyStrictUnvisited;
+		EmpiresPerf::VehiclePassEscalationResult esc = EmpiresPerf::EvaluateVehiclePassEscalation(escIn);
+
+		if (!full && esc.runDropStartBlocksPass)
+		{
+			VehicleNavMeshCost cost2(width, maxWaterDepth, clips, nullptr,
+				startArea, nullptr, true, from, astarTarget, useFlatOccupied, useFlatHot,
+				clipEdgeCache, haveClipsUnion ? &clipsUnionMin : nullptr, haveClipsUnion ? &clipsUnionMax : nullptr,
+				&s_strictBlockedTargets, areaNearClip, requiredHeight);
+			++passesRun;
+			full = NavAreaBuildPathHeap(startArea, goalArea, &astarTarget, cost2, &closestArea,
+				0.0f, TEAM_ANY, false, vehHeuristicWeight) && closestArea == goalArea;
+			sawStrictNarrowBlock = sawStrictNarrowBlock || cost2.SawStrictNarrowBlock();
+			sawAnyStrictUnvisited = anyStrictTargetUnvisited(cost2.SawStrictNarrowBlock(), cost2.StrictBlockedOverflow());
+			sawTimedBlock = sawTimedBlock || cost2.SawTimedBlock();
+			escIn.passSucceeded = full;
+			escIn.hasBlockedStartExits = false;
+			escIn.anyBlockedStartExitUnvisited = false;
+			escIn.sawStrictNarrowBlock = cost2.SawStrictNarrowBlock();
+			escIn.anyStrictNarrowTargetUnvisited = sawAnyStrictUnvisited;
+			esc = EmpiresPerf::EvaluateVehiclePassEscalation(escIn);
+		}
+		// Emergency fallback when no wide vehicle path exists AND Pass 1/2 actually hit unvisited narrow edges.
+		if (!full && esc.runRelaxedNarrowPass)
+		{
+			if (hadBlockedStart)
+			{
+				VehicleNavMeshCost cost3(width, maxWaterDepth, clips, nullptr,
+					startArea, &blockedStartExits, false, from, astarTarget, useFlatOccupied, useFlatHot,
+					clipEdgeCache, haveClipsUnion ? &clipsUnionMin : nullptr, haveClipsUnion ? &clipsUnionMax : nullptr,
+					nullptr, areaNearClip, requiredHeight);
+				++passesRun;
+				full = NavAreaBuildPathHeap(startArea, goalArea, &astarTarget, cost3, &closestArea,
+					0.0f, TEAM_ANY, false, vehHeuristicWeight) && closestArea == goalArea;
+				sawTimedBlock = sawTimedBlock || cost3.SawTimedBlock();
+				if (full)
+					usedNarrowFallback = true;
+			}
+			if (!full && (!hadBlockedStart ||
+				EmpiresPerf::EvaluateVehiclePassEscalation(
+					{ false, staticTopologicallyUnreachable, true, anyBlockedStartExitUnvisited(), false, false }).runDropStartBlocksPass))
+			{
+				VehicleNavMeshCost cost4(width, maxWaterDepth, clips, nullptr,
+					startArea, nullptr, false, from, astarTarget, useFlatOccupied, useFlatHot,
+					clipEdgeCache, haveClipsUnion ? &clipsUnionMin : nullptr, haveClipsUnion ? &clipsUnionMax : nullptr,
+					nullptr, areaNearClip, requiredHeight);
+				++passesRun;
+				full = NavAreaBuildPathHeap(startArea, goalArea, &astarTarget, cost4, &closestArea,
+					0.0f, TEAM_ANY, false, vehHeuristicWeight) && closestArea == goalArea;
+				sawTimedBlock = sawTimedBlock || cost4.SawTimedBlock();
+				if (full)
+					usedNarrowFallback = true;
+			}
+		}
+		if (full && usedNarrowFallback && !hadBlockedStart && !snappedOutOfOccupied &&
+			negCacheCfg > 0.0f && startVehScc >= 0 && (from - astarTarget).Length2D() > 700.0f)
+		{
+			EmpiresPerf::VehicleUnreachableKey strictKey = sccKey;
+			strictKey.occupiedEpoch = VehicleNavWorldEpoch();
+			strictKey.flags = EmpiresPerf::VehicleUnreachableKey::PackFlags(false, false, drivenVehicle != nullptr);
+			const float ttl = sawTimedBlock ? (std::min)(2.0f, negCacheCfg) : 30.0f;
+			s_vehicleStrictBypassCache.Remember(strictKey, 1, nowCur, ttl, 0.0f, 0.0f, astarTarget.x, astarTarget.y);
 		}
 	}
 	if (usedNarrowFallback && drivenVehicle != nullptr)
@@ -5515,8 +6092,8 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 				astarDoneUs, passesRun, full ? 1 : 0, snappedOutOfOccupied ? 1 : 0,
 				sawStrictNarrowBlock ? 1 : 0, allowPartial ? 1 : 0, from.x, from.y, to.x, to.y);
 	}
-	Vector goal = snappedOutOfOccupied ? astarTarget : to;
-	if (full && snappedOutOfOccupied)
+	Vector goal = (snappedOutOfOccupied || usedCachedPartialFrontier) ? astarTarget : to;
+	if (full && (snappedOutOfOccupied || usedCachedPartialFrontier))
 		path.partial = true;
 	if (!full)
 	{
@@ -5531,11 +6108,26 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 		// A partial route that ends before a vehicle-only barrier can take
 		// the driver up a ramp to a dead end while appearing to make progress.
 		if (ClipsBlockSegment(clips, near, walkGoal, width))
+		{
+			rememberNegResult(PathResult::VEHICLE_CLIP_BLOCKED, sawTimedBlock);
 			return PathResult::VEHICLE_CLIP_BLOCKED;
+		}
 		if (!allowPartial || closestArea == nullptr || closestArea == startArea)
+		{
+			rememberNegResult(PathResult::NO_PATH, sawTimedBlock);
 			return PathResult::NO_PATH;
+		}
 		if ((near - to).Length2D() > (from - to).Length2D() - 800.0f)
+		{
+			rememberNegResult(PathResult::NO_PATH, sawTimedBlock);
 			return PathResult::NO_PATH;
+		}
+		if (negCacheCfg > 0.0f && !hadBlockedStart && startVehScc >= 0 && (from - to).Length2D() > 1200.0f)
+		{
+			const float ttl = sawTimedBlock ? (std::min)(2.0f, negCacheCfg) : 30.0f;
+			s_vehiclePartialTargetCache.Remember(sccKey, static_cast<int>(closestArea->GetID()),
+				nowCur, ttl, 0.0f, 0.0f, to.x, to.y);
+		}
 		goalArea = closestArea;
 		goal = near;
 		path.goalAreaId = static_cast<int>(goalArea->GetID());
@@ -5673,6 +6265,7 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 		if (ClipsBlockSegment(clips, path.points[i - 1], path.points[i], width))
 		{
 			path.clear();
+			rememberNegResult(PathResult::VEHICLE_CLIP_BLOCKED, sawTimedBlock);
 			return PathResult::VEHICLE_CLIP_BLOCKED;
 		}
 		path.length += (path.points[i] - path.points[i - 1]).Length();
@@ -5883,6 +6476,15 @@ void ResetWave5NavCaches()
 {
 	g_detourGridCache.clear();
 	s_unreachableRegions.clear();
+	s_vehicleClipEdgeCache.Clear();
+	s_vehicleUnreachableCache.Clear();
+	s_vehicleStrictBypassCache.Clear();
+	s_vehiclePartialTargetCache.Clear();
+	s_vehicleUnreachableMap.clear();
+	s_vehicleUnreachableAreas = -1;
+	s_knownVehicleObstacles.clear();
+	s_knownVehicleObstaclesTick = -1;
+	s_cachedVehicleNavWorldEpoch = 1ULL;
 	s_occupiedCache.clear();
 	s_incrementalObstacleCache.Clear();
 	s_occupiedEpochCache.Clear();
@@ -5904,18 +6506,34 @@ void ResetWave5NavCaches()
 	}
 }
 
-int BlockVehicleEdgeAt(const Vector &position, const std::vector<unsigned int> &areaIds, float seconds)
+int BlockVehicleEdgeAt(const Vector &position, const std::vector<unsigned int> &areaIds, float seconds,
+	float minBlockedHeight)
 {
 	if (!IsLoaded() || areaIds.size() < 2 || gpGlobals == nullptr)
 		return -1;
 	CNavArea *here = TheNavMesh->GetNearestNavArea(position, 300.0f, false, false);
 	if (here == nullptr)
 		return -1;
+	const float now = gpGlobals->curtime;
+	auto recordBlock = [&](unsigned fromId, unsigned toId) {
+		auto& blk = s_vehicleBlockedEdges[{fromId, toId}];
+		if (blk.expireAt > now)
+		{
+			blk.expireAt = (std::max)(blk.expireAt, now + seconds);
+			blk.minHeight = (std::min)(blk.minHeight, minBlockedHeight);
+		}
+		else
+		{
+			blk.expireAt = now + seconds;
+			blk.minHeight = minBlockedHeight;
+		}
+		++s_vehicleBlockGen;
+	};
 	for (std::size_t i = 0; i + 1 < areaIds.size(); ++i)
 	{
 		if (areaIds[i] != here->GetID())
 			continue;
-		s_vehicleBlockedEdges[{areaIds[i], areaIds[i + 1]}] = gpGlobals->curtime + seconds;
+		recordBlock(areaIds[i], areaIds[i + 1]);
 		return static_cast<int>(i);
 	}
 	// Off the path areas: close the link into the path area nearest to us.
@@ -5935,11 +6553,11 @@ int BlockVehicleEdgeAt(const Vector &position, const std::vector<unsigned int> &
 	}
 	if (best == 0)
 		return -1;
-	s_vehicleBlockedEdges[{areaIds[best - 1], areaIds[best]}] = gpGlobals->curtime + seconds;
+	recordBlock(areaIds[best - 1], areaIds[best]);
 	return static_cast<int>(best - 1);
 }
 
-bool HasBlockedVehicleEdgeOnAreas(const std::vector<unsigned int> &areaIds)
+bool HasBlockedVehicleEdgeOnAreas(const std::vector<unsigned int> &areaIds, float requiredHeight)
 {
 	if (gpGlobals == nullptr || areaIds.size() < 2 || s_vehicleBlockedEdges.empty())
 		return false;
@@ -5947,10 +6565,81 @@ bool HasBlockedVehicleEdgeOnAreas(const std::vector<unsigned int> &areaIds)
 	for (std::size_t i = 0; i + 1 < areaIds.size(); ++i)
 	{
 		const auto it = s_vehicleBlockedEdges.find({areaIds[i], areaIds[i + 1]});
-		if (it != s_vehicleBlockedEdges.end() && it->second > now)
+		if (it != s_vehicleBlockedEdges.end() && it->second.expireAt > now &&
+			EmpiresVehicleClearance::EdgeBlockAppliesToHeight(it->second.minHeight, requiredHeight))
+		{
 			return true;
+		}
 	}
 	return false;
+}
+
+std::uint64_t VehicleNavWorldEpoch()
+{
+	if (gpGlobals == nullptr || engine == nullptr)
+	{
+		std::uint64_t h = 14695981039346656037ULL;
+		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(s_mapBrushBuiltGen));
+		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(s_vehicleObstacleRemovedGen));
+		return h == 0 ? 1ULL : h;
+	}
+	const int tick = gpGlobals->tickcount;
+	if (tick == s_knownVehicleObstaclesTick)
+		return s_cachedVehicleNavWorldEpoch;
+
+	const EmpiresWorldSnapshot& snap = GetEmpiresWorldSnapshot();
+	// Only obstacle REMOVALS (destroyed buildings/walls/physboxes), gate/clip toggles, or
+	// built map-brushes can open a previously unreachable vehicle path. Adding a new turret,
+	// camera, or armory elsewhere on the map must NOT invalidate active pad-skip cooldowns
+	// or vehicle replan throttles.
+	std::unordered_set<std::uint64_t> currentObstacles;
+	currentObstacles.reserve(snap.buildings.size() + snap.walls.size() + snap.physboxes.size());
+	auto packEnt = [](const int entIndex, const int serial) -> std::uint64_t {
+		return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(entIndex)) << 32) |
+			static_cast<std::uint64_t>(static_cast<std::uint32_t>(serial));
+	};
+	for (const EmpiresSnapshotBuilding& b : snap.buildings)
+		currentObstacles.insert(packEnt(b.entIndex, b.serial));
+	for (const EmpiresSnapshotWall& w : snap.walls)
+		currentObstacles.insert(packEnt(w.entIndex, w.serial));
+	for (const EmpiresSnapshotBox& p : snap.physboxes)
+		currentObstacles.insert(packEnt(p.entIndex, p.serial));
+	if (s_knownVehicleObstaclesTick >= 0)
+	{
+		for (const std::uint64_t prevKey : s_knownVehicleObstacles)
+		{
+			if (currentObstacles.find(prevKey) == currentObstacles.end())
+			{
+				++s_vehicleObstacleRemovedGen;
+				break;
+			}
+		}
+	}
+	s_knownVehicleObstacles.swap(currentObstacles);
+	s_knownVehicleObstaclesTick = tick;
+
+	std::uint64_t h = 14695981039346656037ULL;
+	h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(s_mapBrushBuiltGen));
+	h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(s_vehicleObstacleRemovedGen));
+	auto mixBox = [&](const int entIndex, const int serial, const int solidFlags,
+		const Vector& mins, const Vector& maxs)
+	{
+		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(entIndex)));
+		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(serial)));
+		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(solidFlags)));
+		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(EmpiresPerf::ObstacleCacheKey::QuantizeCoord(mins.x))));
+		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(EmpiresPerf::ObstacleCacheKey::QuantizeCoord(mins.y))));
+		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(EmpiresPerf::ObstacleCacheKey::QuantizeCoord(maxs.x))));
+		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(EmpiresPerf::ObstacleCacheKey::QuantizeCoord(maxs.y))));
+	};
+	h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(snap.movableGates.size()));
+	for (const EmpiresSnapshotBox& g : snap.movableGates)
+		mixBox(g.entIndex, g.serial, g.solidFlags, g.worldMins, g.worldMaxs);
+	h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(snap.vehicleClips.size()));
+	for (const EmpiresSnapshotBox& c : snap.vehicleClips)
+		mixBox(c.entIndex, c.serial, c.solidFlags, c.worldMins, c.worldMaxs);
+	s_cachedVehicleNavWorldEpoch = (h == 0 ? 1ULL : h);
+	return s_cachedVehicleNavWorldEpoch;
 }
 
 namespace { class ScanFilter : public CTraceFilter {

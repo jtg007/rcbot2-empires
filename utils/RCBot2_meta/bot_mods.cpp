@@ -427,6 +427,7 @@ void CEmpiresMod::modFrame()
 
 	m_flNextCapturePointScan = gpGlobals->curtime + 0.25f;
 	updateCommanderOrders();
+	EmpiresTickCommanderVote();
 	updateCapturePoints();
 }
 

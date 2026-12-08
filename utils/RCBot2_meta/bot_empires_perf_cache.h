@@ -719,6 +719,385 @@ struct VehicleLookaheadCacheEntry
 	}
 };
 
+// ---------------------------------------------------------------------------
+// 5. P0-b: Multi-slot Vehicle Repair-Pad Cooldown Table (allocation-free)
+//    Replaces the single-slot skipPadStation + fallbackSkippedPad override
+//    that caused 348x pad-entry-no-path A* loops (#67 on emp_streetsoffire).
+// ---------------------------------------------------------------------------
+class VehiclePadCooldownTable
+{
+public:
+	static constexpr std::size_t kMaxSlots = 6;
+	static constexpr float kDefaultSkipSeconds = 60.0f;
+	static constexpr float kInvalidateMoveDist = 900.0f;
+	static constexpr float kMaxReasonableWindowSec = 300.0f;
+
+	struct Slot
+	{
+		int stationEntIndex = -1;
+		float untilTime = 0.0f;
+		float recordedX = 0.0f;
+		float recordedY = 0.0f;
+		std::uint64_t recordedEpoch = 0;
+	};
+
+	void Clear()
+	{
+		for (std::size_t i = 0; i < kMaxSlots; ++i)
+			m_slots[i] = Slot{};
+	}
+
+	bool IsSlotActive(const Slot& s, const float now, const float posX, const float posY,
+		const std::uint64_t worldEpoch) const
+	{
+		if (s.stationEntIndex <= 0)
+			return false;
+		if (now >= s.untilTime || (s.untilTime - now) > kMaxReasonableWindowSec)
+			return false;
+		if (worldEpoch != 0 && s.recordedEpoch != 0 && worldEpoch != s.recordedEpoch)
+			return false;
+		const float dx = posX - s.recordedX;
+		const float dy = posY - s.recordedY;
+		if (dx * dx + dy * dy > kInvalidateMoveDist * kInvalidateMoveDist)
+			return false;
+		return true;
+	}
+
+	bool IsSkipped(const int stationEntIndex, const float now, const float posX, const float posY,
+		const std::uint64_t worldEpoch) const
+	{
+		if (stationEntIndex <= 0)
+			return false;
+		for (std::size_t i = 0; i < kMaxSlots; ++i)
+		{
+			if (m_slots[i].stationEntIndex == stationEntIndex &&
+				IsSlotActive(m_slots[i], now, posX, posY, worldEpoch))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void MarkSkipped(const int stationEntIndex, const float now, const float durationSec,
+		const float posX, const float posY, const std::uint64_t worldEpoch)
+	{
+		if (stationEntIndex <= 0 || durationSec <= 0.0f)
+			return;
+		const float until = now + (std::min)(durationSec, kMaxReasonableWindowSec);
+		int target = -1;
+		for (std::size_t i = 0; i < kMaxSlots; ++i)
+		{
+			if (m_slots[i].stationEntIndex == stationEntIndex)
+			{
+				target = static_cast<int>(i);
+				break;
+			}
+		}
+		if (target < 0)
+		{
+			for (std::size_t i = 0; i < kMaxSlots; ++i)
+			{
+				if (!IsSlotActive(m_slots[i], now, posX, posY, worldEpoch))
+				{
+					target = static_cast<int>(i);
+					break;
+				}
+			}
+		}
+		if (target < 0)
+		{
+			target = 0;
+			for (std::size_t i = 1; i < kMaxSlots; ++i)
+				if (m_slots[i].untilTime < m_slots[static_cast<std::size_t>(target)].untilTime)
+					target = static_cast<int>(i);
+		}
+		Slot& dst = m_slots[static_cast<std::size_t>(target)];
+		dst.stationEntIndex = stationEntIndex;
+		dst.untilTime = until;
+		dst.recordedX = posX;
+		dst.recordedY = posY;
+		dst.recordedEpoch = worldEpoch;
+	}
+
+	std::size_t ActiveCount(const float now, const float posX, const float posY,
+		const std::uint64_t worldEpoch) const
+	{
+		std::size_t n = 0;
+		for (std::size_t i = 0; i < kMaxSlots; ++i)
+			if (IsSlotActive(m_slots[i], now, posX, posY, worldEpoch))
+				++n;
+		return n;
+	}
+
+private:
+	Slot m_slots[kMaxSlots] = {};
+};
+
+// ---------------------------------------------------------------------------
+// 6. P0-b: BuildVehiclePath Pass-Escalation Short-Circuit & Epoch-Coupled
+//    Unreachable Cache (allocation-free, 100% faithful to obstacle/gate epochs)
+// ---------------------------------------------------------------------------
+struct VehiclePassEscalationInput
+{
+	bool passSucceeded = false;
+	bool staticTopologicallyUnreachable = false;
+	bool hasBlockedStartExits = false;
+	bool anyBlockedStartExitUnvisited = false;
+	bool sawStrictNarrowBlock = false;
+	bool anyStrictNarrowTargetUnvisited = false;
+};
+
+struct VehiclePassEscalationResult
+{
+	bool runDropStartBlocksPass = false;
+	bool runRelaxedNarrowPass = false;
+	bool shortCircuitedTopological = false;
+};
+
+inline VehiclePassEscalationResult EvaluateVehiclePassEscalation(const VehiclePassEscalationInput& in)
+{
+	VehiclePassEscalationResult res;
+	if (in.passSucceeded)
+		return res;
+	if (in.staticTopologicallyUnreachable)
+	{
+		res.shortCircuitedTopological = true;
+		return res;
+	}
+	res.runDropStartBlocksPass = in.hasBlockedStartExits && in.anyBlockedStartExitUnvisited;
+	res.runRelaxedNarrowPass = in.sawStrictNarrowBlock && in.anyStrictNarrowTargetUnvisited;
+	res.shortCircuitedTopological = !res.runDropStartBlocksPass && !res.runRelaxedNarrowPass;
+	return res;
+}
+
+inline std::int16_t QuantizeVehicleWidthBucket(const float width)
+{
+	const float clamped = (std::max)(80.0f, width);
+	return static_cast<std::int16_t>(std::lround(clamped / 20.0f));
+}
+
+inline std::int16_t QuantizeVehicleWaterBucket(const float maxWaterDepth)
+{
+	if (maxWaterDepth <= 0.0f)
+		return 0;
+	return static_cast<std::int16_t>(std::lround(maxWaterDepth / 8.0f));
+}
+
+inline std::int16_t QuantizeVehicleClimbBucket(const float maxClimbDeg)
+{
+	if (maxClimbDeg <= 0.0f)
+		return 0;
+	return static_cast<std::int16_t>(std::lround(maxClimbDeg / 5.0f));
+}
+
+struct VehicleUnreachableKey
+{
+	std::uint32_t startArea = 0;
+	std::uint32_t goalArea = 0;
+	std::int16_t widthBucket = 0;
+	std::int16_t heightBucket = 0;
+	std::int16_t waterDepthBucket = 0;
+	std::int16_t maxClimbBucket = 0;
+	std::uint8_t flags = 0; // bit 0: allowPartial, bit 1: startBoxedIn, bit 2: forVehicle
+	std::uint64_t occupiedEpoch = 0;
+	std::uint64_t clipsEpoch = 0;
+	std::uint32_t blockGen = 0;
+
+	static std::uint8_t PackFlags(const bool allowPartial, const bool startBoxedIn, const bool forVehicle)
+	{
+		return static_cast<std::uint8_t>(
+			(allowPartial ? 1u : 0u) |
+			(startBoxedIn ? 2u : 0u) |
+			(forVehicle ? 4u : 0u));
+	}
+};
+
+class VehicleUnreachableCache
+{
+public:
+	static constexpr std::size_t kMaxSlots = 128;
+	static constexpr float kPartialPosTolerance = 160.0f;
+
+	struct Entry
+	{
+		bool valid = false;
+		VehicleUnreachableKey key;
+		int failedResult = 0;
+		float expiresAt = 0.0f;
+		float ttlSec = 0.0f;
+		std::uint64_t lastUsedSeq = 0;
+		float fromX = 0.0f;
+		float fromY = 0.0f;
+		float toX = 0.0f;
+		float toY = 0.0f;
+	};
+
+	void Clear()
+	{
+		for (std::size_t i = 0; i < kMaxSlots; ++i)
+			m_slots[i] = Entry{};
+		m_useSeq = 0;
+		m_hits = 0;
+		m_misses = 0;
+	}
+
+	static bool IsEntryAlive(const Entry& e, const float now)
+	{
+		return e.valid && now < e.expiresAt && now >= (e.expiresAt - e.ttlSec - 0.01f);
+	}
+
+	bool Lookup(const VehicleUnreachableKey& query, const float now,
+		const float fromX, const float fromY, const float toX, const float toY,
+		int* outFailedResult = nullptr)
+	{
+		const bool queryPartial = (query.flags & 1u) != 0u;
+		const std::uint8_t baseFlags = static_cast<std::uint8_t>(query.flags & ~1u);
+		constexpr float kTolSq = kPartialPosTolerance * kPartialPosTolerance;
+		for (std::size_t i = 0; i < kMaxSlots; ++i)
+		{
+			Entry& e = m_slots[i];
+			if (!IsEntryAlive(e, now))
+				continue;
+			if (e.key.startArea != query.startArea || e.key.goalArea != query.goalArea)
+				continue;
+			if (e.key.occupiedEpoch != query.occupiedEpoch ||
+				e.key.clipsEpoch != query.clipsEpoch ||
+				e.key.blockGen != query.blockGen)
+				continue;
+			if (e.key.widthBucket != query.widthBucket ||
+				e.key.heightBucket != query.heightBucket ||
+				e.key.waterDepthBucket != query.waterDepthBucket ||
+				e.key.maxClimbBucket != query.maxClimbBucket)
+				continue;
+			if ((e.key.flags & ~1u) != baseFlags)
+				continue;
+			const bool entryPartial = (e.key.flags & 1u) != 0u;
+			if (queryPartial && !entryPartial)
+				continue;
+			if (queryPartial)
+			{
+				const float dfx = fromX - e.fromX;
+				const float dfy = fromY - e.fromY;
+				const float dtx = toX - e.toX;
+				const float dty = toY - e.toY;
+				if (dfx * dfx + dfy * dfy > kTolSq || dtx * dtx + dty * dty > kTolSq)
+					continue;
+			}
+			e.lastUsedSeq = ++m_useSeq;
+			++m_hits;
+			if (outFailedResult != nullptr)
+				*outFailedResult = e.failedResult;
+			return true;
+		}
+		++m_misses;
+		return false;
+	}
+
+	void Remember(const VehicleUnreachableKey& key, const int failedResult, const float now,
+		const float ttlSec, const float fromX, const float fromY, const float toX, const float toY)
+	{
+		if (ttlSec <= 0.0f)
+			return;
+		int target = -1;
+		for (std::size_t i = 0; i < kMaxSlots; ++i)
+		{
+			const Entry& e = m_slots[i];
+			if (IsEntryAlive(e, now) &&
+				e.key.startArea == key.startArea && e.key.goalArea == key.goalArea &&
+				e.key.widthBucket == key.widthBucket && e.key.heightBucket == key.heightBucket &&
+				e.key.waterDepthBucket == key.waterDepthBucket &&
+				e.key.maxClimbBucket == key.maxClimbBucket && e.key.flags == key.flags &&
+				e.key.occupiedEpoch == key.occupiedEpoch && e.key.clipsEpoch == key.clipsEpoch &&
+				e.key.blockGen == key.blockGen)
+			{
+				target = static_cast<int>(i);
+				break;
+			}
+		}
+		if (target < 0)
+		{
+			for (std::size_t i = 0; i < kMaxSlots; ++i)
+			{
+				if (!IsEntryAlive(m_slots[i], now))
+				{
+					target = static_cast<int>(i);
+					break;
+				}
+			}
+		}
+		if (target < 0)
+		{
+			target = 0;
+			for (std::size_t i = 1; i < kMaxSlots; ++i)
+				if (m_slots[i].lastUsedSeq < m_slots[static_cast<std::size_t>(target)].lastUsedSeq)
+					target = static_cast<int>(i);
+		}
+		Entry& dst = m_slots[static_cast<std::size_t>(target)];
+		dst.valid = true;
+		dst.key = key;
+		dst.failedResult = failedResult;
+		dst.ttlSec = ttlSec;
+		dst.expiresAt = now + ttlSec;
+		dst.lastUsedSeq = ++m_useSeq;
+		dst.fromX = fromX;
+		dst.fromY = fromY;
+		dst.toX = toX;
+		dst.toY = toY;
+	}
+
+	std::size_t ActiveCount(const float now) const
+	{
+		std::size_t n = 0;
+		for (std::size_t i = 0; i < kMaxSlots; ++i)
+			if (IsEntryAlive(m_slots[i], now))
+				++n;
+		return n;
+	}
+
+	std::uint64_t Hits() const { return m_hits; }
+	std::uint64_t Misses() const { return m_misses; }
+
+private:
+	Entry m_slots[kMaxSlots] = {};
+	std::uint64_t m_useSeq = 0;
+	std::uint64_t m_hits = 0;
+	std::uint64_t m_misses = 0;
+};
+
+// ---------------------------------------------------------------------------
+// 7. P0-b: Global Vehicle Replan Throttling During Local Turn / Stall Recovery
+//    Prevents stationary/pivoting vehicles from hammering global 3-pass A*
+//    while executing local turn maneuvers or waiting on an unchanged failed goal.
+// ---------------------------------------------------------------------------
+struct VehicleReplanThrottleInput
+{
+	bool hasRoute = false;
+	bool routeFailed = false;
+	bool goalShifted = false;
+	bool wallOrQuarantineInvalidated = false;
+	bool inLocalTurnOrRecovery = false;
+	float speed = 0.0f;
+	float movedSinceLastReplan = 0.0f;
+	float elapsedSinceLastReplan = 0.0f;
+	bool epochChangedSinceLastReplan = false;
+};
+
+inline bool ShouldDeferVehiclePeriodicReplan(const VehicleReplanThrottleInput& in)
+{
+	if (in.goalShifted || in.wallOrQuarantineInvalidated || in.epochChangedSinceLastReplan)
+		return false;
+	if (!in.hasRoute && !in.routeFailed)
+		return false;
+	if (in.inLocalTurnOrRecovery && in.hasRoute &&
+		in.movedSinceLastReplan < 200.0f && in.elapsedSinceLastReplan < 10.0f)
+		return true;
+	if (in.routeFailed && in.speed < 60.0f &&
+		in.movedSinceLastReplan < 150.0f && in.elapsedSinceLastReplan < 10.0f)
+		return true;
+	return false;
+}
+
 } // namespace EmpiresPerf
 
 #endif // __RCBOT_EMPIRES_PERF_CACHE_H__

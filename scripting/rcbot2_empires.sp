@@ -22,7 +22,7 @@
 #include <rcbot2>
 #define REQUIRE_EXTENSIONS
 
-#define PLUGIN_VERSION "1.0.0"
+#define PLUGIN_VERSION "1.1.0"
 
 #define TEAM_UNASSIGNED 0
 #define TEAM_SPECTATOR  1
@@ -53,6 +53,7 @@ ConVar g_CvarVoteMinHumans;
 ConVar g_CvarVotePercent;
 ConVar g_CvarVoteDuration;
 ConVar g_CvarVoteCooldown;
+ConVar g_CvarVoteFailCooldown;
 ConVar g_CvarVoteDelay;
 ConVar g_CvarVoteFill;
 ConVar g_CvarVoteUseQuota;
@@ -131,26 +132,28 @@ public void OnPluginStart()
 		"Maximum human players allowed to vote bots ON (0 = no limit; voting bots OFF is always allowed).", 0, true, 0.0, true, float(MAXPLAYERS));
 	g_CvarVoteMinHumans = CreateConVar("sm_rcbot_votebots_min_humans", "1",
 		"Minimum human players required to start !votebots.", 0, true, 1.0, true, float(MAXPLAYERS));
-	g_CvarVotePercent = CreateConVar("sm_rcbot_votebots_percent", "0.60",
-		"Fraction of cast votes needed for !votebots to pass (0.50 - 1.00).", 0, true, 0.50, true, 1.0);
+	g_CvarVotePercent = CreateConVar("sm_rcbot_votebots_percent", "0.50",
+		"Minimum fraction of cast Yes/No votes required for !votebots to pass (0.50 = simple majority Yes > No, up to 1.00).", 0, true, 0.50, true, 1.0);
 	g_CvarVoteDuration = CreateConVar("sm_rcbot_votebots_duration", "20",
-		"Duration of the !votebots vote menu in seconds.", 0, true, 10.0, true, 60.0);
+		"Duration of the !votebots vote menu in seconds (ends immediately once all eligible voters vote).", 0, true, 10.0, true, 60.0);
 	g_CvarVoteCooldown = CreateConVar("sm_rcbot_votebots_cooldown", "120",
-		"Cooldown in seconds after a !votebots vote before another can start.", 0, true, 0.0, true, 3600.0);
+		"Cooldown in seconds after a passed !votebots vote before another can start.", 0, true, 0.0, true, 3600.0);
+	g_CvarVoteFailCooldown = CreateConVar("sm_rcbot_votebots_fail_cooldown", "45",
+		"Short anti-spam cooldown in seconds after a rejected or cancelled !votebots vote.", 0, true, 0.0, true, 3600.0);
 	g_CvarVoteDelay = CreateConVar("sm_rcbot_votebots_delay", "15",
 		"Seconds after map start before !votebots is allowed.", 0, true, 0.0, true, 600.0);
 	g_CvarVoteFill = CreateConVar("sm_rcbot_votebots_fill", "10",
 		"Target total players (max_bots) when !votebots turns bots ON in min/max mode (0 = keep RCBot2 config.ini limits).", 0, true, 0.0, true, float(MAXPLAYERS));
 	g_CvarVoteUseQuota = CreateConVar("sm_rcbot_votebots_use_quota", "0",
 		"1 = !votebots ON activates bot_quota.ini (rcbot_bot_quota_interval 10) instead of max_bots fill.", 0, true, 0.0, true, 1.0);
-	g_CvarVoteSoloInstant = CreateConVar("sm_rcbot_votebots_solo_instant", "1",
-		"1 = when only 1 eligible human is online, !votebots applies immediately without a popup.", 0, true, 0.0, true, 1.0);
+	g_CvarVoteSoloInstant = CreateConVar("sm_rcbot_votebots_solo_instant", "0",
+		"0 = always use the native SourceMod vote menu (completes immediately once all eligible humans vote, including solo); 1 = legacy instant solo toggle.", 0, true, 0.0, true, 1.0);
 	g_CvarVoteResetEmpty = CreateConVar("sm_rcbot_votebots_reset_empty", "1",
 		"1 = restore server's default rcbot_bots_enabled state once all human players disconnect.", 0, true, 0.0, true, 1.0);
 	g_CvarVoteResetMap = CreateConVar("sm_rcbot_votebots_reset_map", "0",
 		"1 = restore server's default rcbot_bots_enabled state on map change.", 0, true, 0.0, true, 1.0);
 	g_CvarVoteIgnoreSpec = CreateConVar("sm_rcbot_votebots_ignore_spec", "1",
-		"1 = only humans on NF/BE count toward !votebots limits and receive the vote menu.", 0, true, 0.0, true, 1.0);
+		"1 = eligible !votebots voters are humans on NF/BE (alive or respawning), falling back to all connected in-game humans if no human is on NF/BE yet.", 0, true, 0.0, true, 1.0);
 	g_CvarAutoStopHumans = CreateConVar("sm_rcbot_autostop_humans", "0",
 		"Automatically disable normal bots (rcbot_bots_enabled 0) once at least this many humans are online (0 = off).", 0, true, 0.0, true, float(MAXPLAYERS));
 	g_CvarChatPrefix = CreateConVar("sm_rcbot_chat_prefix", "[RCBot2]",
@@ -1037,9 +1040,82 @@ public Action Command_BotStatus(int client, int args)
 	return Plugin_Handled;
 }
 
+// Collects eligible human voters for !votebots into voters[].
+// - Bots / fake clients / SourceTV / Replay are NEVER included.
+// - When sm_rcbot_votebots_ignore_spec is 1, all connected in-game humans on
+//   NF or BE (Team 2/3) are eligible, explicitly including dead players waiting
+//   in the respawn timer.
+// - Fallback: if no human is on NF/BE yet (or ignore_spec is 0), all connected
+//   in-game human clients are eligible.
+int CollectEligibleVoteClients(int voters[MAXPLAYERS], bool &usedFallback)
+{
+	usedFallback = false;
+	int count = 0;
+	bool ignoreSpec = g_CvarVoteIgnoreSpec.BoolValue;
+
+	if (ignoreSpec)
+	{
+		for (int i = 1; i <= MaxClients; i++)
+		{
+			if (!IsClientInGame(i) || IsFakeClient(i) || IsClientSourceTV(i) || IsClientReplay(i))
+			{
+				continue;
+			}
+			int team = GetClientTeam(i);
+			if (team != TEAM_NF && team != TEAM_BE)
+			{
+				continue;
+			}
+			voters[count++] = i;
+		}
+		if (count > 0)
+		{
+			return count;
+		}
+		usedFallback = true;
+	}
+
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (!IsClientInGame(i) || IsFakeClient(i) || IsClientSourceTV(i) || IsClientReplay(i))
+		{
+			continue;
+		}
+		voters[count++] = i;
+	}
+	return count;
+}
+
+void FormatVoteTargetMode(bool wantEnable, char[] buffer, int maxlen)
+{
+	if (!wantEnable)
+	{
+		strcopy(buffer, maxlen, "Kick all normal bots");
+		return;
+	}
+
+	if (g_CvarVoteUseQuota.BoolValue || IsQuotaFileActive())
+	{
+		strcopy(buffer, maxlen, "bot_quota.ini");
+	}
+	else if (g_CvarVoteFill.IntValue > 0)
+	{
+		Format(buffer, maxlen, "Fill up to %d players", g_CvarVoteFill.IntValue);
+	}
+	else
+	{
+		strcopy(buffer, maxlen, "Server config");
+	}
+}
+
 public Action Command_VoteBots(int client, int args)
 {
 	if (!EnsureRCBotLoaded(client))
+	{
+		return Plugin_Handled;
+	}
+
+	if (client > 0 && IsFakeClient(client))
 	{
 		return Plugin_Handled;
 	}
@@ -1061,8 +1137,15 @@ public Action Command_VoteBots(int client, int args)
 		}
 	}
 
+	int voters[MAXPLAYERS];
+	bool usedFallback = false;
+	int eligibleHumans = CollectEligibleVoteClients(voters, usedFallback);
+
+	// When at least one human is already on NF/BE and ignore_spec is active,
+	// require the initiator to be on NF/BE as well (alive or dead/respawning).
+	// If no human is on NF/BE yet (fallback), any connected human may initiate.
 	bool ignoreSpec = g_CvarVoteIgnoreSpec.BoolValue;
-	if (client > 0 && ignoreSpec)
+	if (client > 0 && ignoreSpec && !usedFallback)
 	{
 		int team = GetClientTeam(client);
 		if (team != TEAM_NF && team != TEAM_BE)
@@ -1123,7 +1206,6 @@ public Action Command_VoteBots(int client, int args)
 		return Plugin_Handled;
 	}
 
-	int eligibleHumans = CountHumans(ignoreSpec);
 	int minHumans = g_CvarVoteMinHumans.IntValue;
 	if (eligibleHumans < minHumans)
 	{
@@ -1176,26 +1258,15 @@ public Action Command_ForceVoteBots(int client, int args)
 
 void StartVoteBots(int initiator, bool wantEnable, bool forced)
 {
-	bool ignoreSpec = g_CvarVoteIgnoreSpec.BoolValue;
-	int voters[MAXPLAYERS];
-	int voterCount = 0;
-
-	for (int i = 1; i <= MaxClients; i++)
+	if (IsVoteInProgress())
 	{
-		if (!IsClientInGame(i) || IsFakeClient(i) || IsClientSourceTV(i) || IsClientReplay(i))
-		{
-			continue;
-		}
-		if (ignoreSpec)
-		{
-			int team = GetClientTeam(i);
-			if (team != TEAM_NF && team != TEAM_BE)
-			{
-				continue;
-			}
-		}
-		voters[voterCount++] = i;
+		ReplyPrefix(initiator, "Another vote is already in progress.");
+		return;
 	}
+
+	int voters[MAXPLAYERS];
+	bool usedFallback = false;
+	int voterCount = CollectEligibleVoteClients(voters, usedFallback);
 
 	if (voterCount == 0)
 	{
@@ -1203,7 +1274,8 @@ void StartVoteBots(int initiator, bool wantEnable, bool forced)
 		return;
 	}
 
-	// Solo convenience: apply immediately if a single human votes and solo_instant is enabled.
+	// Optional legacy solo-instant bypass (disabled by default; when 0, the native
+	// SourceMod vote menu is shown and finishes immediately once the sole voter votes).
 	if (voterCount == 1 && !forced && g_CvarVoteSoloInstant.BoolValue)
 	{
 		ApplyBotsEnabledState(wantEnable, true);
@@ -1223,46 +1295,48 @@ void StartVoteBots(int initiator, bool wantEnable, bool forced)
 
 	g_bPendingVoteEnable = wantEnable;
 
+	char modeInfo[64];
+	FormatVoteTargetMode(wantEnable, modeInfo, sizeof(modeInfo));
+
 	Menu voteMenu = new Menu(Handler_VoteBotsMenu, MenuAction_End | MenuAction_VoteCancel);
 	voteMenu.VoteResultCallback = Handler_VoteBotsResult;
 
 	if (wantEnable)
 	{
-		char modeInfo[64];
-		if (g_CvarVoteUseQuota.BoolValue || IsQuotaFileActive())
-		{
-			strcopy(modeInfo, sizeof(modeInfo), "bot_quota.ini");
-		}
-		else if (g_CvarVoteFill.IntValue > 0)
-		{
-			Format(modeInfo, sizeof(modeInfo), "Fill up to %d players", g_CvarVoteFill.IntValue);
-		}
-		else
-		{
-			strcopy(modeInfo, sizeof(modeInfo), "Server config");
-		}
-		voteMenu.SetTitle("Enable RCBot2 Bots?\n(%s)", modeInfo);
+		voteMenu.SetTitle("Enable RCBot2 Bots?\nMode: %s", modeInfo);
+		voteMenu.AddItem("yes", "Yes - Enable bots");
+		voteMenu.AddItem("no", "No - Keep bots off");
 	}
 	else
 	{
-		voteMenu.SetTitle("Disable RCBot2 Bots?\n(Kick all normal bots)");
+		voteMenu.SetTitle("Disable RCBot2 Bots?\nAction: %s", modeInfo);
+		voteMenu.AddItem("yes", "Yes - Disable bots");
+		voteMenu.AddItem("no", "No - Keep bots on");
 	}
 
-	voteMenu.AddItem("yes", "Yes");
-	voteMenu.AddItem("no", "No");
 	voteMenu.ExitButton = false;
 
+	// Native SourceMod DisplayVote automatically finishes early as soon as all
+	// clients in voters[0..voterCount-1] have cast their vote (including solo).
 	int duration = g_CvarVoteDuration.IntValue;
-	voteMenu.DisplayVote(voters, voterCount, duration);
+	if (!voteMenu.DisplayVote(voters, voterCount, duration))
+	{
+		delete voteMenu;
+		ReplyPrefix(initiator, "Could not start the bot vote (another vote is already active).");
+		return;
+	}
 
 	if (initiator > 0)
 	{
-		ChatAllPrefix("%N started a vote to %s RCBot2 bots.", initiator, wantEnable ? "ENABLE" : "DISABLE");
-		LogAction(initiator, -1, "\"%L\" started !votebots (%s).", initiator, wantEnable ? "enable" : "disable");
+		ChatAllPrefix("%N started a vote to %s RCBot2 bots (%s) [%d eligible voter%s].",
+			initiator, wantEnable ? "ENABLE" : "DISABLE", modeInfo, voterCount, (voterCount == 1) ? "" : "s");
+		LogAction(initiator, -1, "\"%L\" started !votebots (%s, voters=%d, fallback=%d).",
+			initiator, wantEnable ? "enable" : "disable", voterCount, usedFallback ? 1 : 0);
 	}
 	else
 	{
-		ChatAllPrefix("Server started a vote to %s RCBot2 bots.", wantEnable ? "ENABLE" : "DISABLE");
+		ChatAllPrefix("Server started a vote to %s RCBot2 bots (%s) [%d eligible voter%s].",
+			wantEnable ? "ENABLE" : "DISABLE", modeInfo, voterCount, (voterCount == 1) ? "" : "s");
 	}
 }
 
@@ -1276,13 +1350,13 @@ public int Handler_VoteBotsMenu(Menu menu, MenuAction action, int param1, int pa
 	{
 		if (param1 == VoteCancel_NoVotes)
 		{
-			ChatAllPrefix("Bot vote failed (no votes cast).");
+			ChatAllPrefix("Bot vote failed (no votes cast) - bots unchanged.");
 		}
 		else
 		{
-			ChatAllPrefix("Bot vote was cancelled.");
+			ChatAllPrefix("Bot vote was cancelled - bots unchanged.");
 		}
-		g_flNextVoteTime = GetGameTime() + g_CvarVoteCooldown.FloatValue;
+		g_flNextVoteTime = GetGameTime() + g_CvarVoteFailCooldown.FloatValue;
 	}
 	return 0;
 }
@@ -1306,31 +1380,42 @@ public void Handler_VoteBotsResult(Menu menu, int num_votes, int num_clients, co
 		}
 	}
 
+	int validVotes = yesVotes + noVotes;
 	float needed = g_CvarVotePercent.FloatValue;
-	float ratio = (num_votes > 0) ? (float(yesVotes) / float(num_votes)) : 0.0;
+	float ratio = (validVotes > 0) ? (float(yesVotes) / float(validVotes)) : 0.0;
 	int pct = RoundToNearest(ratio * 100.0);
 	int neededPct = RoundToNearest(needed * 100.0);
+	bool simpleMajority = (needed <= 0.50);
 
-	// Avoid a 50/50 tie passing when percent is set to 0.50.
-	bool passed = (num_votes > 0 && yesVotes > 0 && (ratio >= needed) && (needed > 0.50 || yesVotes > noVotes));
+	// Simple majority requires strictly more Yes than No (Yes > No); higher
+	// configured thresholds additionally require reaching sm_rcbot_votebots_percent.
+	bool passed = (validVotes > 0 && yesVotes > noVotes && (simpleMajority || (ratio + 0.00001) >= needed));
 
 	if (passed)
 	{
 		ApplyBotsEnabledState(g_bPendingVoteEnable, true);
-		ChatAllPrefix("Vote passed (%d/%d Yes, %d%%) - RCBot2 bots %s!",
-			yesVotes, num_votes, pct, g_bPendingVoteEnable ? "ENABLED" : "DISABLED");
-		LogMessage("Bot vote passed (%d/%d Yes, %d%%) -> bots %s.",
-			yesVotes, num_votes, pct, g_bPendingVoteEnable ? "ENABLED" : "DISABLED");
+		ChatAllPrefix("Vote passed (%d Yes, %d No - %d%%) - RCBot2 bots %s!",
+			yesVotes, noVotes, pct, g_bPendingVoteEnable ? "ENABLED" : "DISABLED");
+		LogMessage("Bot vote passed (%d Yes, %d No, %d%%) -> bots %s.",
+			yesVotes, noVotes, pct, g_bPendingVoteEnable ? "ENABLED" : "DISABLED");
+		g_flNextVoteTime = GetGameTime() + g_CvarVoteCooldown.FloatValue;
 	}
 	else
 	{
-		ChatAllPrefix("Vote failed (%d/%d Yes, %d%%; needed %d%%) - bots unchanged.",
-			yesVotes, num_votes, pct, neededPct);
-		LogMessage("Bot vote failed (%d/%d Yes, %d%%; needed %d%%).",
-			yesVotes, num_votes, pct, neededPct);
+		if (simpleMajority)
+		{
+			ChatAllPrefix("Vote failed (%d Yes, %d No - %d%%; majority Yes > No required) - bots unchanged.",
+				yesVotes, noVotes, pct);
+		}
+		else
+		{
+			ChatAllPrefix("Vote failed (%d Yes, %d No - %d%%; needed %d%%) - bots unchanged.",
+				yesVotes, noVotes, pct, neededPct);
+		}
+		LogMessage("Bot vote failed (%d Yes, %d No, %d%%; needed %d%%).",
+			yesVotes, noVotes, pct, neededPct);
+		g_flNextVoteTime = GetGameTime() + g_CvarVoteFailCooldown.FloatValue;
 	}
-
-	g_flNextVoteTime = GetGameTime() + g_CvarVoteCooldown.FloatValue;
 }
 
 // ---------------------------------------------------------------------------

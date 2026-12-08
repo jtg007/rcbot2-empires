@@ -832,8 +832,13 @@ float VehicleTraceLift(const edict_t* vehicle)
 	return 42.0f;
 }
 
+float VehicleRoofTraceLift(const edict_t* vehicle, int chassis)
+{
+	return EmpiresVehicleClearance::RoofTraceLiftFromOrigin(chassis, VehicleTraceLift(vehicle));
+}
+
 bool DriveLineClear(const Vector& from, const Vector& to, float halfWidth, const edict_t* drivenCV,
-	trace_t* blockedBy, bool buildingsOnly)
+	trace_t* blockedBy, bool buildingsOnly, int chassis)
 {
 	Vector dir = to - from;
 	dir.z = 0.0f;
@@ -857,6 +862,22 @@ bool DriveLineClear(const Vector& from, const Vector& to, float halfWidth, const
 		ray.Init(a, b);
 		enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &filter, &hit);
 		if (hit.fraction < 1.0f)
+		{
+			if (blockedBy != nullptr)
+				*blockedBy = hit;
+			return false;
+		}
+	}
+	if (chassis >= 0 && !buildingsOnly)
+	{
+		const float fromRoof = VehicleRoofTraceLift(drivenCV, chassis);
+		const float goalRoof = (std::max)(kGoalLift + 24.0f,
+			EmpiresVehicleClearance::RequiredClearanceForChassis(chassis) - EmpiresVehicleClearance::kRoofRayInsetBelowTop);
+		trace_t hit;
+		Ray_t ray;
+		ray.Init(from + Vector(0, 0, fromRoof), to + Vector(0, 0, goalRoof));
+		enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &filter, &hit);
+		if (hit.startsolid || CtxWallFraction(hit) < 1.0f)
 		{
 			if (blockedBy != nullptr)
 				*blockedBy = hit;
@@ -889,6 +910,109 @@ void MeasureVehicleSideClearance(const edict_t* vehicle, const Vector& origin, f
 	};
 	outLeftClear = probeDir(left);
 	outRightClear = probeDir(-left);
+}
+
+void MeasureVehicleLongitudinalClearance(const edict_t* vehicle, const Vector& origin, float headingDeg,
+	float vehicleWidth, float maxProbe, float& outFrontClear, float& outRearClear, int chassis)
+{
+	outFrontClear = maxProbe;
+	outRearClear = maxProbe;
+	if (enginetrace == nullptr || maxProbe <= 1.0f)
+		return;
+	const float lift = VehicleTraceLift(vehicle);
+	const float roofLift = chassis >= 0 ? VehicleRoofTraceLift(vehicle, chassis) : -1.0f;
+	float halfLen = 125.0f;
+	edict_t* vehEdict = const_cast<edict_t*>(vehicle);
+	if (vehEdict != nullptr && !vehEdict->IsFree() && vehEdict->GetCollideable() != nullptr)
+	{
+		const Vector size = vehEdict->GetCollideable()->OBBMaxs() - vehEdict->GetCollideable()->OBBMins();
+		if (size.y > 80.0f && size.y < 500.0f)
+			halfLen = (std::max)(90.0f, (std::min)(175.0f, size.y * 0.5f));
+	}
+	const float halfWidth = (std::max)(40.0f, vehicleWidth * 0.5f);
+	const float lateralProbe = (std::max)(24.0f, halfWidth * 0.65f);
+	const Vector center = origin + Vector(0, 0, lift);
+	const Vector fwd = YawDir(headingDeg);
+	const Vector left(-fwd.y, fwd.x, 0.0f);
+
+	class CKTurnLongitudinalFilter : public CVehicleSightFilter
+	{
+	public:
+		explicit CKTurnLongitudinalFilter(const edict_t* self)
+			: CVehicleSightFilter(self, false, false), m_self(self) {}
+		bool ShouldHitEntity(IHandleEntity* handle, int contentsMask) override
+		{
+			if (CVehicleSightFilter::ShouldHitEntity(handle, contentsMask))
+				return true;
+			if (handle == nullptr)
+				return false;
+			IServerUnknown* unknown = static_cast<IServerUnknown*>(handle);
+			IServerNetworkable* net = unknown != nullptr ? unknown->GetNetworkable() : nullptr;
+			edict_t* e = net != nullptr ? net->GetEdict() : nullptr;
+			return e != nullptr && e != m_self && e->GetClassName() != nullptr &&
+				std::strcmp(e->GetClassName(), "emp_vehicle") == 0;
+		}
+	private:
+		const edict_t* m_self;
+	} filter(vehicle);
+
+	// Inset side trace starts safely if a flank is right next to a parallel street wall so
+	// flank startsolid never falsely reports 0 longitudinal room.
+	Vector starts[3] = { center, center, center };
+	const float latSigns[2] = { -1.0f, 1.0f };
+	for (int i = 0; i < 2; ++i)
+	{
+		const Vector sideTarget = center + left * (latSigns[i] * lateralProbe);
+		Ray_t sRay;
+		sRay.Init(center, sideTarget);
+		trace_t sHit;
+		enginetrace->TraceRay(sRay, MASK_PLAYERSOLID, &filter, &sHit);
+		const float safeFrac = sHit.startsolid ? 0.0f : (sHit.fraction < 1.0f ? sHit.fraction * 0.5f : 1.0f);
+		starts[i + 1] = center + left * (latSigns[i] * lateralProbe * safeFrac);
+	}
+
+	const float totalRay = halfLen + maxProbe;
+	auto probeAxis = [&](const Vector& dir) -> float {
+		float minFree = maxProbe;
+		for (int i = 0; i < 3; ++i)
+		{
+			Ray_t ray;
+			ray.Init(starts[i], starts[i] + dir * totalRay);
+			trace_t hit;
+			enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &filter, &hit);
+			const float frac = hit.startsolid ? 0.0f : CtxWallFraction(hit);
+			const float distBeyondBumper = (std::max)(0.0f, frac * totalRay - halfLen);
+			if (distBeyondBumper < minFree)
+				minFree = distBeyondBumper;
+		}
+		if (roofLift > lift)
+		{
+			const Vector roofStart = origin + Vector(0, 0, roofLift);
+			Ray_t roofRay;
+			roofRay.Init(roofStart, roofStart + dir * totalRay);
+			trace_t roofHit;
+			enginetrace->TraceRay(roofRay, MASK_PLAYERSOLID, &filter, &roofHit);
+			const float roofFrac = roofHit.startsolid ? 0.0f : CtxWallFraction(roofHit);
+			const float roofFree = (std::max)(0.0f, roofFrac * totalRay - halfLen);
+			if (roofFree < minFree)
+				minFree = roofFree;
+		}
+		// Cap against active func_vehicleclip brushes along the tested direction (center-line
+		// width so parallel sidewalk clips beside a street do not falsely report 0 longitudinal room).
+		const float clipProbeW = (std::max)(64.0f, vehicleWidth * 0.55f);
+		if (minFree > 40.0f && RCBotNavMesh::VehicleClipBlocks(origin, origin + dir * (halfLen + minFree), clipProbeW))
+		{
+			if (RCBotNavMesh::VehicleClipBlocks(origin, origin + dir * (halfLen + 45.0f), clipProbeW))
+				minFree = 0.0f;
+			else if (minFree > 140.0f && RCBotNavMesh::VehicleClipBlocks(origin, origin + dir * (halfLen + 140.0f), clipProbeW))
+				minFree = 90.0f;
+			else
+				minFree = (std::min)(minFree, 180.0f);
+		}
+		return minFree;
+	};
+	outFrontClear = probeAxis(fwd);
+	outRearClear = probeAxis(-fwd);
 }
 
 // Full-lock turn response from the turn-test samples (20261119-103539/-103623, 1x,
@@ -1013,7 +1137,14 @@ EmpiresAmmoRequest* EmpiresAmmoRequestForVehicle(int team, int vehicle, bool cre
 	EmpiresAmmoRequest* slots = EmpiresAmmoRequests(team);
 	auto live = [now](const EmpiresAmmoRequest& r) { return r.vehicle > 0 && now <= r.until; };
 	auto held = [now](const EmpiresAmmoRequest& r) { return r.engineerUserId >= 0 && now <= r.claimUntil; };
-	auto rank = [&](const EmpiresAmmoRequest& r) { return !live(r) ? 0 : !held(r) ? 1 : 2; };
+	// Eviction priority: dead (0) -> unheld proactive (1) -> held proactive (2) -> unheld explicit (3) -> held explicit (4).
+	auto rank = [&](const EmpiresAmmoRequest& r) {
+		if (!live(r))
+			return 0;
+		if (r.proactive)
+			return held(r) ? 2 : 1;
+		return held(r) ? 4 : 3;
+	};
 	EmpiresAmmoRequest* spare = nullptr;
 	for (int i = 0; i < kEmpiresAmmoRequestSlots; ++i)
 	{
@@ -1782,7 +1913,7 @@ private:
 // normal exit checks only ground and world clearance and keeps its controls.
 // Returns the class of what the hull touches ahead ("" = nothing).
 const char* LogFactoryExitHull(int userId, edict_t* driver, edict_t* vehicle, const Vector& origin, float heading, float look,
-	const char* label, float* outNormalZ, bool* outDidHit, Vector* outHitNormal, Vector* outHitPos)
+	const char* label, float* outNormalZ, bool* outDidHit, Vector* outHitNormal, Vector* outHitPos, int chassis)
 {
 	if (outNormalZ != nullptr)
 		*outNormalZ = 1.0f;
@@ -1805,7 +1936,10 @@ const char* LogFactoryExitHull(int userId, edict_t* driver, edict_t* vehicle, co
 	if (floor.startsolid || floor.fraction >= 1.0f)
 		return "";
 	const float bottom = (std::max)(mins.z, floor.endpos.z - origin.z + 30.0f);
-	if (bottom >= maxs.z)
+	const float top = chassis >= 0 ?
+		EmpiresVehicleClearance::HullSweepTopFromOrigin(chassis, floor.endpos.z - origin.z, maxs.z, bottom) :
+		maxs.z;
+	if (bottom >= top)
 		return "";
 	// Use the same cross-section as the maneuver sweep. The hull faces local +Y.
 	const Vector axis = YawDir(heading);
@@ -1813,7 +1947,7 @@ const char* LogFactoryExitHull(int userId, edict_t* driver, edict_t* vehicle, co
 	const Vector center = origin + side * (0.5f * (mins.x + maxs.x));
 	const float extent = (maxs.x - mins.x) * 0.5f / (std::fabs(axis.x) + std::fabs(axis.y));
 	ray.Init(center + axis * (0.5f * (mins.y + maxs.y)), center + axis * (maxs.y + look),
-		Vector(-extent, -extent, bottom), Vector(extent, extent, maxs.z));
+		Vector(-extent, -extent, bottom), Vector(extent, extent, top));
 	VehicleManeuverTraceFilter filter(driver, vehicle, origin);
 	trace_t hit;
 	enginetrace->TraceRay(ray, MASK_SOLID, &filter, &hit);
@@ -2055,7 +2189,7 @@ void ObstacleTestTick(EmpiresVehicleBrain& v, int userId, edict_t* vehicle, int 
 // -1418: seen 470-560 units ahead, stopped 1 s later). Pick the side with the
 // smaller lateral offset that has a clear sweep beside and past the entity.
 bool PlanVehicleDetour(edict_t* driver, edict_t* vehicle, const Vector& origin, const Vector& towards, int entityIndex,
-	const int* passable, Vector& point, Vector& exitPoint, Vector& dir, float& offset, int& traces)
+	const int* passable, Vector& point, Vector& exitPoint, Vector& dir, float& offset, int& traces, int chassis)
 {
 	edict_t* entity = engine->PEntityOfEntIndex(entityIndex);
 	if (entity == nullptr || entity->IsFree() || entity->GetCollideable() == nullptr)
@@ -2099,7 +2233,9 @@ bool PlanVehicleDetour(edict_t* driver, edict_t* vehicle, const Vector& origin, 
 			groundZ = hit.endpos.z;
 	}
 	const float bottom = (std::max)(mins.z, groundZ - origin.z + 30.0f);
-	const float top = (std::max)(bottom + 1.0f, maxs.z);
+	const float top = chassis >= 0 ?
+		EmpiresVehicleClearance::HullSweepTopFromOrigin(chassis, groundZ - origin.z, maxs.z, bottom) :
+		(std::max)(bottom + 1.0f, maxs.z);
 	VehicleManeuverTraceFilter filter(driver, vehicle, origin, passable);
 	auto sweepClear = [&](const Vector& a, const Vector& b)
 	{
@@ -2201,7 +2337,7 @@ VehicleManeuver ChooseVehicleManeuver(edict_t* driver, edict_t* vehicle, int cha
 	// Box bottom relative to the pose: the hull box reaches below the wheel
 	// contact (NF Light mins.z -45 with the origin ~28 above ground).
 	const float boxBottom = (std::max)(mins.z, groundZ - origin.z + kGroundClearance);
-	const float boxTop = (std::max)(boxBottom + 1.0f, maxs.z);
+	const float boxTop = EmpiresVehicleClearance::HullSweepTopFromOrigin(chassis, groundZ - origin.z, maxs.z, boxBottom);
 	float bestScore = 0.0f;
 	float routeClear = -1.0f;
 	float escapeSteer = routeSteer;
@@ -4610,6 +4746,7 @@ void EmpiresVehicleLevelReset()
 	for (auto& team : s_ammoRequest)
 		for (EmpiresAmmoRequest& r : team)
 			r = EmpiresAmmoRequest();
+	EmpiresAmmoResupplyLevelReset();
 	g_waitSpotRegistry.Clear();
 	g_vehicleQuarantine.Clear();
 	for (VehicleEmptyTrack& tr : g_vehicleEmpty)
@@ -4732,7 +4869,9 @@ EmpiresVehicleQuarantine::EncounterAction CBotEmpires::evaluateFriendlyVehicleEn
 		if (otherBot != nullptr)
 		{
 			const EmpiresVehicleBrain& ov = otherBot->m_vehicle;
-			oReversing = oReversing || ctx.now < ov.reverseUntil || ov.cvBackUntil > 0.0f || ov.retreatCorridor.active;
+			oReversing = oReversing || ctx.now < ov.reverseUntil || ov.cvBackUntil > 0.0f ||
+				ov.retreatCorridor.active ||
+				(ov.kTurn.active && ov.kTurn.leg == EmpiresVehicleKTurn::Leg::REVERSE_ARC);
 			oParked = ov.parkValid || ov.cvArrived;
 			oExiting = oExiting || ov.exitUntil > 0.0f || ov.padExitUntil > 0.0f;
 			oCombat = !ov.retreating && (ov.goalValid || ov.goalKind == 0 || ov.goalKind == 3 || ov.goalKind == 4);

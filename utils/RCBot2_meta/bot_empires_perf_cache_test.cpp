@@ -431,6 +431,248 @@ void TestOccupiedEpochCacheEquivalenceAndLru()
 	Expect(!hit, "obstacle movement invalidates epoch signature cleanly");
 	Expect(!gapsAfterMove, "moving box 2 away clears gap penalty (boxes 0+1 remain 1 merged group)");
 }
+
+void TestVehiclePadCooldownTable()
+{
+	using namespace EmpiresPerf;
+
+	VehiclePadCooldownTable tbl;
+	const float t0 = 100.0f;
+	const std::uint64_t ep1 = 0x12345678ULL;
+	const float ox = 4370.0f;
+	const float oy = 11732.0f;
+
+	// Skip two unreachable pads alternately (#658 and #701): neither may overwrite the other!
+	tbl.MarkSkipped(658, t0, 60.0f, ox, oy, ep1);
+	tbl.MarkSkipped(701, t0 + 0.5f, 60.0f, ox + 10.0f, oy - 5.0f, ep1);
+	Expect(tbl.ActiveCount(t0 + 1.0f, ox, oy, ep1) == 2, "both unreachable pads active simultaneously");
+
+	// Simulate 200 alternating pad checks over 58 s -> 0 A* attempts allowed!
+	int astarRetries = 0;
+	for (int tick = 1; tick <= 200; ++tick)
+	{
+		const float now = t0 + 1.0f + tick * 0.28f; // up to t0 + 57.0 s
+		const int cand = (tick % 2 == 0) ? 658 : 701;
+		if (!tbl.IsSkipped(cand, now, ox + 50.0f, oy - 40.0f, ep1))
+			++astarRetries;
+	}
+	Expect(astarRetries == 0, "0 A* retries across 2 alternating skipped pads within 60 s window");
+
+	// Small movement (< 900 HU) preserves cooldown; large relocation (> 900 HU) invalidates it cleanly.
+	Expect(tbl.IsSkipped(658, t0 + 10.0f, ox + 400.0f, oy, ep1), "400 HU move keeps pad skipped");
+	Expect(!tbl.IsSkipped(658, t0 + 10.0f, ox + 950.0f, oy, ep1), "> 900 HU relocation releases pad skip");
+	Expect(!tbl.IsSkipped(701, t0 + 10.0f, ox + 950.0f, oy, ep1), "> 900 HU relocation releases second pad skip");
+
+	// World/obstacle epoch change (wall destroyed / gate opened) invalidates immediately.
+	Expect(!tbl.IsSkipped(658, t0 + 10.0f, ox, oy, ep1 + 1ULL), "epoch change immediately releases pad skip");
+
+	// Expiry after 60 s releases cleanly.
+	Expect(!tbl.IsSkipped(658, t0 + 60.0f, ox, oy, ep1), "pad 658 released at 60 s expiry");
+	Expect(tbl.IsSkipped(701, t0 + 60.0f, ox, oy, ep1), "pad 701 still skipped until t0 + 60.5 s");
+	Expect(!tbl.IsSkipped(701, t0 + 60.6f, ox, oy, ep1), "pad 701 released after 60 s expiry");
+
+	// Capacity eviction (> 6 slots) evicts earliest expiry without losing newer skipped pads.
+	tbl.Clear();
+	for (int k = 0; k < 8; ++k)
+		tbl.MarkSkipped(800 + k, t0 + static_cast<float>(k), 60.0f, ox, oy, ep1);
+	Expect(tbl.ActiveCount(t0 + 10.0f, ox, oy, ep1) == VehiclePadCooldownTable::kMaxSlots,
+		"capacity capped cleanly at kMaxSlots");
+	Expect(!tbl.IsSkipped(800, t0 + 10.0f, ox, oy, ep1), "oldest pad evicted on overflow");
+	Expect(tbl.IsSkipped(807, t0 + 10.0f, ox, oy, ep1), "newest pad retained on overflow");
+
+	// Clock rewind guard (map restart) safely invalidates stale timestamps.
+	tbl.Clear();
+	tbl.MarkSkipped(658, 500.0f, 60.0f, ox, oy, ep1);
+	Expect(!tbl.IsSkipped(658, 10.0f, ox, oy, ep1), "clock rewind invalidates stale pad skip");
+}
+
+void TestVehiclePassEscalationAndUnreachableCache()
+{
+	using namespace EmpiresPerf;
+
+	// 1. Pure topological island (e.g. dam plateau / disconnected courtyard): Pass 2/3 MUST be skipped.
+	{
+		VehiclePassEscalationInput in;
+		in.passSucceeded = false;
+		in.staticTopologicallyUnreachable = true;
+		in.hasBlockedStartExits = true;
+		in.anyBlockedStartExitUnvisited = true;
+		in.sawStrictNarrowBlock = true;
+		in.anyStrictNarrowTargetUnvisited = true;
+		const VehiclePassEscalationResult r = EvaluateVehiclePassEscalation(in);
+		Expect(!r.runDropStartBlocksPass && !r.runRelaxedNarrowPass && r.shortCircuitedTopological,
+			"static topological island short-circuits Pass 2/3 immediately");
+	}
+	// 2. Closed component with no unvisited relaxable edges -> Pass 2/3 skipped.
+	{
+		VehiclePassEscalationInput in;
+		in.passSucceeded = false;
+		in.staticTopologicallyUnreachable = false;
+		in.hasBlockedStartExits = true;
+		in.anyBlockedStartExitUnvisited = false;
+		in.sawStrictNarrowBlock = true;
+		in.anyStrictNarrowTargetUnvisited = false; // narrow areas already visited via wide path
+		const VehiclePassEscalationResult r = EvaluateVehiclePassEscalation(in);
+		Expect(!r.runDropStartBlocksPass && !r.runRelaxedNarrowPass && r.shortCircuitedTopological,
+			"all narrow/start-blocked targets already visited short-circuits Pass 2/3");
+	}
+	// 3. Building-blocked start exit -> Pass 2 MUST still escalate normally.
+	{
+		VehiclePassEscalationInput in;
+		in.passSucceeded = false;
+		in.staticTopologicallyUnreachable = false;
+		in.hasBlockedStartExits = true;
+		in.anyBlockedStartExitUnvisited = true;
+		in.sawStrictNarrowBlock = false;
+		in.anyStrictNarrowTargetUnvisited = false;
+		const VehiclePassEscalationResult r = EvaluateVehiclePassEscalation(in);
+		Expect(r.runDropStartBlocksPass && !r.runRelaxedNarrowPass && !r.shortCircuitedTopological,
+			"building-blocked start exit escalates to Pass 2 normally");
+	}
+	// 4. Genuine narrow-choked corridor -> Pass 3 MUST still escalate normally.
+	{
+		VehiclePassEscalationInput in;
+		in.passSucceeded = false;
+		in.staticTopologicallyUnreachable = false;
+		in.hasBlockedStartExits = false;
+		in.anyBlockedStartExitUnvisited = false;
+		in.sawStrictNarrowBlock = true;
+		in.anyStrictNarrowTargetUnvisited = true;
+		const VehiclePassEscalationResult r = EvaluateVehiclePassEscalation(in);
+		Expect(!r.runDropStartBlocksPass && r.runRelaxedNarrowPass && !r.shortCircuitedTopological,
+			"unvisited strict-narrow block escalates to relaxed narrow pass normally");
+	}
+
+	// 5. Epoch-coupled VehicleUnreachableCache: O(1) hit, partial subsumption, instant epoch invalidation.
+	VehicleUnreachableCache cache;
+	VehicleUnreachableKey key;
+	key.startArea = 1001;
+	key.goalArea = 2002;
+	key.widthBucket = QuantizeVehicleWidthBucket(218.0f);
+	key.waterDepthBucket = QuantizeVehicleWaterBucket(86.0f);
+	key.maxClimbBucket = QuantizeVehicleClimbBucket(0.0f);
+	key.flags = VehicleUnreachableKey::PackFlags(true, false, true);
+	key.occupiedEpoch = 0xAAAA1111ULL;
+	key.clipsEpoch = 0xBBBB2222ULL;
+	key.blockGen = 7u;
+
+	int outRes = -1;
+	Expect(!cache.Lookup(key, 50.0f, -6307.0f, -10483.0f, 2887.0f, 709.0f, &outRes),
+		"cold unreachable cache misses initially");
+	cache.Remember(key, 5 /* VEHICLE_CLIP_BLOCKED */, 50.0f, 8.0f, -6307.0f, -10483.0f, 2887.0f, 709.0f);
+
+	// Immediate follow-up query -> HIT with exact result!
+	Expect(cache.Lookup(key, 52.0f, -6300.0f, -10480.0f, 2890.0f, 710.0f, &outRes) && outRes == 5,
+		"repeat unreachable query hits cache in O(1) with exact failed PathResult");
+
+	// allowPartial=true failure subsumes allowPartial=false query.
+	VehicleUnreachableKey strictQuery = key;
+	strictQuery.flags = VehicleUnreachableKey::PackFlags(false, false, true);
+	Expect(cache.Lookup(strictQuery, 52.5f, -6307.0f, -10483.0f, 2887.0f, 709.0f, &outRes) && outRes == 5,
+		"allowPartial=true cached failure subsumes allowPartial=false query");
+
+	// allowPartial=false cached failure must NOT subsume allowPartial=true query.
+	VehicleUnreachableKey strictOnly = strictQuery;
+	strictOnly.goalArea = 3003;
+	cache.Remember(strictOnly, 4 /* NO_PATH */, 50.0f, 8.0f, 0.0f, 0.0f, 5000.0f, 0.0f);
+	VehicleUnreachableKey partialQuery = strictOnly;
+	partialQuery.flags = VehicleUnreachableKey::PackFlags(true, false, true);
+	Expect(!cache.Lookup(partialQuery, 52.5f, 0.0f, 0.0f, 5000.0f, 0.0f, &outRes),
+		"allowPartial=false cached failure never blocks allowPartial=true query");
+
+	// Instant epoch invalidations (occupiedEpoch, clipsEpoch, blockGen).
+	VehicleUnreachableKey epOcc = key;
+	epOcc.occupiedEpoch += 1ULL;
+	Expect(!cache.Lookup(epOcc, 52.5f, -6307.0f, -10483.0f, 2887.0f, 709.0f, &outRes),
+		"occupiedEpoch change invalidates unreachable cache immediately");
+
+	VehicleUnreachableKey epClips = key;
+	epClips.clipsEpoch += 1ULL;
+	Expect(!cache.Lookup(epClips, 52.5f, -6307.0f, -10483.0f, 2887.0f, 709.0f, &outRes),
+		"clipsEpoch change (gate/ramp clip toggle) invalidates unreachable cache immediately");
+
+	VehicleUnreachableKey epBlock = key;
+	epBlock.blockGen += 1u;
+	Expect(!cache.Lookup(epBlock, 52.5f, -6307.0f, -10483.0f, 2887.0f, 709.0f, &outRes),
+		"blockGen change invalidates unreachable cache immediately");
+
+	// TTL expiry & partial-position tolerance check.
+	Expect(!cache.Lookup(key, 58.1f, -6307.0f, -10483.0f, 2887.0f, 709.0f, &outRes),
+		"expired unreachable entry misses cleanly");
+	Expect(!cache.Lookup(key, 52.5f, -6000.0f, -10483.0f, 2887.0f, 709.0f, &outRes),
+		"large start offset on allowPartial query misses for 800-HU progress faithfulness");
+
+	// Allocation-free LRU eviction past 128 slots retains hot entries.
+	cache.Clear();
+	for (std::uint32_t i = 0; i < 160; ++i)
+	{
+		VehicleUnreachableKey k = key;
+		k.startArea = 10000 + i;
+		cache.Remember(k, 4, 100.0f, 8.0f, 0.0f, 0.0f, 1000.0f, 1000.0f);
+		if (i == 50)
+		{
+			// Touch entry 10000 so it becomes MRU before overflow evictions.
+			VehicleUnreachableKey hot = key;
+			hot.startArea = 10000;
+			Expect(cache.Lookup(hot, 101.0f, 0.0f, 0.0f, 1000.0f, 1000.0f, &outRes), "hot entry hits before overflow");
+		}
+	}
+	Expect(cache.ActiveCount(102.0f) == VehicleUnreachableCache::kMaxSlots,
+		"unreachable cache stays bounded at fixed 128 slots");
+	VehicleUnreachableKey evicted = key;
+	evicted.startArea = 10001;
+	VehicleUnreachableKey keptHot = key;
+	keptHot.startArea = 10000;
+	Expect(!cache.Lookup(evicted, 102.0f, 0.0f, 0.0f, 1000.0f, 1000.0f, &outRes),
+		"least-recently-used cold entry evicted cleanly");
+	Expect(cache.Lookup(keptHot, 102.0f, 0.0f, 0.0f, 1000.0f, 1000.0f, &outRes),
+		"touched MRU entry survives LRU eviction");
+}
+
+void TestVehicleReplanThrottle()
+{
+	using namespace EmpiresPerf;
+
+	// Local turn / pivot recovery on existing route -> defer periodic replan.
+	VehicleReplanThrottleInput in;
+	in.hasRoute = true;
+	in.inLocalTurnOrRecovery = true;
+	in.speed = 15.0f;
+	in.movedSinceLastReplan = 30.0f;
+	in.elapsedSinceLastReplan = 4.0f;
+	Expect(ShouldDeferVehiclePeriodicReplan(in), "defer periodic replan during local turn on existing route");
+
+	// Stationary post-failure stall (e.g. #80 at speed=0, routeFailed=true) -> defer periodic replan.
+	VehicleReplanThrottleInput failStall;
+	failStall.hasRoute = false;
+	failStall.routeFailed = true;
+	failStall.speed = 0.0f;
+	failStall.movedSinceLastReplan = 5.0f;
+	failStall.elapsedSinceLastReplan = 4.0f;
+	Expect(ShouldDeferVehiclePeriodicReplan(failStall), "defer periodic replan during stationary failed-route stall");
+
+	// Genuine invalidations MUST bypass throttle immediately.
+	VehicleReplanThrottleInput shifted = failStall;
+	shifted.goalShifted = true;
+	Expect(!ShouldDeferVehiclePeriodicReplan(shifted), "goal shift immediately allows replan");
+
+	VehicleReplanThrottleInput walled = in;
+	walled.wallOrQuarantineInvalidated = true;
+	Expect(!ShouldDeferVehiclePeriodicReplan(walled), "wall/quarantine invalidation immediately allows replan");
+
+	VehicleReplanThrottleInput epochChanged = failStall;
+	epochChanged.epochChangedSinceLastReplan = true;
+	Expect(!ShouldDeferVehiclePeriodicReplan(epochChanged), "epoch change immediately allows replan");
+
+	VehicleReplanThrottleInput moved = failStall;
+	moved.movedSinceLastReplan = 180.0f;
+	Expect(!ShouldDeferVehiclePeriodicReplan(moved), "significant movement immediately allows replan");
+
+	VehicleReplanThrottleInput fresh;
+	fresh.hasRoute = false;
+	fresh.routeFailed = false;
+	Expect(!ShouldDeferVehiclePeriodicReplan(fresh), "first route plan is never deferred");
+}
 } // namespace
 
 int main()
@@ -440,6 +682,9 @@ int main()
 	TestFrameHeavyBudget();
 	TestRepairAimAndVehicleLookaheadCaches();
 	TestOccupiedEpochCacheEquivalenceAndLru();
+	TestVehiclePadCooldownTable();
+	TestVehiclePassEscalationAndUnreachableCache();
+	TestVehicleReplanThrottle();
 
 	if (g_failures > 0)
 	{

@@ -316,7 +316,21 @@ inline EmpiresActionCapabilities EffectiveCapabilities(EmpiresActionOwner owner,
 		}
 		break;
 	case EmpiresActionOwner::AMMO_CRATE_PLACE:
-		if (snap.ammoCrateStage > 0 && snap.ammoCrateStage < 3 && !snap.engineerResupplyActionActive)
+		if (snap.ammoCrateStage == 1 && !snap.engineerResupplyActionActive)
+		{
+			caps.allowsFootWeapons = true;
+			caps.requiresPrecisionPitch = false;
+			caps.allowedButtonsMask |= kFootFire;
+			caps.blockedButtonsMask &= ~kFootFire;
+		}
+		else if (snap.ammoCrateStage >= 2 && snap.ammoCrateStage <= 4 && !snap.engineerResupplyActionActive)
+		{
+			// Stationary kit selection, ground aim, and placement: hold kit (allowsFootWeapons=false)
+			// and suppress sprint so IN_SPEED never clobbers placement ticks.
+			caps.allowedButtonsMask &= ~kSpeed;
+			caps.blockedButtonsMask |= kSpeed;
+		}
+		else if (snap.ammoCrateStage == 5 && !snap.engineerResupplyActionActive)
 		{
 			caps.allowsFootWeapons = true;
 			caps.requiresPrecisionPitch = false;
@@ -689,7 +703,8 @@ inline PreemptionPlan ComputePreemptionPlan(EmpiresActionOwner newOwner,
 	p.clearEngineerRepairAction = !keepsRepairPulse;
 	p.clearObjectiveAttack = (newOwner != EmpiresActionOwner::OBJECTIVE_ATTACK);
 	p.clearSquadSpatialMove = (newOwner != EmpiresActionOwner::SQUAD_SPATIAL_MOVE);
-	p.clearCommanderMove = (newOwner == EmpiresActionOwner::SQUAD_SPATIAL_MOVE);
+	p.clearCommanderMove = (newOwner == EmpiresActionOwner::SQUAD_SPATIAL_MOVE ||
+		newOwner == EmpiresActionOwner::AMMO_CRATE_PLACE);
 	p.clearMedicSeekWait = (newOwner != EmpiresActionOwner::MEDIC_SEEK_WAIT);
 	// Separate 66-Hz foot-combat overlays (guided RPG flight, Rifleman HE lob) from
 	// stationary special-weapon state machines (mortar, mine, turret/vehicle RPG, binoculars):

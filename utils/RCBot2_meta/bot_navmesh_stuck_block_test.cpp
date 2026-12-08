@@ -297,6 +297,161 @@ int main()
 				rot, 3900.0f, -700.0f, 272.0f, true, 3900.0f, 0.0f, probeGround, allBlockedHull);
 			Expect(!noneRes.found, "EGRESS-NONE-1 returns not-found when every egress is physically blocked");
 		}
+
+		// 7. P0-a regression: Real BE imp_barracks on emp_coast (20261208-141000 #29, yaw=255 deg,
+		//    center door pillar at y=[-10..+10], +/-X baffles, bunk beds y=+/-110..200, divider x=+69).
+		{
+			BarracksObb be;
+			be.originX = 8632.0f;
+			be.originY = -3824.81f;
+			be.originZ = 128.0f;
+			be.yawDeg = 255.0f;
+			be.minX = -560.0f; be.maxX = 560.0f;
+			be.minY = -378.0f; be.maxY = 378.0f;
+			be.minZ = -128.0f; be.maxZ = 272.0f;
+			be.team = 3;
+			be.entIndex = 234;
+
+			auto segHitsRect2D = [](float x0, float y0, float x1, float y1,
+				float minX, float minY, float maxX, float maxY) -> bool
+			{
+				const float lo[2] = { minX - 16.0f, minY - 16.0f };
+				const float hi[2] = { maxX + 16.0f, maxY + 16.0f };
+				const float p0[2] = { x0, y0 };
+				const float dp[2] = { x1 - x0, y1 - y0 };
+				float tMin = 0.0f, tMax = 1.0f;
+				for (int a = 0; a < 2; ++a)
+				{
+					if (std::fabs(dp[a]) < 1e-5f)
+					{
+						if (p0[a] < lo[a] || p0[a] > hi[a])
+							return false;
+						continue;
+					}
+					float t0 = (lo[a] - p0[a]) / dp[a];
+					float t1 = (hi[a] - p0[a]) / dp[a];
+					if (t0 > t1) std::swap(t0, t1);
+					tMin = (std::max)(tMin, t0);
+					tMax = (std::min)(tMax, t1);
+					if (tMin > tMax)
+						return false;
+				}
+				return true;
+			};
+
+			auto traceBeInterior = [&](float x0, float y0, float z0, float x1, float y1, float z1) -> bool
+			{
+				float lx0, ly0, lz0, lx1, ly1, lz1;
+				WorldToBarracksLocal(be, x0, y0, z0, lx0, ly0, lz0);
+				WorldToBarracksLocal(be, x1, y1, z1, lx1, ly1, lz1);
+				// Exact interior hulls from models_legacy_dir.vpk imp_barracks.phy:
+				const float walls[][4] = {
+					{ -354.0f, -210.0f,  354.0f, -191.6f }, // south wall
+					{ -354.0f,  191.6f,  354.0f,  210.0f }, // north wall
+					{ -360.0f, -210.0f, -354.0f,  -85.0f }, // -X door wall south
+					{ -360.0f,  -10.0f, -354.0f,   10.0f }, // -X center door pillar!
+					{ -360.0f,   85.0f, -354.0f,  210.0f }, // -X door wall north
+					{  354.0f, -210.0f,  360.1f,  -85.0f }, // +X door wall south
+					{  354.0f,  -10.0f,  360.1f,   10.0f }, // +X center door pillar!
+					{  331.1f,   85.0f,  360.1f,  210.0f }, // +X door wall north
+					{ -212.6f,  -88.0f, -208.6f,   88.0f }, // -X baffle (#29 stuck wall)
+					{  180.4f,  -84.0f,  184.4f,   44.0f }, // +X baffle
+					{ -115.0f, -200.0f,   65.0f, -110.2f }, // south bunk beds
+					{ -115.0f,  110.2f,   87.0f,  200.0f }, // north bunk beds
+					{   66.0f, -191.6f,   72.0f,  -60.0f }, // south divider
+					{   66.0f,   60.0f,   72.0f,  191.6f }, // north divider
+					{  135.0f,  -90.0f,  354.0f,  -67.0f }, // +X alcove wall
+					{  279.0f,   87.0f,  354.0f,   90.0f }  // +X north lip
+				};
+				for (const auto& w : walls)
+					if (segHitsRect2D(lx0, ly0, lx1, ly1, w[0], w[1], w[2], w[3]))
+						return false;
+				return true;
+			};
+
+			int anchorProbeCalls = 0;
+			auto probeBeGround = [&](float ax, float ay, float) -> BarracksEgressAnchorProbe {
+				++anchorProbeCalls;
+				return makeGroundedAnchor(ax, ay, 128.0f);
+			};
+
+			// #29 exact world coordinates on emp_coast: (8686, -3644, 156) heading to BE CV (9099, -3955, 128)
+			Expect(IsInsideFriendlyBarracksObb(be, 3, 8686.0f, -3644.0f, 156.0f),
+				"P0A-BE-1 #29 at (8686, -3644, 156) is inside rotated BE barracks #234");
+			const BarracksEgressResult res29 = SelectBestBarracksEgress(
+				be, 8686.0f, -3644.0f, 156.0f, true, 9099.0f, -3955.0f, probeBeGround, traceBeInterior);
+			Expect(res29.found && res29.isDogleg &&
+				!IsPointInsideBarracksObb(be, res29.externalAnchor.x, res29.externalAnchor.y, res29.externalAnchor.z, 0.0f),
+				"P0A-BE-2 #29 behind BE -X baffle exits cleanly around baffle through +/-48 double doorway");
+			Expect(anchorProbeCalls <= 16,
+				"P0A-BE-3 anchor probe cache deduplicates shared doorway anchors");
+
+			// Center-aisle spawn between BE bunk beds (local 0, 0) also resolves a clean egress
+			float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+			BarracksLocalToWorld(be, 0.0f, 0.0f, 28.0f, cx, cy, cz);
+			const BarracksEgressResult resCenter = SelectBestBarracksEgress(
+				be, cx, cy, cz, true, 9099.0f, -3955.0f, probeBeGround, traceBeInterior);
+			Expect(resCenter.found && resCenter.isDogleg,
+				"P0A-BE-4 center-room spawn between BE bunk beds exits via aisle + baffle dogleg");
+
+			// Foyer-offset position (local -300, -100) exits via 2-leg foyer alignment
+			float fx = 0.0f, fy = 0.0f, fz = 0.0f;
+			BarracksLocalToWorld(be, -300.0f, -100.0f, 28.0f, fx, fy, fz);
+			const BarracksEgressResult resFoyer = SelectBestBarracksEgress(
+				be, fx, fy, fz, true, 9099.0f, -3955.0f, probeBeGround, traceBeInterior);
+			Expect(resFoyer.found && resFoyer.waypointCount == 2,
+				"P0A-BE-5 BE foyer-offset bot aligns with double doorway in 2 legs");
+
+			// BE CV at (9099, -3955) is 107 HU outside BE barracks #234 rotated OBB (must NOT be goal_at_building=1)
+			Expect(!IsGoalAtRotatedBuildingObb(9099.0f, -3955.0f,
+				be.originX, be.originY, be.yawDeg, be.minX, be.maxX, be.minY, be.maxY),
+				"P0A-OBB-1 BE CV outside rotated BE barracks is NOT misclassified as goal_at_building");
+			Expect(IsGoalAtRotatedBuildingObb(8632.0f, -3825.0f,
+				be.originX, be.originY, be.yawDeg, be.minX, be.maxX, be.minY, be.maxY),
+				"P0A-OBB-2 goal inside BE barracks IS classified as goal_at_building");
+		}
+	}
+
+	// P0-a regression: detour wall-crossing check applies to ALL solid buildings (not just emp_eng_walls),
+	// and vertical buried-waypoint stuck detection ignores func_vehicleclip & handles startsolid floor drops.
+	{
+		Expect(ShouldCheckDetourStartWallCrossing("emp_building_imp_barracks") &&
+			ShouldCheckDetourStartWallCrossing("emp_building_nf_barracks") &&
+			ShouldCheckDetourStartWallCrossing("emp_eng_walls") &&
+			!ShouldCheckDetourStartWallCrossing(nullptr) &&
+			!ShouldCheckDetourStartWallCrossing(""),
+			"P0A-DETOUR-1 start-overlap wall crossing checked for all solid buildings, not only emp_eng_walls");
+
+		Expect(IsNonPlayerSolidStuckClass("func_vehicleclip", true) &&
+			IsNonPlayerSolidStuckClass("emp_eng_restrict", true) &&
+			IsNonPlayerSolidStuckClass("emp_comm_restrict", true) &&
+			IsNonPlayerSolidStuckClass("emp_building_vehicle_physbox", true) &&
+			IsNonPlayerSolidStuckClass("emp_resource_point", true) &&
+			IsNonPlayerSolidStuckClass("player", true) &&
+			IsNonPlayerSolidStuckClass("emp_eng_map_brush", false) &&
+			!IsNonPlayerSolidStuckClass("emp_eng_map_brush", true) &&
+			!IsNonPlayerSolidStuckClass("worldspawn", true) &&
+			!IsNonPlayerSolidStuckClass("emp_building_imp_barracks", true),
+			"P0A-FLOOR-1 unified non-player-solid filter skips func_vehicleclip & triggers, keeps world/buildings");
+
+		// emp_mvalley #6 regression: drop=50 HU (> 48 HU), dist2d=5.1 HU, hit world ground (and even startsolid)
+		Expect(ClassifyBuriedFloorStuck(50.0f, 5.1f, 48.0f, false, 0.0f, "worldspawn") ==
+			BuriedFloorOutcome::WORLD_FLOOR_BLOCKED,
+			"P0A-FLOOR-2 buried waypoint 50 HU under solid world floor triggers WORLD_FLOOR_BLOCKED");
+		Expect(ClassifyBuriedFloorStuck(50.0f, 5.1f, 48.0f, true, 0.0f, "worldspawn") ==
+			BuriedFloorOutcome::WORLD_FLOOR_BLOCKED,
+			"P0A-FLOOR-3 buried waypoint with start_solid after filtering non-player-solid triggers WORLD_FLOOR_BLOCKED");
+		Expect(ClassifyBuriedFloorStuck(50.0f, 5.1f, 48.0f, false, 0.2f, "emp_building_imp_barracks") ==
+			BuriedFloorOutcome::BUILDING_BLOCKED,
+			"P0A-FLOOR-4 waypoint buried under building roof triggers BUILDING_BLOCKED");
+		Expect(ClassifyBuriedFloorStuck(50.0f, 5.1f, 48.0f, false, 0.2f, "emp_eng_walls") ==
+			BuriedFloorOutcome::NONE,
+			"P0A-FLOOR-5 engineer wall beneath feet does not permanently block world drop links");
+		Expect(ClassifyBuriedFloorStuck(30.0f, 5.1f, 48.0f, false, 0.0f, "worldspawn") ==
+			BuriedFloorOutcome::NONE &&
+			ClassifyBuriedFloorStuck(50.0f, 5.1f, 48.0f, false, 1.0f, "-") ==
+			BuriedFloorOutcome::NONE,
+			"P0A-FLOOR-6 reachable drop (<= 48 HU or unobstructed trace) is not blocked");
 	}
 
 	if (g_failures != 0)

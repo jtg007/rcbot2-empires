@@ -132,11 +132,21 @@ static void testDeployableAndKitPrecisionPitch()
 	assert(Evaluate(crateWalk).capabilities.allowsFootWeapons);
 	assert(!Evaluate(crateWalk).capabilities.requiresPrecisionPitch);
 
+	// Stage 2 selects the engineer kit + engSelect 7: must NOT allow foot weapons (holster bug fix)
+	// and must suppress IN_SPEED while stationary.
+	StateSnapshot crateSelect;
+	crateSelect.ammoCrateStage = 2;
+	const EvaluationResult rcs = Evaluate(crateSelect);
+	assert(!rcs.capabilities.allowsFootWeapons);
+	assert(rcs.capabilities.requiresPrecisionPitch);
+	assert((rcs.capabilities.blockedButtonsMask & EmpiresActionButtons::kSpeed) != 0u);
+
 	StateSnapshot cratePlace;
 	cratePlace.ammoCrateStage = 3;
 	const EvaluationResult rcp = Evaluate(cratePlace);
 	assert(!rcp.capabilities.allowsFootWeapons);
 	assert(rcp.capabilities.requiresPrecisionPitch);
+	assert((rcp.capabilities.blockedButtonsMask & EmpiresActionButtons::kSpeed) != 0u);
 }
 
 static void testParentChildSubsumptionNoFalseConflicts()
@@ -344,11 +354,17 @@ static void testEngineerPreemptionAndTurretHandoff()
 	s4.turretRefineryActive = true;
 	s4.healActive = true;
 	s4.wreckClearAttacking = true;
+	s4.commanderMoveActive = true;
+	s4.squadSpatialMoveActive = true;
+	s4.skirmishPhase = 1;
+	s4.coverScheduleActive = true;
 	s4.ammoCrateStage = 1;
 	ClearCompetingEngineerModes(s4, EmpiresActionOwner::AMMO_CRATE_PLACE);
 	const EvaluationResult r4 = Evaluate(s4);
 	assert(!r4.hasConflict);
 	assert(r4.owner == EmpiresActionOwner::AMMO_CRATE_PLACE);
+	assert(!s4.commanderMoveActive);
+	assert(!s4.squadSpatialMoveActive);
 
 	// Etappe 4 match-audit cases: HEAL_REVIVE clears skirmish; MORTAR_OR_GUIDED_RPG clears skirmish + cover.
 	StateSnapshot sRevive;

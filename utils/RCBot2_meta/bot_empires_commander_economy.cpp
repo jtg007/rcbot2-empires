@@ -5,6 +5,7 @@
 #include "bot_empires.h"
 #include "bot_empires_build_request.h"
 #include "bot_empires_binary.h"
+#include "bot_empires_commander_vote.h"
 #include "bot_empires_team_economy.h"
 #include "in_buttons.h"
 #include "bot_buttons.h"
@@ -14,6 +15,7 @@
 #include "bot_schedule.h"
 #include "bot_empires_native_placement.h"
 #include "bot_empires_building_exit.h"
+#include "bot_empires_vehicle_clearance.h"
 
 #include <chrono>
 #include <cmath>
@@ -53,6 +55,75 @@ constexpr float kHumanSeatHoldSeconds = 60.0f;
 constexpr float kHumanUseRadius = 300.0f;
 float s_humanCommanderUntil[4] = {};
 bool s_testYieldRequest[4] = {};
+EmpiresCommanderVote::TeamVoteState s_commVoteState[4];
+int s_playerManagerEntIndex = -1;
+int s_playerManagerSerial = -1;
+
+edict_t* FindTeamCommandVehicleEdict(int team)
+{
+	if (engine == nullptr || gpGlobals == nullptr || (team != 2 && team != 3))
+		return nullptr;
+	const char* wantCv = team == 2 ? "emp_nf_commander" : "emp_imp_commander";
+	if (rcbot_empires_world_snapshot_cache.GetBool())
+	{
+		for (const EmpiresSnapshotVehicle& sv : GetEmpiresWorldSnapshot().vehicles)
+		{
+			if (sv.edict != nullptr && !sv.edict->IsFree() && std::strcmp(sv.className, wantCv) == 0)
+				return sv.edict;
+		}
+	}
+	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+	{
+		edict_t* e = engine->PEntityOfEntIndex(i);
+		if (e == nullptr || e->IsFree() || e->GetClassName() == nullptr)
+			continue;
+		if (std::strcmp(e->GetClassName(), wantCv) == 0)
+			return e;
+	}
+	return nullptr;
+}
+
+const int* FindPlayerManagerWantsCommandArray()
+{
+	if (engine == nullptr || gpGlobals == nullptr)
+		return nullptr;
+	edict_t* pm = nullptr;
+	if (s_playerManagerEntIndex > gpGlobals->maxClients && s_playerManagerEntIndex < gpGlobals->maxEntities)
+	{
+		edict_t* cached = engine->PEntityOfEntIndex(s_playerManagerEntIndex);
+		if (cached != nullptr && !cached->IsFree() &&
+			cached->m_NetworkSerialNumber == s_playerManagerSerial &&
+			cached->GetClassName() != nullptr &&
+			(std::strcmp(cached->GetClassName(), "emp_player_manager") == 0 ||
+			 std::strcmp(cached->GetClassName(), "player_manager") == 0))
+		{
+			pm = cached;
+		}
+	}
+	if (pm == nullptr)
+	{
+		s_playerManagerEntIndex = -1;
+		s_playerManagerSerial = -1;
+		for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+		{
+			edict_t* e = engine->PEntityOfEntIndex(i);
+			if (e == nullptr || e->IsFree() || e->GetClassName() == nullptr)
+				continue;
+			if (std::strcmp(e->GetClassName(), "emp_player_manager") == 0 ||
+				std::strcmp(e->GetClassName(), "player_manager") == 0)
+			{
+				pm = e;
+				s_playerManagerEntIndex = i;
+				s_playerManagerSerial = e->m_NetworkSerialNumber;
+				break;
+			}
+		}
+	}
+	if (pm == nullptr)
+		return nullptr;
+	// Portable SendPropArray3 lookup (no binary offset fallback needed; works on Linux & Windows).
+	return static_cast<const int*>(EmpiresFindEntityPropPtr(pm, "m_bWantsCommand", 0u));
+}
 constexpr float kVerifyDelay = 0.3f;
 constexpr float kPointBlockSeconds = 15.0f;
 constexpr float kHullClearance = 250.0f;     // a player inside the refinery hull gets it rejected
@@ -1294,7 +1365,9 @@ CBotEmpires* CBotEmpires::commanderSeatCandidate(int team)
 		if (EmpiresIsEngibot(bot->getEdict()))
 			continue; // bought by the commander to stay at the base
 		CBotEmpires* candidate = static_cast<CBotEmpires*>(bot);
-		if (candidate->m_commanderEntry.stage != 0 || candidate->m_commanderBuild.stage != 0)
+		bool isCmdFlag = false;
+		if (candidate->m_commanderEntry.stage != 0 || candidate->m_commanderBuild.stage != 0 ||
+			(CEmpiresMod::readCommanderFlag(candidate->getEdict(), isCmdFlag) && isCmdFlag))
 			return nullptr;
 		if (chosen == nullptr && !candidate->isEmpiresEngineerClass())
 			chosen = candidate;
@@ -1318,10 +1391,43 @@ CBotEmpires* CBotEmpires::empiresBotCommander(int team)
 			CClassInterface::getTeam(bot->getEdict()) != team)
 			continue;
 		CBotEmpires* empires = static_cast<CBotEmpires*>(bot);
-		if (empires->m_commanderEntry.stage != 0 || empires->m_commanderBuild.stage != 0)
+		bool isCmdFlag = false;
+		if (empires->m_commanderEntry.stage != 0 || empires->m_commanderBuild.stage != 0 ||
+			(CEmpiresMod::readCommanderFlag(empires->getEdict(), isCmdFlag) && isCmdFlag))
 			return empires;
 	}
 	return nullptr;
+}
+
+bool CBotEmpires::adoptElectedCommanderSeatIfNeeded()
+{
+	if (m_pEdict == nullptr || m_pEdict->IsFree() || engine == nullptr || gpGlobals == nullptr)
+		return false;
+	const int team = getTeam();
+	if (team != 2 && team != 3)
+		return false;
+
+	bool isCmdFlag = false;
+	const bool flagRead = CEmpiresMod::readCommanderFlag(m_pEdict, isCmdFlag);
+	edict_t* teamCv = (flagRead && isCmdFlag) ? FindTeamCommandVehicleEdict(team) : nullptr;
+	if (!EmpiresCommanderVote::ShouldAdoptElectedCommanderSeat(
+			isAlive(), flagRead && isCmdFlag, teamCv != nullptr,
+			m_commanderEntry.stage, m_commanderBuild.stage))
+		return false;
+
+	releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::COMMANDER_CV_ENTRY, "commander-vote-spawn");
+	haltEmpiresFootLocomotion("commander-vote-spawn");
+	m_commanderEntry.vehicle = teamCv;
+	m_commanderEntry.userId = engine->GetPlayerUserId(m_pEdict);
+	m_commanderEntry.deadline = gpGlobals->curtime + 180.0f;
+	m_commanderEntry.stage = 4;
+	m_commanderEntry.farUseTried = false;
+	m_commanderEntry.spot = CBotGlobals::entityOrigin(teamCv);
+	m_commanderEconomy.entryAttempts = 0;
+	m_commanderEconomy.nextTick = 0.0f;
+	RCBOT_DIAG("[RCBOT2] commander-entry result=COMPLETE reason=elected-spawn userid=%d vehicle=%d team=%d commander=1 m_bCommander=1\n",
+		m_commanderEntry.userId, engine->IndexOfEdict(teamCv), team);
+	return true;
 }
 
 bool CBotEmpires::commanderDutyBlocksSideTasks()
@@ -2088,9 +2194,10 @@ void CBotEmpires::tickCommanderEconomy()
 					if (RCBotNavMesh::IsLoaded())
 					{
 						RCBotNavMesh::Path path;
+						const float cvHeight = EmpiresVehicleClearance::RequiredClearanceForChassis(team == EMP_TEAM_NF ? 16 : 15);
 						const RCBotNavMesh::PathResult result =
 							RCBotNavMesh::BuildVehiclePath(vehicleOrigin, entry.second, path, cvWidth, false, 32.0f, vehicle,
-								rcbot_empires_cv_max_climb.GetFloat());
+								rcbot_empires_cv_max_climb.GetFloat(), cvHeight);
 						const float straight = entry.first;
 						if (result != RCBotNavMesh::PathResult::SUCCESS || path.points.size() < 2 ||
 							path.length > (std::max)(straight * 1.8f, straight + 600.0f) || path.length > 4200.0f)
@@ -2185,9 +2292,10 @@ void CBotEmpires::tickCommanderEconomy()
 						break;
 					++routeChecks;
 					RCBotNavMesh::Path path;
+					const float cvHeight = EmpiresVehicleClearance::RequiredClearanceForChassis(team == EMP_TEAM_NF ? 16 : 15);
 					const RCBotNavMesh::PathResult result =
 						RCBotNavMesh::BuildVehiclePath(vehicleOrigin, c.at, path, cvWidth, false, 32.0f, vehicle,
-							rcbot_empires_cv_max_climb.GetFloat());
+							rcbot_empires_cv_max_climb.GetFloat(), cvHeight);
 					const float straight = (c.at - vehicleOrigin).Length2D();
 					const bool ok = result == RCBotNavMesh::PathResult::SUCCESS && path.points.size() >= 2 &&
 						path.length <= (std::max)(straight * 1.8f, straight + 600.0f);
@@ -2512,6 +2620,13 @@ void CBotEmpires::tickCommanderEconomy()
 				b->empiresEngineerJob(), b->distanceFrom(building), rcbot_empires_build_assign_near.GetFloat());
 		});
 		CBotEmpires* const chosen = candidates.front();
+		// Do not dispatch a cross-map repair walk (> 2900 HU) for an already-finished refinery;
+		// nearby lane engineers repair it naturally while unfinished refineries stay governed by R1.
+		if (info.type == Refinery && !info.underConstruction && chosen->distanceFrom(building) > 2900.0f)
+		{
+			tries->next = now + 15.0f;
+			continue;
+		}
 		// Someone already builds it on site: a walk longer than the remaining build time adds nothing
 		// (Canyon 210205: barracks #434 sent engineers 16544 / 21018 / 3722 HU away at 50, 230, 233 of 250 HP).
 		// TODO 40 (playtest 142912): count only +use helpers actually in reach and making recent HP progress,
@@ -2810,7 +2925,17 @@ void CBotEmpires::tickCommanderEconomy()
 		friends.push_back(at);
 		if (EmpiresVehiclePlayerVehicle(this, player) < 0 && isEng)
 		{
-			engineersOnFoot.push_back(at);
+			// Only count actually free, assignable bot engineers on foot when classifying distant refinery
+			// sites so an engineer actively welding a forward barracks (m_buildAssign.stage > 0) or
+			// deploying/reviving never triggers a premature distant refinery drop assigned > 3000 HU away.
+			if (empBot != nullptr && IsEngineerReadyForDistantRefinery(
+				true, EmpiresIsEngibot(player), empBot->empiresVehicleOwnsBot(),
+				empBot->hasActiveHumanCommanderOrder(), empBot->m_buildAssign.stage,
+				empBot->empiresDeployBusy(), empBot->m_revive.target != 0,
+				empBot->m_ammoCrate.stage != 0, empBot->m_turretBuild.armed || empBot->m_turretBuild.building != 0))
+			{
+				engineersOnFoot.push_back(at);
+			}
 			if (state.escortEngineerUserId > 0 && engine->GetPlayerUserId(player) == state.escortEngineerUserId &&
 				(empBot == nullptr || (empBot->m_buildAssign.stage == 0 && empBot->m_commanderMove.testActive)))
 				escortStillWalking = true;
@@ -2932,59 +3057,90 @@ void CBotEmpires::tickCommanderEconomy()
 	bool laneEscorted = false;
 	if (laneMode && inventory.count[Refinery] < 6)
 	{
-		for (int lane = EmpiresTeamDirector::FLANK_A; lane <= EmpiresTeamDirector::FLANK_C; ++lane)
+		bool laneHasOuterRef[4] = {};
+		for (const BuildingInfo& info : buildings)
 		{
-			if (now < state.laneEscortUntil[lane] && laneEngineerWalking(lane))
-			{
-				laneEscorted = true;
+			if (info.type != Refinery)
 				continue;
-			}
-			state.laneEscortUntil[lane] = 0.0f;
-			state.laneEscortUserId[lane] = -1;
-			state.laneEscortRes[lane] = -1;
-			const Site* bestSite = nullptr;
-			CBotEmpires* bestEngineer = nullptr;
-			for (const Site& site : escortSites)
+			edict_t* b = engine->PEntityOfEntIndex(info.entity);
+			if (b == nullptr || b->IsFree())
+				continue;
+			const Vector pos = CBotGlobals::entityOrigin(b);
+			const int l = laneOf(pos);
+			if (l >= EmpiresTeamDirector::FLANK_A && l <= EmpiresTeamDirector::FLANK_C &&
+				IsOuterLaneRefinery(axisFraction(pos), (pos - vehicleOrigin).Length()))
+				laneHasOuterRef[l] = true;
+		}
+		// Dispatch unrefined outer lanes first (pass 0), then already-refined lanes (pass 1).
+		for (int pass = 0; pass < 2; ++pass)
+		{
+			for (int lane = EmpiresTeamDirector::FLANK_A; lane <= EmpiresTeamDirector::FLANK_C; ++lane)
 			{
-				if (site.enemySide || laneOf(site.origin) != lane || site.resIndex == state.escortResIndex)
+				if ((pass == 0 && laneHasOuterRef[lane]) || (pass == 1 && !laneHasOuterRef[lane]))
 					continue;
-				bool taken = false;
-				for (int other = EmpiresTeamDirector::FLANK_A; other <= EmpiresTeamDirector::FLANK_C; ++other)
-					taken = taken || (other != lane && state.laneEscortRes[other] == site.resIndex);
-				if (taken || (bestSite != nullptr && site.distance >= bestSite->distance))
-					continue;
-				CBotEmpires* engineerForSite = nullptr;
-				float engineerDist = 1.0e9f;
-				for (CBotEmpires* engineer : freeEngineers)
+				if (now < state.laneEscortUntil[lane] && laneEngineerWalking(lane))
 				{
-					if (engineer->empiresDeployBusy() || botLane(engineer) != lane ||
-						engine->GetPlayerUserId(engineer->getEdict()) == state.escortEngineerUserId)
-						continue;
-					const float d = engineer->distanceFrom(site.origin);
-					if (d < engineerDist)
-					{
-						engineerDist = d;
-						engineerForSite = engineer;
-					}
-				}
-				if (engineerForSite == nullptr)
+					laneEscorted = true;
 					continue;
-				bestSite = &site;
-				bestEngineer = engineerForSite;
+				}
+				state.laneEscortUntil[lane] = 0.0f;
+				state.laneEscortUserId[lane] = -1;
+				state.laneEscortRes[lane] = -1;
+				const Site* bestSite = nullptr;
+				CBotEmpires* bestEngineer = nullptr;
+				for (const Site& site : escortSites)
+				{
+					if (site.enemySide || laneOf(site.origin) != lane || site.resIndex == state.escortResIndex)
+						continue;
+					bool taken = false;
+					for (int other = EmpiresTeamDirector::FLANK_A; other <= EmpiresTeamDirector::FLANK_C; ++other)
+						taken = taken || (other != lane && state.laneEscortRes[other] == site.resIndex);
+					if (taken || (bestSite != nullptr && site.distance >= bestSite->distance))
+						continue;
+					CBotEmpires* engineerForSite = nullptr;
+					float engineerDist = 1.0e9f;
+					// Prefer free engineers assigned to this lane; for unrefined active lanes allow fallback
+					// to the nearest free engineer not already bound to another unrefined lane.
+					for (int engPass = 0; engPass < (pass == 0 ? 2 : 1) && engineerForSite == nullptr; ++engPass)
+					{
+						for (CBotEmpires* engineer : freeEngineers)
+						{
+							if (engineer->empiresDeployBusy() ||
+								engine->GetPlayerUserId(engineer->getEdict()) == state.escortEngineerUserId)
+								continue;
+							const int eLane = botLane(engineer);
+							if (engPass == 0 && eLane != lane)
+								continue;
+							if (engPass == 1 && eLane >= EmpiresTeamDirector::FLANK_A && eLane <= EmpiresTeamDirector::FLANK_C &&
+								!laneHasOuterRef[eLane])
+								continue;
+							const float d = engineer->distanceFrom(site.origin);
+							if (d < engineerDist)
+							{
+								engineerDist = d;
+								engineerForSite = engineer;
+							}
+						}
+					}
+					if (engineerForSite == nullptr)
+						continue;
+					bestSite = &site;
+					bestEngineer = engineerForSite;
+				}
+				if (bestSite == nullptr || bestEngineer == nullptr)
+					continue;
+				const Vector goal = EscortStandoffGoal(bestEngineer, bestSite->origin);
+				if (!bestEngineer->requestEmpiresCommanderMoveTest(goal))
+					continue;
+				state.laneEscortUntil[lane] = now + kEscortSeconds;
+				state.laneEscortRes[lane] = bestSite->resIndex;
+				state.laneEscortUserId[lane] = engine->GetPlayerUserId(bestEngineer->getEdict());
+				laneEscorted = true;
+				freeEngineers.erase(std::remove(freeEngineers.begin(), freeEngineers.end(), bestEngineer), freeEngineers.end());
+				RCBOT_DIAG("[RCBOT2] commander-econ lane-escort team=%d lane=%d engineer_userid=%d res_index=%d point=(%.0f %.0f %.0f) cv_distance=%.0f fraction=%.2f\n",
+					team, lane, state.laneEscortUserId[lane], bestSite->resIndex, bestSite->origin.x, bestSite->origin.y,
+					bestSite->origin.z, bestSite->distance, axisFraction(bestSite->origin));
 			}
-			if (bestSite == nullptr || bestEngineer == nullptr)
-				continue;
-			const Vector goal = EscortStandoffGoal(bestEngineer, bestSite->origin);
-			if (!bestEngineer->requestEmpiresCommanderMoveTest(goal))
-				continue;
-			state.laneEscortUntil[lane] = now + kEscortSeconds;
-			state.laneEscortRes[lane] = bestSite->resIndex;
-			state.laneEscortUserId[lane] = engine->GetPlayerUserId(bestEngineer->getEdict());
-			laneEscorted = true;
-			freeEngineers.erase(std::remove(freeEngineers.begin(), freeEngineers.end(), bestEngineer), freeEngineers.end());
-			RCBOT_DIAG("[RCBOT2] commander-econ lane-escort team=%d lane=%d engineer_userid=%d res_index=%d point=(%.0f %.0f %.0f) cv_distance=%.0f fraction=%.2f\n",
-				team, lane, state.laneEscortUserId[lane], bestSite->resIndex, bestSite->origin.x, bestSite->origin.y,
-				bestSite->origin.z, bestSite->distance, axisFraction(bestSite->origin));
 		}
 	}
 
@@ -3035,7 +3191,7 @@ void CBotEmpires::tickCommanderEconomy()
 	// TODO 25 / Wave 1: while Refinery 1 and 2 are not yet placed (and free resource points exist),
 	// hold opening funds for them and do not spend ahead on Radar.
 	const bool wantRefineryReserve = rcbot_empires_commander_refinery_reserve.GetBool() &&
-		now < 300.0f && (!refinerySites.empty() || !escortSites.empty());
+		gpGlobals != nullptr && gpGlobals->curtime < 300.0f && (!refinerySites.empty() || !escortSites.empty());
 	Decision decision = NextBuild(inventory, resources, type, rcbot_empires_commander_first.GetInt(),
 		rcbot_empires_commander_refinery_first.GetBool(), wantRefineryReserve);
 	// Forward barracks after the factory (user 2026-11-20): when no spot beside the empty factory site was
@@ -3161,170 +3317,281 @@ void CBotEmpires::tickCommanderEconomy()
 			}
 		}
 	}
-	// TODO 25 lane barracks (user 29.11.): exactly one forward barracks per active squad lane, at about half the
-	// base-to-base distance (30-55 % of the base axis, never past the middle), after the first two refineries and
-	// before radar and factory (the second one after the factory once it is researched,
-	// rcbot_empires_lane_barracks_vf_first). Built beside an own soldier standing there (prefer the lane's engineer); with
-	// nobody there the lane's engineer walks to the resource point of the lane nearest the 45 % mark first.
-	const bool refineryChosen = (decision == Decision::Build || decision == Decision::Saving) && type == Refinery;
-	if (!wished && !forwardBarracks && laneMode && !refineryChosen && inventory.count[Refinery] >= 2 &&
+	// TODO 25 / P1-b coupled per-lane buildout contract:
+	// Each active outer lane is built as a pair: 1. secure outer lane refinery -> 2. prioritize
+	// exactly ONE supporting forward barracks on that lane corridor (~35-55% axis, preferring
+	// proximity to the lane's own refinery & assignable engineer) before secondary/duplicate builds,
+	// while strictly protecting Home-Base Bootstrap (Ref 1/2, Radar 1, VF 1, Repair 1, first vehicle).
+	if (!wished && !forwardBarracks && laneMode &&
 		!(state.verifyPending && state.verifyType == Barracks) &&
 		now >= state.laneBarracksRetryAt)
 	{
 		state.laneBarracksRetryAt = now + 5.0f;
-		bool laneUsed[4] = {};
-		for (int c = 1; c < EmpiresTeamDirector::kMaxClients; ++c)
-			if (laneBoard->flank[c] >= EmpiresTeamDirector::FLANK_A && laneBoard->flank[c] <= EmpiresTeamDirector::FLANK_C)
-				laneUsed[laneBoard->flank[c]] = true;
 		std::vector<Vector> ownBarracks;
 		std::vector<Vector> ownRefineries;
+		std::vector<Vector> ownOuterLaneRefs[4];
 		for (const BuildingInfo& info : buildings)
 		{
 			edict_t* b = engine->PEntityOfEntIndex(info.entity);
 			if (b == nullptr || b->IsFree())
 				continue;
+			const Vector pos = CBotGlobals::entityOrigin(b);
 			if (info.type == Barracks)
-				ownBarracks.push_back(CBotGlobals::entityOrigin(b));
+				ownBarracks.push_back(pos);
 			else if (info.type == Refinery)
-				ownRefineries.push_back(CBotGlobals::entityOrigin(b));
+			{
+				ownRefineries.push_back(pos);
+				const int rLane = laneOf(pos);
+				if (rLane >= EmpiresTeamDirector::FLANK_A && rLane <= EmpiresTeamDirector::FLANK_C &&
+					IsOuterLaneRefinery(axisFraction(pos), (pos - vehicleOrigin).Length()))
+					ownOuterLaneRefs[rLane].push_back(pos);
+			}
 		}
-		// TODO 32 (user 29.11.): refineries first - every used lane has its own refinery (or no free point on
-		// its own half) before any lane gets a forward barracks; then at most ForwardBarracksTarget in total
-		// (1, then 2), one per lane.
-		bool lanesRefined = true;
-		int forwardCount = 0;
+
+		// Count living non-CV own vehicles (MATCH_FLOW M4/R3 first-vehicle rollout protection).
+		int livingVehicles = 0;
+		if (rcbot_empires_world_snapshot_cache.GetBool())
+		{
+			for (const EmpiresSnapshotVehicle& sv : GetEmpiresWorldSnapshot().vehicles)
+				if (sv.team == team && !sv.isCV && sv.alive && !sv.isWreck)
+					++livingVehicles;
+		}
+		else
+		{
+			for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+			{
+				edict_t* e = engine->PEntityOfEntIndex(i);
+				if (e != nullptr && !e->IsFree() && e->GetClassName() != nullptr &&
+					std::strcmp(e->GetClassName(), "emp_vehicle") == 0 && CClassInterface::getTeam(e) == team)
+					++livingVehicles;
+			}
+		}
+
+		PerLaneBuildInput laneIn;
+		laneIn.inventory = inventory;
+		laneIn.resources = resources;
+		laneIn.researchUnlocked = researchUnlocked;
+		laneIn.livingVehicles = livingVehicles;
+		laneIn.vfFirstProtection = rcbot_empires_lane_barracks_vf_first.GetBool();
 		for (const Vector& b : ownBarracks)
 			if (axisFraction(b) >= kLaneBarracksServedFraction)
-				++forwardCount;
-		if (laneBoard->laneCount > 0)
+				++laneIn.totalForwardBarracks;
+
+		if (laneBoard->laneCount >= 2)
 		{
-			for (int lane = EmpiresTeamDirector::FLANK_A; lane <= EmpiresTeamDirector::FLANK_C; ++lane)
+			laneIn.activeLaneCount = laneBoard->laneCount;
+			for (int l = 0; l < laneBoard->laneCount; ++l)
 			{
-				if (!laneUsed[lane])
-					continue;
-				bool refined = false;
-				for (const Vector& r : ownRefineries)
-					refined = refined || laneOf(r) == lane;
-				bool freeSite = false;
-				for (const Site& site : escortSites)
-					freeSite = freeSite || (laneOf(site.origin) == lane && axisFraction(site.origin) <= EmpiresTeamDirector::kLaneOwnHalfFraction);
-				for (const Site& site : refinerySites)
-					freeSite = freeSite || (laneOf(site.origin) == lane && axisFraction(site.origin) <= EmpiresTeamDirector::kLaneOwnHalfFraction);
-				if (!refined && freeSite)
-					lanesRefined = false;
+				const int lane = laneBoard->lanes[l];
+				if (lane >= EmpiresTeamDirector::FLANK_A && lane <= EmpiresTeamDirector::FLANK_C)
+					laneIn.lanes[lane].active = true;
 			}
 		}
-		// User 29.11.: once the factory is researched it goes before the second lane barracks (Canyon 15v15
-		// 20261129-194545: both lane barracks after the research took the money, factory +63 s NF / +139 s BE).
-		const bool factoryFirst = rcbot_empires_lane_barracks_vf_first.GetBool() && researchUnlocked &&
-			inventory.count[VehicleFactory] == 0 && forwardCount >= 1;
-		const bool barracksAllowed = !factoryFirst && (laneBoard->laneCount <= 0 ||
-			(lanesRefined && forwardCount < EmpiresTeamDirector::ForwardBarracksTarget(laneBoard->laneCount)));
-		for (int lane = EmpiresTeamDirector::FLANK_A; lane <= EmpiresTeamDirector::FLANK_C && !forwardBarracks && barracksAllowed; ++lane)
+		else
 		{
-			if (!laneUsed[lane])
+			for (int c = 1; c < EmpiresTeamDirector::kMaxClients; ++c)
+			{
+				const int lane = laneBoard->flank[c];
+				if (lane >= EmpiresTeamDirector::FLANK_A && lane <= EmpiresTeamDirector::FLANK_C && !laneIn.lanes[lane].active)
+				{
+					laneIn.lanes[lane].active = true;
+					++laneIn.activeLaneCount;
+				}
+			}
+		}
+
+		int laneBestRefSiteIdx[4] = { -1, -1, -1, -1 };
+		edict_t* laneBestBarPlayer[4] = {};
+		Vector laneBestBarPos[4];
+		bool laneBestBarIsEng[4] = {};
+		float laneBestBarRefDist[4] = { 1.0e9f, 1.0e9f, 1.0e9f, 1.0e9f };
+
+		for (int lane = EmpiresTeamDirector::FLANK_A; lane <= EmpiresTeamDirector::FLANK_C; ++lane)
+		{
+			if (!laneIn.lanes[lane].active)
 				continue;
-			bool served = false;
+			LaneBuildState& ls = laneIn.lanes[lane];
+			ls.hasOuterRefinery = !ownOuterLaneRefs[lane].empty();
 			for (const Vector& b : ownBarracks)
-				served = served || (laneOf(b) == lane && axisFraction(b) >= kLaneBarracksServedFraction);
-			if (served)
-				continue;
-			edict_t* bestPlayer = nullptr;
-			Vector bestPos(0.0f, 0.0f, 0.0f);
-			bool bestIsEng = false;
-			float bestGap = 1.0e9f;
-			for (int i = 1; i <= gpGlobals->maxClients; ++i)
+				if (laneOf(b) == lane && axisFraction(b) >= kLaneBarracksServedFraction)
+					ls.hasForwardBarracks = true;
+			for (size_t idx = 0; idx < refinerySites.size(); ++idx)
 			{
-				edict_t* player = engine->PEntityOfEntIndex(i);
-				if (player == nullptr || player->IsFree() || player == m_pEdict ||
-					CClassInterface::getTeam(player) != team || !CBotGlobals::entityIsAlive(player) ||
-					EmpiresVehiclePlayerVehicle(this, player) >= 0)
+				const Site& s = refinerySites[idx];
+				if (laneOf(s.origin) != lane || axisFraction(s.origin) > EmpiresTeamDirector::kLaneOwnHalfFraction)
 					continue;
-				const Vector at = CBotGlobals::entityOrigin(player);
-				const float fraction = axisFraction(at);
-				if (laneOf(at) != lane || !LaneBarracksSpotOk(fraction))
-					continue;
-				float nearestBarracks = 1.0e9f;
-				for (const Vector& b : ownBarracks)
-					nearestBarracks = (std::min)(nearestBarracks, (b - at).Length2D());
-				if (nearestBarracks <= kForwardBarracksDistance)
-					continue;
-				bool enemyNear = false;
-				for (int j = 1; j <= gpGlobals->maxClients && !enemyNear; ++j)
+				const float sc = RefineryScore(s.income, s.distance, s.enemySide);
+				if (!ls.hasReadyRefinerySite || sc > ls.bestRefineryScore)
 				{
-					edict_t* other = engine->PEntityOfEntIndex(j);
-					if (other == nullptr || other->IsFree() || !CBotGlobals::entityIsAlive(other))
+					ls.hasReadyRefinerySite = true;
+					ls.bestRefineryScore = sc;
+					laneBestRefSiteIdx[lane] = static_cast<int>(idx);
+				}
+			}
+			for (const Site& s : escortSites)
+			{
+				if (laneOf(s.origin) == lane && axisFraction(s.origin) <= EmpiresTeamDirector::kLaneOwnHalfFraction)
+				{
+					ls.hasEscortRefinerySite = true;
+					break;
+				}
+			}
+			// Search for a safe forward-barracks anchor on this lane corridor (preferring an assignable
+			// engineer near this lane's own outer refinery so R1/R2 and coupled buildout both succeed).
+			if (ls.hasOuterRefinery && !ls.hasForwardBarracks)
+			{
+				float bestScore = -1.0e9f;
+				for (int i = 1; i <= gpGlobals->maxClients; ++i)
+				{
+					edict_t* player = engine->PEntityOfEntIndex(i);
+					if (player == nullptr || player->IsFree() || player == m_pEdict ||
+						CClassInterface::getTeam(player) != team || !CBotGlobals::entityIsAlive(player) ||
+						EmpiresVehiclePlayerVehicle(this, player) >= 0)
 						continue;
-					const int otherTeam = CClassInterface::getTeam(other);
-					enemyNear = (otherTeam == 2 || otherTeam == 3) && otherTeam != team &&
-						EnemyKnownNear(team, other, at, 1200.0f, true);
-				}
-				if (enemyNear)
-					continue;
-				CBot* botPtr = CBots::getBotPointer(player);
-				const bool isEng = botPtr != nullptr && static_cast<CBotEmpires*>(botPtr)->isEmpiresEngineerClass();
-				const float gap = std::fabs(fraction - kLaneBarracksTargetFraction);
-				if (bestPlayer == nullptr || (isEng && !bestIsEng) || (isEng == bestIsEng && gap < bestGap))
-				{
-					bestPlayer = player;
-					bestPos = at;
-					bestIsEng = isEng;
-					bestGap = gap;
+					const Vector at = CBotGlobals::entityOrigin(player);
+					const float fraction = axisFraction(at);
+					if (laneOf(at) != lane || !LaneBarracksSpotOk(fraction))
+						continue;
+					float nearestBarracks = 1.0e9f;
+					for (const Vector& b : ownBarracks)
+						nearestBarracks = (std::min)(nearestBarracks, (b - at).Length2D());
+					if (nearestBarracks <= kForwardBarracksDistance)
+						continue;
+					bool enemyNear = false;
+					for (int j = 1; j <= gpGlobals->maxClients && !enemyNear; ++j)
+					{
+						edict_t* other = engine->PEntityOfEntIndex(j);
+						if (other == nullptr || other->IsFree() || !CBotGlobals::entityIsAlive(other))
+							continue;
+						const int otherTeam = CClassInterface::getTeam(other);
+						enemyNear = (otherTeam == 2 || otherTeam == 3) && otherTeam != team &&
+							EnemyKnownNear(team, other, at, 1200.0f, true);
+					}
+					if (enemyNear)
+						continue;
+					CBot* botPtr = CBots::getBotPointer(player);
+					CBotEmpires* empBot = botPtr != nullptr ? static_cast<CBotEmpires*>(botPtr) : nullptr;
+					const bool isAssignableEng = empBot != nullptr && empBot->isEmpiresEngineerClass() &&
+						!EmpiresIsEngibot(player) && !empBot->empiresVehicleOwnsBot() &&
+						!empBot->hasActiveHumanCommanderOrder() &&
+						EmpiresPriority::Preempts(EmpiresPriority::TIER_CORE, empBot->empiresEngineerJob());
+					// Ensure a builder is actually nearby so the forward barracks never stalls (R1/R2).
+					bool hasNearbyBuilder = isAssignableEng;
+					if (!hasNearbyBuilder)
+					{
+						for (const Vector& engPos : engineersOnFoot)
+							if ((engPos - at).Length2D() <= 2400.0f)
+							{
+								hasNearbyBuilder = true;
+								break;
+							}
+					}
+					if (!hasNearbyBuilder && !engineersOnFoot.empty())
+						continue;
+					float nearestLaneRef = 1.0e9f;
+					for (const Vector& rPos : ownOuterLaneRefs[lane])
+						nearestLaneRef = (std::min)(nearestLaneRef, (rPos - at).Length2D());
+					const float sc = ScoreLaneBarracksAnchor(fraction, nearestLaneRef, isAssignableEng);
+					if (laneBestBarPlayer[lane] == nullptr || sc > bestScore)
+					{
+						bestScore = sc;
+						laneBestBarPlayer[lane] = player;
+						laneBestBarPos[lane] = at;
+						laneBestBarIsEng[lane] = isAssignableEng;
+						laneBestBarRefDist[lane] = nearestLaneRef;
+						ls.hasForwardBarracksSpot = true;
+						ls.forwardBarracksSpotHasEngineer = isAssignableEng;
+						ls.bestBarracksRefDist = nearestLaneRef;
+					}
 				}
 			}
-			if (bestPlayer != nullptr)
-			{
-				type = Barracks;
-				if (resources >= kCost[Barracks])
-				{
-					decision = Decision::Build;
-					forwardBarracks = true;
-					forwardCenter = bestPos;
-					state.laneBarracksRetryAt = now + 30.0f;
-					RCBOT_DIAG("[RCBOT2] commander-econ lane-barracks team=%d lane=%d uid=%d eng=%d pos=(%.0f %.0f %.0f) fraction=%.2f\n",
-						team, lane, engine->GetPlayerUserId(bestPlayer), bestIsEng ? 1 : 0, bestPos.x, bestPos.y, bestPos.z,
-						axisFraction(bestPos));
-				}
-				else
-					decision = Decision::Saving; // the barracks comes before radar and factory (see factoryFirst)
-				break;
-			}
-			// Nobody there yet: the lane's engineer walks to the lane's point nearest the 45 % mark.
+		}
+
+		const PerLaneBuildDecision laneDec = DecidePerLaneBuildout(laneIn);
+		if (laneDec.action == PerLaneAction::BuildLaneRefinery &&
+			laneDec.lane >= EmpiresTeamDirector::FLANK_A && laneDec.lane <= EmpiresTeamDirector::FLANK_C &&
+			laneBestRefSiteIdx[laneDec.lane] >= 0 &&
+			laneBestRefSiteIdx[laneDec.lane] < static_cast<int>(refinerySites.size()))
+		{
+			const int chosenIdx = laneBestRefSiteIdx[laneDec.lane];
+			if (chosenIdx > 0)
+				std::swap(refinerySites[0], refinerySites[chosenIdx]);
+			type = Refinery;
+			decision = Decision::Build;
+			RCBOT_DIAG("[RCBOT2] commander-econ lane-refinery team=%d lane=%d res_index=%d fraction=%.2f\n",
+				team, laneDec.lane, refinerySites[0].resIndex, axisFraction(refinerySites[0].origin));
+		}
+		else if (laneDec.action == PerLaneAction::BuildLaneBarracks &&
+			laneDec.lane >= EmpiresTeamDirector::FLANK_A && laneDec.lane <= EmpiresTeamDirector::FLANK_C &&
+			laneBestBarPlayer[laneDec.lane] != nullptr)
+		{
+			const int lane = laneDec.lane;
+			type = Barracks;
+			decision = Decision::Build;
+			forwardBarracks = true;
+			forwardCenter = laneBestBarPos[lane];
+			state.laneBarracksRetryAt = now + 30.0f;
+			RCBOT_DIAG("[RCBOT2] commander-econ lane-barracks team=%d lane=%d uid=%d eng=%d pos=(%.0f %.0f %.0f) fraction=%.2f ref_dist=%.0f\n",
+				team, lane, engine->GetPlayerUserId(laneBestBarPlayer[lane]), laneBestBarIsEng[lane] ? 1 : 0,
+				laneBestBarPos[lane].x, laneBestBarPos[lane].y, laneBestBarPos[lane].z,
+				axisFraction(laneBestBarPos[lane]), laneBestBarRefDist[lane] < 1.0e8f ? laneBestBarRefDist[lane] : -1.0f);
+		}
+		else if (laneDec.action == PerLaneAction::SaveForLaneBarracks)
+		{
+			type = Barracks;
+			decision = Decision::Saving;
+		}
+
+		// For any refined active lane that still needs its forward barracks and has no builder
+		// standing in the 35-55% zone yet, walk a free engineer to that lane's own refinery / 47.5% point.
+		const int maxForward = ForwardBarracksCapForLanes(laneIn.activeLaneCount);
+		for (int lane = EmpiresTeamDirector::FLANK_A;
+			lane <= EmpiresTeamDirector::FLANK_C && !forwardBarracks && laneIn.totalForwardBarracks < maxForward; ++lane)
+		{
+			const LaneBuildState& ls = laneIn.lanes[lane];
+			if (!ls.active || !ls.hasOuterRefinery || ls.hasForwardBarracks || ls.hasForwardBarracksSpot)
+				continue;
 			if (now < state.laneWalkUntil[lane])
 				continue;
 			Vector target(0.0f, 0.0f, 0.0f);
 			float targetGap = 1.0e9f;
-			auto consider = [&](const Vector& p)
+			auto consider = [&](const Vector& p, float bonus)
 			{
 				const float fraction = axisFraction(p);
 				if (laneOf(p) != lane || !LaneBarracksSpotOk(fraction))
 					return;
-				const float gap = std::fabs(fraction - kLaneBarracksTargetFraction);
+				const float gap = std::fabs(fraction - kLaneBarracksTargetFraction) - bonus;
 				if (gap < targetGap)
 				{
 					targetGap = gap;
 					target = p;
 				}
 			};
-			for (const Vector& r : ownRefineries)
-				consider(r);
+			// Prefer this lane's own outer refineries (bonus 0.15) so the forward barracks couples tightly to it.
+			for (const Vector& r : ownOuterLaneRefs[lane])
+				consider(r, 0.15f);
 			for (const Site& site : escortSites)
-				consider(site.origin);
+				consider(site.origin, 0.0f);
 			for (const Site& site : refinerySites)
-				consider(site.origin);
+				consider(site.origin, 0.0f);
 			if (targetGap > 1.0e8f)
 				continue;
 			CBotEmpires* walker = nullptr;
 			float walkerDist = 1.0e9f;
-			for (CBotEmpires* engineer : freeEngineers)
+			for (int engPass = 0; engPass < 2 && walker == nullptr; ++engPass)
 			{
-				if (engineer->empiresDeployBusy() || botLane(engineer) != lane)
-					continue;
-				const float d = engineer->distanceFrom(target);
-				if (d < walkerDist)
+				for (CBotEmpires* engineer : freeEngineers)
 				{
-					walkerDist = d;
-					walker = engineer;
+					if (engineer->empiresDeployBusy())
+						continue;
+					if (engPass == 0 && botLane(engineer) != lane)
+						continue;
+					const float d = engineer->distanceFrom(target);
+					if (d < walkerDist)
+					{
+						walkerDist = d;
+						walker = engineer;
+					}
 				}
 			}
 			if (walker == nullptr)
@@ -4151,6 +4418,7 @@ void CBotEmpires::tickCommanderEconomy()
 							driveWidth = sz.x;
 					}
 					const float maxClimb = rcbot_empires_cv_max_climb.GetFloat();
+					const float cvHeight = EmpiresVehicleClearance::RequiredClearanceForChassis(team == EMP_TEAM_NF ? 16 : 15);
 					int checkedRoutes = 0;
 					for (const ScoredGoal& gc : goalCandidates)
 					{
@@ -4159,7 +4427,7 @@ void CBotEmpires::tickCommanderEconomy()
 						++checkedRoutes;
 						RCBotNavMesh::Path testPath;
 						if (RCBotNavMesh::BuildVehiclePath(vehicleOrigin, gc.at, testPath, driveWidth, true,
-							32.0f, vehicle, maxClimb) == RCBotNavMesh::PathResult::SUCCESS)
+							32.0f, vehicle, maxClimb, cvHeight) == RCBotNavMesh::PathResult::SUCCESS)
 						{
 							goal = gc.at;
 							routeVerified = true;
@@ -4170,7 +4438,7 @@ void CBotEmpires::tickCommanderEconomy()
 					{
 						RCBotNavMesh::Path testPath;
 						if (RCBotNavMesh::BuildVehiclePath(vehicleOrigin, state.site, testPath, driveWidth, true,
-							32.0f, vehicle, maxClimb) == RCBotNavMesh::PathResult::SUCCESS)
+							32.0f, vehicle, maxClimb, cvHeight) == RCBotNavMesh::PathResult::SUCCESS)
 						{
 							goal = state.site;
 							routeVerified = true;
@@ -4474,9 +4742,131 @@ bool EmpiresModifyTeamResources(int team, float delta)
 	return false;
 }
 
+void EmpiresCommanderVoteLevelReset()
+{
+	for (int i = 0; i < 4; ++i)
+		s_commVoteState[i].Reset();
+	s_playerManagerEntIndex = -1;
+	s_playerManagerSerial = -1;
+}
+
+void EmpiresTickCommanderVote()
+{
+	if (engine == nullptr || gpGlobals == nullptr || helpers == nullptr || playerinfomanager == nullptr)
+		return;
+
+	EmpiresCommanderVote::PhaseState phase;
+	phase.autoCommanderEnabled = rcbot_empires_auto_commander.GetBool();
+	phase.voteFeatureEnabled = rcbot_empires_commander_vote.GetBool();
+	phase.preferEngineer = rcbot_empires_commander_engineer.GetBool();
+	phase.now = gpGlobals->curtime;
+	EmpiresReadCommanderVotePhase(
+		phase.phaseKnown, phase.gamePhase,
+		phase.commanderExistsKnown, phase.commanderExists,
+		phase.voteRemainingSec);
+
+	// Fast exit when not in pre-round commander voting (and cleanly reset vote state).
+	if (!EmpiresCommanderVote::IsActiveCommanderVotePhase(phase))
+	{
+		for (int team = 2; team <= 3; ++team)
+		{
+			if (s_commVoteState[team].designatedEntIndex != 0 || s_commVoteState[team].botVoteCount != 0)
+				s_commVoteState[team].Reset();
+		}
+		return;
+	}
+
+	const int* wantsArr = FindPlayerManagerWantsCommandArray();
+	phase.wantsCommandKnown = (wantsArr != nullptr);
+	const int maxClients = (std::min)(gpGlobals->maxClients, EmpiresCommanderVote::kMaxTeamPlayers);
+
+	for (int team = 2; team <= 3; ++team)
+	{
+		phase.humanHoldoffActive = EmpiresIsCommVoteOutHoldoff(team, gpGlobals->curtime) ||
+			(engine->Time() < s_humanCommanderUntil[team]);
+		edict_t* teamCv = FindTeamCommandVehicleEdict(team);
+		const int teamCvIdx = teamCv != nullptr ? engine->IndexOfEdict(teamCv) : -1;
+
+		EmpiresCommanderVote::PlayerInfo players[EmpiresCommanderVote::kMaxTeamPlayers];
+		int count = 0;
+		for (int idx = 1; idx <= maxClients && count < EmpiresCommanderVote::kMaxTeamPlayers; ++idx)
+		{
+			edict_t* p = engine->PEntityOfEntIndex(idx);
+			if (p == nullptr || p->IsFree())
+				continue;
+			IPlayerInfo* info = playerinfomanager->GetPlayerInfo(p);
+			if (info == nullptr || !info->IsConnected() || info->IsHLTV())
+				continue;
+			if (CClassInterface::getTeam(p) != team)
+				continue;
+
+			EmpiresCommanderVote::PlayerInfo& slot = players[count++];
+			slot = EmpiresCommanderVote::PlayerInfo();
+			slot.entIndex = idx;
+			slot.userId = engine->GetPlayerUserId(p);
+			slot.isHuman = EmpiresIsHuman(p);
+			slot.isEngibot = !slot.isHuman && EmpiresIsEngibot(p);
+			slot.wantsCommand = wantsArr != nullptr && wantsArr[idx] != 0;
+			bool isCmd = false;
+			slot.isCommander = CEmpiresMod::readCommanderFlag(p, isCmd) && isCmd;
+			slot.inCommandVehicle = (teamCvIdx > 0 && EmpiresVehiclePlayerVehicle(nullptr, p) == teamCvIdx);
+			if (!slot.isHuman)
+			{
+				if (CBot* rawBot = CBots::getBotPointer(p))
+				{
+					CBotEmpires* empBot = static_cast<CBotEmpires*>(rawBot);
+					int cls = empBot->empiresPlannedClass();
+					if (cls < EMP_CLASS_SCOUT || cls > EMP_CLASS_ENGINEER)
+					{
+						if (empBot->isEmpiresEngineerClass())
+							cls = EMP_CLASS_ENGINEER;
+						else
+							cls = -1;
+					}
+					slot.classId = cls;
+				}
+			}
+		}
+
+		const EmpiresCommanderVote::TeamVotePlan plan =
+			EmpiresCommanderVote::EvaluateTeamVote(phase, players, count, s_commVoteState[team]);
+
+		for (int i = 0; i < plan.commandCount; ++i)
+		{
+			const EmpiresCommanderVote::VoteCommand& cmd = plan.commands[i];
+			edict_t* actor = engine->PEntityOfEntIndex(cmd.actorEntIndex);
+			if (actor == nullptr || actor->IsFree() || EmpiresIsHuman(actor))
+				continue;
+			const int actorUid = engine->GetPlayerUserId(actor);
+			if (cmd.kind == EmpiresCommanderVote::VoteCommand::Kind::OptIn)
+			{
+				helpers->ClientCommand(actor, "emp_commander_vote_add_in\n");
+				RCBOT_DIAG("[RCBOT2] commander-vote opt-in team=%d userid=%d ent=%d rem=%.1f\n",
+					team, actorUid, cmd.actorEntIndex, phase.voteRemainingSec);
+			}
+			else if (cmd.kind == EmpiresCommanderVote::VoteCommand::Kind::OptOut)
+			{
+				helpers->ClientCommand(actor, "emp_commander_vote_drop_out\n");
+				RCBOT_DIAG("[RCBOT2] commander-vote opt-out team=%d userid=%d ent=%d reason=%s\n",
+					team, actorUid, cmd.actorEntIndex,
+					plan.humanHasPriority ? "human-priority" : "reassign-or-disabled");
+			}
+			else if (cmd.kind == EmpiresCommanderVote::VoteCommand::Kind::CastVote && cmd.targetEntIndex > 0)
+			{
+				char buf[64];
+				snprintf(buf, sizeof(buf), "emp_commander_vote %d\n", cmd.targetEntIndex);
+				helpers->ClientCommand(actor, buf);
+				RCBOT_DIAG("[RCBOT2] commander-vote cast team=%d voter_uid=%d voter_ent=%d target_ent=%d\n",
+					team, actorUid, cmd.actorEntIndex, cmd.targetEntIndex);
+			}
+		}
+	}
+}
+
 void EmpiresCommanderEconomyLevelReset()
 {
 	EmpiresTeamEconomy::Reset();
+	EmpiresCommanderVoteLevelReset();
 	for (int i = 0; i < 4; i++)
 	{
 		s_humanCommanderUntil[i] = 0.0f;

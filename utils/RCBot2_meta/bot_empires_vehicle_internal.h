@@ -17,6 +17,7 @@
 #include "bot_empires_lawliet.h"
 #include "bot_empires_wreck_clear.h"
 #include "bot_empires_vehicle_aim.h"
+#include "bot_empires_vehicle_clearance.h"
 #include "bot_empires_vehicle_context_steer.h"
 #include "bot_buttons.h"
 #include "bot_cvars.h"
@@ -168,10 +169,14 @@ struct EmpiresVehicleTickContext
 	bool friendlyAheadClose = false;
 	bool gateQueueYielding = false;
 	bool retreatReversing = false;
+	bool kTurnActive = false;
+	bool kTurnStalled = false;
 	bool ammoWaiting = false;
 	bool inTightCorridorNow = false;
 	float sideClearLeft = 360.0f;
 	float sideClearRight = 360.0f;
+	float frontClearHU = 420.0f;
+	float rearClearHU = 420.0f;
 
 	// Controls & turret output (Controls, CombatFire, DrivingFinalize)
 	int buttons = 0;
@@ -500,10 +505,13 @@ int EngineerWallOnRoute(const Vector& origin, const std::vector<Vector>& route, 
 	float reach, float& ahead);
 float CtxWallFraction(const trace_t& hit);
 float VehicleTraceLift(const edict_t* vehicle);
+float VehicleRoofTraceLift(const edict_t* vehicle, int chassis);
 bool DriveLineClear(const Vector& from, const Vector& to, float halfWidth, const edict_t* drivenCV = nullptr,
-	trace_t* blockedBy = nullptr, bool buildingsOnly = false);
+	trace_t* blockedBy = nullptr, bool buildingsOnly = false, int chassis = -1);
 void MeasureVehicleSideClearance(const edict_t* vehicle, const Vector& origin, float headingDeg,
 	float maxProbe, float& outLeftClear, float& outRightClear);
+void MeasureVehicleLongitudinalClearance(const edict_t* vehicle, const Vector& origin, float headingDeg,
+	float vehicleWidth, float maxProbe, float& outFrontClear, float& outRearClear, int chassis = -1);
 VehicleTurnModel TurnModel(int chassis);
 float TurnRadius(int chassis, float speed);
 float RouteCurveSpeed(const Vector& origin, const std::vector<Vector>& route, std::size_t first, int chassis,
@@ -525,12 +533,12 @@ bool HasClearFireLine(edict_t* self, edict_t* vehicle, const Vector& eye, edict_
 	bool projectileCollision = false, const Vector* aimPointOverride = nullptr);
 const char* LogFactoryExitHull(int userId, edict_t* driver, edict_t* vehicle, const Vector& origin, float heading, float look,
 	const char* label = "factory-exit", float* outNormalZ = nullptr, bool* outDidHit = nullptr,
-	Vector* outHitNormal = nullptr, Vector* outHitPos = nullptr);
+	Vector* outHitNormal = nullptr, Vector* outHitPos = nullptr, int chassis = -1);
 int ExitBlockSurround(edict_t* vehicle);
 void ObstacleTestTick(EmpiresVehicleBrain& v, int userId, edict_t* vehicle, int chassis, const Vector& origin,
 	float speed, float forwardSpeed, float now);
 bool PlanVehicleDetour(edict_t* driver, edict_t* vehicle, const Vector& origin, const Vector& towards, int entityIndex,
-	const int* passable, Vector& point, Vector& exitPoint, Vector& dir, float& offset, int& traces);
+	const int* passable, Vector& point, Vector& exitPoint, Vector& dir, float& offset, int& traces, int chassis = -1);
 VehicleManeuver ChooseVehicleManeuver(edict_t* driver, edict_t* vehicle, int chassis, const Vector& origin,
 	float heading, float speed, float forwardSpeed, const Vector& goal, const Vector& goalNext, const Vector& routeFrom,
 	float routeSteer, float previousSpeed, float previousSteer, bool recover, const int* passable, int& traces);

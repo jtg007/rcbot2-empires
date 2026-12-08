@@ -18,6 +18,7 @@
 #include "bot_empires_vehicle_push_contract.h"
 #include "bot_empires_vehicle_retreat.h"
 #include "bot_empires_vehicle_corridor.h"
+#include "bot_empires_vehicle_kturn.h"
 #include "bot_empires_vehicle_quarantine.h"
 #include "bot_empires_human_feel.h"
 #include "bot_empires_combat_relevance.h"
@@ -196,25 +197,34 @@ bool EmpiresVehicleHandoverIgnored(int vehicleEntIndex, float now);
 void EmpiresMarkVehicleHandoverIgnored(int vehicleEntIndex, float now);
 bool EmpiresBotIsClearingWreck(const class CBot* bot, const edict_t* vehicle);
 
-// 3.10b step 3: a vehicle's "I need ammo" call (emp_menu_command 29), one slot per vehicle (up to
-// kEmpiresAmmoRequestSlots per team); an engineer walks over and places a supply crate
-// (bot_empires_ammo_crate.cpp).
-void EmpiresRecordInfantryAmmoCall(edict_t* player);
+// 3.10b step 3: a vehicle's or infantry player's "I need ammo" call (emp_menu_command 29 / 14),
+// or a proactive pass-by engineer ammo drop, one slot per target (up to kEmpiresAmmoRequestSlots
+// per team); an engineer walks over and places a supply crate (bot_empires_ammo_crate.cpp).
+void EmpiresRecordInfantryAmmoCall(edict_t* player, int targetEntIdx = -1);
+void EmpiresAmmoResupplyLevelReset();
 void EmpiresRecordHumanMedicCall(edict_t* player);
 void EmpiresRecordHumanRepairCall(edict_t* player);
+void EmpiresRecordHumanVehicleSpot(edict_t* spotter, int targetEntIdx, int menuId = 19);
+bool EmpiresIsVehicleHumanSpotted(int friendlyTeam, edict_t* vehicle);
 bool EmpiresTryTacticalCallout(int team, EmpiresHumanFeel::CalloutKind kind, float now);
 struct EmpiresAmmoRequest
 {
 	bool infantry = false;
+	bool proactive = false;
 	int ammoType = -1;
 	int reserveBefore = -1;
 	int vehicle = -1;
 	int driverUserId = -1;
+	float createdAt = 0.0f;
 	float until = 0.0f;
 	int engineerUserId = -1;
 	float claimUntil = 0.0f;
+	float claimDist = 1.0e9f;
+	int claimStage = 0;
+	int preferredEngineerUserId = -1;
+	float preferredUntil = 0.0f;
 };
-constexpr int kEmpiresAmmoRequestSlots = 4;
+constexpr int kEmpiresAmmoRequestSlots = 6;
 // The team's call slots (kEmpiresAmmoRequestSlots); a slot is live while vehicle > 0 and curtime <= until.
 EmpiresAmmoRequest* EmpiresAmmoRequests(int team);
 // The live slot of this vehicle; with create, a free (or the oldest) slot, reset, when it has none.
@@ -362,6 +372,9 @@ struct EmpiresVehicleBrain
 	int routeResult = -1;
 	float width = 0.0f;
 	float waterDepth = 0.0f; // deepest water the body centre stays dry in (0 = not measured)
+	int chassis = -1;
+	float clearanceHeight = 0.0f; // verified hull+turret height + safety pad above ground (EmpiresVehicleClearance)
+	float lowClearanceLogAt = 0.0f;
 	float bailLogAt = 0.0f; // diagnosis: log the bot's position after a bail-out (0.3 s, 1 s, 3 s)
 	int bailLogStep = 0;
 	float stageSince = 0.0f; // curtime of the last stage change (bail-out waits 1 s after boarding)
@@ -582,9 +595,12 @@ struct EmpiresVehicleBrain
 	Vector routeProgressGoal = Vector(0, 0, 0);
 	int padStalls = 0;        // pad-no-progress stalls in this retreat (TODO K6)
 	bool padGiveUp = false;   // end the retreat next tick (stage 3)
-	int skipPadStation = -1;  // pad skipped after no-path on all entrances (user feedback 04.12.)
-	float skipPadUntil = 0.0f;
+	EmpiresPerf::VehiclePadCooldownTable padSkip; // P0-b: multi-slot pad skip with move/epoch invalidation
 	int padNoPathCount = 0;
+	float nextHomeParkScan = 0.0f;
+	Vector lastReplanOrigin = Vector(0, 0, 0);
+	float lastReplanAt = -100.0f;
+	std::uint64_t lastReplanEpoch = 0;
 	float refitNext = 0.0f;
 	Vector homePark = Vector(0, 0, 0);
 	Vector homeParkFor = Vector(0, 0, 0);
@@ -596,6 +612,7 @@ struct EmpiresVehicleBrain
 	float retreatCooldownUntil = 0.0f;
 	EmpiresVehicleRetreat::ReverseRetreatState retreatCorridor;
 	EmpiresVehicleCorridor::CorridorReverseState corridorReverse;
+	EmpiresVehicleKTurn::KTurnState kTurn;
 	EmpiresVehicleQuarantine::EncounterYieldState encounterYield;
 	// Engineer repairing a team vehicle (REPAIR_ASSIST).
 	MyEHandle assistVehicle;
@@ -760,6 +777,8 @@ public:
 	// Walks to the team's Command Vehicle, enters it and takes the Commander
 	// seat. Stage 4 means the bot is seated and stays there.
 	bool requestCommanderVehicleEntryOnce();
+	// Adopts a bot commander elected via pre-round vote who spawned directly in CV seat 1.
+	bool adoptElectedCommanderSeatIfNeeded();
 	// The seated commander, moved to the CV driver seat, drives it to goal (vehicle brain).
 	bool startEmpiresCommanderDrive(edict_t* cv, const Vector& goal);
 	void handleCommanderVehicleEntry();
@@ -819,6 +838,7 @@ public:
 	// Test-only: act as if a human of the team wanted the Commander seat.
 	static void requestCommanderYieldTest(int team);
 	bool isEmpiresEngineerClass() const;
+	bool isEmpiresSupplyCrateOnCooldown(float now) const;
 	void onEmpiresWeaponSelect(const char* weaponName) const;
 	// Human commander: up to rcbot_empires_engineer_help_human free engineers of the team build or
 	// repair unfinished/damaged own buildings near the CV (the bot commander's economy does this
@@ -1163,6 +1183,11 @@ private:
 		float shotDist = 0.0f;
 		bool vehicleActive = false;
 		float vehicleNext = 0.0f;
+		// Human-spotted enemy vehicle pursuit state (Etappe F1).
+		int spottedTargetEnt = 0;
+		int spottedTargetSerial = 0;
+		float spottedAdvanceUntil = 0.0f;
+		float spottedMortarNext = 0.0f;
 	} m_rpg;
 	// Infantry realistic look & combat polish (bot_empires_look.cpp).
 	static constexpr int kEmpiresMaxTrackedWeapons = 64;
@@ -1172,6 +1197,8 @@ private:
 	bool resolveEmpiresRealisticLookVector();
 	void tickEmpiresTacticalReload();
 	bool empiresCombatFireReady(edict_t* pEnemy, CBotWeapon* pWeapon);
+	bool empiresHasClearFireLine(edict_t* pEnemy, CBotWeapon* pWeapon, int* outVerdict = nullptr);
+	bool empiresGrenadeLineClear(const Vector& targetPos, edict_t* pTarget) const;
 	void handleEmpiresFootCombat();
 	bool holsterEmpiresEngineerKitIfNeeded(const char* reason, bool activeKitWork, bool forceCombat);
 	void tickEmpiresSprint();
@@ -1409,12 +1436,13 @@ private:
 	bool holdRespawnForRevive();
 	// Engineer builds an MG turret on the front side of own refineries (bot_empires_turret_build.cpp).
 	bool handleEmpiresRefineryTurret();
-	// Engineer answers a vehicle's ammo call with a supply crate (bot_empires_ammo_crate.cpp).
+	// Engineer answers a vehicle's or teammate's ammo call with a supply crate (bot_empires_ammo_crate.cpp).
 	bool handleEmpiresAmmoRequest();
 	struct EmpiresAmmoCrateState
 	{
 		int stage = 0;      // 0 idle, 1 walk, 2 select, 3 aim, 4 observe
 		int vehicle = -1;
+		int receiverUserId = -1;
 		int tries = 0;
 		int baseline = 0;   // crates near the engineer before the attempt
 		std::vector<int> before; // own crates near him then (index + serial * 4096)
@@ -1810,6 +1838,14 @@ private:
 		float nextBinocularSpot = 0.0f;
 		float scoutHideUntil = 0.0f;
 		float scoutHideCooldownUntil = 0.0f;
+		// Cached real weapon fire-line verdict (separated from optical sight so grates
+		// never blind perception yet block wasted fire / grenade throws into barriers).
+		MyEHandle fireLineTarget;
+		float fireLineCheckedAt = -1.0f;
+		unsigned fireLineMask = 0u;
+		int fireLineVerdict = 0;
+		float fireLineBlockedSince = -1.0f;
+		float fireLineLogAt = 0.0f;
 	} m_footCombat;
 	struct EmpiresHurtCoverState
 	{
@@ -2382,5 +2418,10 @@ bool EmpiresThreatBuildingBlocked(int team, edict_t* building);
 // Central match-live / pre-game countdown gate (bot_empires_match_flow.cpp).
 bool EmpiresIsMatchLive(int* outPhase = nullptr, float* outVoteRemaining = nullptr);
 bool EmpiresIsPreGameCountdown();
+void EmpiresReadCommanderVotePhase(bool& phaseKnown, int& gamePhase,
+	bool& commanderExistsKnown, bool& commanderExists, float& voteRemaining);
+// Pre-round bot commander voting with strict human priority (bot_empires_commander_economy.cpp).
+void EmpiresTickCommanderVote();
+void EmpiresCommanderVoteLevelReset();
 
 #endif // _BOT_EMPIRES_H_

@@ -1,4 +1,6 @@
 #include "bot_empires.h"
+#include "bot_empires_fire_line.h"
+#include "bot_empires_tank_spot.h"
 #include "bot_empires_goal_roam.h"
 #include "bot_empires_capture_route_terminal.h"
 #include "bot_empires_telemetry.h"
@@ -34,11 +36,211 @@
 
 extern IServerGameEnts* servergameents;
 int EmpiresVehiclePlayerVehicle(const CBotEmpires* bot, const edict_t* player);
+bool EmpiresVehicleAlive(const CBotEmpires* bot, const edict_t* vehicle);
 bool EmpiresVehicleDamageTotal(const edict_t* e, float& out); // bot_empires_vehicle.cpp
 
 namespace
 {
 constexpr float kEmpiresCaptureRejectedCooldown = 30.0f;
+EmpiresTankSpot::HumanSpottedVehicleTable s_humanSpottedVehicles[4];
+
+bool IsEmpiresVehicleClassName(const char* cls)
+{
+	return cls != nullptr &&
+		(std::strcmp(cls, "emp_vehicle") == 0 ||
+		 std::strcmp(cls, "prop_vehicle_jeep") == 0 ||
+		 std::strcmp(cls, "emp_nf_commander") == 0 ||
+		 std::strcmp(cls, "emp_imp_commander") == 0);
+}
+
+bool IsEmpiresCommandVehicleClassName(const char* cls)
+{
+	return cls != nullptr &&
+		(std::strcmp(cls, "emp_nf_commander") == 0 ||
+		 std::strcmp(cls, "emp_imp_commander") == 0);
+}
+
+edict_t* ResolveLiveEnemyVehicleFromCandidate(edict_t* cand, int enemyTeam)
+{
+	if (cand == nullptr || cand->IsFree() || engine == nullptr || gpGlobals == nullptr)
+		return nullptr;
+	const char* cls = cand->GetClassName();
+	if (IsEmpiresVehicleClassName(cls))
+	{
+		if (CClassInterface::getTeam(cand) == enemyTeam && EmpiresVehicleAlive(nullptr, cand))
+			return cand;
+		return nullptr;
+	}
+	const int idx = engine->IndexOfEdict(cand);
+	if (idx >= 1 && idx <= gpGlobals->maxClients && CClassInterface::getTeam(cand) == enemyTeam)
+	{
+		const int vehIdx = EmpiresVehiclePlayerVehicle(nullptr, cand);
+		if (vehIdx > gpGlobals->maxClients && vehIdx < gpGlobals->maxEntities)
+		{
+			edict_t* veh = engine->PEntityOfEntIndex(vehIdx);
+			if (veh != nullptr && !veh->IsFree() && IsEmpiresVehicleClassName(veh->GetClassName()) &&
+				CClassInterface::getTeam(veh) == enemyTeam && EmpiresVehicleAlive(nullptr, veh))
+				return veh;
+		}
+	}
+	return nullptr;
+}
+
+class CTraceFilterHumanSpot : public CTraceFilter
+{
+public:
+	CTraceFilterHumanSpot(const IHandleEntity* spotter, const IHandleEntity* spotterVehicle)
+		: m_spotter(spotter), m_spotterVehicle(spotterVehicle)
+	{
+	}
+
+	bool ShouldHitEntity(IHandleEntity* pServerEntity, int) override
+	{
+		return pServerEntity != m_spotter && pServerEntity != m_spotterVehicle;
+	}
+
+private:
+	const IHandleEntity* m_spotter;
+	const IHandleEntity* m_spotterVehicle;
+};
+
+edict_t* TraceCrosshairForEnemyVehicle(edict_t* spotter, int enemyTeam)
+{
+	if (spotter == nullptr || spotter->IsFree() || enginetrace == nullptr ||
+		engine == nullptr || gpGlobals == nullptr || playerinfomanager == nullptr ||
+		servergameents == nullptr)
+		return nullptr;
+	IPlayerInfo* info = playerinfomanager->GetPlayerInfo(spotter);
+	if (info == nullptr || !info->IsConnected() || info->IsDead())
+		return nullptr;
+
+	QAngle viewAngles = info->GetLastUserCommand().viewangles;
+	if (!viewAngles.IsValid())
+		viewAngles = info->GetAbsAngles();
+	Vector forward;
+	AngleVectors(viewAngles, &forward);
+	if (!forward.IsValid() || forward.LengthSqr() < 0.01f)
+		return nullptr;
+
+	const int ownVehIdx = EmpiresVehiclePlayerVehicle(nullptr, spotter);
+	edict_t* ownVeh = (ownVehIdx > gpGlobals->maxClients && ownVehIdx < gpGlobals->maxEntities) ?
+		engine->PEntityOfEntIndex(ownVehIdx) : nullptr;
+	Vector eye = CBotGlobals::entityOrigin(spotter) + Vector(0.0f, 0.0f, ownVeh != nullptr ? 72.0f : 64.0f);
+	if (ownVeh != nullptr && !ownVeh->IsFree())
+		eye = CBotGlobals::entityOrigin(ownVeh) + Vector(0.0f, 0.0f, 72.0f);
+
+	Ray_t ray;
+	ray.Init(eye, eye + forward * 10000.0f);
+	CTraceFilterHumanSpot filter(
+		spotter->GetIServerEntity(),
+		ownVeh != nullptr && !ownVeh->IsFree() ? ownVeh->GetIServerEntity() : nullptr);
+	trace_t hit;
+	// Match CEmpPlayer::ClientCommand crosshair trace mask (0x4600400b = MASK_SHOT | CONTENTS_GRATE).
+	enginetrace->TraceRay(ray, EmpiresFireLine::kMaskEmpiresBullet, &filter, &hit);
+	if (!hit.DidHit())
+		return nullptr;
+
+	if (hit.m_pEnt != nullptr)
+	{
+		edict_t* hitEdict = servergameents->BaseEntityToEdict(hit.m_pEnt);
+		if (edict_t* direct = ResolveLiveEnemyVehicleFromCandidate(hitEdict, enemyTeam))
+			return direct;
+	}
+
+	// Turret / cannon / vehicle attachment hit: resolve nearest live enemy vehicle touching endpos.
+	edict_t* best = nullptr;
+	float bestDistSqr = 150.0f * 150.0f;
+	for (const EmpiresSnapshotVehicle& sv : GetEmpiresWorldSnapshot().vehicles)
+	{
+		if (sv.edict == nullptr || sv.edict->IsFree() || sv.team != enemyTeam || !sv.alive)
+			continue;
+		const float d2 = (sv.origin - hit.endpos).LengthSqr();
+		if (d2 < bestDistSqr && EmpiresVehicleAlive(nullptr, sv.edict))
+		{
+			bestDistSqr = d2;
+			best = sv.edict;
+		}
+	}
+	return best;
+}
+
+void SyncAndPruneTeamSpottedVehicles(int friendlyTeam, float now)
+{
+	if ((friendlyTeam != EMP_TEAM_NF && friendlyTeam != EMP_TEAM_BE) || engine == nullptr || gpGlobals == nullptr)
+		return;
+	EmpiresTankSpot::HumanSpottedVehicleTable& table = s_humanSpottedVehicles[friendlyTeam];
+	table.PruneExpired(now);
+	for (int i = 0; i < EmpiresTankSpot::kMaxTeamSpots; ++i)
+	{
+		const EmpiresTankSpot::SpottedVehicleEntry& s = table.slots[i];
+		if (!s.active)
+			continue;
+		const int entIndex = s.entIndex;
+		edict_t* e = (entIndex > gpGlobals->maxClients && entIndex < gpGlobals->maxEntities) ?
+			engine->PEntityOfEntIndex(entIndex) : nullptr;
+		const bool validEdict = e != nullptr && !e->IsFree() && IsEmpiresVehicleClassName(e->GetClassName());
+		const int liveSerial = validEdict ? e->m_NetworkSerialNumber : -1;
+		const bool alive = validEdict && EmpiresVehicleAlive(nullptr, e);
+		const int liveTeam = validEdict ? CClassInterface::getTeam(e) : 0;
+		const Vector pos = validEdict ? CBotGlobals::entityOrigin(e) : Vector(0.0f, 0.0f, 0.0f);
+		table.SyncLiveState(entIndex, liveSerial, alive, liveTeam, pos.x, pos.y, pos.z, now);
+	}
+}
+} // namespace
+
+void EmpiresRecordHumanVehicleSpot(edict_t* spotter, int targetEntIdx, int menuId)
+{
+	if (!rcbot_empires_human_tank_spot_priority.GetBool() || spotter == nullptr || spotter->IsFree() ||
+		engine == nullptr || gpGlobals == nullptr || playerinfomanager == nullptr)
+		return;
+	if (!EmpiresIsHuman(spotter))
+		return;
+	IPlayerInfo* info = playerinfomanager->GetPlayerInfo(spotter);
+	if (info == nullptr || !info->IsConnected() || info->IsDead())
+		return;
+	const int friendlyTeam = CClassInterface::getTeam(spotter);
+	if (friendlyTeam != EMP_TEAM_NF && friendlyTeam != EMP_TEAM_BE)
+		return;
+	const int enemyTeam = (friendlyTeam == EMP_TEAM_NF) ? EMP_TEAM_BE : EMP_TEAM_NF;
+
+	const char* source = "explicit";
+	edict_t* veh = nullptr;
+	if (targetEntIdx > 0 && targetEntIdx < gpGlobals->maxEntities)
+		veh = ResolveLiveEnemyVehicleFromCandidate(engine->PEntityOfEntIndex(targetEntIdx), enemyTeam);
+	if (veh == nullptr)
+	{
+		source = "crosshair";
+		veh = TraceCrosshairForEnemyVehicle(spotter, enemyTeam);
+	}
+	if (veh == nullptr)
+		return;
+
+	const int vehIdx = engine->IndexOfEdict(veh);
+	const int vehSerial = veh->m_NetworkSerialNumber;
+	const Vector pos = CBotGlobals::entityOrigin(veh);
+	const bool isCV = IsEmpiresCommandVehicleClassName(veh->GetClassName());
+	const int spotterUid = engine->GetPlayerUserId(spotter);
+	const float now = gpGlobals->curtime;
+	if (s_humanSpottedVehicles[friendlyTeam].RecordSpot(
+			vehIdx, vehSerial, enemyTeam, spotterUid, pos.x, pos.y, pos.z, isCV, now))
+	{
+		RCBOT_DIAG("[RCBOT2] human-tank-spot record team=%d spotter=%d menu=%d vehicle=%d serial=%d class=%s source=%s dist=%.0f\n",
+			friendlyTeam, spotterUid, menuId, vehIdx, vehSerial,
+			veh->GetClassName() != nullptr ? veh->GetClassName() : "?",
+			source, (pos - CBotGlobals::entityOrigin(spotter)).Length2D());
+	}
+}
+
+bool EmpiresIsVehicleHumanSpotted(int friendlyTeam, edict_t* vehicle)
+{
+	if (!rcbot_empires_human_tank_spot_priority.GetBool() || vehicle == nullptr || vehicle->IsFree() ||
+		engine == nullptr || gpGlobals == nullptr ||
+		(friendlyTeam != EMP_TEAM_NF && friendlyTeam != EMP_TEAM_BE))
+		return false;
+	const float now = gpGlobals->curtime;
+	SyncAndPruneTeamSpottedVehicles(friendlyTeam, now);
+	return s_humanSpottedVehicles[friendlyTeam].IsSpotted(
+		engine->IndexOfEdict(vehicle), vehicle->m_NetworkSerialNumber, now);
 }
 
 void CBotEmpires::beginEmpiresCaptureRouteAttempt()
@@ -1283,8 +1485,7 @@ void CBotEmpires::tickEmpiresTurretRocket()
 	const bool threatMode = m_turretAttack.rocketIsThreat;
 	const char* targetClass = target != nullptr && !target->IsFree() && target->GetClassName() != nullptr ?
 		target->GetClassName() : "";
-	const bool isVehicle = std::strcmp(targetClass, "emp_vehicle") == 0 ||
-		std::strcmp(targetClass, "emp_nf_commander") == 0 || std::strcmp(targetClass, "emp_imp_commander") == 0;
+	const bool isVehicle = IsEmpiresVehicleClassName(targetClass);
 	int health = 0;
 	float vehicleTotal = 0.0f;
 	// Vehicles: hull plus armor sides (m_iHealth alone reads 0 here and misses armor hits).
@@ -1296,12 +1497,15 @@ void CBotEmpires::tickEmpiresTurretRocket()
 	const bool targetAlive = isVehicle ? EmpiresVehicleAlive(this, target) : (hasHealth && health > 0);
 	const bool hit = m_turretAttack.rocketFired && hasHealth && m_turretAttack.rocketHealth > 0 &&
 		health < m_turretAttack.rocketHealth;
-	// Against a vehicle only an enemy close by breaks the shot off: the crew next to an APC kept
-	// interrupting it (crossroads 185827: 3 of 5 armed shots ended with enemy-interrupt).
+	// Against a vehicle only a close enemy on foot (< 400 HU) breaks the shot off:
+	// the vehicle's own seated crew or distant infantry must not interrupt anti-armor fire.
 	const bool vehicleFocus = isVehicle && rcbot_empires_grenadier_rpg_vehicle_priority.GetBool();
+	const bool enemyOnFoot = m_pEnemy.get() != nullptr && EmpiresVehiclePlayerVehicle(this, m_pEnemy.get()) < 0;
 	const bool enemyInterrupt = !threatMode && hasSomeConditions(CONDITION_SEE_CUR_ENEMY) &&
 		m_pEnemy.get() != nullptr &&
-		(!vehicleFocus || (CBotGlobals::entityOrigin(m_pEnemy.get()) - getOrigin()).Length2D() < 500.0f);
+		(!vehicleFocus || (enemyOnFoot &&
+			(CBotGlobals::entityOrigin(m_pEnemy.get()) - getOrigin()).Length2D() <
+				EmpiresTankSpot::kCloseThreatSelfDefenseDist));
 	if (hit || !targetAlive || weapon == nullptr || enemyInterrupt ||
 		(threatMode && m_turretThreat.hitBy.get() != target) ||
 		now >= m_turretAttack.rocketUntil)
@@ -1428,7 +1632,7 @@ void CBotEmpires::noteEmpiresTurretThreat(edict_t* pAttacker, const Vector* dama
 			ray.Init(origin + Vector(0, 0, 48), eye);
 			CTraceFilterWorldOnly worldOnly;
 			trace_t hit;
-			enginetrace->TraceRay(ray, MASK_SHOT, &worldOnly, &hit);
+			enginetrace->TraceRay(ray, static_cast<int>(EmpiresFireLine::kMaskEmpiresBullet), &worldOnly, &hit);
 			if (hit.fraction < 0.97f)
 				continue;
 		}
@@ -1881,8 +2085,7 @@ void CBotEmpires::armEmpiresRocket(edict_t* target, edict_t* launcher, int ammoT
 	{
 		float total = 0.0f;
 		const char* cls = target != nullptr ? target->GetClassName() : nullptr;
-		if (cls != nullptr && (std::strcmp(cls, "emp_vehicle") == 0 ||
-			std::strcmp(cls, "emp_nf_commander") == 0 || std::strcmp(cls, "emp_imp_commander") == 0) &&
+		if (IsEmpiresVehicleClassName(cls) &&
 			EmpiresVehicleDamageTotal(target, total))
 			m_turretAttack.rocketHealth = static_cast<int>(total);
 	}
@@ -1895,6 +2098,9 @@ void CBotEmpires::armEmpiresRocket(edict_t* target, edict_t* launcher, int ammoT
 
 // Commander orders and roam goals ran before the RPG path: a grenadier sent to a spotted APC walked up
 // to it and died to its gun without a shot (crossroads 194708, 5v5 APC rush). Scan twice a second.
+// Also prioritizes enemy vehicles actively spotted by human teammates (emp_menu_command 19/16/18)
+// within ~3400 HU using RPG (clear projectile fire-line) or safe mortar arc, while preserving
+// close-range self-defense (< 400 HU) and EmpiresActionOwner discipline.
 bool CBotEmpires::handleEmpiresRocketVehicle()
 {
 	if (m_rpg.vehicleActive)
@@ -1903,7 +2109,9 @@ bool CBotEmpires::handleEmpiresRocketVehicle()
 			return true;
 		m_rpg.vehicleActive = false;
 	}
-	if (!rcbot_empires_grenadier_rpg_vehicle_priority.GetBool() || gpGlobals == nullptr || engine == nullptr ||
+	if ((!rcbot_empires_grenadier_rpg_vehicle_priority.GetBool() &&
+		 !rcbot_empires_human_tank_spot_priority.GetBool()) ||
+		gpGlobals == nullptr || engine == nullptr ||
 		m_pSchedules == nullptr || m_pEdict == nullptr || m_pEdict->IsFree() || !isAlive())
 		return false;
 	// Wave 2: explicit human commander orders override grenadier_rpg_vehicle_priority
@@ -1914,15 +2122,43 @@ bool CBotEmpires::handleEmpiresRocketVehicle()
 	if (strictHumanOrder && humanOrderType != EmpiresPriority::kOrderAttackTarget)
 		return false;
 	const float now = gpGlobals->curtime;
-	if (now < m_rpg.vehicleNext || now < m_buildingAttack.next ||
-		m_turretAttack.rocketUntil > 0.0f || isEmpiresMortarActionActive() || m_buildingAttack.mode != 0)
+	if (m_turretAttack.rocketUntil > 0.0f || isEmpiresMortarActionActive() || m_buildingAttack.mode != 0)
+		return false;
+
+	// While briefly advancing to open an RPG fire-line on a human-spotted vehicle,
+	// drop immediately if a close infantry threat (< 400 HU) appears or the tank dies/expires.
+	if (m_rpg.spottedTargetEnt > 0 && now < m_rpg.spottedAdvanceUntil)
+	{
+		const bool closeThreatNow = hasSomeConditions(CONDITION_SEE_CUR_ENEMY) && m_pEnemy.get() != nullptr &&
+			EmpiresVehiclePlayerVehicle(this, m_pEnemy.get()) < 0 &&
+			(CBotGlobals::entityOrigin(m_pEnemy.get()) - getOrigin()).Length2D() <
+				EmpiresTankSpot::kCloseThreatSelfDefenseDist;
+		edict_t* spVeh = (m_rpg.spottedTargetEnt > gpGlobals->maxClients && m_rpg.spottedTargetEnt < gpGlobals->maxEntities) ?
+			engine->PEntityOfEntIndex(m_rpg.spottedTargetEnt) : nullptr;
+		const bool stillSpotted = spVeh != nullptr && !spVeh->IsFree() &&
+			spVeh->m_NetworkSerialNumber == m_rpg.spottedTargetSerial &&
+			EmpiresIsVehicleHumanSpotted(getTeam(), spVeh);
+		if (closeThreatNow || !stillSpotted)
+		{
+			m_rpg.spottedTargetEnt = 0;
+			m_rpg.spottedTargetSerial = 0;
+			m_rpg.spottedAdvanceUntil = 0.0f;
+		}
+		else if (now < m_rpg.vehicleNext && !m_pSchedules->isEmpty())
+		{
+			return true;
+		}
+	}
+
+	if (now < m_rpg.vehicleNext || now < m_buildingAttack.next)
 		return false;
 	// Central ownership gate: higher-priority modes (CV entry, vehicle, Lawliet, barracks repair)
-	// must never be interrupted by vehicle-RPG arming (28-bot audit 144503: 137 cv_entry+rpg conflicts).
+	// must never be interrupted by vehicle-RPG/mortar arming (28-bot audit 144503).
 	const EmpiresActionArbitration::EvaluationResult curEval = evaluateEmpiresActionOwner();
-	if (curEval.owner != EmpiresActionOwner::NONE &&
+	const bool higherOwnerBlocks = curEval.owner != EmpiresActionOwner::NONE &&
 		curEval.capabilities.priorityRank <
-			EmpiresActionArbitration::CapabilitiesFor(EmpiresActionOwner::MORTAR_OR_GUIDED_RPG).priorityRank)
+			EmpiresActionArbitration::CapabilitiesFor(EmpiresActionOwner::MORTAR_OR_GUIDED_RPG).priorityRank;
+	if (higherOwnerBlocks)
 		return false;
 	m_rpg.vehicleNext = now + 0.5f;
 	if (EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0)
@@ -1933,25 +2169,276 @@ bool CBotEmpires::handleEmpiresRocketVehicle()
 	if (!readEmpiresClass(m_pEdict, classId, desired, desiredKnown, prop) || classId != EMP_CLASS_GRENADIER)
 		return false;
 	const int team = getTeam();
+	if (team != EMP_TEAM_NF && team != EMP_TEAM_BE)
+		return false;
 	const int enemyTeam = team == EMP_TEAM_NF ? EMP_TEAM_BE : EMP_TEAM_NF;
 	const char* rpgName = team == EMP_TEAM_BE ? "weapon_emp_imp_rpg" : "weapon_emp_nf_rpg";
+	const char* mortarName = team == EMP_TEAM_BE ? "weapon_emp_imp_mortar" : "weapon_emp_nf_mortar";
+
 	edict_t* launcher = nullptr;
-	int ammoType = -1;
+	int rpgAmmoType = -1;
+	edict_t* mortarWeapon = nullptr;
+	int mortarAmmoType = -1;
 	if (const CBaseHandle* weapons = CClassInterface::getWeaponList(m_pEdict))
-		for (int slot = 0; slot < MAX_WEAPONS && launcher == nullptr; ++slot)
+	{
+		for (int slot = 0; slot < MAX_WEAPONS; ++slot)
 		{
 			edict_t* weapon = EmpiresCarriedWeapon(weapons[slot]);
-			if (weapon != nullptr && std::strcmp(weapon->GetClassName(), rpgName) == 0)
+			if (weapon == nullptr || weapon->GetClassName() == nullptr)
+				continue;
+			if (launcher == nullptr && std::strcmp(weapon->GetClassName(), rpgName) == 0)
 			{
 				launcher = weapon;
 				int secondary = -1;
-				CClassInterface::getAmmoTypes(launcher, &ammoType, &secondary);
+				CClassInterface::getAmmoTypes(launcher, &rpgAmmoType, &secondary);
+			}
+			else if (mortarWeapon == nullptr && std::strcmp(weapon->GetClassName(), mortarName) == 0)
+			{
+				mortarWeapon = weapon;
+				int secondary = -1;
+				CClassInterface::getAmmoTypes(mortarWeapon, &mortarAmmoType, &secondary);
 			}
 		}
-	if (launcher == nullptr || ammoType < 0 || getAmmo(ammoType) <= 0)
-		return false;
+	}
+	const int rpgAmmo = (launcher != nullptr && rpgAmmoType >= 0) ? getAmmo(rpgAmmoType) : 0;
+	const int mortarAmmo = (mortarWeapon != nullptr && mortarAmmoType >= 0) ? getAmmo(mortarAmmoType) : 0;
+
 	const Vector origin = getOrigin();
 	const Vector eye = getEyePosition();
+
+	// Survival protection: check for immediate lethal close-quarters infantry threat (< 400 HU with LOS)
+	// or active critical survival cover.
+	bool hasCloseInfantryThreat = false;
+	float closeThreatDist = 1.0e9f;
+	if (hasSomeConditions(CONDITION_SEE_CUR_ENEMY) && m_pEnemy.get() != nullptr &&
+		EmpiresVehiclePlayerVehicle(this, m_pEnemy.get()) < 0)
+	{
+		const float d = (CBotGlobals::entityOrigin(m_pEnemy.get()) - origin).Length2D();
+		if (d < closeThreatDist)
+		{
+			hasCloseInfantryThreat = true;
+			closeThreatDist = d;
+		}
+	}
+	for (const EmpiresSnapshotPlayer& sp : GetEmpiresWorldSnapshot().players)
+	{
+		if (!sp.alive || sp.team != enemyTeam || sp.edict == nullptr || sp.edict->IsFree())
+			continue;
+		if (EmpiresVehiclePlayerVehicle(this, sp.edict) >= 0)
+			continue;
+		const float d = (sp.origin - origin).Length2D();
+		if (d < EmpiresTankSpot::kCloseThreatSelfDefenseDist && d < closeThreatDist && isVisible(sp.edict))
+		{
+			hasCloseInfantryThreat = true;
+			closeThreatDist = d;
+		}
+	}
+	const bool inCriticalSurvivalCover = now < m_hurtCover.meshCoverUntil ||
+		m_shaken.active || m_hurtCover.coverScheduleActive;
+
+	// Pass 1: Human-spotted enemy vehicles (strictly prioritized over normal infantry & unspotted targets).
+	if (rcbot_empires_human_tank_spot_priority.GetBool())
+	{
+		SyncAndPruneTeamSpottedVehicles(team, now);
+		const EmpiresTankSpot::HumanSpottedVehicleTable& spotTable = s_humanSpottedVehicles[team];
+
+		edict_t* bestSpotVeh = nullptr;
+		int bestSpotSerial = 0;
+		EmpiresTankSpot::GrenadierDecisionResult bestSpotDec;
+		QAngle bestSpotRpgAim;
+		Vector bestSpotMortarPoint(0.0f, 0.0f, 0.0f);
+		float bestSpotDist = 1.0e9f;
+		float bestSpotFriendDist = 1.0e9f;
+
+		const bool mortarGloballyUsable = rcbot_empires_grenadier_mortar.GetBool() &&
+			!empiresMortarUnusable() && now >= m_rpg.spottedMortarNext && mortarWeapon != nullptr && mortarAmmo > 0;
+		const bool canAdvance = curEval.owner == EmpiresActionOwner::NONE ||
+			(!strictHumanOrder && curEval.owner == EmpiresActionOwner::COMMANDER_MOVE);
+
+		for (int i = 0; i < EmpiresTankSpot::kMaxTeamSpots; ++i)
+		{
+			const EmpiresTankSpot::SpottedVehicleEntry& entry = spotTable.slots[i];
+			if (!entry.active)
+				continue;
+			edict_t* veh = engine->PEntityOfEntIndex(entry.entIndex);
+			if (veh == nullptr || veh->IsFree() || veh->m_NetworkSerialNumber != entry.serial ||
+				!EmpiresVehicleAlive(this, veh))
+				continue;
+			if (strictHumanOrder && !EmpiresPriority::HumanOrderAllowsRpgVehicleInterrupt(
+					true, humanOrderType, humanOrderTargetEnt, entry.entIndex))
+				continue;
+
+			const Vector vehPos = CBotGlobals::entityOrigin(veh);
+			const float dist = empiresNavGoalDistance2D(origin, vehPos);
+			if (dist > EmpiresTankSpot::kGrenadierEngageRange)
+				continue;
+
+			QAngle rpgAim;
+			// Verified against bot_empires_fire_line.h: empiresTurretRocketAim uses kMaskEmpiresProjectile
+			// (0x42c0608b), which blocks CONTENTS_GRATE and solid walls so rockets never fire into grates.
+			const bool rpgClear = launcher != nullptr && rpgAmmo > 0 &&
+				dist >= EmpiresTankSpot::kRpgMinRange && dist <= EmpiresTankSpot::kRpgDirectMaxRange &&
+				empiresTurretRocketAim(eye, m_pEdict, veh, rpgAim, true);
+
+			bool mortarArcClear = false;
+			float nearestFriend = 1.0e9f;
+			const Vector impactPoint = vehPos + Vector(0.0f, 0.0f, 24.0f);
+			if (!rpgClear && mortarGloballyUsable &&
+				dist >= EmpiresTankSpot::kMortarMinRange && dist <= EmpiresTankSpot::kMortarMaxRange)
+			{
+				for (const EmpiresSnapshotPlayer& fp : GetEmpiresWorldSnapshot().players)
+				{
+					if (fp.alive && fp.team == team)
+						nearestFriend = (std::min)(nearestFriend, (fp.origin - impactPoint).Length());
+				}
+				if (nearestFriend >= EmpiresTankSpot::kMortarFriendlySafeDist)
+				{
+					QAngle mortarAngles;
+					Vector launch, hit;
+					mortarArcClear = findEmpiresMortarAim(
+						origin + Vector(0.0f, 0.0f, 44.0f), impactPoint, true, mortarAngles, launch, hit);
+				}
+			}
+
+			EmpiresTankSpot::GrenadierDecisionInput din;
+			din.isGrenadier = true;
+			din.aliveOnFoot = true;
+			din.featureEnabled = true;
+			din.higherOwnerBlocks = higherOwnerBlocks;
+			din.strictHumanOrderBlocks = false;
+			din.inCriticalSurvivalCover = inCriticalSurvivalCover;
+			din.hasCloseInfantryThreat = hasCloseInfantryThreat;
+			din.closeThreatDist = closeThreatDist;
+			din.hasSpottedVehicle = true;
+			din.vehicleDist = dist;
+			din.rpgAmmo = rpgAmmo;
+			din.rpgFireLineClear = rpgClear;
+			din.mortarAmmo = mortarAmmo;
+			din.mortarUsable = mortarGloballyUsable;
+			din.mortarArcClear = mortarArcClear;
+			din.nearestFriendlyToImpact = nearestFriend;
+			din.canAdvanceForLine = canAdvance;
+
+			const EmpiresTankSpot::GrenadierDecisionResult dec =
+				EmpiresTankSpot::DecideGrenadierSpottedVehicleAction(din);
+
+			if (dec.action == EmpiresTankSpot::SpottedAction::SelfDefense)
+			{
+				m_rpg.spottedTargetEnt = 0;
+				m_rpg.spottedTargetSerial = 0;
+				m_rpg.spottedAdvanceUntil = 0.0f;
+				return false;
+			}
+			const int rank = EmpiresTankSpot::SpottedActionPriorityRank(dec.action);
+			const int bestRank = EmpiresTankSpot::SpottedActionPriorityRank(bestSpotDec.action);
+			if (rank > bestRank || (rank > 0 && rank == bestRank && dist < bestSpotDist))
+			{
+				bestSpotVeh = veh;
+				bestSpotSerial = entry.serial;
+				bestSpotDec = dec;
+				bestSpotRpgAim = rpgAim;
+				bestSpotMortarPoint = impactPoint;
+				bestSpotDist = dist;
+				bestSpotFriendDist = nearestFriend;
+			}
+		}
+
+		if (bestSpotVeh != nullptr)
+		{
+			const int bestVehIdx = engine->IndexOfEdict(bestSpotVeh);
+			if (bestSpotDec.action == EmpiresTankSpot::SpottedAction::FireRpg)
+			{
+				m_rpg.spottedTargetEnt = 0;
+				m_rpg.spottedTargetSerial = 0;
+				m_rpg.spottedAdvanceUntil = 0.0f;
+				if (m_commanderMove.routeIssued && !m_commanderMove.finished && !m_commanderMove.failed)
+				{
+					cancelNavigationAttempt("spotted-tank-rpg");
+					m_commanderMove.failed = true;
+					m_commanderMove.stuck = true;
+					m_commanderMove.retryAt = engine->Time() + 8.0f;
+					m_commanderMove.orderRearmAt = engine->Time() + 8.0f;
+				}
+				armEmpiresRocket(bestSpotVeh, launcher, rpgAmmoType, bestSpotRpgAim, 0, rpgName);
+				m_rpg.vehicleActive = true;
+				RCBOT_DIAG("[RCBOT2] spotted-tank engage mode=rpg userid=%d target=%d dist=%.0f ammo=%d reason=%s\n",
+					engine->GetPlayerUserId(m_pEdict), bestVehIdx, bestSpotDist, rpgAmmo, bestSpotDec.reason);
+				return true;
+			}
+			if (bestSpotDec.action == EmpiresTankSpot::SpottedAction::FireMortar)
+			{
+				m_rpg.spottedTargetEnt = 0;
+				m_rpg.spottedTargetSerial = 0;
+				m_rpg.spottedAdvanceUntil = 0.0f;
+				if (m_commanderMove.routeIssued && !m_commanderMove.finished && !m_commanderMove.failed)
+				{
+					cancelNavigationAttempt("spotted-tank-mortar");
+					m_commanderMove.failed = true;
+					m_commanderMove.stuck = true;
+					m_commanderMove.retryAt = engine->Time() + 8.0f;
+					m_commanderMove.orderRearmAt = engine->Time() + 8.0f;
+				}
+				takeEmpiresMovement("spotted-tank-mortar");
+				stopMoving();
+				if (requestEmpiresMortarAtPointOnce(bestSpotMortarPoint, true))
+				{
+					m_rpg.spottedMortarNext = now + 5.5f;
+					RCBOT_DIAG("[RCBOT2] spotted-tank engage mode=mortar userid=%d target=%d dist=%.0f ammo=%d friend_dist=%.0f reason=%s\n",
+						engine->GetPlayerUserId(m_pEdict), bestVehIdx, bestSpotDist, mortarAmmo,
+						bestSpotFriendDist < 1.0e8f ? bestSpotFriendDist : -1.0f, bestSpotDec.reason);
+					return true;
+				}
+			}
+			if (bestSpotDec.action == EmpiresTankSpot::SpottedAction::AdvanceForRpg)
+			{
+				const Vector vehPos = CBotGlobals::entityOrigin(bestSpotVeh);
+				Vector back = origin - vehPos;
+				back.z = 0.0f;
+				const float backLen = back.Length2D();
+				if (backLen > 1.0f)
+					back /= backLen;
+				const float standoff = (std::min)(900.0f, (std::max)(500.0f, bestSpotDist - 400.0f));
+				Vector approachPt = vehPos + back * standoff;
+				if (RCBotNavMesh::IsLoaded())
+				{
+					Vector snapped;
+					if (RCBotNavMesh::ClosestPointOnMesh(approachPt, 600.0f, snapped))
+						approachPt = snapped;
+				}
+				if (!strictHumanOrder && isEmpiresCommanderMoveActive())
+				{
+					cancelNavigationAttempt("spotted-tank-advance");
+					m_commanderMove.failed = true;
+					m_commanderMove.stuck = true;
+					m_commanderMove.retryAt = engine->Time() + 8.0f;
+					m_commanderMove.orderRearmAt = engine->Time() + 8.0f;
+				}
+				if (m_navGoal.active)
+					endEmpiresNavmeshGoal("drop", "spotted-tank-advance", 0.0f);
+				const bool needNewRoute = m_rpg.spottedTargetEnt != bestVehIdx ||
+					m_rpg.spottedTargetSerial != bestSpotSerial ||
+					now >= m_rpg.spottedAdvanceUntil ||
+					m_pSchedules->isEmpty();
+				if (needNewRoute)
+				{
+					m_pSchedules->freeMemory();
+					m_pSchedules->addFront(new CBotGotoOriginSched(approachPt));
+					m_rpg.spottedTargetEnt = bestVehIdx;
+					m_rpg.spottedTargetSerial = bestSpotSerial;
+					m_rpg.spottedAdvanceUntil = now + 4.0f;
+					RCBOT_DIAG("[RCBOT2] spotted-tank engage mode=advance userid=%d target=%d dist=%.0f ammo=%d reason=%s\n",
+						engine->GetPlayerUserId(m_pEdict), bestVehIdx, bestSpotDist, rpgAmmo, bestSpotDec.reason);
+				}
+				return true;
+			}
+		}
+	}
+
+	// Pass 2: Standard unspotted enemy vehicle RPG priority (existing path, extended to CVs/jeeps).
+	if (!rcbot_empires_grenadier_rpg_vehicle_priority.GetBool() || launcher == nullptr || rpgAmmo <= 0)
+		return false;
+	if (hasCloseInfantryThreat && closeThreatDist < EmpiresTankSpot::kCloseThreatSelfDefenseDist)
+		return false;
 	edict_t* best = nullptr;
 	QAngle bestAim;
 	float bestDist = 2600.0f;
@@ -1959,7 +2446,7 @@ bool CBotEmpires::handleEmpiresRocketVehicle()
 	{
 		edict_t* e = INDEXENT(index);
 		if (e == nullptr || e->IsFree() || e->GetClassName() == nullptr || e->GetUnknown() == nullptr ||
-			std::strcmp(e->GetClassName(), "emp_vehicle") != 0)
+			!IsEmpiresVehicleClassName(e->GetClassName()))
 			continue;
 		int vTeam = -1;
 		if (!readEmpiresEntityIntProperty(e, "m_iTeamNum", vTeam) || vTeam != enemyTeam || !EmpiresVehicleAlive(this, e))
@@ -1988,7 +2475,7 @@ bool CBotEmpires::handleEmpiresRocketVehicle()
 		m_commanderMove.retryAt = engine->Time() + 8.0f;
 		m_commanderMove.orderRearmAt = engine->Time() + 8.0f;
 	}
-	armEmpiresRocket(best, launcher, ammoType, bestAim, 0, rpgName);
+	armEmpiresRocket(best, launcher, rpgAmmoType, bestAim, 0, rpgName);
 	m_rpg.vehicleActive = true;
 	RCBOT_DIAG("[RCBOT2] rocket-vehicle armed userid=%d target=%d dist=%.0f health=%d ammo=%d\n",
 		engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(best), bestDist, m_turretAttack.rocketHealth,
@@ -3059,7 +3546,8 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 				Ray_t ray;
 				ray.Init(from, to);
 				CTraceFilterWorldOnly worldOnly;
-				enginetrace->TraceRay(ray, MASK_SHOT, &worldOnly, &hit);
+				// Visual spotting for indirect mortar fire (arcs over grates).
+				enginetrace->TraceRay(ray, static_cast<int>(EmpiresFireLine::kMaskSight), &worldOnly, &hit);
 				return hit.fraction > 0.97f;
 			};
 			const Vector centre(apcOrigin.x, apcOrigin.y, apcOrigin.z + 48.0f);
@@ -4622,5 +5110,7 @@ void EmpiresObjectiveLevelReset()
 {
 	for (TeamTurretThreat& t : s_teamTurretThreat)
 		t = TeamTurretThreat();
+	for (EmpiresTankSpot::HumanSpottedVehicleTable& st : s_humanSpottedVehicles)
+		st.Clear();
 	s_doorButtonClaims.clear();
 }

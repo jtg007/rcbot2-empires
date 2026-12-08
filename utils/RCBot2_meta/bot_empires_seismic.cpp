@@ -6,6 +6,7 @@
 
 #include "bot.h"
 #include "bot_empires.h"
+#include "bot_empires_fire_line.h"
 #include "bot_empires_internal.h"
 #include "bot_empires_seismic_logic.h"
 #include "bot_empires_world_snapshot.h"
@@ -92,7 +93,7 @@ bool SeismicLaneClear(edict_t* self, edict_t* target, const Vector& eye, const V
 	Ray_t ray;
 	ray.Init(eye, land);
 	trace_t tr;
-	enginetrace->TraceRay(ray, MASK_SHOT, &filter, &tr);
+	enginetrace->TraceRay(ray, static_cast<int>(EmpiresFireLine::kMaskEmpiresBullet), &filter, &tr);
 	if (tr.fraction >= 0.95f)
 		return true;
 	if (tr.m_pEnt != nullptr)

@@ -84,12 +84,13 @@
 #include <build_info.h>
 #include <sourcehook.h>
 
-void EmpiresRecordInfantryAmmoCall(edict_t* player);
+void EmpiresRecordInfantryAmmoCall(edict_t* player, int targetEntIdx = -1);
 void EmpiresHandleHumanChatCommand(edict_t* speaker, const char* text, bool teamOnly, bool squadChat); // bot_empires.cpp
 void EmpiresRecordHumanCommKickVote(edict_t* voter); // bot_empires.cpp
 void EmpiresRecordHumanHorn(edict_t* driver); // bot_empires_vehicle.cpp
 void EmpiresRecordHumanMedicCall(edict_t* player);
 void EmpiresRecordHumanRepairCall(edict_t* player);
+void EmpiresRecordHumanVehicleSpot(edict_t* spotter, int targetEntIdx, int menuId = 19);
 void EmpiresEngibotTickTickets(); // bot_empires_engibot.cpp
 void EmpiresEngibotFrame(); // bot_empires_engibot.cpp
 void EmpiresBotNamesFrame(); // bot_empires_build_request.cpp
@@ -1201,14 +1202,20 @@ void RCBotPluginMeta::Hook_ClientCommand(edict_t *pEntity)
 		CBotGlobals::getCurrentMod()->getBotType() == BOTTYPE_EMPIRES)
 	{
 		const char* menuId = args.Arg(1);
-		if (std::strcmp(menuId, "29") == 0 || std::strcmp(menuId, "14") == 0)
-			EmpiresRecordInfantryAmmoCall(pEntity);
+		if (std::strcmp(menuId, "29") == 0)
+			EmpiresRecordInfantryAmmoCall(pEntity, -1);
+		else if (std::strcmp(menuId, "14") == 0)
+			EmpiresRecordInfantryAmmoCall(pEntity, args.ArgC() >= 4 ? atoi(args.Arg(3)) : -1);
 		else if (std::strcmp(menuId, "31") == 0)
 			EmpiresRecordHumanMedicCall(pEntity);
 		else if (std::strcmp(menuId, "30") == 0 || std::strcmp(menuId, "32") == 0)
 		{
 			EmpiresRecordHumanRepairCall(pEntity);
 			EmpiresRecordHumanMedicCall(pEntity);
+		}
+		else if (std::strcmp(menuId, "19") == 0 || std::strcmp(menuId, "16") == 0 || std::strcmp(menuId, "18") == 0)
+		{
+			EmpiresRecordHumanVehicleSpot(pEntity, args.ArgC() >= 4 ? atoi(args.Arg(3)) : -1, atoi(menuId));
 		}
 	}
 

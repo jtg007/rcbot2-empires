@@ -12,6 +12,7 @@
 // side at once; repeated blocks escalate (stage 1: stand and crouch, stage 2: hand the fight back to
 // the old approach for a while), each with a stall-escalate line.
 #include "bot_empires.h"
+#include "bot_empires_fire_line.h"
 #include "in_buttons.h"
 #include "bot_empires_skirmish_logic.h"
 #include "bot_globals.h"
@@ -449,6 +450,16 @@ bool CBotEmpires::handleEmpiresSkirmish()
 			m_skirmish.progressAt = now;
 			m_skirmish.lastEnemyHp = enemyHpNow;
 		}
+		else if (seen && m_footCombat.fireLineBlockedSince >= 0.0f &&
+			EmpiresFireLine::ShouldBreakGrateStandoff(engine->Time() - m_footCombat.fireLineBlockedSince))
+		{
+			RCBOT_DIAG("[RCBOT2] stall-escalate who=skirmish stage=2 reason=fireline-blocked userid=%d secs=%.1f\n",
+				engine->GetPlayerUserId(m_pEdict), engine->Time() - m_footCombat.fireLineBlockedSince);
+			m_footCombat.fireLineBlockedSince = -1.0f;
+			m_skirmish.disabledUntil = now + 6.0f;
+			endEmpiresSkirmish("fireline-blocked");
+			return false;
+		}
 		else if (EmpiresSkirmishLogic::ShouldEscalateSkirmishNoProgress(now - m_skirmish.progressAt))
 		{
 			RCBOT_DIAG("[RCBOT2] stall-escalate who=skirmish stage=2 reason=no-progress userid=%d secs=%.1f\n",
@@ -524,7 +535,8 @@ bool CBotEmpires::handleEmpiresSkirmish()
 			gin.clusteredEnemies = clustered;
 			gin.enemyDuckedInCover = !seen && unseenAgo >= 0.35f && unseenAgo <= 2.2f;
 			gin.allyTooClose = allyClose;
-			if (EmpiresSkirmishLogic::ShouldThrowInfantryGrenade(gin))
+			if (EmpiresSkirmishLogic::ShouldThrowInfantryGrenade(gin) &&
+				empiresGrenadeLineClear(enemyPos, enemy))
 			{
 				m_infantryGrenade.weaponName = heName;
 				m_infantryGrenade.target = enemyPos;

@@ -50,3 +50,12 @@ not the active slot. Not yet determined: whether `+0x8f4` applies to constructio
   measured run `20261123-164922`, scout 1900 units from the target).
 - A single-frame IN_ATTACK right after drawing the binoculars does nothing (weapon still locked
   after deploy); repeated taps every 0.3 s spot within ~1 s.
+
+## Human target & vehicle spotting (`emp_menu_command 19`, 2026-12-08)
+
+- `CEmpPlayer::ClientCommand` (`0x66d200`) handles `"emp_menu_command"` (2.0 s per-player cooldown at `+0x1534`) with a 50-entry jump table (`0x9d8db0`):
+  - `ArgC == 4`: `emp_menu_command <id> <location> <ent_index>` resolves `UTIL_EntityByIndex(ent_index)`.
+  - `ArgC == 3` or `arg(3) == 0`: traces from eye along `EyeAngles + GetPunchAngle` up to `10000.0f` HU using mask `0x4600400b` (`MASK_SHOT | CONTENTS_GRATE`), stores `tr.endpos` for positional squad orders, and sets `ent_index = -1`.
+  - **`menuId == 19` (Spot Target, `0x672205`)**: rejects same-team targets; for `CEmpTank` (`IsVehicle()`, classnames `emp_vehicle`, `prop_vehicle_jeep`, `emp_nf_commander`, `emp_imp_commander`), calls `CEmpTank::SpottedByPlayer(pCaller, false)` (`0x696de0`) -> `CEmpDetectableComponent::SetSpotted(6.0f, pCaller)` (`0x6aeb10`), mirroring into networked `DT_EmpTank::m_VisibilityState = 3` (there is no `m_bSpotted` SendProp on `CEmpTank`). Scout binoculars pass `isBinoculars = true` (60.0 s).
+  - **Carcass quirk (`0x66d343`)**: `menuId == 19` still enters the vehicle branch when `!pTarget->IsAlive()`, so plugins must verify `DT_EmpTank::m_flTotalHealth > 0.0f` (`EmpiresVehicleAlive`).
+  - `menuId == 16` / `18` dispatch enemy Squad Attack Target orders (`GiveSquadOrder` type `3`, `!InSameTeam`).

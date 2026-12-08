@@ -619,8 +619,8 @@ constexpr float kBarracksEgressMaxDrop = 128.0f;
 constexpr float kBarracksEgressMaxRise = 40.0f;
 constexpr float kBarracksEgressMinNormalZ = 0.70f;
 constexpr float kBarracksEgressNavMaxDz = 48.0f;
-constexpr int kMaxBarracksEgressWaypoints = 4;
-constexpr int kMaxBarracksEgressCandidates = 16;
+constexpr int kMaxBarracksEgressWaypoints = 5;
+constexpr int kMaxBarracksEgressCandidates = 48;
 
 inline bool IsBarracksClassName(const char* className)
 {
@@ -765,16 +765,23 @@ inline int BuildBarracksEgressCandidates(const BarracksObb& obb,
 	};
 
 	// Direct single-leg candidates on all 4 OBB faces (bot-aligned + doorway-centered).
-	// Side 0: +X, Side 1: -X, Side 2: +Y, Side 3: -Y
-	addDirect(0, obb.maxX + margin, clampY);
-	addDirect(0, obb.maxX + margin, midY);
-	if (midY + 20.0f <= obb.maxY - insetY)
-		addDirect(0, obb.maxX + margin, midY + 20.0f);
-
-	addDirect(1, obb.minX - margin, clampY);
-	addDirect(1, obb.minX - margin, midY);
-	if (midY + 20.0f <= obb.maxY - insetY)
-		addDirect(1, obb.minX - margin, midY + 20.0f);
+	// Side 0: +X, Side 1: -X, Side 2: +Y, Side 3: -Y.
+	// Note: BE imp_barracks has a center door pillar at local y=[-10..+10] with double doors at
+	// y=[-85..-10] (center -48) and y=[+10..+85] (center +48), whereas NF nf_barracks has a single
+	// wide doorway at y=[-61..+100] (center +20; +48 is clear on both).
+	auto addDoorwayDirect = [&](int side, float extX)
+	{
+		addDirect(side, extX, clampY);
+		addDirect(side, extX, midY);
+		if (midY + 20.0f <= obb.maxY - insetY)
+			addDirect(side, extX, midY + 20.0f);
+		if (midY + 48.0f <= obb.maxY - insetY)
+			addDirect(side, extX, midY + 48.0f);
+		if (midY - 48.0f >= obb.minY + insetY)
+			addDirect(side, extX, midY - 48.0f);
+	};
+	addDoorwayDirect(0, obb.maxX + margin);
+	addDoorwayDirect(1, obb.minX - margin);
 
 	addDirect(2, clampX, obb.maxY + margin);
 	addDirect(2, midX, obb.maxY + margin);
@@ -782,35 +789,89 @@ inline int BuildBarracksEgressCandidates(const BarracksObb& obb,
 	addDirect(3, clampX, obb.minY - margin);
 	addDirect(3, midX, obb.minY - margin);
 
-	// Interior around-baffle dogleg candidates for full-size barracks (NF/BE interiors have
-	// entrance baffles around local x=+/-232, y=[-93..+131] between spawns and +/-X doors).
+	// Interior foyer-alignment & around-baffle dogleg candidates for full-size barracks.
+	// Verified against models_legacy_dir.vpk:
+	//   NF nf_barracks.phy:  baffles x=+/-232 y=[-93..+131], outer walls y=[-234..+272], doors x=+/-328 y=[-61..+100].
+	//   BE imp_barracks.phy: baffles x=-211 y=[-88..+88] & x=+182 y=[-84..+44], bunks x=[-115..+87] y=+/-110..200,
+	//                        divider x=+69 y=+/-60..192, outer walls y=+/-192, doors x=+/-357 y=[-85..-10] & [+10..+85].
 	if (spanX >= 700.0f && spanY >= 500.0f)
 	{
-		const float laneYs[2] = { midY + 168.0f, midY - 156.0f };
-		const float doorY = (midY + 20.0f <= obb.maxY - insetY) ? (midY + 20.0f) : midY;
+		const float laneYs[4] = { midY + 168.0f, midY - 156.0f, midY + 136.0f, midY - 136.0f };
+		auto addDogleg = [&](int side, const Point3D* pts, int n)
+		{
+			if (count >= kMaxBarracksEgressCandidates || n <= 0 || n > kMaxBarracksEgressWaypoints)
+				return;
+			BarracksEgressCandidate& c = outCandidates[count++];
+			c = BarracksEgressCandidate{};
+			c.sideIndex = side;
+			c.isDogleg = true;
+			c.waypointCount = n;
+			for (int i = 0; i < n; ++i)
+				c.waypoints[i] = pts[i];
+		};
+
 		for (int dirSign = 1; dirSign >= -1; dirSign -= 2)
 		{
 			const int side = dirSign > 0 ? 0 : 1;
-			const float foyerX = midX + static_cast<float>(dirSign) * 276.0f;
+			// local x = +/-260 lies cleanly in the foyer between baffle (<=236) and outer door (>=320) on both NF and BE.
+			const float foyerX = midX + static_cast<float>(dirSign) * 260.0f;
 			const float extX = dirSign > 0 ? (obb.maxX + margin) : (obb.minX - margin);
-			for (float laneY : laneYs)
+			const float doorPosY = (midY + 48.0f <= obb.maxY - insetY) ? (midY + 48.0f) : midY;
+			const float doorNegY = (midY - 48.0f >= obb.minY + insetY) ? (midY - 48.0f) : midY;
+			const float doorNfY = (midY + 20.0f <= obb.maxY - insetY) ? (midY + 20.0f) : midY;
+
+			// 2-leg foyer alignment for bots already past the baffle (or lined up laterally with the door).
+			const float foyerDoorYs[2] = { doorPosY, doorNegY };
+			for (float dy : foyerDoorYs)
 			{
-				if (count >= kMaxBarracksEgressCandidates)
-					break;
-				if (laneY <= obb.minY + 48.0f || laneY >= obb.maxY - 48.0f)
+				Point3D pts[2];
+				pts[0] = toWorld(clampX, dy, botFloorZ);
+				pts[1] = toWorld(extX, dy, botFloorZ);
+				if (std::fabs(ly - dy) > 16.0f)
+					addDogleg(side, pts, 2);
+				Point3D fpts[2];
+				fpts[0] = toWorld(foyerX, dy, botFloorZ);
+				fpts[1] = toWorld(extX, dy, botFloorZ);
+				if (std::fabs(lx - foyerX) > 20.0f || std::fabs(ly - dy) > 16.0f)
+					addDogleg(side, fpts, 2);
+			}
+
+			// Around-baffle doglegs:
+			// (a) direct side-step from clamped roomX (NF spawns and BE near-baffle spawns such as emp_coast #29),
+			// (b) center-aisle walk to roomX = midX +/- 148 first (clears BE bunk beds & divider from center room).
+			const float roomXClamped = (std::max)(midX - 165.0f, (std::min)(midX + 165.0f, lx));
+			const float roomXAisle = midX + static_cast<float>(dirSign) * 148.0f;
+			for (int li = 0; li < 4; ++li)
+			{
+				const float laneY = laneYs[li];
+				if (laneY <= obb.minY + 32.0f || laneY >= obb.maxY - 32.0f)
 					continue;
-				BarracksEgressCandidate& c = outCandidates[count++];
-				c = BarracksEgressCandidate{};
-				c.sideIndex = side;
-				c.isDogleg = true;
-				int wn = 0;
-				const float roomX = (std::max)(midX - 165.0f, (std::min)(midX + 165.0f, lx));
-				if (std::fabs(ly - laneY) > 28.0f || std::fabs(lx - roomX) > 28.0f)
-					c.waypoints[wn++] = toWorld(roomX, laneY, botFloorZ);
-				c.waypoints[wn++] = toWorld(foyerX, laneY, botFloorZ);
-				c.waypoints[wn++] = toWorld(foyerX, doorY, botFloorZ);
-				c.waypoints[wn++] = toWorld(extX, doorY, botFloorZ);
-				c.waypointCount = wn;
+				// +Y lanes pair with +48 (clear on BOTH NF and BE); -Y lanes pair with -48 (BE) or +20 (NF).
+				const float doorY = (laneY >= midY) ? doorPosY : ((li == 1) ? doorNfY : doorNegY);
+
+				{
+					Point3D pts[kMaxBarracksEgressWaypoints];
+					int wn = 0;
+					if (std::fabs(ly - laneY) > 24.0f || std::fabs(lx - roomXClamped) > 24.0f)
+						pts[wn++] = toWorld(roomXClamped, laneY, botFloorZ);
+					pts[wn++] = toWorld(foyerX, laneY, botFloorZ);
+					pts[wn++] = toWorld(foyerX, doorY, botFloorZ);
+					pts[wn++] = toWorld(extX, doorY, botFloorZ);
+					addDogleg(side, pts, wn);
+				}
+
+				if (std::fabs(lx - roomXAisle) > 4.0f && std::fabs(roomXAisle - roomXClamped) > 12.0f)
+				{
+					Point3D pts[kMaxBarracksEgressWaypoints];
+					int wn = 0;
+					pts[wn++] = toWorld(roomXAisle, clampY, botFloorZ);
+					if (std::fabs(clampY - laneY) > 20.0f)
+						pts[wn++] = toWorld(roomXAisle, laneY, botFloorZ);
+					pts[wn++] = toWorld(foyerX, laneY, botFloorZ);
+					pts[wn++] = toWorld(foyerX, doorY, botFloorZ);
+					pts[wn++] = toWorld(extX, doorY, botFloorZ);
+					addDogleg(side, pts, wn);
+				}
 			}
 		}
 	}
@@ -860,6 +921,38 @@ inline BarracksEgressResult SelectBestBarracksEgress(const BarracksObb& obb,
 	BarracksEgressCandidate candidates[kMaxBarracksEgressCandidates];
 	const int candCount = BuildBarracksEgressCandidates(obb, botX, botY, botFloorZ, candidates, egressMargin);
 
+	// Deduplicate external anchor probes across candidates sharing the same doorway anchor.
+	struct CachedAnchorProbe
+	{
+		float x = 0.0f;
+		float y = 0.0f;
+		BarracksEgressAnchorProbe probe{};
+	};
+	constexpr int kMaxCachedAnchors = 24;
+	CachedAnchorProbe probeCache[kMaxCachedAnchors]{};
+	int probeCacheCount = 0;
+	BarracksEgressAnchorProbe overflowProbe{};
+	auto probeAnchorCached = [&](float ax, float ay) -> const BarracksEgressAnchorProbe&
+	{
+		for (int i = 0; i < probeCacheCount; ++i)
+		{
+			const float dx = probeCache[i].x - ax;
+			const float dy = probeCache[i].y - ay;
+			if (dx * dx + dy * dy < 1.0f)
+				return probeCache[i].probe;
+		}
+		if (probeCacheCount < kMaxCachedAnchors)
+		{
+			CachedAnchorProbe& entry = probeCache[probeCacheCount++];
+			entry.x = ax;
+			entry.y = ay;
+			entry.probe = probeAnchorFn(ax, ay, botFloorZ);
+			return entry.probe;
+		}
+		overflowProbe = probeAnchorFn(ax, ay, botFloorZ);
+		return overflowProbe;
+	};
+
 	float bestScore = -1.0e30f;
 	for (int ci = 0; ci < candCount; ++ci)
 	{
@@ -867,7 +960,7 @@ inline BarracksEgressResult SelectBestBarracksEgress(const BarracksObb& obb,
 		if (cand.waypointCount <= 0 || cand.waypointCount > kMaxBarracksEgressWaypoints)
 			continue;
 		const Point3D& rawAnchor = cand.waypoints[cand.waypointCount - 1];
-		const BarracksEgressAnchorProbe ap = probeAnchorFn(rawAnchor.x, rawAnchor.y, botFloorZ);
+		const BarracksEgressAnchorProbe& ap = probeAnchorCached(rawAnchor.x, rawAnchor.y);
 
 		if (ap.groundStartSolid || !ap.groundHit || ap.groundHitSky || ap.inWater)
 			continue;

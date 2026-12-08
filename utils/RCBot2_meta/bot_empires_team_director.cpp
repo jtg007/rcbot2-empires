@@ -88,6 +88,9 @@ struct TeamState
 	std::unordered_map<int, ResourcePushScout> resourceProgress;
 	std::unordered_map<int, float> pushAvoid;   // flag/resource entity -> avoided until
 	int lastRole[kMaxClients] = {};
+	int squadLane[kMaxClients] = {};            // P1-b: persistent pure-bot squad -> FLANK_A/B/C binding
+	float squadLaneSince[kMaxClients] = {};     // game time squad bound to current lane (hysteresis)
+	int engLane[kMaxClients] = {};              // P1-b: persistent lane for squadless field engineers
 	VehicleGrace vfGrace;      // rcbot_empires_vehicle_vf_grace, once per map
 	int lastGoalEntity[kMaxClients] = {};      // flank diagnostic: last logged goal entity (-2 = none)
 	DeathMemory deaths;        // TODO 8.1 hot zones
@@ -1640,6 +1643,10 @@ void CBotEmpires::tickTeamDirector()
 	bool locked[kMaxClients];
 	int squads[kMaxClients];
 	int count = 0;
+	int engClients[kMaxClients];
+	int engSquads[kMaxClients];
+	int engCount = 0;
+	bool activeBotSquad[kMaxClients] = {};
 	for (int i = 1; i <= gpGlobals->maxClients && i < kMaxClients; ++i)
 	{
 		board.role[i] = ROLE_NONE;
@@ -1654,16 +1661,19 @@ void CBotEmpires::tickTeamDirector()
 		if (bot == nullptr)
 			continue;
 		const CBotEmpires* emp = static_cast<const CBotEmpires*>(bot);
-		if (emp->m_commanderEntry.stage != 0 || emp->m_commanderBuild.stage != 0 ||
-			emp->m_vehicle.stage != EmpiresVehicleStage::NONE ||
-			EmpiresLawlietIsCrew(team, i))
+		int squad = 0;
+		const int botSquad = readEmpiresIntProperty(e, "m_iSquad", squad) ? squad : 0;
+		const bool isCommanderOrLawliet = emp->m_commanderEntry.stage != 0 || emp->m_commanderBuild.stage != 0 ||
+			EmpiresLawlietIsCrew(team, i);
+		if (!isCommanderOrLawliet && botSquad > 0 && botSquad < kMaxClients)
+			activeBotSquad[botSquad] = true;
+		if (isCommanderOrLawliet || emp->m_vehicle.stage != EmpiresVehicleStage::NONE)
 			continue;
 		int classId = -1;
 		bool desired = false, desiredKnown = false;
 		const char* classProperty = nullptr;
-		if ((readEmpiresClass(e, classId, desired, desiredKnown, classProperty) && classId == EMP_CLASS_ENGINEER) ||
-			emp->empiresPlannedClass() == EMP_CLASS_ENGINEER)
-			continue;
+		const bool isEngineer = (readEmpiresClass(e, classId, desired, desiredKnown, classProperty) && classId == EMP_CLASS_ENGINEER) ||
+			emp->empiresPlannedClass() == EMP_CLASS_ENGINEER;
 		if (!info->IsDead() && EmpiresVehiclePlayerVehicle(this, e) >= 0)
 			continue;
 		int order = 0;
@@ -1672,9 +1682,17 @@ void CBotEmpires::tickTeamDirector()
 		if (emp->hasActiveHumanCommanderOrder() || emp->hasActiveEmpiresMoveAnchor() ||
 			emp->isFollowingHumanSquadLeader())
 			continue; // Wave 2: Move-anchor hold and human-squadleader followers are hands-off for TeamDirector
+		if (isEngineer)
+		{
+			// P1-b: Engineers keep ROLE_NONE / goal=-1 so TeamDirector never hijacks build/repair,
+			// but still receive board.flank[i] for lane-escort, lane-barracks-walk, and lane spawns.
+			engClients[engCount] = i;
+			engSquads[engCount] = botSquad;
+			++engCount;
+			continue;
+		}
 		clients[count] = i;
-		int squad = 0;
-		squads[count] = readEmpiresIntProperty(e, "m_iSquad", squad) ? squad : 0;
+		squads[count] = botSquad;
 		prev[count] = state.lastRole[i];
 		locked[count] = state.lastRole[i] != ROLE_NONE && now - state.roleSince[i] < kRoleMinSeconds;
 		++count;
@@ -1696,24 +1714,12 @@ void CBotEmpires::tickTeamDirector()
 			humanLed[squad] = true;
 	}
 	int distinctBotSquads = 0;
-	bool seenBotSquad[kMaxClients] = {};
-	int botSquadRank[kMaxClients];
-	for (int s = 0; s < kMaxClients; ++s)
-		botSquadRank[s] = -1;
-	for (int k = 0; k < count; ++k)
+	for (int sq = 1; sq < kMaxClients; ++sq)
 	{
-		const int sq = squads[k];
-		if (sq > 0 && sq < kMaxClients && !humanLed[sq] && !seenBotSquad[sq])
-		{
-			seenBotSquad[sq] = true;
+		if (humanLed[sq])
+			activeBotSquad[sq] = false;
+		if (activeBotSquad[sq])
 			++distinctBotSquads;
-		}
-	}
-	{
-		int nextRank = 0;
-		for (int sq = 1; sq < kMaxClients; ++sq)
-			if (seenBotSquad[sq])
-				botSquadRank[sq] = nextRank++;
 	}
 	auto flankOf = [&](const Vector& spot)
 	{
@@ -1730,23 +1736,97 @@ void CBotEmpires::tickTeamDirector()
 		const float p[3] = { spot.x, spot.y, spot.z };
 		return AxisFraction2D(h, en, p);
 	};
-	// TODO 32 (user 29.11.): lanes from the map on every map, one lane per bot squad (2 or 3).
+	// TODO 32 / P1-b: lanes come from the map (resource points + capture points), one lane per
+	// pure-bot squad (2 or 3). Counting active team squads across combat + engineer + vehicle bots
+	// prevents laneMode from flickering off whenever infantry temporarily board vehicles.
 	const bool mapLanes = rcbot_empires_lane_map.GetBool() && rcbot_empires_squad_flanks.GetBool() &&
-		homeKnown && enemyCvKnown && count >= kFlankMinFree;
+		homeKnown && enemyCvKnown && ((count + engCount) >= kFlankMinFree || distinctBotSquads >= 2);
 	board.laneCount = 0;
 	if (mapLanes)
 	{
 		int sidePoints[4] = {};
 		for (const Candidate& r : resources)
-			++sidePoints[flankOf(r.spot)];
+			sidePoints[flankOf(r.spot)] += 2;
+		for (const CEmpiresMod::CapturePointObservation& cp : mod->getCapturePoints())
+		{
+			if (!cp.originKnown || cp.entityIndex <= 0 || !EmpiresCapturePointOnMesh(cp))
+				continue;
+			const Vector cpSpot = cp.groundApproachKnown ? cp.groundApproachOrigin : cp.origin;
+			const int side = flankOf(cpSpot);
+			if (side >= FLANK_A && side <= FLANK_C)
+				sidePoints[side] += 1;
+		}
 		board.laneCount = PickMapLanes(sidePoints, distinctBotSquads, board.lanes);
 		board.flanks = board.laneCount >= 2;
 	}
 	else
-		board.flanks = FlanksActive(rcbot_empires_squad_flanks.GetBool(), count, distinctBotSquads) && homeKnown && enemyCvKnown;
-	const bool threeLanes = mapLanes ? board.laneCount >= 2 :
-		ThreeLanesActive(rcbot_empires_squad_flanks.GetBool(), count, distinctBotSquads) && homeKnown && enemyCvKnown;
-	// TODO 32 build-up: every lane its refinery and the forward barracks before the push (own half only).
+		board.flanks = FlanksActive(rcbot_empires_squad_flanks.GetBool(), count + engCount, distinctBotSquads) && homeKnown && enemyCvKnown;
+	const bool threeLanes = mapLanes ? board.laneCount >= 3 :
+		ThreeLanesActive(rcbot_empires_squad_flanks.GetBool(), count + engCount, distinctBotSquads) && homeKnown && enemyCvKnown;
+	// Persistent squad-to-lane binding with hysteresis so squads keep Flank A / Flank B cleanly.
+	if (board.flanks)
+	{
+		int activeLanes[3] = {};
+		int activeLaneCount = 0;
+		if (mapLanes && board.laneCount >= 2)
+		{
+			activeLaneCount = board.laneCount;
+			for (int l = 0; l < activeLaneCount; ++l)
+				activeLanes[l] = board.lanes[l];
+		}
+		else
+		{
+			activeLanes[0] = FLANK_A;
+			activeLanes[1] = FLANK_B;
+			activeLaneCount = threeLanes ? 3 : 2;
+			if (threeLanes)
+				activeLanes[2] = FLANK_C;
+		}
+		AssignSquadLanesWithHysteresis(activeBotSquad, humanLed, activeLanes, activeLaneCount, now,
+			state.squadLane, state.squadLaneSince);
+		// Assign field engineers to their squad's lane (or balance squadless engineers across active lanes).
+		int engPerLane[4] = {};
+		for (int k = 0; k < engCount; ++k)
+		{
+			const int ei = engClients[k];
+			const int sq = engSquads[k];
+			if (sq > 0 && sq < kMaxClients && !humanLed[sq] && state.squadLane[sq] >= FLANK_A && state.squadLane[sq] <= FLANK_C)
+			{
+				board.flank[ei] = state.squadLane[sq];
+				state.engLane[ei] = state.squadLane[sq];
+				++engPerLane[board.flank[ei]];
+			}
+		}
+		for (int k = 0; k < engCount; ++k)
+		{
+			const int ei = engClients[k];
+			if (board.flank[ei] != FLANK_NONE)
+				continue;
+			bool prevValid = false;
+			for (int l = 0; l < activeLaneCount; ++l)
+				if (state.engLane[ei] == activeLanes[l])
+					prevValid = true;
+			int chosen = prevValid ? state.engLane[ei] : activeLanes[0];
+			if (!prevValid)
+			{
+				for (int l = 1; l < activeLaneCount; ++l)
+					if (engPerLane[activeLanes[l]] < engPerLane[chosen])
+						chosen = activeLanes[l];
+			}
+			board.flank[ei] = chosen;
+			state.engLane[ei] = chosen;
+			++engPerLane[chosen];
+		}
+	}
+	else
+	{
+		for (int sq = 1; sq < kMaxClients; ++sq)
+		{
+			state.squadLane[sq] = FLANK_NONE;
+			state.squadLaneSince[sq] = 0.0f;
+		}
+	}
+	// TODO 32 build-up: every lane its outer refinery and the forward barracks before the push (own half only).
 	board.buildup = false;
 	if (mapLanes && board.laneCount >= 2 && rcbot_empires_buildup_phase.GetBool())
 	{
@@ -1756,7 +1836,8 @@ void CBotEmpires::tickTeamDirector()
 			const int lane = board.lanes[l];
 			bool served = false;
 			for (const Candidate& r : ownForward)
-				served = served || (std::strcmp(r.kind, "own-refinery") == 0 && flankOf(r.spot) == lane);
+				served = served || (std::strcmp(r.kind, "own-refinery") == 0 && flankOf(r.spot) == lane &&
+					axisFraction(r.spot) >= kLaneRefineryMinFraction && Dist2D(r.spot, home) >= kLaneRefineryMinDist);
 			if (!served)
 			{
 				// No free point left on the own half of this lane: nothing to build there.
@@ -1861,8 +1942,19 @@ void CBotEmpires::tickTeamDirector()
 			for (const Vector& ref : refineries)
 				if (Dist2D(ref, r.spot) < 300.0f)
 					taken = true;
-			const float score = front ? ResourcePushScore(Dist2D(r.spot, home), Dist2D(r.spot, enemyCv)) :
-				(homeKnown ? Dist2D(r.spot, home) : 0.0f);
+			const float dHome = Dist2D(r.spot, home);
+			const float dEnemy = Dist2D(r.spot, enemyCv);
+			float score = front ? ResourcePushScore(dHome, dEnemy) :
+				(homeKnown ? dHome : 0.0f);
+			// P1-b: on active outer flanks (A/B), allow own-half expansion points with FrontShare >= 0.20
+			// (e.g. emp_coast south lane at 0.34) as lower-ranked fallback so the flank keeps an objective.
+			if (front && score < 0.0f && board.flanks && dHome >= kLaneRefineryMinDist)
+			{
+				const int rSide = flankOf(r.spot);
+				const float share = FrontShare(dHome, dEnemy);
+				if ((rSide == FLANK_A || rSide == FLANK_B) && share >= kLaneOwnHalfResourceMinShare)
+					score = 1.0f + (0.55f - share);
+			}
 			Vector spot;
 			const float standoff = (std::max)(250.0f, rcbot_empires_ref_standoff.GetFloat());
 			if (!taken && score >= 0.0f && ApproachSpot(r.spot, homeKnown, home, standoff, spot) && reachable(spot))
@@ -1962,13 +2054,118 @@ void CBotEmpires::tickTeamDirector()
 			push.push_back({ s.entity, Vector(s.pos[0], s.pos[1], s.pos[2]), s.kind, s.sortKey });
 		}
 	}
+	const bool isEndgameOnly = !board.buildup && push.size() == 1 &&
+		(std::strcmp(push[0].kind, "enemy-cv") == 0 || std::strcmp(push[0].kind, "enemy-base") == 0);
+	// P1-b: Maintain spatial flank separation across active lanes whenever non-endgame objectives
+	// exist. If one active lane temporarily has no push candidate (e.g. its own-half node was just
+	// built or pushAvoid'd), synthesize a walkable corridor advance/staging point on that lane so
+	// its squad holds its own coast/flank instead of collapsing onto the opposite side.
+	if (board.flanks && board.laneCount >= 2 && !isEndgameOnly && homeKnown && enemyCvKnown)
+	{
+		const float hArr[3] = { home.x, home.y, home.z };
+		const float eArr[3] = { enemyCv.x, enemyCv.y, enemyCv.z };
+		const bool flip = (eArr[0] < hArr[0]) || (eArr[0] == hArr[0] && eArr[1] < hArr[1]);
+		const float* const base0 = flip ? eArr : hArr;
+		const float* const base1 = flip ? hArr : eArr;
+		const float ax = base1[0] - base0[0];
+		const float ay = base1[1] - base0[1];
+		const float axisLen = std::sqrt(ax * ax + ay * ay);
+		for (int l = 0; l < board.laneCount; ++l)
+		{
+			const int lane = board.lanes[l];
+			bool hasOnLane = false;
+			for (const Candidate& c : push)
+				if (flankOf(c.spot) == lane)
+				{
+					hasOnLane = true;
+					break;
+				}
+			if (hasOnLane)
+				continue;
+			// Estimate this lane's natural lateral corridor distance from the map's own points on `lane`.
+			float latSum = 0.0f;
+			int latCnt = 0;
+			if (axisLen > 1.0f)
+			{
+				for (const Candidate& r : resources)
+				{
+					if (flankOf(r.spot) != lane)
+						continue;
+					const float lat = std::fabs((ax * (r.spot.y - base0[1]) - ay * (r.spot.x - base0[0])) / axisLen);
+					latSum += lat;
+					++latCnt;
+				}
+			}
+			const float latMag = latCnt > 0 ? (std::max)(1600.0f, (std::min)(6000.0f, latSum / static_cast<float>(latCnt))) : 2500.0f;
+			Vector laneSpot;
+			bool foundSpot = false;
+			static const float kLaneFracsBuildup[] = { 0.46f, 0.40f, 0.52f, 0.32f };
+			static const float kLaneFracsPush[] = { 0.54f, 0.48f, 0.62f, 0.40f };
+			const float* fracs = board.buildup ? kLaneFracsBuildup : kLaneFracsPush;
+			for (float snapR : { 700.0f, 1600.0f })
+			{
+				for (int fi = 0; fi < 4 && !foundSpot; ++fi)
+				{
+					float raw[3] = {};
+					if (!ComputeLaneCorridorPoint(hArr, eArr, lane, latMag, fracs[fi], raw))
+						continue;
+					Vector onMesh;
+					if (!SnapToMesh(Vector(raw[0], raw[1], raw[2]), snapR, onMesh) || !reachable(onMesh))
+						continue;
+					if (flankOf(onMesh) != lane)
+						continue;
+					const float f = axisFraction(onMesh);
+					if (f < 0.20f || (board.buildup && f > kLaneOwnHalfFraction))
+						continue;
+					laneSpot = onMesh;
+					foundSpot = true;
+				}
+				if (foundSpot)
+					break;
+			}
+			if (!foundSpot)
+			{
+				// Fallback to the furthest reachable resource or own building along this lane corridor.
+				float bestFrac = -1.0f;
+				auto tryAnchor = [&](const Vector& anchor) {
+					if (flankOf(anchor) != lane)
+						return;
+					const float f = axisFraction(anchor);
+					if (f < 0.15f || (board.buildup && f > kLaneOwnHalfFraction))
+						return;
+					Vector spot;
+					if (f > bestFrac && ApproachSpot(anchor, homeKnown, home, 350.0f, spot) &&
+						reachable(spot) && flankOf(spot) == lane)
+					{
+						bestFrac = f;
+						laneSpot = spot;
+						foundSpot = true;
+					}
+				};
+				for (const Candidate& r : resources)
+					tryAnchor(r.spot);
+				for (const Candidate& o : ownForward)
+					tryAnchor(o.spot);
+			}
+			if (foundSpot)
+				push.push_back({ -1, laneSpot, board.buildup ? "buildup-rally" : "lane-advance",
+					200000.0f + static_cast<float>(l) });
+		}
+	}
 	std::sort(push.begin(), push.end(), [](const Candidate& a, const Candidate& b) { return a.sortKey < b.sortKey; });
 	{
 		std::vector<int> sides;
+		std::vector<PushCandidateSummary> summaries;
+		sides.reserve(push.size());
+		summaries.reserve(push.size());
 		for (const Candidate& c : push)
+		{
 			sides.push_back(flankOf(c.spot));
+			summaries.push_back({ c.entity, { c.spot.x, c.spot.y, c.spot.z }, c.kind, c.sortKey });
+		}
 		int pick[kMaxGoals];
-		board.pushCount = PickFlankGoals(sides.data(), static_cast<int>(push.size()), board.flanks, pick, threeLanes);
+		board.pushCount = PickSeparatedFlankGoals(summaries.data(), sides.data(), static_cast<int>(push.size()),
+			board.flanks, threeLanes, kFlankMinGoalSeparation, pick);
 		for (int g = 0; g < board.pushCount; ++g)
 		{
 			const Candidate& c = push[pick[g]];
@@ -2004,10 +2201,17 @@ void CBotEmpires::tickTeamDirector()
 	}
 	{
 		std::vector<int> sides;
+		std::vector<PushCandidateSummary> summaries;
+		sides.reserve(holdEligible.size());
+		summaries.reserve(holdEligible.size());
 		for (const Candidate& c : holdEligible)
+		{
 			sides.push_back(flankOf(c.spot));
+			summaries.push_back({ c.entity, { c.spot.x, c.spot.y, c.spot.z }, c.kind, c.sortKey });
+		}
 		int pick[kMaxGoals];
-		board.holdCount = PickFlankGoals(sides.data(), static_cast<int>(holdEligible.size()), board.flanks, pick, threeLanes);
+		board.holdCount = PickSeparatedFlankGoals(summaries.data(), sides.data(), static_cast<int>(holdEligible.size()),
+			board.flanks, threeLanes, kFlankMinGoalSeparation, pick);
 		for (int g = 0; g < board.holdCount; ++g)
 		{
 			const Candidate& c = holdEligible[pick[g]];
@@ -2035,18 +2239,16 @@ void CBotEmpires::tickTeamDirector()
 	board.split = ApplyGoalAvailabilityToSplit(board.split, board.pushCount, board.holdCount, board.allDefend, count);
 	int roles[kMaxClients];
 	AssignRoles(prev, locked, count, board.split, roles);
-	// TODO 39: Precompute each bot's lane via dense bot-squad rank so human-led Alpha or sparse
-	// squad IDs distribute evenly across all active lanes, and keep ROLE_HOLD on lanes that actually
+	// TODO 39 / P1-b: Use persistent squad-to-lane bindings with hysteresis so squads keep
+	// Flank A / Flank B cleanly without mid-match flipping, and keep ROLE_HOLD on lanes that actually
 	// have a hold objective instead of pulling another lane's squad across the map.
 	int botFlanks[kMaxClients] = {};
 	for (int k = 0; k < count; ++k)
 	{
 		const int squad = squads[k];
 		const bool squadHumanLed = squad > 0 && squad < kMaxClients && humanLed[squad];
-		const int rank = (squad > 0 && squad < kMaxClients) ? botSquadRank[squad] : -1;
-		botFlanks[k] = !board.flanks ? FLANK_NONE :
-			(mapLanes ? SquadMapLaneByRank(rank, squadHumanLed, board.lanes, board.laneCount) :
-			 (rank >= 0 ? SquadFlank(rank + 1, squadHumanLed, threeLanes) : FLANK_NONE));
+		botFlanks[k] = (!board.flanks || squad <= 0 || squad >= kMaxClients || squadHumanLed)
+			? FLANK_NONE : state.squadLane[squad];
 		roles[k] = ResolveLaneHoldRole(roles[k], botFlanks[k],
 			board.holdSide, board.holdCount, board.pushSide, board.pushCount, alertHold);
 	}
@@ -2096,8 +2298,8 @@ void CBotEmpires::tickTeamDirector()
 			}
 			else
 			{
-				const int side = FlankGoal(board.pushSide, board.pushCount, board.flank[i]);
-				board.goal[i] = side >= 0 ? side : PickLeastPopulatedGoal(pushGoalCounts, board.pushCount);
+				board.goal[i] = SelectGoalForFlank(board.flank[i], board.pushSide, board.pushCount,
+					pushGoalCounts, isEndgameOnly);
 				if (pureBotSquad)
 					squadPushGoal[squad] = board.goal[i];
 			}
@@ -2112,9 +2314,8 @@ void CBotEmpires::tickTeamDirector()
 			}
 			else
 			{
-				const int side = FlankGoal(board.holdSide, board.holdCount, board.flank[i]);
 				board.goal[i] = alertHold >= 0 ? alertHold :
-					(side >= 0 ? side : PickLeastPopulatedGoal(holdGoalCounts, board.holdCount));
+					SelectGoalForFlank(board.flank[i], board.holdSide, board.holdCount, holdGoalCounts, false);
 				if (pureBotSquad)
 					squadHoldGoal[squad] = board.goal[i];
 			}
@@ -2273,18 +2474,30 @@ void CBotEmpires::tickTeamDirector()
 		board.holdCount > 0 ? FlankName(board.holdSide[0]) : "",
 		board.holdCount > 1 ? FlankName(board.holdSide[1]) : "",
 		board.holdCount > 2 ? FlankName(board.holdSide[2]) : "");
-	snprintf(sig, sizeof(sig), "%s|%s|%s|%d|%d/%d/%d|%d|%s", PhaseName(board.phase), pushText, holdText, board.alert.entity,
-		board.split.push, board.split.hold, board.split.defense, board.flanks ? 1 : 0, sideText);
+	int flankBotCounts[4] = {};
+	for (int i = 1; i < kMaxClients; ++i)
+		if (board.flank[i] >= FLANK_A && board.flank[i] <= FLANK_C)
+			++flankBotCounts[board.flank[i]];
+	char laneText[8] = "-";
+	if (board.laneCount > 0)
+	{
+		size_t lu = 0;
+		for (int l = 0; l < board.laneCount && lu + 1 < sizeof(laneText); ++l)
+			lu += snprintf(laneText + lu, sizeof(laneText) - lu, "%s", FlankName(board.lanes[l]));
+	}
+	snprintf(sig, sizeof(sig), "%s|%s|%s|%d|%d/%d/%d|%d|%s|%s", PhaseName(board.phase), pushText, holdText, board.alert.entity,
+		board.split.push, board.split.hold, board.split.defense, board.flanks ? 1 : 0, sideText, laneText);
 	if (state.lastSignature != sig || now >= state.nextLog)
 	{
 		state.lastSignature = sig;
 		state.nextLog = now + kLogEvery;
-		RCBOT_DIAG("[RCBOT2] team-director team=%d phase=%s push=%s hold=%s alert=%s:%d reason=%s override=%d alert-hold=%d stabilize=%s roles=%d/%d/%d free=%d bots=%d tickets=%.0f/%.0f known=%d flanks=%d sides=%s\n",
+		RCBOT_DIAG("[RCBOT2] team-director team=%d phase=%s push=%s hold=%s alert=%s:%d reason=%s override=%d alert-hold=%d stabilize=%s roles=%d/%d/%d free=%d bots=%d tickets=%.0f/%.0f known=%d flanks=%d sides=%s lanes=%s flank_bots=%d/%d/%d\n",
 			team, PhaseName(board.phase), pushText, holdText, board.alert.kind, board.alert.entity, board.alertReason,
 			alertOverride, alertHold,
 			board.phase == PHASE_STABILIZE ? state.stabilization.reason : "-", board.split.push, board.split.hold,
 			board.split.defense, count, teamBots, board.tickets, board.ticketsMax, board.ticketsKnown ? 1 : 0,
-			board.flanks ? 1 : 0, sideText);
+			board.flanks ? 1 : 0, sideText, laneText,
+			flankBotCounts[FLANK_A], flankBotCounts[FLANK_B], flankBotCounts[FLANK_C]);
 		if (fair)
 		{
 			// sources since the last line: report=bot sight report, then IntelSource 1..4

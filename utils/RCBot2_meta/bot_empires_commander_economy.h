@@ -380,12 +380,17 @@ inline float RefineryScore(float income, float distance, bool enemySide)
 	return RefineryScore(income, distance) * (enemySide ? 0.5f : 1.0f);
 }
 
-// TODO 25 / Wave 1 lane build-out: each squad lane (team director flanks A/B/C) gets its refineries from
-// its own engineer and at most one forward barracks at ~45-50 % of the base-to-base distance, never past
-// the middle. AxisFraction: 0 at the own CV, 1 at the enemy CV, projected on the base axis.
+// TODO 25 / Wave 1 / P1-b lane build-out: each squad lane (team director flanks A/B/C) gets its
+// outer refinery first and then exactly one supporting forward barracks at ~35-55 % of the base-to-base
+// advance axis (preferring proximity to that lane's own refinery), without starving home-base Radar/VF
+// bootstrap (MATCH_FLOW.md R1-R5). AxisFraction: 0 at the own CV, 1 at the enemy CV.
 constexpr float kLaneBarracksMinFraction = 0.35f;
-constexpr float kLaneBarracksMaxFraction = 0.52f;
+constexpr float kLaneBarracksMaxFraction = 0.55f;
 constexpr float kLaneBarracksTargetFraction = 0.475f;
+constexpr float kLaneRefineryOuterFraction = 0.15f;
+constexpr float kLaneRefineryOuterMinDist = 2200.0f;
+constexpr float kLaneBarracksNearRefineryDist = 2400.0f;
+constexpr float kVehicleRolloutMinRes = 250.0f; // MATCH_FLOW.md min_vehicle_res
 inline float AxisFraction(float hx, float hy, float ex, float ey, float px, float py)
 {
 	const float ax = ex - hx, ay = ey - hy;
@@ -397,6 +402,30 @@ inline float AxisFraction(float hx, float hy, float ex, float ey, float px, floa
 inline bool LaneBarracksSpotOk(float fraction)
 {
 	return fraction >= kLaneBarracksMinFraction && fraction <= kLaneBarracksMaxFraction;
+}
+// An own refinery counts as securing an outer lane only when sufficiently advanced from home base
+// (so a home start refinery lying laterally offset beside the CV never spoofs an outer lane).
+inline bool IsOuterLaneRefinery(float axisFraction, float cvDistance)
+{
+	return axisFraction >= kLaneRefineryOuterFraction && cvDistance >= kLaneRefineryOuterMinDist;
+}
+// Max total forward barracks across active lanes: strictly 1 per active lane (2 on 2-lane maps,
+// up to 3 on 3-lane maps).
+inline int ForwardBarracksCapForLanes(int laneCount)
+{
+	if (laneCount < 2)
+		return 0;
+	return laneCount > 3 ? 3 : laneCount;
+}
+// Score a lane forward-barracks anchor spot: strongly prefer an assignable engineer, proximity to
+// the lane's own secured outer refinery, and target ~47.5% axis fraction.
+inline float ScoreLaneBarracksAnchor(float axisFraction, float distToLaneRefinery, bool isAssignableEngineer)
+{
+	float score = isAssignableEngineer ? 1000.0f : 0.0f;
+	if (distToLaneRefinery >= 0.0f && distToLaneRefinery < kLaneBarracksNearRefineryDist)
+		score += 400.0f * (1.0f - distToLaneRefinery / kLaneBarracksNearRefineryDist);
+	score -= 300.0f * std::fabs(axisFraction - kLaneBarracksTargetFraction);
+	return score;
 }
 // One forward barracks per lane: a lane counts as served by an own barracks on that lane at least this far
 // out (fraction of the base axis), so the start barracks beside the CV does not count.
@@ -496,6 +525,163 @@ inline Decision NextBuild(const Inventory& inventory, float resources, BuildType
 		}
 	}
 	return skippedForSite ? Decision::NoSite : Decision::Done;
+}
+
+// Per-lane coupled buildout contract (P1-b):
+// Each active outer lane (FLANK_A=1, FLANK_B=2, FLANK_C=3) is built as a coupled pair:
+//   1. Secure an outer refinery on that lane first,
+//   2. Follow promptly with at most ONE nearby forward barracks on that lane corridor (35-55% axis)
+//      before secondary base/duplicate structures (Armory, MG/ML turrets, extra refineries).
+// Home-base bootstrap protection (MATCH_FLOW.md M1-M5 / R1-R5): never starve Ref 1/2, Barracks 1,
+// Radar 1, unlocked VF 1, Repair Pad 1, or the first post-VF vehicle rollout (min 250 res).
+struct LaneBuildState
+{
+	bool active = false;
+	bool hasOuterRefinery = false;
+	bool hasReadyRefinerySite = false;
+	bool hasEscortRefinerySite = false;
+	bool hasForwardBarracks = false;
+	bool hasForwardBarracksSpot = false;
+	bool forwardBarracksSpotHasEngineer = false;
+	float bestRefineryScore = 0.0f;
+	float bestBarracksRefDist = 1.0e9f;
+};
+
+struct PerLaneBuildInput
+{
+	Inventory inventory;
+	float resources = 0.0f;
+	bool researchUnlocked = false;
+	int livingVehicles = 0;
+	int activeLaneCount = 0;
+	int totalForwardBarracks = 0;
+	bool vfFirstProtection = true;
+	LaneBuildState lanes[4]; // indices 1..3 = FLANK_A..FLANK_C
+};
+
+enum class PerLaneAction
+{
+	None = 0,
+	BuildLaneRefinery,
+	BuildLaneBarracks,
+	SaveForLaneBarracks
+};
+
+struct PerLaneBuildDecision
+{
+	PerLaneAction action = PerLaneAction::None;
+	int lane = 0;
+};
+
+inline PerLaneBuildDecision DecidePerLaneBuildout(const PerLaneBuildInput& in)
+{
+	PerLaneBuildDecision out;
+	if (in.activeLaneCount < 2)
+		return out;
+
+	const bool needRefOpening = in.inventory.count[Refinery] < 2;
+	const bool needHomeBarracks = in.inventory.count[Barracks] < 1;
+	const bool needHomeRadar = in.inventory.count[Radar] < 1 && in.inventory.siteAvailable[Radar];
+	const bool needHomeVf = in.vfFirstProtection && in.researchUnlocked &&
+		in.inventory.count[VehicleFactory] < 1 && in.inventory.siteAvailable[VehicleFactory];
+	const bool needHomeRepair = in.inventory.count[VehicleFactory] >= 1 &&
+		in.inventory.count[Repair] < 1 && in.inventory.siteAvailable[Repair];
+	const bool protectFirstVehicle = in.inventory.count[VehicleFactory] >= 1 && in.livingVehicles == 0;
+
+	if (needHomeBarracks)
+		return out;
+
+	// Step 1 of coupled pair: prioritize securing the first outer refinery on any active lane
+	// that still lacks one (as long as Radar / unlocked VF is not starved).
+	int bestRefLane = 0;
+	float bestRefScore = -1.0f;
+	for (int lane = 1; lane <= 3; ++lane)
+	{
+		const LaneBuildState& ls = in.lanes[lane];
+		if (!ls.active || ls.hasOuterRefinery || !ls.hasReadyRefinerySite)
+			continue;
+		if (ls.bestRefineryScore > bestRefScore)
+		{
+			bestRefScore = ls.bestRefineryScore;
+			bestRefLane = lane;
+		}
+	}
+	if (bestRefLane > 0 && in.inventory.siteAvailable[Refinery] && in.resources >= kCost[Refinery])
+	{
+		const bool radarSafe = !needHomeRadar || needRefOpening ||
+			in.resources >= kCost[Radar] + kCost[Refinery];
+		const bool vfSafe = !needHomeVf || needRefOpening ||
+			in.resources >= kCost[VehicleFactory] + kCost[Refinery];
+		if (radarSafe && vfSafe)
+		{
+			out.action = PerLaneAction::BuildLaneRefinery;
+			out.lane = bestRefLane;
+			return out;
+		}
+	}
+
+	// Step 2 of coupled pair: once an active lane has secured its outer refinery and still lacks
+	// its 1 forward barracks, prioritize that forward barracks before secondary/duplicate builds,
+	// while protecting Home-Base Bootstrap (Ref 1/2, Radar 1, VF 1, Repair 1, first tank rollout).
+	if (needRefOpening || !in.inventory.siteAvailable[Barracks])
+		return out;
+
+	const int maxForward = ForwardBarracksCapForLanes(in.activeLaneCount);
+	if (in.totalForwardBarracks >= maxForward)
+		return out;
+
+	// Home-base Radar / unlocked VF / post-VF Repair Pad bootstrap protection:
+	if (needHomeRadar && in.resources < kCost[Radar] + kCost[Barracks])
+		return out;
+	if (needHomeVf && in.resources < kCost[VehicleFactory] + kCost[Barracks])
+		return out;
+	if (needHomeRepair && in.resources < kCost[Repair] + kCost[Barracks])
+		return out;
+
+	// Before VF exists: allow at most 1 pre-VF forward barracks and only with surplus budget
+	// (so VF research/placement is never starved and at least 1 post-VF forward barracks remains for M5).
+	const bool preVf = in.inventory.count[VehicleFactory] < 1;
+	if (preVf && (in.totalForwardBarracks >= 1 || in.resources < kCost[Barracks] + 200.0f))
+		return out;
+
+	int bestBarLane = 0;
+	bool bestHasEng = false;
+	float bestRefDist = 1.0e9f;
+	for (int lane = 1; lane <= 3; ++lane)
+	{
+		const LaneBuildState& ls = in.lanes[lane];
+		if (!ls.active || !ls.hasOuterRefinery || ls.hasForwardBarracks || !ls.hasForwardBarracksSpot)
+			continue;
+		if (bestBarLane == 0 ||
+			(ls.forwardBarracksSpotHasEngineer && !bestHasEng) ||
+			(ls.forwardBarracksSpotHasEngineer == bestHasEng && ls.bestBarracksRefDist < bestRefDist))
+		{
+			bestBarLane = lane;
+			bestHasEng = ls.forwardBarracksSpotHasEngineer;
+			bestRefDist = ls.bestBarracksRefDist;
+		}
+	}
+	if (bestBarLane <= 0)
+		return out;
+
+	if (in.resources >= kCost[Barracks])
+	{
+		// Right after VF finishes with 0 living vehicles: do not spend the very first tank's 250 res.
+		if (protectFirstVehicle && in.resources < kCost[Barracks] + kVehicleRolloutMinRes)
+			return out;
+		out.action = PerLaneAction::BuildLaneBarracks;
+		out.lane = bestBarLane;
+		return out;
+	}
+
+	// Save for the lane forward barracks only once home-base bootstrap (Radar + VF + Repair) is placed
+	// and at least one vehicle is alive, so secondary Armory/Turret spam cannot siphon the 300 res.
+	if (!preVf && !needHomeRadar && !needHomeRepair && !protectFirstVehicle)
+	{
+		out.action = PerLaneAction::SaveForLaneBarracks;
+		out.lane = bestBarLane;
+	}
+	return out;
 }
 
 // A building still under construction (TODO 5.5): m_bFullyBuilt when it can be read, else health.
@@ -650,6 +836,18 @@ inline RefinerySiteStatus ClassifyRefinerySite(bool waitEngineer, float cvDistan
 		nearestEngineerDist > engineerReadyDist)
 		return RefinerySiteStatus::NeedsEngineer;
 	return RefinerySiteStatus::Ready;
+}
+
+// A bot engineer on foot only marks a distant (>= 3800 HU) refinery site Ready when it is genuinely
+// free to accept the build immediately; otherwise an on-site engineer busy welding a forward barracks
+// (m_buildAssign.stage > 0) or deploying/reviving causes ClassifyRefinerySite to drop a refinery
+// that BetterCandidateNear then assigns to an idle engineer > 3000 HU away (refinery_near_engineer).
+inline bool IsEngineerReadyForDistantRefinery(bool isBotEngineer, bool isEngibot, bool inVehicleOrOwnsVehicle,
+	bool hasHumanCommanderOrder, int buildAssignStage, bool deployBusy, bool reviveActive,
+	bool ammoCrateActive, bool turretPlacing)
+{
+	return isBotEngineer && !isEngibot && !inVehicleOrOwnsVehicle && !hasHumanCommanderOrder &&
+		buildAssignStage == 0 && !deployBusy && !reviveActive && !ammoCrateActive && !turretPlacing;
 }
 
 // AP 4: Minimum gap between own CV hull and newly placed base structures/turrets so the
