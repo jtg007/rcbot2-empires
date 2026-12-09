@@ -258,6 +258,22 @@ def main():
         expect(perf["stall_escalate_total"] == 10 and perf["stall_escalate_stage3"] == 10 and perf_levels["stall_escalations"] == "FAIL",
                "stage=3 stall-escalate storm fails stall_escalations")
 
+        # 4d. refinery_near_engineer separates fresh try=1 placement (FAIL) from orphan reassign / damage repair.
+        ref_dir = os.path.join(tmp, "ref-reassign-run")
+        os.makedirs(ref_dir)
+        with open(os.path.join(ref_dir, "server.log"), "w") as f:
+            f.write(
+                "[RCBOT2] commander-econ assign building=174 class=emp_building_refinery health=50/150 engineer_userid=3 requested=1 try=1 tier=core job=idle builder=1/1 dist=1432 wished=0\n"
+                "[RCBOT2] commander-econ assign building=174 class=emp_building_refinery health=130/150 engineer_userid=9 requested=1 try=2 tier=front job=idle builder=1/1 dist=7514 wished=0\n"
+                "[RCBOT2] commander-econ assign building=616 class=emp_building_refinery health=142/150 engineer_userid=9 requested=1 try=1 tier=front job=idle builder=1/1 dist=6136 wished=0\n"
+            )
+        ref_res = qa.audit_run(ref_dir, short_scenario=True)
+        ref_levels = {c["name"]: c["level"] for c in ref_res["checks"]}
+        expect(ref_levels["refinery_near_engineer"] == "PASS",
+               "orphan try>=2 reassign and damaged front-tier repair do not FAIL refinery_near_engineer")
+        expect(ref_res["refinery_far_assigns"] == 0 and ref_res["refinery_reassign_far_assigns"] == 2,
+               "tracks initial_far separately from reassign_far")
+
     print("quality audit tests PASS")
 
 

@@ -235,6 +235,20 @@ void TestLocalVisitedPointerSetAndGridEquivalence()
 	}
 }
 
+void TestDetourVoidFloorGuard()
+{
+	// On-navmesh cells and cells inside the building footprint remain allowed without world floor traces.
+	assert(RCBotNavPerf::DetourCellFloorAllowed(true, false, false, 272.0f, 0.0f));
+	assert(RCBotNavPerf::DetourCellFloorAllowed(false, true, false, 272.0f, 0.0f));
+	// Off-navmesh cell outside building box over Rainbowroad void (no floor hit) -> blocked.
+	assert(!RCBotNavPerf::DetourCellFloorAllowed(false, false, false, 272.0f, -3471.0f));
+	// Off-navmesh cell over a lethal drop (> 128 HU) -> blocked.
+	assert(!RCBotNavPerf::DetourCellFloorAllowed(false, false, true, 272.0f, 100.0f));
+	// Off-navmesh cell over normal solid ground/curb within 128 HU -> allowed.
+	assert(RCBotNavPerf::DetourCellFloorAllowed(false, false, true, 272.0f, 256.0f));
+	assert(RCBotNavPerf::DetourCellFloorAllowed(false, false, true, 272.0f, 144.0f));
+}
+
 } // namespace
 
 int main()
@@ -245,6 +259,7 @@ int main()
 	TestVehicleRetryGuards();
 	TestDirectedMainReachability();
 	TestLocalVisitedPointerSetAndGridEquivalence();
+	TestDetourVoidFloorGuard();
 	std::puts("bot_navmesh_perf_logic_test: ALL PASS");
 	return 0;
 }

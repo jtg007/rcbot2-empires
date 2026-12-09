@@ -396,4 +396,20 @@ private:
 	std::unordered_set<const void*> m_overflow;
 };
 
+// TODO 3.6b: Detour grid cells outside the building box that sit off the NavMesh
+// (e.g. over the void off emp_rainbowroad_b4 outer refinery platform corners) must have
+// solid world floor within kDetourMaxFloorDrop below the cell height; otherwise empty
+// air passed HullHitsWorld() and routed bots straight off the cliff into void-suicide.
+constexpr float kDetourMaxFloorDrop = 128.0f;
+
+inline bool DetourCellFloorAllowed(const bool hasNavMeshFloor, const bool cellInBox,
+	const bool worldFloorHit, const float cellZ, const float floorZ)
+{
+	if (hasNavMeshFloor || cellInBox)
+		return true;
+	if (!worldFloorHit)
+		return false;
+	return (cellZ - floorZ) <= kDetourMaxFloorDrop;
+}
+
 } // namespace RCBotNavPerf

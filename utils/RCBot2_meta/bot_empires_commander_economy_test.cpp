@@ -900,6 +900,8 @@ int main()
 			"PLB-15c deploying engineer does not mark distant refinery site Ready");
 		Require(!IsEngineerReadyForDistantRefinery(true, true, false, false, 0, false, false, false, false),
 			"PLB-15d base EngiBot does not mark distant refinery site Ready");
+		Require(!IsEngineerReadyForDistantRefinery(true, false, false, false, 0, false, false, false, false, false),
+			"PLB-15e engineer whose current job cannot be preempted by TIER_CORE (e.g. vehicle repair/move anchor) does not mark distant refinery Ready");
 	}
 
 	// TODO 52: Commander self-build for optional base refinery MG turret never abandons the CV

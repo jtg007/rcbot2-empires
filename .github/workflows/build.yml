@@ -2,8 +2,8 @@ name: Build
 
 # Builds the RCBot2 Empires plugin (Source SDK 2013, 32-bit) for Linux and Windows.
 # - every push / pull request: build both and upload them as workflow artifacts
-# - push to main: refresh the rolling "latest" release with both zips
-# - tag v*: create a versioned release with both zips
+# - push to main: refresh the rolling "latest" release with both zips and updater scripts
+# - tag v*: create a versioned release with both zips and updater scripts
 
 on:
   push:
@@ -193,6 +193,47 @@ jobs:
           fi
           echo "ZIP=$ZIP" >> "$GITHUB_ENV"
 
+      - name: Test Windows updater script (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP "ps1-updater-test"
+          $srv = Join-Path $tmp "empires"
+          New-Item -ItemType Directory -Path (Join-Path $srv "addons\metamod") -Force | Out-Null
+          New-Item -ItemType File -Path (Join-Path $srv "gameinfo.txt") -Force | Out-Null
+          $zip = Join-Path $env:GITHUB_WORKSPACE $env:ZIP
+          $updater = Join-Path $env:GITHUB_WORKSPACE "rcbot2\scripts\update_rcbot2.ps1"
+
+          # Fresh install without SourceMod
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $updater -FromZip $zip $srv
+          if ($LASTEXITCODE -ne 0) { throw "Fresh install failed ($LASTEXITCODE)" }
+          if (-not (Test-Path (Join-Path $srv "addons\rcbot2\bin\RCBot2Meta.dll"))) { throw "RCBot2Meta.dll missing" }
+          if (Test-Path (Join-Path $srv "addons\sourcemod")) { throw "SourceMod should be skipped when addons\sourcemod is absent" }
+
+          # Idempotent -Check should return 0
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $updater -Check -FromZip $zip $srv
+          if ($LASTEXITCODE -ne 0) { throw "Idempotent -Check expected 0, got $LASTEXITCODE" }
+
+          # Owner config protection + SourceMod auto-detect on reinstall
+          Set-Content -LiteralPath (Join-Path $srv "addons\rcbot2\config\config.ini") -Value "# custom owner config" -Encoding UTF8
+          New-Item -ItemType Directory -Path (Join-Path $srv "addons\sourcemod\plugins") -Force | Out-Null
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $updater -Force -FromZip $zip $srv
+          if ($LASTEXITCODE -ne 0) { throw "Forced reinstall failed ($LASTEXITCODE)" }
+          if ((Get-Content -LiteralPath (Join-Path $srv "addons\rcbot2\config\config.ini") -Raw) -notmatch "custom owner config") {
+            throw "Owner config.ini was overwritten"
+          }
+          if (-not (Test-Path (Join-Path $srv "addons\rcbot2\config\config.ini.default"))) {
+            throw "config.ini.default was not written"
+          }
+          if (-not (Test-Path (Join-Path $srv "addons\sourcemod\plugins\rcbot2_empires.smx"))) {
+            throw "SourceMod .smx was not auto-installed"
+          }
+
+          # Rollback
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $updater -Rollback latest $srv
+          if ($LASTEXITCODE -ne 0) { throw "Rollback failed ($LASTEXITCODE)" }
+          Remove-Item -LiteralPath $tmp -Recurse -Force
+
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
@@ -219,6 +260,9 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
       - name: Download zips
         uses: actions/download-artifact@v7
         with:
@@ -229,16 +273,70 @@ jobs:
       - name: Versioned release (tag v*)
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/*.zip \
-            --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+          TAG="$GITHUB_REF_NAME"
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          NOTES="$(cat <<EOF
+          ### Manual Installation
+          Download \`rcbot2-empires-linux-x86.zip\` or \`rcbot2-empires-windows-x86.zip\` and unzip into your game folder (e.g. \`empires/\`) so \`addons/\` merges cleanly.
+          - Includes the precompiled SourceMod admin & \`!votebots\` plugin (\`addons/sourcemod/plugins/rcbot2_empires.smx\`).
+          - Requires **Metamod:Source 1.11, 1.12, or 2.0** (built against Metamod 1.12 / API 16). Linux binaries require **glibc 2.36+** (Debian 12+ / Ubuntu 24.04+).
+
+          ### Automatic Server Updater
+          Use the attached \`update_rcbot2.sh\` (Linux) or \`update_rcbot2.ps1\` (Windows) to install or update without overwriting server configs (\`config.ini\`, \`bot_quota.ini\`, \`accessclients.ini\`, \`rcbot2.vdf\`) or \`maps/*.nav\`. Updates are SHA-256 verified, idempotent, auto-detect SourceMod, and save rollback backups (\`--rollback\` / \`-Rollback\`).
+
+          **Linux:**
+          \`\`\`bash
+          curl -fsSLO ${BASE_URL}/update_rcbot2.sh
+          chmod +x update_rcbot2.sh
+          ./update_rcbot2.sh --tag ${TAG} /path/to/empires
+          \`\`\`
+
+          **Windows (PowerShell):**
+          \`\`\`powershell
+          Invoke-WebRequest -Uri ${BASE_URL}/update_rcbot2.ps1 -OutFile update_rcbot2.ps1
+          .\update_rcbot2.ps1 -Tag ${TAG} C:\path\to\empires
+          \`\`\`
+
+          See [docs/UPDATING.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/docs/UPDATING.md) for \`--check\`, \`--rollback\`, \`systemd\`, cron, LinuxGSM, and Windows Service automation examples.
+          EOF
+          )"
+          gh release create "$TAG" dist/*.zip scripts/update_rcbot2.sh scripts/update_rcbot2.ps1 \
+            --title "$TAG" --notes "$NOTES" --generate-notes --verify-tag
 
       # One rolling release that always holds the newest build from main.
       - name: Rolling "latest" release (main)
         if: github.ref == 'refs/heads/main'
         run: |
           SHORT="${GITHUB_SHA::7}"
-          NOTES="Automatic build of main at ${SHORT} (run #${GITHUB_RUN_NUMBER}). Unzip into the game folder (e.g. empires/), so that addons/ merges with the existing one. Includes the precompiled SourceMod admin & !votebots plugin (addons/sourcemod/plugins/rcbot2_empires.smx). Requires Metamod:Source 1.11, 1.12, or 2.0 (built against Metamod 1.12 / API 16)."
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/latest"
+          NOTES="$(cat <<EOF
+          Automatic build of \`main\` at \`${SHORT}\` (run #${GITHUB_RUN_NUMBER}).
+
+          ### Manual Installation
+          Download \`rcbot2-empires-linux-x86.zip\` or \`rcbot2-empires-windows-x86.zip\` and unzip into your game folder (e.g. \`empires/\`) so \`addons/\` merges cleanly.
+          - Includes the precompiled SourceMod admin & \`!votebots\` plugin (\`addons/sourcemod/plugins/rcbot2_empires.smx\`).
+          - Requires **Metamod:Source 1.11, 1.12, or 2.0** (built against Metamod 1.12 / API 16). Linux binaries require **glibc 2.36+** (Debian 12+ / Ubuntu 24.04+).
+
+          ### Automatic Server Updater
+          Use the attached \`update_rcbot2.sh\` (Linux) or \`update_rcbot2.ps1\` (Windows) to install or update cleanly without overwriting your server configs (\`config.ini\`, \`bot_quota.ini\`, \`accessclients.ini\`, \`rcbot2.vdf\`) or \`maps/*.nav\`. Updates are SHA-256 verified, idempotent (safe for cron / systemd / Task Scheduler), auto-detect SourceMod, and save rollback backups (\`--rollback\` / \`-Rollback\`).
+
+          **Linux:**
+          \`\`\`bash
+          curl -fsSLO ${BASE_URL}/update_rcbot2.sh
+          chmod +x update_rcbot2.sh
+          ./update_rcbot2.sh /path/to/empires
+          \`\`\`
+
+          **Windows (PowerShell):**
+          \`\`\`powershell
+          Invoke-WebRequest -Uri ${BASE_URL}/update_rcbot2.ps1 -OutFile update_rcbot2.ps1
+          .\update_rcbot2.ps1 C:\path\to\empires
+          \`\`\`
+
+          See [docs/UPDATING.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/docs/UPDATING.md) for \`--check\`, \`--rollback\`, \`systemd\`, cron, LinuxGSM, and Windows Service automation examples.
+          EOF
+          )"
           gh release delete latest --cleanup-tag --yes || true
-          gh release create latest dist/*.zip \
+          gh release create latest dist/*.zip scripts/update_rcbot2.sh scripts/update_rcbot2.ps1 \
             --title "Latest build (main, ${SHORT})" --notes "$NOTES" \
             --target "$GITHUB_SHA" --prerelease

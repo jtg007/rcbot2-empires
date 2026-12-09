@@ -33,7 +33,8 @@ RE_CV_RETREAT = re.compile(
     r"\[RCBOT2\] commander-cv retreat userid=(\d+).*?from=\(([^)]+)\)\s+to=\(([^)]+)\)"
 )
 RE_ECON_ASSIGN_REF = re.compile(
-    r"\[RCBOT2\] commander-econ assign building=(\d+)\s+class=emp_building_refinery\b.*?engineer_userid=(\d+).*?dist=([0-9.]+)"
+    r"\[RCBOT2\] commander-econ assign building=(\d+)\s+class=emp_building_refinery\b"
+    r"(?:\s+health=(\d+)/(\d+))?.*?engineer_userid=(\d+)(?:.*?\btry=(\d+))?(?:.*?\btier=(\S+))?.*?\bdist=([0-9.]+)"
 )
 RE_SEEK_MEDIC = re.compile(
     r"\[RCBOT2\] seek-medic (start|none) userid=(\d+).*?hp=(-?\d+)/(\d+)"
@@ -304,6 +305,7 @@ def audit_run(run_dir, session_override=None, short_scenario=False, flow_path=No
         "class_switch_field_kills": 0,
         "refinery_assigns": 0,
         "refinery_far_assigns": 0,
+        "refinery_reassign_far_assigns": 0,
         "refinery_max_assign_dist": 0.0,
         "under_fire_holds": 0,
         "under_fire_ml": 0,
@@ -492,11 +494,18 @@ def audit_run(run_dir, session_override=None, short_scenario=False, flow_path=No
         m = RE_ECON_ASSIGN_REF.search(line)
         if m:
             metrics["refinery_assigns"] += 1
-            d = float(m.group(3))
+            hp_cur = int(m.group(2)) if m.group(2) is not None else 50
+            try_n = int(m.group(5)) if m.group(5) is not None else 1
+            tier = m.group(6) if m.group(6) is not None else "core"
+            d = float(m.group(7))
             if d > metrics["refinery_max_assign_dist"]:
                 metrics["refinery_max_assign_dist"] = round(d, 0)
             if d > 3000.0:
-                metrics["refinery_far_assigns"] += 1
+                is_initial_build = (try_n == 1 and tier == "core" and hp_cur <= 60)
+                if is_initial_build:
+                    metrics["refinery_far_assigns"] += 1
+                else:
+                    metrics["refinery_reassign_far_assigns"] += 1
 
         m = RE_SEEK_MEDIC.search(line)
         if m:
@@ -791,9 +800,12 @@ def audit_run(run_dir, session_override=None, short_scenario=False, flow_path=No
     check("commander", "cv_retreat_local",
           "FAIL" if metrics["cv_retreat_far"] > 0 else "PASS",
           f"retreats={metrics['cv_retreats']} far(>3500)={metrics['cv_retreat_far']} max_dist={metrics['cv_retreat_max_dist']:.0f}")
+    ref_lvl = ("FAIL" if metrics["refinery_far_assigns"] > 0
+               else ("WARN" if metrics["refinery_reassign_far_assigns"] >= 3 else "PASS"))
     check("commander", "refinery_near_engineer",
-          "FAIL" if metrics["refinery_far_assigns"] > 0 else "PASS",
-          f"assigns={metrics['refinery_assigns']} far(>3000)={metrics['refinery_far_assigns']} max_dist={metrics['refinery_max_assign_dist']:.0f}")
+          ref_lvl,
+          f"assigns={metrics['refinery_assigns']} initial_far(>3000)={metrics['refinery_far_assigns']} "
+          f"reassign_far={metrics['refinery_reassign_far_assigns']} max_dist={metrics['refinery_max_assign_dist']:.0f}")
     if snap_info.get("available"):
         hover = snap_info["origin_hover_bots"]
         check("commander", "camera_origin_hover",

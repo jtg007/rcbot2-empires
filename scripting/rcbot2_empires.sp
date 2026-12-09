@@ -141,8 +141,8 @@ public void OnPluginStart()
 {
 	CreateConVar("sm_rcbot_empires_version", PLUGIN_VERSION, "RCBot2 Empires Control plugin version.", FCVAR_NOTIFY | FCVAR_DONTRECORD);
 
-	g_CvarVoteEnabled = CreateConVar("sm_rcbot_votebots_enabled", "1",
-		"Enable !votebots player voting (1 = on, 0 = off).", 0, true, 0.0, true, 1.0);
+	g_CvarVoteEnabled = CreateConVar("sm_rcbot_votebots_enabled", "-1",
+		"Enable !votebots player voting (-1 = auto: follow server config rcbot_bots_enabled [off when bots disabled in config], 0 = always off, 1 = always on).", 0, true, -1.0, true, 1.0);
 	g_CvarVoteMaxHumans = CreateConVar("sm_rcbot_votebots_max_humans", "12",
 		"Maximum human players allowed to vote bots ON (0 = no limit; voting bots OFF is always allowed).", 0, true, 0.0, true, float(MAXPLAYERS));
 	g_CvarVoteMinHumans = CreateConVar("sm_rcbot_votebots_min_humans", "1",
@@ -1324,6 +1324,39 @@ bool ApplyBotsEnabledState(bool enable, bool fromVote)
 	return true;
 }
 
+bool IsVoteBotsAllowed()
+{
+	int mode = g_CvarVoteEnabled.IntValue;
+	if (mode == 0)
+	{
+		return false;
+	}
+	if (mode > 0)
+	{
+		return true;
+	}
+	// Auto mode (-1): allow !votebots only when normal bots are enabled in server config.
+	if (g_bDefaultBotsCaptured)
+	{
+		return g_bDefaultBotsEnabled;
+	}
+	return (g_CvarBotsEnabled != null && g_CvarBotsEnabled.BoolValue);
+}
+
+void FormatVoteBotsModeLabel(char[] buffer, int maxlen)
+{
+	int mode = g_CvarVoteEnabled.IntValue;
+	bool allowed = IsVoteBotsAllowed();
+	if (mode < 0)
+	{
+		strcopy(buffer, maxlen, allowed ? "ON (Auto)" : "OFF (Auto)");
+	}
+	else
+	{
+		strcopy(buffer, maxlen, allowed ? "ON" : "OFF");
+	}
+}
+
 bool AreBotsEffectivelyOn()
 {
 	if (!CacheRCBotConVars() || !g_CvarBotsEnabled.BoolValue)
@@ -1394,18 +1427,24 @@ public Action Command_BotStatus(int client, int args)
 		(g_CvarEngiBot != null && g_CvarEngiBot.BoolValue) ? "ON" : "OFF",
 		g_bIdleStandbyParked ? "PARKED" : (!g_CvarIdleStandby.BoolValue ? "OFF" : (g_hIdleStandbyTimer != null ? "ARMED" : "ON")));
 
-	if (g_CvarVoteEnabled.BoolValue)
+	if (IsVoteBotsAllowed())
 	{
 		int maxPop = g_CvarVoteMaxHumans.IntValue;
 		float rem = g_flNextVoteTime - GetGameTime();
+		char voteLabel[24];
+		FormatVoteBotsModeLabel(voteLabel, sizeof(voteLabel));
 		if (rem > 0.0)
 		{
-			ReplyPrefix(client, "!votebots: ON (low-pop max %d humans, cooldown %.0fs remaining)", maxPop, rem);
+			ReplyPrefix(client, "!votebots: %s (low-pop max %d humans, cooldown %.0fs remaining)", voteLabel, maxPop, rem);
 		}
 		else
 		{
-			ReplyPrefix(client, "!votebots: ON (low-pop max %d humans, ready)", maxPop);
+			ReplyPrefix(client, "!votebots: %s (low-pop max %d humans, ready)", voteLabel, maxPop);
 		}
+	}
+	else if (g_CvarVoteEnabled.IntValue < 0)
+	{
+		ReplyPrefix(client, "!votebots: OFF (auto - bots disabled in server config)");
 	}
 	else
 	{
@@ -1494,9 +1533,16 @@ public Action Command_VoteBots(int client, int args)
 		return Plugin_Handled;
 	}
 
-	if (!g_CvarVoteEnabled.BoolValue)
+	if (!IsVoteBotsAllowed())
 	{
-		ReplyPrefix(client, "Player bot voting (!votebots) is currently disabled.");
+		if (g_CvarVoteEnabled.IntValue < 0)
+		{
+			ReplyPrefix(client, "Player bot voting (!votebots) is disabled because bots are off in server config.");
+		}
+		else
+		{
+			ReplyPrefix(client, "Player bot voting (!votebots) is currently disabled.");
+		}
 		return Plugin_Handled;
 	}
 
@@ -2881,7 +2927,9 @@ void ShowTogglesMenu(int client)
 	Format(line, sizeof(line), "Ignore Spectators (Quota): [%s]", (g_CvarIgnoreSpectators != null && g_CvarIgnoreSpectators.BoolValue) ? "ON" : "OFF");
 	menu.AddItem("spec", line);
 
-	Format(line, sizeof(line), "Player !votebots: [%s]", g_CvarVoteEnabled.BoolValue ? "ON" : "OFF");
+	char voteLabel[24];
+	FormatVoteBotsModeLabel(voteLabel, sizeof(voteLabel));
+	Format(line, sizeof(line), "Player !votebots: [%s]", voteLabel);
 	menu.AddItem("vote", line);
 
 	menu.ExitBackButton = true;
@@ -2953,8 +3001,8 @@ public int Handler_TogglesMenu(Menu menu, MenuAction action, int client, int ite
 		}
 		else if (StrEqual(info, "vote"))
 		{
-			bool next = !g_CvarVoteEnabled.BoolValue;
-			g_CvarVoteEnabled.SetBool(next);
+			bool next = !IsVoteBotsAllowed();
+			g_CvarVoteEnabled.SetInt(next ? 1 : 0);
 			ActivityPrefix(client, "%s player !votebots.", next ? "enabled" : "disabled");
 		}
 
@@ -2965,16 +3013,19 @@ public int Handler_TogglesMenu(Menu menu, MenuAction action, int client, int ite
 
 void ShowVoteControlMenu(int client)
 {
+	char voteLabel[24];
+	FormatVoteBotsModeLabel(voteLabel, sizeof(voteLabel));
+
 	Menu menu = new Menu(Handler_VoteControlMenu);
 	menu.SetTitle("RCBot2 - !votebots Controls\nPlayer Voting: %s | Low-Pop Max: %d humans",
-		g_CvarVoteEnabled.BoolValue ? "ON" : "OFF", g_CvarVoteMaxHumans.IntValue);
+		voteLabel, g_CvarVoteMaxHumans.IntValue);
 
 	menu.AddItem("vote_on", "Start Vote: Enable Bots");
 	menu.AddItem("vote_off", "Start Vote: Disable Bots");
 	menu.AddItem("cancel", "Cancel Running Vote", IsVoteInProgress() ? ITEMDRAW_DEFAULT : ITEMDRAW_DISABLED);
 
 	char toggleLine[64];
-	Format(toggleLine, sizeof(toggleLine), "Player !votebots: [%s]", g_CvarVoteEnabled.BoolValue ? "ON" : "OFF");
+	Format(toggleLine, sizeof(toggleLine), "Player !votebots: [%s]", voteLabel);
 	menu.AddItem("toggle", toggleLine);
 
 	menu.AddItem("reset_cd", "Reset !votebots Cooldown");
@@ -3030,8 +3081,8 @@ public int Handler_VoteControlMenu(Menu menu, MenuAction action, int client, int
 		}
 		else if (StrEqual(info, "toggle"))
 		{
-			bool next = !g_CvarVoteEnabled.BoolValue;
-			g_CvarVoteEnabled.SetBool(next);
+			bool next = !IsVoteBotsAllowed();
+			g_CvarVoteEnabled.SetInt(next ? 1 : 0);
 			ActivityPrefix(client, "%s player !votebots.", next ? "enabled" : "disabled");
 			ShowVoteControlMenu(client);
 		}

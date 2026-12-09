@@ -101,6 +101,33 @@ bool GroundBelow(const Vector& p, Vector& ground)
 	return true;
 }
 
+// TODO 3.6b: Verify 4 cardinal points around a candidate turret stand/placement spot all
+// have solid ground without a steep cliff or void dropoff (e.g. Rainbowroad platform edges).
+bool HasSafeTurretRimGround(const Vector& center)
+{
+	static const float kDx[4] = {
+		EmpiresTurretPlan::kTurretVoidMargin,
+		-EmpiresTurretPlan::kTurretVoidMargin,
+		0.0f,
+		0.0f
+	};
+	static const float kDy[4] = {
+		0.0f,
+		0.0f,
+		EmpiresTurretPlan::kTurretVoidMargin,
+		-EmpiresTurretPlan::kTurretVoidMargin
+	};
+	bool hits[4] = {};
+	float groundZ[4] = {};
+	for (int i = 0; i < 4; ++i)
+	{
+		Vector g;
+		hits[i] = GroundBelow(Vector(center.x + kDx[i], center.y + kDy[i], center.z), g);
+		groundZ[i] = hits[i] ? g.z : center.z;
+	}
+	return EmpiresTurretPlan::IsTurretRimFloorSafe(center.z, hits, groundZ);
+}
+
 // User feedback 04.12.: engineer-placed turrets must not sit inside a repair pad's drive-through
 // approaches (900 x 180 HU off both ends along local +-Y) or a vehicle factory exit lane.
 bool SpotInPadOrFactoryLane(const Vector& p)
@@ -483,64 +510,90 @@ bool CBotEmpires::handleEmpiresRefineryTurret()
 			}
 			const float enemyYaw = haveEnemyHome ?
 				std::atan2(enemyHome.y - at.y, enemyHome.x - at.x) * 180.0f / 3.14159265f : 0.0f;
-			const EmpiresTurretPlan::TurretDecision plan = EmpiresTurretPlan::PlanNextRefineryTurret(
-				mapTarget, nearMG, nearML, frontYaw, haveEnemyHome, enemyYaw, m_turretBuild.attempt);
-			if (!plan.shouldBuild)
+			EmpiresTurretPlan::TurretDecision chosenPlan;
+			Vector chosenSpot = vec3_origin;
+			float chosenYaw = 0.0f;
+			bool foundSpot = false;
+			bool sawCovered = false;
+			bool sawNoMesh = false;
+			bool sawNoPath = false;
+			for (int offsetTry = 0; offsetTry < 5 && !foundSpot; ++offsetTry)
 			{
-				++nCovered;
-				continue;
-			}
-			const float yaw = frontYaw + plan.yawOffsetDeg;
-			const float r = yaw * 3.14159265f / 180.0f;
-			const Vector dir(std::cos(r), std::sin(r), 0.0f);
-			Vector spot = at + dir * kStandOut;
-			if (mapTarget.lineFormation)
-			{
-				const Vector lat(-dir.y, dir.x, 0.0f);
-				spot += lat * plan.lateralOffset;
-			}
-			bool covered = false;
-			for (const StandingTurret& t : turrets)
-				covered = covered || Dist2D(t.pos, spot) < 180.0f;
-			if (covered || SpotInPadOrFactoryLane(spot) || SpotInPadOrFactoryLane(spot + dir * 60.0f))
-			{
-				++nCovered;
-				continue;
-			}
-			Vector onMesh;
-			if (RCBotNavMesh::IsLoaded())
-			{
-				if (!RCBotNavMesh::ClosestPointOnMesh(spot, 120.0f, onMesh))
+				const EmpiresTurretPlan::TurretDecision plan = EmpiresTurretPlan::PlanNextRefineryTurret(
+					mapTarget, nearMG, nearML, frontYaw, haveEnemyHome, enemyYaw, m_turretBuild.attempt + offsetTry);
+				if (!plan.shouldBuild)
 				{
-					++nNoMesh;
+					sawCovered = true;
+					break;
+				}
+				const float yaw = frontYaw + plan.yawOffsetDeg;
+				const float r = yaw * 3.14159265f / 180.0f;
+				const Vector dir(std::cos(r), std::sin(r), 0.0f);
+				Vector spot = at + dir * kStandOut;
+				if (mapTarget.lineFormation)
+				{
+					const Vector lat(-dir.y, dir.x, 0.0f);
+					spot += lat * plan.lateralOffset;
+				}
+				bool covered = false;
+				for (const StandingTurret& t : turrets)
+					covered = covered || Dist2D(t.pos, spot) < 180.0f;
+				if (covered || SpotInPadOrFactoryLane(spot) || SpotInPadOrFactoryLane(spot + dir * 60.0f))
+				{
+					sawCovered = true;
 					continue;
 				}
-				spot = onMesh;
-				// TODO 3: Verify the turret target 60 HU ahead lies on the same ground elevation
-				// as the stand spot (reject ledges like z=64 above a z=8 ground placement spot).
-				Vector previewGround;
-				if (!GroundBelow(spot + dir * 60.0f, previewGround) ||
-					!EmpiresTurretPlan::IsTurretElevationValid(spot.z, previewGround.z))
+				Vector onMesh;
+				if (RCBotNavMesh::IsLoaded())
 				{
-					++nNoMesh;
-					continue;
+					if (!RCBotNavMesh::ClosestPointOnMesh(spot, 120.0f, onMesh))
+					{
+						sawNoMesh = true;
+						continue;
+					}
+					spot = onMesh;
+					// TODO 3 / 3.6b: Verify the turret target 60 HU ahead lies on the same ground elevation
+					// AND neither the stand spot nor turret spot perches on a void/cliff rim.
+					Vector previewGround;
+					if (!GroundBelow(spot + dir * 60.0f, previewGround) ||
+						!EmpiresTurretPlan::IsTurretElevationValid(spot.z, previewGround.z) ||
+						!HasSafeTurretRimGround(spot) ||
+						!HasSafeTurretRimGround(previewGround))
+					{
+						sawNoMesh = true;
+						continue;
+					}
+					// A target on a disconnected/island area can be silently snapped to
+					// a distant area by BuildPath. Do not claim a stand point unless the
+					// actual route reaches it within the same arrival tolerance used below.
+					RCBotNavMesh::Path placementPath;
+					const RCBotNavMesh::PathResult placementResult =
+						RCBotNavMesh::BuildPath(getOrigin(), spot, placementPath, this);
+					const bool placementReachable =
+						placementResult == RCBotNavMesh::PathResult::SUCCESS &&
+						!placementPath.points.empty() &&
+						Dist2D(placementPath.points.back(), spot) <= kArrive &&
+						std::fabs(placementPath.points.back().z - spot.z) <= EmpiresTurretPlan::kMaxTurretArriveDz;
+					if (!placementReachable)
+					{
+						sawNoPath = true;
+						continue;
+					}
 				}
-				// A target on a disconnected/island area can be silently snapped to
-				// a distant area by BuildPath. Do not claim a stand point unless the
-				// actual route reaches it within the same arrival tolerance used below.
-				RCBotNavMesh::Path placementPath;
-				const RCBotNavMesh::PathResult placementResult =
-					RCBotNavMesh::BuildPath(getOrigin(), spot, placementPath, this);
-				const bool placementReachable =
-					placementResult == RCBotNavMesh::PathResult::SUCCESS &&
-					!placementPath.points.empty() &&
-					Dist2D(placementPath.points.back(), spot) <= kArrive &&
-					std::fabs(placementPath.points.back().z - spot.z) <= EmpiresTurretPlan::kMaxTurretArriveDz;
-				if (!placementReachable)
-				{
+				chosenPlan = plan;
+				chosenSpot = spot;
+				chosenYaw = yaw;
+				foundSpot = true;
+			}
+			if (!foundSpot)
+			{
+				if (sawNoPath)
 					++nNoPath;
-					continue;
-				}
+				else if (sawNoMesh)
+					++nNoMesh;
+				else if (sawCovered)
+					++nCovered;
+				continue;
 			}
 			const int nearCount = nearMG + nearML;
 			const float d = Dist2D(at, getOrigin()) + 20000.0f * static_cast<float>(nearCount);
@@ -548,9 +601,9 @@ bool CBotEmpires::handleEmpiresRefineryTurret()
 			{
 				best = d;
 				m_turretBuild.refinery = index;
-				m_turretBuild.buildItem = plan.buildItem;
-				m_turretBuild.spot = spot;
-				m_turretBuild.yaw = yaw;
+				m_turretBuild.buildItem = chosenPlan.buildItem;
+				m_turretBuild.spot = chosenSpot;
+				m_turretBuild.yaw = chosenYaw;
 			}
 		}
 		if (m_turretBuild.refinery == 0)
@@ -635,7 +688,9 @@ bool CBotEmpires::handleEmpiresRefineryTurret()
 			const float r = (m_turretBuild.yaw + yawOff) * 3.14159265f / 180.0f;
 			const Vector probe = origin + Vector(std::cos(r), std::sin(r), 0.0f) * tryDist;
 			Vector ground;
-			if (GroundBelow(probe, ground) && EmpiresTurretPlan::IsTurretElevationValid(origin.z, ground.z))
+			if (GroundBelow(probe, ground) &&
+				EmpiresTurretPlan::IsTurretElevationValid(origin.z, ground.z) &&
+				HasSafeTurretRimGround(ground))
 			{
 				target = ground;
 				foundLevelGround = true;

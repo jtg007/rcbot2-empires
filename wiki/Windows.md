@@ -6,7 +6,7 @@ Windows x86 builds are produced automatically in CI on every push and run on 32-
 
 ## First test on Windows
 
-1. Install Metamod:Source (`1.11`, `1.12`, or `2.0`); unzip `rcbot2-empires-windows-x86.zip` (from Releases, `latest` tracks `main`) into the server's `empires\` folder.
+1. Install Metamod:Source (`1.11`, `1.12`, or `2.0`); either unzip `rcbot2-empires-windows-x86.zip` (from Releases, `latest` tracks `main`) into the server's `empires\` folder, or run the Windows updater `update_rcbot2.ps1` attached to Releases (see [docs/UPDATING.md](../docs/UPDATING.md) — preserves configs, checks DLL locks, supports `-ServiceName` and `-Rollback`).
 2. Every map needs `empires\maps\<map>.nav` (`sv_cheats 1; p_nav_generate`, then `sv_cheats 0`).
 3. Console: `meta list` (RCBot2 listed), `rcbot_empires_debug_log 1`, `rcbotd addbot 1 2 TestBot`.
 4. Expected log line: `[RCBOT2] empires binary size=0 crc=00000000 trusted=0`. Setting `rcbot_empires_force_offsets 1` on Windows is safely ignored (`#ifdef __linux__` guard; Linux-only offsets stay off and a warning is logged).

@@ -839,15 +839,17 @@ inline RefinerySiteStatus ClassifyRefinerySite(bool waitEngineer, float cvDistan
 }
 
 // A bot engineer on foot only marks a distant (>= 3800 HU) refinery site Ready when it is genuinely
-// free to accept the build immediately; otherwise an on-site engineer busy welding a forward barracks
-// (m_buildAssign.stage > 0) or deploying/reviving causes ClassifyRefinerySite to drop a refinery
-// that BetterCandidateNear then assigns to an idle engineer > 3000 HU away (refinery_near_engineer).
+// free to accept the core build immediately; otherwise an on-site engineer busy welding a forward
+// barracks (m_buildAssign.stage > 0), deploying/reviving, or holding a non-preemptible job (e.g.
+// vehicle repair claim or move anchor) causes ClassifyRefinerySite to drop a refinery that
+// BetterCandidateNear then assigns to an idle engineer > 3000 HU away (refinery_near_engineer).
 inline bool IsEngineerReadyForDistantRefinery(bool isBotEngineer, bool isEngibot, bool inVehicleOrOwnsVehicle,
 	bool hasHumanCommanderOrder, int buildAssignStage, bool deployBusy, bool reviveActive,
-	bool ammoCrateActive, bool turretPlacing)
+	bool ammoCrateActive, bool turretPlacing, bool canAcceptCoreBuild = true)
 {
 	return isBotEngineer && !isEngibot && !inVehicleOrOwnsVehicle && !hasHumanCommanderOrder &&
-		buildAssignStage == 0 && !deployBusy && !reviveActive && !ammoCrateActive && !turretPlacing;
+		buildAssignStage == 0 && !deployBusy && !reviveActive && !ammoCrateActive && !turretPlacing &&
+		canAcceptCoreBuild;
 }
 
 // AP 4: Minimum gap between own CV hull and newly placed base structures/turrets so the

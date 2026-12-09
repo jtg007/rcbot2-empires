@@ -12,6 +12,13 @@ Frequently asked questions for server owners, administrators, and players runnin
 - Extract `rcbot2-empires-linux-x86.zip` (or `-windows-x86.zip`) from Releases directly into your server's `empires/` folder so `addons/` merges cleanly.
 - Verify the load with `meta list` in the server console. If `RCBot2` is missing or failed to load, check the server console log and `empires/addons/rcbot2/rcbot2_loader.log`.
 
+### How do I update RCBot2 without overwriting my server configs?
+Use the official updater scripts attached to every GitHub Release (also in `scripts/`):
+- **Linux:** `scripts/update_rcbot2.sh` (`./update_rcbot2.sh /path/to/empires`)
+- **Windows:** `scripts/update_rcbot2.ps1` (`.\update_rcbot2.ps1 C:\path\to\empires`)
+
+They verify SHA-256 checksums, skip work when already up to date, preserve `config.ini`, `bot_quota.ini`, `accessclients.ini`, `rcbot2.vdf`, and `maps/*.nav` (saving new upstream defaults as `*.default`), auto-detect SourceMod, and support `--rollback` / `-Rollback`. See [docs/UPDATING.md](UPDATING.md) for `systemd`, cron, LinuxGSM, and Windows Service automation examples.
+
 ### Do I need SourceMod?
 No — the bots run directly as a Metamod:Source plugin. SourceMod is optional, and the release zip includes a precompiled admin & `!votebots` plugin (`addons/sourcemod/plugins/rcbot2_empires.smx`) that is automatically ignored if SourceMod is not installed.
 
@@ -52,7 +59,7 @@ While commanding, type `/buildengibot` or `!buildengibot` in chat (or `buildengi
 
 ### How do I limit bot vehicles, classes, or disable `!votebots`?
 - **Auto-fill & quota:** Edit `addons/rcbot2/config/bot_quota.ini`, or use `rcbot_min_bots` / `rcbot_max_bots` (`rcbot_wait_for_human_team 1` waits until a human joins a team; `rcbot_ignore_spectators 1` ignores spectators).
-- **Disable `!votebots`:** Set `sm_rcbot_votebots_enabled 0` in `cfg/sourcemod/rcbot2_empires.cfg`. By default `!votebots` always opens a native SourceMod majority vote (`Yes > No`, ending immediately once all eligible humans vote, including solo); set `sm_rcbot_votebots_solo_instant 1` for the legacy instant solo toggle.
+- **Control or disable `!votebots`:** By default `sm_rcbot_votebots_enabled -1` (auto) follows your server config's `rcbot_bots_enabled`, so `!votebots` is automatically **off** when bots are disabled in `config.ini`/`server.cfg`. Set `sm_rcbot_votebots_enabled 1` in `cfg/sourcemod/rcbot2_empires.cfg` to allow low-pop `!votebots` even when bots start disabled, or `0` to disable player `!votebots` always. By default `!votebots` always opens a native SourceMod majority vote (`Yes > No`, ending immediately once all eligible humans vote, including solo); set `sm_rcbot_votebots_solo_instant 1` for the legacy instant solo toggle.
 - **Vehicles & classes:**
   - `rcbot_empires_vehicles 0` disables bot vehicle purchases.
   - `rcbot_empires_vehicle_drivers <-1..16>` sets the combat-vehicle driver cap per team (`-1` = automatic ~30 % cap keeping at least 50 % infantry, `0` = no combat-vehicle drivers, `1..16` = fixed cap).

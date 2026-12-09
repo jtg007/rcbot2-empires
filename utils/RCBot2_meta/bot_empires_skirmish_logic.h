@@ -72,6 +72,18 @@ inline const char* VehicleGrenadeBlock(const VehicleGrenadeInput& in)
 	return nullptr;
 }
 
+// Aligns modThink() enemy-abort with VehicleGrenadeBlock() (TODO 3.22): a rifleman/scout
+// actively closing on or throwing a sticky/stun grenade at an enemy vehicle only aborts
+// for close enemy infantry (< 400 HU while throwing, < 1000 HU while closing), not a
+// distant soldier across the map. Non-vehicle actions (sabotage/seismic) still abort at once.
+inline bool ShouldAbortBuildingActionForEnemy(const bool grenadeVehicleActive,
+	const bool throwingNow, const float enemyInfantryDist)
+{
+	if (!grenadeVehicleActive)
+		return true;
+	return enemyInfantryDist >= 0.0f && enemyInfantryDist < (throwingNow ? 400.0f : 1000.0f);
+}
+
 struct SkirmishBandInput
 {
 	float weaponMaxRange = 0.0f;

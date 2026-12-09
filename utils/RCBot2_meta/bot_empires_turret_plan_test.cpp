@@ -91,6 +91,20 @@ void TestElevationAndWallReposition()
 	Expect(EmpiresTurretPlan::StandSpotElevationPenaltySq(64.0f, 8.0f) >= 800.0f * 800.0f,
 		"ledge stand above turret gets heavy penalty");
 
+	// TODO 3.6b: Turret perimeter floor check rejects void/cliff rims while keeping gentle slopes.
+	{
+		const bool allHit[4] = {true, true, true, true};
+		const float flatZ[4] = {256.0f, 250.0f, 240.0f, 268.0f};
+		Expect(EmpiresTurretPlan::IsTurretRimFloorSafe(256.0f, allHit, flatZ),
+			"flat/gentle slope perimeter is safe");
+		const bool voidSouth[4] = {true, true, true, false};
+		Expect(!EmpiresTurretPlan::IsTurretRimFloorSafe(256.0f, voidSouth, flatZ),
+			"missing floor (void edge) on any cardinal side is rejected");
+		const float cliffZ[4] = {256.0f, 256.0f, 180.0f, 256.0f};
+		Expect(!EmpiresTurretPlan::IsTurretRimFloorSafe(256.0f, allHit, cliffZ),
+			"steep cliff drop > 64 HU on perimeter is rejected");
+	}
+
 	// Wall build-up occlusion cycle visits all 6 unique (sideFlip, tangentStep) poses before wrapping.
 	auto cur = EmpiresTurretPlan::WallBuildReposition{false, 0};
 	cur = EmpiresTurretPlan::NextWallBuildReposition(cur.sideFlip, cur.tangentStep);

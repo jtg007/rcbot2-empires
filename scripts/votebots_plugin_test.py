@@ -32,6 +32,32 @@ class VoteBotsContractTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.src = PLUGIN_SRC.read_text(encoding="utf-8")
 
+    def test_votebots_defaults_auto_off_when_bots_disabled_in_config(self) -> None:
+        self.assertRegex(
+            self.src,
+            r'CreateConVar\(\s*"sm_rcbot_votebots_enabled"\s*,\s*"-1"[^;]+-1\.0[^;]+1\.0',
+            "sm_rcbot_votebots_enabled must default to -1 (auto: follows server config rcbot_bots_enabled)",
+        )
+        allowed_fn = extract_function(self.src, "bool IsVoteBotsAllowed(")
+        self.assertIn("g_CvarVoteEnabled.IntValue", allowed_fn)
+        self.assertIn("if (mode == 0)", allowed_fn)
+        self.assertIn("if (mode > 0)", allowed_fn)
+        self.assertIn("g_bDefaultBotsCaptured", allowed_fn)
+        self.assertIn("return g_bDefaultBotsEnabled;", allowed_fn)
+
+        cmd_fn = extract_function(self.src, "public Action Command_VoteBots(")
+        self.assertIn("if (!IsVoteBotsAllowed())", cmd_fn)
+        self.assertNotIn("g_CvarVoteEnabled.BoolValue", cmd_fn)
+
+        status_fn = extract_function(self.src, "public Action Command_BotStatus(")
+        self.assertIn("if (IsVoteBotsAllowed())", status_fn)
+        self.assertIn("bots disabled in server config", status_fn)
+
+        for sig in ("public int Handler_TogglesMenu(", "public int Handler_VoteControlMenu("):
+            fn = extract_function(self.src, sig)
+            self.assertIn("bool next = !IsVoteBotsAllowed();", fn)
+            self.assertIn("g_CvarVoteEnabled.SetInt(next ? 1 : 0);", fn)
+
     def test_defaults_use_real_majority_vote_without_solo_bypass(self) -> None:
         self.assertRegex(
             self.src,

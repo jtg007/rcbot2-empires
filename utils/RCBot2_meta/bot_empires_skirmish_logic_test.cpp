@@ -55,6 +55,18 @@ void TestVehicleGrenade()
 	in.othersOnTarget = 0;
 	in.alreadyStunned = true;
 	Expect(VehicleGrenadeBlock(in) != nullptr, "no second stun on a stunned vehicle");
+
+	// Enemy-abort alignment with VehicleGrenadeBlock (TODO 3.22).
+	Expect(ShouldAbortBuildingActionForEnemy(false, false, 2000.0f),
+		"non-vehicle building action still aborts on any visible enemy");
+	Expect(!ShouldAbortBuildingActionForEnemy(true, false, 1500.0f),
+		"closing on enemy vehicle does not abort for distant enemy soldier (> 1000 HU)");
+	Expect(ShouldAbortBuildingActionForEnemy(true, false, 700.0f),
+		"closing on enemy vehicle aborts for mid/close enemy soldier (< 1000 HU)");
+	Expect(!ShouldAbortBuildingActionForEnemy(true, true, 650.0f),
+		"actively throwing sticky/stun does not abort for enemy soldier beyond 400 HU");
+	Expect(ShouldAbortBuildingActionForEnemy(true, true, 300.0f),
+		"actively throwing sticky/stun still aborts for close enemy soldier (< 400 HU)");
 }
 
 int main()

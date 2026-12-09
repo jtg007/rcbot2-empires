@@ -5,6 +5,7 @@
 #include "bot_empires_turret_plan.h"
 #include "bot_empires_human_feel.h"
 #include "bot_empires_skirmish_logic.h"
+#include "bot_empires_sniper_logic.h"
 #include "bot_empires_team_director.h"
 #include "bot_empires_lawliet.h"
 #include "bot_empires_binary.h"
@@ -2699,6 +2700,7 @@ bool CBotEmpires::empiresSniperReady(edict_t* pEnemy, CBotWeapon* pWeapon)
 	if (engine == nullptr || pEnemy == nullptr || pWeapon == nullptr || m_pButtons == nullptr)
 		return true;
 	const float now = engine->Time();
+	const float curTime = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
 	const float dist = distanceFrom(pEnemy);
 	const int enemyIndex = engine->IndexOfEdict(pEnemy);
 	m_sniper.lastAim = now;
@@ -2710,53 +2712,90 @@ bool CBotEmpires::empiresSniperReady(edict_t* pEnemy, CBotWeapon* pWeapon)
 		m_sniper.toggleFails = 0;
 		m_sniper.toggleAt = 0.0f;
 	}
+
 	edict_t* weaponEdict = pWeapon->getWeaponEntity();
+	edict_t* activeWeapon = CClassInterface::getCurrentWeapon(m_pEdict);
+	const bool weaponActive = weaponEdict != nullptr && !weaponEdict->IsFree() && activeWeapon == weaponEdict;
+
 	bool scoped = false;
-	const bool stateKnown = weaponEdict != nullptr &&
+	const bool stateKnown = weaponEdict != nullptr && !weaponEdict->IsFree() &&
 		readEmpiresEntityBoolProperty(weaponEdict, "m_bInIronSights", scoped);
-	const bool wantScope = scoped ? dist >= 600.0f : dist >= 750.0f; // hysteresis around 700
-	if (stateKnown && wantScope == scoped)
+	bool inReload = false;
+	if (weaponEdict != nullptr && !weaponEdict->IsFree())
+		readEmpiresEntityBoolProperty(weaponEdict, "m_bInReload", inReload);
+
+	float playerNextAttack = 0.0f;
+	if (m_pEdict != nullptr && !m_pEdict->IsFree())
+		readEmpiresFloatProperty(m_pEdict, "m_flNextAttack", playerNextAttack);
+
+	float nextSec = 0.0f;
+	float nextPri = 0.0f;
+	if (weaponEdict != nullptr && !weaponEdict->IsFree())
 	{
-		m_sniper.toggleFails = 0;
-		m_sniper.toggleAt = 0.0f;
+		readEmpiresWeaponFloatProperty(weaponEdict, "m_flNextSecondaryAttack", nextSec);
+		readEmpiresWeaponFloatProperty(weaponEdict, "m_flNextPrimaryAttack", nextPri);
 	}
-	else if (m_sniper.toggleFails >= 3 && now >= m_sniper.toggleFailResetAt)
+
+	const bool sprinting = m_sprint.active ||
+		(m_iButtons & IN_SPEED) != 0 || m_pButtons->holdingButton(IN_SPEED);
+
+	EmpiresSniperLogic::ScopeInput in;
+	in.now = now;
+	in.curTime = curTime;
+	in.dist = dist;
+	in.weaponActive = weaponActive;
+	in.stateKnown = stateKnown;
+	in.scoped = scoped;
+	in.inReload = inReload;
+	in.sprinting = sprinting;
+	in.playerNextAttack = playerNextAttack;
+	in.weaponNextPrimary = nextPri;
+	in.weaponNextSecondary = nextSec;
+	in.settleUntil = m_sniper.settleUntil;
+	in.nextShot = m_sniper.nextShot;
+	in.toggleAt = m_sniper.toggleAt;
+	in.toggleFailResetAt = m_sniper.toggleFailResetAt;
+	in.toggleFails = m_sniper.toggleFails;
+	in.toggleExpect = m_sniper.toggleExpect;
+
+	const EmpiresSniperLogic::ScopeDecision decision = EmpiresSniperLogic::EvaluateScope(in);
+	m_sniper.toggleFails = decision.nextToggleFails;
+	m_sniper.toggleExpect = decision.nextToggleExpect;
+	m_sniper.toggleAt = decision.nextToggleAt;
+	m_sniper.toggleFailResetAt = decision.nextToggleFailResetAt;
+
+	if (decision.cancelSprint)
 	{
-		m_sniper.toggleFails = 0;
-		m_sniper.toggleAt = 0.0f;
+		m_sprint.active = false;
+		m_pButtons->letGo(IN_SPEED);
+		m_iButtons &= ~IN_SPEED;
 	}
-	if (stateKnown && wantScope != scoped && m_sniper.toggleFails < 3 && now >= m_sniper.toggleAt)
+	if (decision.duck)
+		m_pButtons->duck(0.3f);
+
+	switch (decision.action)
 	{
-		// CWeaponIMPRifle3::ItemPostFrame (0x3c31a0) and CWeaponNFScoutRifle::ItemPostFrame
-		// (0x3dd480) un-scope after each shot and set m_flNextSecondaryAttack = m_flNextPrimaryAttack
-		// for the bolt cycle (~1.28 s). Wait until secondary attack is ready before pressing
-		// IN_ATTACK2 so ignored presses during cycling do not burn the retry counter (TODO 19).
-		float nextSec = 0.0f, nextPri = 0.0f;
-		const float curTime = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
-		if (gpGlobals != nullptr &&
-			((readEmpiresWeaponFloatProperty(weaponEdict, "m_flNextSecondaryAttack", nextSec) && curTime < nextSec) ||
-			 (readEmpiresWeaponFloatProperty(weaponEdict, "m_flNextPrimaryAttack", nextPri) && curTime < nextPri)))
+		case EmpiresSniperLogic::Action::SelectWeapon:
 		{
-			if (wantScope)
-				m_pButtons->duck(0.3f);
+			const int wIdx = pWeapon->getWeaponIndex() > 0 ? pWeapon->getWeaponIndex() :
+				(weaponEdict != nullptr && !weaponEdict->IsFree() ? engine->IndexOfEdict(weaponEdict) : 0);
+			if (wIdx > 0)
+				selectWeapon(wIdx);
+			else if (pWeapon->getWeaponInfo() != nullptr)
+				selectWeaponName(pWeapon->getWeaponInfo()->getWeaponName());
 			return false;
 		}
-		if (m_sniper.toggleAt > 0.0f && m_sniper.toggleExpect == wantScope)
-		{
-			++m_sniper.toggleFails; // the last press for this same state did not take
-			if (m_sniper.toggleFails >= 3)
-				m_sniper.toggleFailResetAt = now + 10.0f;
-		}
-		m_pButtons->tap(IN_ATTACK2);
-		m_sniper.toggleExpect = wantScope;
-		m_sniper.toggleAt = now + 0.6f;
-		m_sniper.settleUntil = (std::max)(m_sniper.settleUntil, now + randomFloat(0.5f, 0.8f));
-		return false;
+		case EmpiresSniperLogic::Action::WaitWeaponBusy:
+		case EmpiresSniperLogic::Action::WaitScopeSettle:
+			return false;
+		case EmpiresSniperLogic::Action::TapToggleScope:
+			m_pButtons->tap(IN_ATTACK2);
+			m_sniper.settleUntil = (std::max)(m_sniper.settleUntil, now + randomFloat(0.5f, 0.8f));
+			return false;
+		case EmpiresSniperLogic::Action::ReadyToFire:
+			break;
 	}
-	if (wantScope)
-		m_pButtons->duck(0.3f);
-	if (now < m_sniper.settleUntil || now < m_sniper.nextShot)
-		return false;
+
 	m_sniper.nextShot = now + 1.28f + randomFloat(0.4f, 0.9f);
 	m_sniper.toggleAt = 0.0f; // firing un-scopes the bolt-action rifle; next scope-in is a fresh attempt
 	++m_sniper.shots;
@@ -2934,25 +2973,18 @@ void CBotEmpires::tickEmpiresZoomSafety()
 	const bool nonCombatTask = m_buildAssign.stage != 0 || m_revive.target != 0 || m_deploy.stage != 0 ||
 		m_turretBuild.refinery != 0 || m_turretBuild.building != 0 || m_ammoCrate.stage != 0 ||
 		m_useBuild.target != 0 || commanderDutyBlocksSideTasks() || empiresVehicleOwnsBot() ||
-		m_iLookTask == LOOK_BUILD || m_iLookTask == LOOK_WAYPOINT || m_iLookTask == LOOK_WAYPOINT_NEXT_ONLY;
-	if (nonCombatTask)
-	{
-		resetEmpiresZoomIfNeeded("walk-or-build-task", false);
-		return;
-	}
-
+		m_iLookTask == LOOK_BUILD;
+	const bool lookIsWaypoint =
+		m_iLookTask == LOOK_WAYPOINT || m_iLookTask == LOOK_WAYPOINT_NEXT_ONLY;
 	edict_t* enemy = m_pEnemy.get();
 	const bool seeEnemy = enemy != nullptr && !enemy->IsFree() && hasSomeConditions(CONDITION_SEE_CUR_ENEMY);
-	if (!seeEnemy)
+	const float enemyDist = seeEnemy ? distanceFrom(enemy) : 0.0f;
+	if (EmpiresSniperLogic::ShouldSafetyUnscope(
+			nonCombatTask, lookIsWaypoint, seeEnemy, enemyDist, engine->Time(), m_sniper.lastAim))
 	{
-		if (m_sniper.lastAim <= 0.0f || engine->Time() - m_sniper.lastAim >= 1.0f)
-			resetEmpiresZoomIfNeeded("lost-target", false);
-		return;
-	}
-
-	if (distanceFrom(enemy) < 600.0f)
-	{
-		resetEmpiresZoomIfNeeded("below-min-dist", false);
+		const char* why = nonCombatTask ? "walk-or-build-task" :
+			(!seeEnemy ? "lost-target" : (enemyDist < EmpiresSniperLogic::kScopeKeepDist ? "below-min-dist" : "walk-or-build-task"));
+		resetEmpiresZoomIfNeeded(why, false);
 	}
 }
 
@@ -7431,7 +7463,10 @@ void CBotEmpires::tickEmpiresSprint()
 	const bool forced = now < m_sprint.forceUntil;
 	const bool enemyInView = hasSomeConditions(CONDITION_SEE_CUR_ENEMY) && m_pEnemy.get() != nullptr;
 	const bool recentEnemy = m_fLastSeeEnemy > 0.0f && engine != nullptr && engine->Time() - m_fLastSeeEnemy < 2.0f;
-	const bool combatBlocking = m_footCombat.engaged ||
+	const bool sniperScoping = isEmpiresZoomActive() ||
+		(m_sniper.lastAim > 0.0f && engine != nullptr &&
+			(engine->Time() - m_sniper.lastAim) < EmpiresSniperLogic::kActiveAimWindow);
+	const bool combatBlocking = m_footCombat.engaged || sniperScoping ||
 		(m_iButtons & (IN_ATTACK | IN_ATTACK2 | IN_RELOAD | IN_DUCK)) != 0 ||
 		m_pButtons->holdingButton(IN_ATTACK) || m_pButtons->holdingButton(IN_ATTACK2) ||
 		m_pButtons->holdingButton(IN_RELOAD) || m_pButtons->holdingButton(IN_DUCK);
@@ -7605,7 +7640,11 @@ void CBotEmpires::modThink()
 	if ((m_buildingAttack.mode != 0 || m_seismic.holdUntil > 0.0f) &&
 		hasSomeConditions(CONDITION_SEE_CUR_ENEMY) && m_pEnemy.get() != nullptr)
 	{
-		abortEmpiresBuildingAction("enemy");
+		const bool grenadeVehicle = m_grenadeVehicle.active && m_buildingAttack.mode != 0 && !m_seismic.active;
+		const bool throwingNow = m_buildingAttack.mode == 1;
+		const float enemyDist = distanceFrom(m_pEnemy.get());
+		if (EmpiresSkirmishLogic::ShouldAbortBuildingActionForEnemy(grenadeVehicle, throwingNow, enemyDist))
+			abortEmpiresBuildingAction("enemy");
 	}
 	// 3.20: keep the team board fresh while the current enemy stays in sight (enemyFound only fires once).
 	if (gpGlobals != nullptr && gpGlobals->curtime >= m_footCombat.intelReportAt && m_pEnemy.get() != nullptr &&

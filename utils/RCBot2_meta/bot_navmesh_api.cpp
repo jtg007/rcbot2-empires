@@ -2214,6 +2214,29 @@ bool HullHitsWorld(const Vector& point)
 	return hit.startsolid;
 }
 
+// Verify an off-navmesh detour cell outside a building box actually has solid world floor
+// beneath it (TODO 3.6b: prevents Rainbowroad outer refinery corner detours stepping into void).
+bool DetourCellHasSolidFloor(const float cx, const float cy, const float z, float& floorZOut)
+{
+	floorZOut = z;
+	if (enginetrace == nullptr)
+		return true;
+	Ray_t ray;
+	ray.Init(Vector(cx, cy, z + 18.0f), Vector(cx, cy, z - RCBotNavPerf::kDetourMaxFloorDrop));
+	CTraceFilterWorldOnly filter;
+	trace_t hit;
+	enginetrace->TraceRay(ray, MASK_PLAYERSOLID_BRUSHONLY, &filter, &hit);
+	if (hit.startsolid || hit.allsolid)
+	{
+		floorZOut = z;
+		return true;
+	}
+	if (hit.fraction >= 1.0f)
+		return false;
+	floorZOut = hit.endpos.z;
+	return true;
+}
+
 bool PlanDetourLegacy(const Vector& from, const Vector& target, float planeZ,
 	const BuildingBox& box, const std::vector<BuildingBox>& allBoxes,
 	std::vector<Vector>& detour)
@@ -2285,8 +2308,23 @@ bool PlanDetourLegacy(const Vector& from, const Vector& target, float planeZ,
 						clearZ = z;
 						break;
 					}
-				cellZ[y * width + x] = clearZ;
-				solid = 0;
+				const Vector cellPos(originX + x * kDetourCell, originY + y * kDetourCell, clearZ);
+				const bool inPrimaryBox = InPaddedBox(cellPos, box, 24.0f + g_detourHalf - 16.0f);
+				bool hasMeshFloor = false;
+				if (TheNavMesh != nullptr)
+				{
+					const CNavArea* meshArea = TheNavMesh->GetNavArea(Vector(cellPos.x, cellPos.y, planeZ + 64.0f), 256.0f);
+					if (meshArea != nullptr && std::fabs((meshArea->GetZ(cellPos.x, cellPos.y) + kDetourFloorClearance) - planeZ) <= 96.0f)
+						hasMeshFloor = true;
+				}
+				float floorZ = clearZ;
+				const bool floorHit = (hasMeshFloor || inPrimaryBox) ? true :
+					DetourCellHasSolidFloor(cellPos.x, cellPos.y, clearZ, floorZ);
+				if (RCBotNavPerf::DetourCellFloorAllowed(hasMeshFloor, inPrimaryBox, floorHit, clearZ, floorZ))
+				{
+					cellZ[y * width + x] = clearZ;
+					solid = 0;
+				}
 			}
 			blocked[y * width + x] = solid;
 		}
@@ -2630,6 +2668,7 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 		// Follow the navmesh ground elevation at (cx, cy) so forward barracks and other
 		// buildings on sloped terrain never mark rising/falling ground as solid walls.
 		float localFloorZ = qPlaneZ;
+		bool hasNavMeshFloor = false;
 		if (TheNavMesh != nullptr)
 		{
 			const CNavArea* meshArea = TheNavMesh->GetNavArea(Vector(cx, cy, qPlaneZ + 64.0f), 256.0f);
@@ -2637,7 +2676,10 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 			{
 				const float mz = meshArea->GetZ(cx, cy) + kDetourFloorClearance;
 				if (std::fabs(mz - qPlaneZ) <= 96.0f)
+				{
 					localFloorZ = mz;
+					hasNavMeshFloor = true;
+				}
 			}
 		}
 		const Vector probeXY(cx, cy, localFloorZ);
@@ -2765,8 +2807,14 @@ bool PlanDetourFast(const Vector& from, const Vector& target, float planeZ,
 		signed char solid = 1;
 		if (clearZ > -1.0e8f)
 		{
-			cellZ[idx] = clearZ;
-			solid = 0;
+			float floorZ = clearZ;
+			const bool floorHit = (hasNavMeshFloor || cellInBox) ? true :
+				DetourCellHasSolidFloor(cx, cy, clearZ, floorZ);
+			if (RCBotNavPerf::DetourCellFloorAllowed(hasNavMeshFloor, cellInBox, floorHit, clearZ, floorZ))
+			{
+				cellZ[idx] = clearZ;
+				solid = 0;
+			}
 		}
 		state[idx] = solid;
 		return solid != 0;

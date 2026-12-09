@@ -2988,7 +2988,8 @@ void CBotEmpires::tickCommanderEconomy()
 				true, EmpiresIsEngibot(player), empBot->empiresVehicleOwnsBot(),
 				empBot->hasActiveHumanCommanderOrder(), empBot->m_buildAssign.stage,
 				empBot->empiresDeployBusy(), empBot->m_revive.target != 0,
-				empBot->m_ammoCrate.stage != 0, empBot->m_turretBuild.armed || empBot->m_turretBuild.building != 0))
+				empBot->m_ammoCrate.stage != 0, empBot->m_turretBuild.armed || empBot->m_turretBuild.building != 0,
+				EmpiresPriority::Preempts(EmpiresPriority::TIER_CORE, empBot->empiresEngineerJob())))
 			{
 				engineersOnFoot.push_back(at);
 			}

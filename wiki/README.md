@@ -3,7 +3,7 @@
 Navigable overview of the RCBot2-Empires bot project. It condenses the [README](../README.md), the
 contributor notes ([AGENTS.md](../AGENTS.md), [docs/OPEN_WORK.md](../docs/OPEN_WORK.md)) and the code into short pages.
 
-State: 2026-12-07. Each page names the sources it summarizes so it can be refreshed later. When the wiki and the code disagree, the code wins.
+State: 2026-12-09. Each page names the sources it summarizes so it can be refreshed later. When the wiki and the code disagree, the code wins.
 
 ## What this project is
 
@@ -48,6 +48,7 @@ Yardstick for every change: 10-bot matches at 1x on `emp_crossroads` (no flags) 
 | [README.md](../README.md) | feature list, settings, known issues |
 | [AGENTS.md](../AGENTS.md) | contributor rules, build/test commands, known facts |
 | [docs/FAQ.md](../docs/FAQ.md) | community FAQ for server admins and players |
+| [docs/UPDATING.md](../docs/UPDATING.md) | dedicated-server updater guide (`update_rcbot2.sh` / `update_rcbot2.ps1`) |
 | [docs/OPEN_WORK.md](../docs/OPEN_WORK.md) | open work with stable item IDs and priority order |
 | [docs/WINDOWS.md](../docs/WINDOWS.md) | Windows status and porting guide |
 | [EMPIRES_ANALYSIS_RECORDER.md](../EMPIRES_ANALYSIS_RECORDER.md) | analysis recorder |

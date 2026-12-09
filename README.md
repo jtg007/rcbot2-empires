@@ -9,7 +9,7 @@
 [![Status](https://img.shields.io/badge/status-Work%20in%20Progress-yellow)](#features)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-green)](LICENSE)
 
-[Quick Start](#quick-start) · [Features](#features) · [SourceMod Plugin](#sourcemod-admin-plugin--votebots) · [EngiBots](#engibots-for-human-commanders) · [Settings](#settings) · [FAQ](docs/FAQ.md) · [Known Issues](#known-issues) · [Build](#build) · [Development](#development)
+[Quick Start](#quick-start) · [Updating](docs/UPDATING.md) · [Features](#features) · [SourceMod Plugin](#sourcemod-admin-plugin--votebots) · [EngiBots](#engibots-for-human-commanders) · [Settings](#settings) · [FAQ](docs/FAQ.md) · [Known Issues](#known-issues) · [Build](#build) · [Development](#development)
 
 </div>
 
@@ -188,6 +188,15 @@ Front support (pending match verification): spawn APCs look for dry flank parkin
    - **Classes:** `0` = Scout, `1` = Rifleman, `2` = Grenadier, `3` = Engineer
    - **Auto-fill / Bot quota:** edit `addons/rcbot2/config/bot_quota.ini` (e.g. `Humans "12" => Bots "0"`) to automatically adjust bot count as players join. With `rcbot_wait_for_human_team 1` (default) automatic filling (quota and `min_bots`/`max_bots`) starts only once a human has joined a team, so bots do not spawn while the first player is still in the team menu; `rcbotd addbot` is never held back.
 
+### Updating an existing server
+
+Use the zero-dependency updater scripts attached to every [Release](../../releases) (also in `scripts/`) to update binaries and the SourceMod plugin without overwriting your server configs (`config.ini`, `bot_quota.ini`, `accessclients.ini`, `rcbot2.vdf`) or `maps/*.nav`:
+
+- **Linux:** `curl -fsSLO https://github.com/jtg007/rcbot2-empires/releases/download/latest/update_rcbot2.sh && chmod +x update_rcbot2.sh && ./update_rcbot2.sh /path/to/empires`
+- **Windows (PowerShell):** `Invoke-WebRequest -Uri https://github.com/jtg007/rcbot2-empires/releases/download/latest/update_rcbot2.ps1 -OutFile update_rcbot2.ps1; .\update_rcbot2.ps1 C:\path\to\empires`
+
+Updates are SHA-256 verified, idempotent (safe for cron / `systemd` / Task Scheduler), auto-detect SourceMod, and save rollback backups (`--rollback` / `-Rollback`). See [docs/UPDATING.md](docs/UPDATING.md) for all options and automation examples.
+
 > [!NOTE]
 > - **Windows:** Core gameplay — including commander economy & research, resource points, vehicle armor/health, spawn-enabled checks, turret restrictions, and EngiBot ticket refunds — uses portable SendProps/DataMaps; the remaining Linux-only offset features fall back automatically ([docs/WINDOWS.md](docs/WINDOWS.md)).
 > - **Metamod version:** Prebuilt releases are compiled against Metamod:Source 1.12 (API 16) and load on Metamod 1.11, 1.12, and 2.0.
@@ -206,7 +215,7 @@ Servers running SourceMod (`1.11` or `1.12`) get [`rcbot2_empires.smx`](scriptin
 
 > [!TIP]
 > **Common `!votebots` server overrides (`cfg/sourcemod/rcbot2_empires.cfg`):**
-> - Set `sm_rcbot_votebots_enabled 0` to **disable player `!votebots` completely** (admins can still manage bots via `!botmenu` / `sm_bots`).
+> - By default `sm_rcbot_votebots_enabled -1` (auto) follows your server config's `rcbot_bots_enabled`: when normal bots are disabled in `config.ini`/`server.cfg` (`rcbot_bots_enabled 0`), player `!votebots` is **off by default** (admins can still manage bots via `!botmenu` / `sm_bots`). Set `sm_rcbot_votebots_enabled 1` to allow low-pop `!votebots` even when bots start disabled, or `0` to disable player `!votebots` always.
 > - `!votebots` always opens the native SourceMod vote menu by default (`sm_rcbot_votebots_solo_instant 0`) and finishes immediately once every eligible human votes (including a single player). Set `sm_rcbot_votebots_solo_instant 1` for the legacy instant solo toggle, or raise `sm_rcbot_votebots_min_humans` (default `1`) if you want a minimum human count before `!votebots` can start.
 > - `sm_rcbot_votebots_ignore_spec` defaults to `1` so only humans on NF/BE (alive or respawning) vote, falling back to all connected humans if no human has joined NF/BE yet.
 
@@ -224,7 +233,7 @@ Servers running SourceMod (`1.11` or `1.12`) get [`rcbot2_empires.smx`](scriptin
 
 | Cvar | Default | Description |
 |---|---:|---|
-| `sm_rcbot_votebots_enabled` | `1` | Enable/disable player `!votebots` (`0` disables player voting completely) |
+| `sm_rcbot_votebots_enabled` | `-1` | Player `!votebots` mode (`-1` = auto: follows server config `rcbot_bots_enabled`, so OFF when bots are disabled in config; `0` = always off; `1` = always on) |
 | `sm_rcbot_votebots_max_humans` | `12` | Max humans allowed to vote bots ON (`0` = no limit; voting bots OFF is always allowed) |
 | `sm_rcbot_votebots_min_humans` | `1` | Minimum humans required to start `!votebots` |
 | `sm_rcbot_votebots_percent` | `0.50` | Minimum fraction of cast Yes/No votes required to pass (`0.50` = simple majority `Yes > No`, up to `1.00`) |
@@ -660,7 +669,9 @@ Copy `scripts/dev.local.example` to `scripts/dev.local` and point `EMPIRES_TEST_
 | `scripts/dev_lawliet.sh [map] [min]` | Forced NF Lawliet rush on the BE CV at 1× (`LAWLIET_ROSTER`, `LAWLIET_REAL_VF=1`) |
 | `scripts/dev_repaircall.sh [map] [timescale]` | Humans first for repair: a bot marked as human holds still in its damaged tank, a bot tank calls for repair; the human tank is repaired first |
 | `scripts/dev_navgen.sh <map>` | Generate a map's navmesh on the test server with all available CPUs eligible by default (set `RCBOT_CPUS` to restrict affinity). Each sample shares its vertical clearance trace across four corners. Area merges use indexed incoming ground links and report elapsed time and candidate counts. |
-| `scripts/run_unit_tests.sh` | All 74 offline unit tests in parallel (~5 s, needs only a C++17 compiler and python3; also run by CI) |
+| `scripts/update_rcbot2.sh`, `update_rcbot2.ps1` | Zero-dependency dedicated-server updaters for Linux (`bash`) and Windows (PowerShell 5.1+/7+) with SHA-256 verification, owner-config preservation (`*.default`), SourceMod auto-detection, `--check`/`--rollback`, and automation hooks (also attached to GitHub Releases; see [docs/UPDATING.md](docs/UPDATING.md)) |
+| `scripts/run_updater_tests.sh` | Offline self-test suite for `update_rcbot2.sh` and static parity checks for `update_rcbot2.ps1` (pass `--live` to also probe live GitHub `--check`; included in `run_unit_tests.sh`) |
+| `scripts/run_unit_tests.sh` | All 76 offline unit tests in parallel (~5 s, needs only a C++17 compiler and python3; also run by CI) |
 | `scripts/run_*_tests.sh` | Unit tests for individual headers |
 
 </details>

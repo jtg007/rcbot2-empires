@@ -149,9 +149,26 @@ inline const char* TurretLabelForItem(int buildItem)
 constexpr float kMaxTurretPlaceDz = 32.0f;
 constexpr float kMaxTurretArriveDz = 36.0f;
 
+// TODO 3.6b: Reject turret stand/placement spots perched right on a lethal void or
+// steep cliff rim (e.g. emp_rainbowroad_b4 outer refinery platform corners at y=±1664).
+constexpr float kTurretVoidMargin = 64.0f;
+constexpr float kMaxTurretRimDrop = 64.0f;
+
 inline bool IsTurretElevationValid(const float engineerZ, const float targetZ)
 {
 	return std::fabs(targetZ - engineerZ) <= kMaxTurretPlaceDz;
+}
+
+inline bool IsTurretRimFloorSafe(const float centerZ, const bool groundHit[4], const float groundZ[4])
+{
+	for (int i = 0; i < 4; ++i)
+	{
+		if (!groundHit[i])
+			return false;
+		if ((centerZ - groundZ[i]) > kMaxTurretRimDrop)
+			return false;
+	}
+	return true;
 }
 
 // Heavy cost penalty in findEmpiresBuildStandSpot when a candidate stand spot sits
