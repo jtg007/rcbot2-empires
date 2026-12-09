@@ -438,6 +438,60 @@ void TestSmoothSteeringPushFreeAndBackTurnHysteresis()
 	Expect(!ShouldYieldAtGateQueue(true, 320.0f, 0.94f, 0.85f, 120.0f, 6.5f),
 		"GATE-7 hard 6 s yield cap prevents deadlock");
 }
+
+void TestCurvedArcsPurePursuitAndThrottleCrawl()
+{
+	// TODO 48 Stage 2: Curved arc geometry signs (forward & reverse).
+	CurvedArcPoint pts[4];
+	Expect(SampleCurvedArc(0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 300.0f, 60.0f, 4, pts, 4) == 4,
+		"TODO48-1 forward-left arc produces 4 samples");
+	Expect(pts[3].x > 180.0f && pts[3].y > 50.0f && pts[3].headingDeg > 35.0f,
+		"TODO48-2 forward-left curves into +X/+Y with +dYaw");
+
+	Expect(SampleCurvedArc(0.0f, 0.0f, 0.0f, -1.0f, 1.0f, 300.0f, 60.0f, 4, pts, 4) == 4,
+		"TODO48-3 reverse nose-left arc produces 4 samples");
+	Expect(pts[3].x < -180.0f && pts[3].y < -50.0f && pts[3].headingDeg > 35.0f,
+		"TODO48-4 reverse nose-left swings tail into -X/-Y (right) while turning nose +dYaw");
+
+	Expect(SampleCurvedArc(0.0f, 0.0f, 0.0f, -1.0f, -1.0f, 300.0f, 60.0f, 4, pts, 4) == 4,
+		"TODO48-5 reverse nose-right arc produces 4 samples");
+	Expect(pts[3].x < -180.0f && pts[3].y > 50.0f && pts[3].headingDeg < -35.0f,
+		"TODO48-6 reverse nose-right swings tail into -X/+Y (left) while turning nose -dYaw");
+
+	Expect(SampleCurvedArc(0.0f, 0.0f, 45.0f, 1.0f, 0.0f, 300.0f, 60.0f, 4, pts, 4) == 4 &&
+		Near(pts[3].headingDeg, 45.0f, 0.1f),
+		"TODO48-7 straight arc preserves heading");
+
+	// Safe reverse steering around roadside boulders (emp_coast u27 regression).
+	Expect(Near(SelectSafeReverseSteer(0.85f, 200.0f, 200.0f, 200.0f), 0.85f, 0.01f),
+		"TODO48-8 keeps desired reverse steer when arc is clear");
+	Expect(SelectSafeReverseSteer(0.85f, 30.0f, 210.0f, 120.0f) == 0.0f,
+		"TODO48-9 switches to straight reverse when desired curved rear arc hits boulder");
+	Expect(SelectSafeReverseSteer(0.85f, 30.0f, 40.0f, 220.0f) < -0.5f,
+		"TODO48-10 switches to opposite open curved rear arc when desired & straight are blocked");
+
+	// TODO 48 Stage 3: Pure-Pursuit continuous lookahead on a 90-degree bend & gate clamp.
+	const Point2D bend[3] = {{300.0f, 0.0f}, {300.0f, 400.0f}, {300.0f, 900.0f}};
+	Point2D pp;
+	Expect(ComputePurePursuitTarget({0.0f, 0.0f}, bend, 3, 0, 2, 400.0f, pp),
+		"TODO48-11 pure pursuit finds intersection on 90-deg bend");
+	Expect(Near(pp.x, 300.0f, 2.0f) && pp.y > 240.0f && pp.y < 290.0f,
+		"TODO48-12 pure pursuit smoothly leads around corner at exact lookahead circle (x=300, y~265)");
+	Point2D clamped;
+	Expect(ComputePurePursuitTarget({0.0f, 0.0f}, bend, 3, 0, 0, 250.0f, clamped) &&
+		Near(clamped.y, 0.0f, 1.0f) && Near(clamped.x, 250.0f, 2.0f),
+		"TODO48-13 stopIdx clamps lookahead before tight gate anchor");
+
+	// TODO 48 Stage 3: Throttle-vs-actual-speed slope-crawl watch (emp_coast u34 regression).
+	ThrottleCrawlWatch cw;
+	Expect(!cw.update(true, 1.0f, 0.0f, 0.0f, 0.0f, 10.0f), "TODO48-14 crawl watch starts");
+	Expect(!cw.update(true, 1.0f, 20.0f, 0.0f, 2.0f, 11.5f), "TODO48-15 1.5 s wait");
+	Expect(cw.update(true, 1.0f, 35.0f, 5.0f, 4.0f, 11.9f),
+		"TODO48-16 crawling 35 HU in 1.9 s under full throttle triggers crawl stall");
+	Expect(!cw.update(true, 1.0f, 35.0f, 5.0f, 4.0f, 12.2f), "TODO48-17 fires once per window");
+	Expect(!cw.update(true, 1.0f, 120.0f, 5.0f, 4.0f, 14.0f), "TODO48-18 healthy forward motion resets watch");
+	Expect(!cw.update(true, 1.0f, 125.0f, 5.0f, 30.0f, 16.0f), "TODO48-19 active turning >= 18 deg resets watch");
+}
 } // namespace
 
 int main()
@@ -457,6 +511,7 @@ int main()
 	TestTightPassageFilterAndCruiseBoost();
 	TestStrictVehicleNarrowRampBlocking();
 	TestSmoothSteeringPushFreeAndBackTurnHysteresis();
+	TestCurvedArcsPurePursuitAndThrottleCrawl();
 	if (g_failures != 0)
 		return 1;
 	std::printf("context steer tests passed\n");

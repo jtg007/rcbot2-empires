@@ -55,6 +55,35 @@ inline LastExitAction DecideLastExit(int countAtSpot, bool escapeFound, bool res
 	return respawnAllowed ? LastExitAction::RESPAWN : LastExitAction::WAIT;
 }
 
+// Guard against BlockEdgesThroughBox() turning an infantry steep-curb hit into a permanent
+// 0-exit island (emp_crossroads 20261209-145403: #2 at NF East Gate (3735 -4951) and #10 at
+// NF West Gate (-3819 -5087) hit a low 63-deg curb, steep-block sealed 14-15 links including
+// the bot's own area, and last-exit suicided both bots on count=1).
+// When the bot's escape origin lies inside the block box itself, SegmentCrossesBox(escape, portal)
+// is trivially true for every portal in every direction; skip portals that lead away from the box
+// center (or when escape is virtually coincident with the box center).
+inline bool ShouldSkipBoxEdgeForEscapePoint(bool escapeInBox, float escapeX, float escapeY,
+	float boxMidX, float boxMidY, float portalX, float portalY)
+{
+	if (!escapeInBox)
+		return false;
+	const float bx = boxMidX - escapeX;
+	const float by = boxMidY - escapeY;
+	if (bx * bx + by * by < 1.0f)
+		return true;
+	const float px = portalX - escapeX;
+	const float py = portalY - escapeY;
+	return (px * bx + py * by) <= 0.0f;
+}
+
+// Never allow a permanent infantry-only box block (steep curb) to seal the last remaining open
+// exit of any nav area when keepLastExit is active.
+inline bool ShouldKeepLastExitOnPermanentInfantryBoxBlock(bool infantryOnly, float seconds,
+	bool keepLastExit, int otherOpenExits)
+{
+	return infantryOnly && seconds <= 0.0f && keepLastExit && otherOpenExits <= 0;
+}
+
 // Plans that keep failing with no-path from one spot (as_escort 20261204-163417: #10 at (2677 2880), three
 // learned blocks around area 1007, 3 min without a route while other exits still counted as open).
 // Returns true when the spot should be checked for a trap; the caller then plans to points nearby.

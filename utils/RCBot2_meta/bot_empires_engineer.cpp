@@ -2416,6 +2416,32 @@ void CBotEmpires::failEmpiresEngineerRepairAction(const char* reason)
 	m_engRepairAction.requireFullHealth = false;
 }
 
+void CBotEmpires::completeEmpiresEngineerRepairAction(const int healthAfter, const int maxHealth,
+	const char* reason)
+{
+	if (!isEmpiresEngineerRepairActionActive())
+		return;
+	if (m_pButtons != nullptr)
+		m_pButtons->letGo(IN_ATTACK);
+	m_iButtons &= ~IN_ATTACK;
+	if (logger != nullptr)
+	{
+		logger->Log(LogLevel::INFO,
+			"Empires engineer repair=result=PASS index=%d userid=%d building_index=%d health_before=%d health_after=%d max_health=%d frames=%d reason=%s",
+			engine != nullptr && m_pEdict != nullptr ? engine->IndexOfEdict(m_pEdict) : -1,
+			engine != nullptr && m_pEdict != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
+			m_engRepairAction.buildingIndex,
+			m_engRepairAction.healthBefore,
+			healthAfter,
+			maxHealth,
+			m_engRepairAction.frames,
+			reason != nullptr ? reason : "complete");
+	}
+	m_engRepairAction.state =
+		EmpiresEngineerRepairActionState::COMPLETE;
+	m_engRepairAction.requireFullHealth = false;
+}
+
 void CBotEmpires::handleEmpiresEngineerRepairAction()
 {
 	if (!isEmpiresEngineerRepairActionActive())

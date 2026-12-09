@@ -355,6 +355,13 @@ bool CBotEmpires::applyCustomLookAngles(const QAngle& requiredAngles, QAngle& vi
 		viewAngles.z = 0.0f;
 		return true;
 	}
+	if (m_vehicle.stage == EmpiresVehicleStage::REPAIR_ASSIST && m_vehicle.assistOverride)
+	{
+		viewAngles.x = EmpiresActionArbitration::NormalizePitchDeg(m_vehicle.view.x);
+		viewAngles.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(m_vehicle.view.y);
+		viewAngles.z = 0.0f;
+		return true;
+	}
 	if (!rcbot_empires_smooth_look.GetBool() || !empiresInfantryLookContext() || engine == nullptr)
 		return false;
 

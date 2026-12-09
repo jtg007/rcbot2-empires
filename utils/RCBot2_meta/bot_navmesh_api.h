@@ -105,7 +105,8 @@ bool TryBlockObservedInfantryEdge(unsigned fromAreaId, unsigned toAreaId, float 
 // infantryOnly=true: when seconds <= 0, stores links in infantry-only permanent blocks so
 // low infantry curbs (< 20 HU) never shut down wide vehicle base gates.
 int BlockEdgesThroughBox(const Vector &mins, const Vector &maxs, float seconds, bool learned = true,
-	const Vector *keepEscapeFrom = nullptr, int keepFromArea = -1, bool infantryOnly = false);
+	const Vector *keepEscapeFrom = nullptr, int keepFromArea = -1, bool infantryOnly = false,
+	bool keepLastExit = true);
 // True when the navmesh area at point is too narrow (or prop-choked) for a vehicle of width.
 bool IsVehicleAreaNarrowAt(const Vector &point, float width);
 // Links of areas under the box whose shared edge lies behind it, seen from 'from'.

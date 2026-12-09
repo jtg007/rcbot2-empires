@@ -171,6 +171,7 @@ struct EmpiresVehicleTickContext
 	bool retreatReversing = false;
 	bool kTurnActive = false;
 	bool kTurnStalled = false;
+	bool localEscapeActive = false;
 	bool ammoWaiting = false;
 	bool inTightCorridorNow = false;
 	float sideClearLeft = 360.0f;
@@ -512,6 +513,9 @@ void MeasureVehicleSideClearance(const edict_t* vehicle, const Vector& origin, f
 	float maxProbe, float& outLeftClear, float& outRightClear);
 void MeasureVehicleLongitudinalClearance(const edict_t* vehicle, const Vector& origin, float headingDeg,
 	float vehicleWidth, float maxProbe, float& outFrontClear, float& outRearClear, int chassis = -1);
+float MeasureVehicleCurvedArcClearance(const edict_t* vehicle, const Vector& origin, float headingDeg,
+	float vehicleWidth, int chassis, float forwardDir, float turnRateSign, float maxArcDist,
+	Vector* outEndPos = nullptr, float* outEndHeading = nullptr);
 VehicleTurnModel TurnModel(int chassis);
 float TurnRadius(int chassis, float speed);
 float RouteCurveSpeed(const Vector& origin, const std::vector<Vector>& route, std::size_t first, int chassis,

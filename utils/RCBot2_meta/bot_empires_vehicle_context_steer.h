@@ -749,4 +749,218 @@ inline bool ShouldHoldEdgeHandbrake(bool edgeHandbrakeEnabled, bool headingSafe,
 		return true;
 	return false;
 }
+
+// ---------------------------------------------------------------------------
+// TODO 48 (Stage 2): Curved arc tentacle geometry (forward & reverse).
+// Unified sign convention (world XY: 0 = +X, +90 = +Y, CCW positive):
+//   forwardDir = +1.0f (forward) or -1.0f (reverse)
+//   turnRateSign = +1.0f (nose turns LEFT / +dYaw), -1.0f (nose turns RIGHT / -dYaw), 0 (straight)
+// Midpoint integration is exact for constant-radius circular arcs in both gears:
+//   - forward (+1) + nose left (+1) => curves forward-left
+//   - reverse (-1) + nose left (+1) => tail swings right-back, nose rotates left (+dYaw)
+// ---------------------------------------------------------------------------
+struct CurvedArcPoint
+{
+	float x = 0.0f;
+	float y = 0.0f;
+	float headingDeg = 0.0f;
+	float arcDist = 0.0f;
+};
+
+inline int SampleCurvedArc(const float originX, const float originY, const float headingDeg,
+	const float forwardDir, const float turnRateSign, const float turnRadiusHU,
+	const float stepDistHU, const int numSteps, CurvedArcPoint* outPts, const int maxOut)
+{
+	if (outPts == nullptr || maxOut <= 0 || numSteps <= 0 || stepDistHU <= 1.0f)
+		return 0;
+	constexpr float kDegToRad = 3.14159265f / 180.0f;
+	constexpr float kRadToDeg = 180.0f / 3.14159265f;
+	const float dir = (forwardDir >= 0.0f) ? 1.0f : -1.0f;
+	const float radius = (std::max)(120.0f, turnRadiusHU);
+	const float dYawRad = (turnRateSign * stepDistHU) / radius;
+	const int count = (std::min)(numSteps, maxOut);
+
+	float x = originX;
+	float y = originY;
+	float hRad = headingDeg * kDegToRad;
+	for (int i = 0; i < count; ++i)
+	{
+		const float midH = hRad + 0.5f * dYawRad;
+		x += dir * std::cos(midH) * stepDistHU;
+		y += dir * std::sin(midH) * stepDistHU;
+		hRad += dYawRad;
+		outPts[i].x = x;
+		outPts[i].y = y;
+		outPts[i].headingDeg = Normalize(hRad * kRadToDeg);
+		outPts[i].arcDist = stepDistHU * static_cast<float>(i + 1);
+	}
+	return count;
+}
+
+// Choose the best reverse steering ratio (-0.85..+0.85) when curved rear-arc probes show the
+// desired reverse curve is blocked (< 95 HU) while straight or the opposite arc is open.
+inline float SelectSafeReverseSteer(const float desiredSideNorm, const float revLeftClearHU,
+	const float revStraightClearHU, const float revRightClearHU, const float minSafeArcHU = 95.0f)
+{
+	// In Empires reverse: side > 0 turns nose LEFT (+dYaw -> revLeftArc), side < 0 turns nose RIGHT (revRightArc).
+	const float desiredArcClear = (desiredSideNorm > 0.2f) ? revLeftClearHU :
+		((desiredSideNorm < -0.2f) ? revRightClearHU : revStraightClearHU);
+	if (desiredArcClear >= minSafeArcHU)
+		return desiredSideNorm;
+	// Pick the clearest available reverse arc so we steer around roadside boulders instead of jamming at speed=0.
+	float bestClear = revStraightClearHU;
+	float bestSide = 0.0f;
+	if (revLeftClearHU > bestClear + 20.0f)
+	{
+		bestClear = revLeftClearHU;
+		bestSide = 0.85f;
+	}
+	if (revRightClearHU > bestClear + 20.0f)
+	{
+		bestClear = revRightClearHU;
+		bestSide = -0.85f;
+	}
+	return bestClear >= minSafeArcHU ? bestSide : desiredSideNorm;
+}
+
+// ---------------------------------------------------------------------------
+// TODO 48 (Stage 3): Continuous Pure-Pursuit lookahead point along route polyline
+// and Throttle-vs-Actual-Speed slope-crawl stall detector.
+// ---------------------------------------------------------------------------
+inline float PurePursuitLookaheadDistance(const float speed, const bool tightPassage)
+{
+	if (tightPassage)
+		return (std::max)(200.0f, (std::min)(340.0f, 200.0f + speed * 0.35f));
+	return (std::max)(240.0f, (std::min)(620.0f, 240.0f + speed * 0.65f));
+}
+
+// Intersect a lookahead circle of radius `lookaheadDist` centered at `origin` with the route
+// segments starting from `origin -> route[startIdx] -> ... -> route[stopIdx]`.
+// Returns true and writes the continuous aim point when a valid forward intersection exists.
+inline bool ComputePurePursuitTarget(const Point2D origin, const Point2D* route,
+	const std::size_t count, const std::size_t startIdx, const std::size_t stopIdx,
+	const float lookaheadDist, Point2D& outTarget)
+{
+	if (route == nullptr || count == 0 || startIdx >= count || lookaheadDist <= 10.0f)
+		return false;
+	const std::size_t lastIdx = (std::min)(stopIdx, count - 1);
+	if (lastIdx < startIdx)
+		return false;
+
+	const float r2 = lookaheadDist * lookaheadDist;
+	bool found = false;
+	Point2D best = route[startIdx];
+
+	auto intersectSeg = [&](const Point2D a, const Point2D b) {
+		const float dx = b.x - a.x;
+		const float dy = b.y - a.y;
+		const float segLenSq = dx * dx + dy * dy;
+		if (segLenSq < 1.0f)
+			return false;
+		const float fx = a.x - origin.x;
+		const float fy = a.y - origin.y;
+		const float B = 2.0f * (fx * dx + fy * dy);
+		const float C = fx * fx + fy * fy - r2;
+		const float disc = B * B - 4.0f * segLenSq * C;
+		if (disc < 0.0f)
+			return false;
+		const float root = std::sqrt(disc);
+		const float inv2A = 1.0f / (2.0f * segLenSq);
+		const float t2 = (-B + root) * inv2A;
+		const float t1 = (-B - root) * inv2A;
+		float t = -1.0f;
+		if (t2 >= 0.0f && t2 <= 1.0f)
+			t = t2;
+		else if (t1 >= 0.0f && t1 <= 1.0f)
+			t = t1;
+		if (t < 0.0f)
+			return false;
+		best.x = a.x + dx * t;
+		best.y = a.y + dy * t;
+		return true;
+	};
+
+	// Scan from startIdx forward (bounded to 12 segments for O(1) cost) and take the furthest
+	// forward intersection along the polyline up to stopIdx (never skipping a gate anchor).
+	Point2D segA = origin;
+	const std::size_t maxK = (std::min)(lastIdx, startIdx + 12u);
+	for (std::size_t k = startIdx; k <= maxK; ++k)
+	{
+		const Point2D segB = route[k];
+		if (intersectSeg(segA, segB))
+			found = true;
+		segA = segB;
+	}
+	if (!found)
+		return false;
+	outTarget = best;
+	return true;
+}
+
+// Catches slope/curb crawl traps where a vehicle holds >= 60% throttle yet moves < ~30 HU/s
+// (just above the old speed < 40 standstill timer, so it previously waited 10 s for route-no-progress).
+constexpr float kThrottleCrawlWindowSec = 1.8f;
+constexpr float kThrottleCrawlMinNetHU  = 55.0f;
+constexpr float kThrottleCrawlMinDistHU = 75.0f;
+constexpr float kThrottleCrawlMinTurnDeg = 18.0f;
+
+struct ThrottleCrawlWatch
+{
+	float since = -1.0f;
+	float startX = 0.0f;
+	float startY = 0.0f;
+	float startHeading = 0.0f;
+	float cmdSign = 0.0f;
+
+	void reset()
+	{
+		since = -1.0f;
+		cmdSign = 0.0f;
+	}
+
+	// Returns true once when sustained high throttle produces neither forward progress nor heading progress.
+	bool update(const bool activeHighThrottle, const float forwardSign, const float posX, const float posY,
+		const float headingDeg, const float now)
+	{
+		const float sign = (forwardSign >= 0.0f) ? 1.0f : -1.0f;
+		if (!activeHighThrottle)
+		{
+			reset();
+			return false;
+		}
+		if (since < 0.0f || now < since || sign != cmdSign)
+		{
+			since = now;
+			startX = posX;
+			startY = posY;
+			startHeading = headingDeg;
+			cmdSign = sign;
+			return false;
+		}
+		const float dx = posX - startX;
+		const float dy = posY - startY;
+		const float dist2D = std::sqrt(dx * dx + dy * dy);
+		constexpr float kDegToRad = 3.14159265f / 180.0f;
+		const float hx = std::cos(startHeading * kDegToRad) * sign;
+		const float hy = std::sin(startHeading * kDegToRad) * sign;
+		const float netAlong = dx * hx + dy * hy;
+		const float turned = std::fabs(Normalize(headingDeg - startHeading));
+		if (netAlong >= kThrottleCrawlMinNetHU || dist2D >= kThrottleCrawlMinDistHU ||
+			turned >= kThrottleCrawlMinTurnDeg)
+		{
+			since = now;
+			startX = posX;
+			startY = posY;
+			startHeading = headingDeg;
+			return false;
+		}
+		if ((now - since) < kThrottleCrawlWindowSec)
+			return false;
+		since = now;
+		startX = posX;
+		startY = posY;
+		startHeading = headingDeg;
+		return true;
+	}
+};
 } // namespace EmpiresContextSteer

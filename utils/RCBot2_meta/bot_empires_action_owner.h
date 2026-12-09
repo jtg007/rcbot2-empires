@@ -67,6 +67,7 @@ struct EmpiresActionCapabilities
 	unsigned allowedButtonsMask = EmpiresActionButtons::kAllTracked;
 	unsigned blockedButtonsMask = 0u;
 	int priorityRank = 100; // lower number = higher priority
+	bool preserveKitOnWalk = false; // keep engineer kit equipped on short in-progress kit steps (e.g. wall chain)
 };
 
 namespace EmpiresActionArbitration
@@ -180,6 +181,7 @@ struct StateSnapshot
 	bool buildAssignCoverSprint = false; // Etappe B1 (3/3): sprinting into barracks interior / leeward cover
 	bool engineerRepairActionActive = false;
 	int deployStage = 0; // 0 none, 1 walking, >= 2 placing
+	bool deployWallChainActive = false; // walls (item 6) walking to next chain point with start point stored in kit
 	bool engineerBuildActionActive = false;
 	int ammoCrateStage = 0; // 0 none, 1-2 approach, >= 3 placing
 	bool engineerResupplyActionActive = false;
@@ -209,6 +211,7 @@ struct StateSnapshot
 	bool healPatientWaiting = false;
 	bool seekMedicActive = false;
 	bool seekMedicArrived = false;
+	bool useBuildActive = false;
 };
 
 struct EvaluationResult
@@ -314,6 +317,8 @@ inline EmpiresActionCapabilities EffectiveCapabilities(EmpiresActionOwner owner,
 			caps.requiresPrecisionPitch = false;
 			caps.allowedButtonsMask |= kFootFire;
 			caps.blockedButtonsMask &= ~kFootFire;
+			if (snap.deployWallChainActive)
+				caps.preserveKitOnWalk = true;
 		}
 		break;
 	case EmpiresActionOwner::AMMO_CRATE_PLACE:
@@ -340,6 +345,7 @@ inline EmpiresActionCapabilities EffectiveCapabilities(EmpiresActionOwner owner,
 		}
 		break;
 	case EmpiresActionOwner::HEAL_REVIVE:
+		caps.preserveKitOnWalk = true;
 		if (!snap.healAttacking && !snap.reviveKitWork)
 		{
 			caps.allowsFootWeapons = true;
@@ -682,6 +688,7 @@ struct PreemptionPlan
 	bool clearSkirmish = false;
 	bool clearCover = false;
 	bool clearBarracksRepair = false;
+	bool clearUseBuild = false;
 };
 
 inline PreemptionPlan ComputePreemptionPlan(EmpiresActionOwner newOwner,
@@ -751,6 +758,7 @@ inline PreemptionPlan ComputePreemptionPlan(EmpiresActionOwner newOwner,
 		 newOwner == EmpiresActionOwner::COMMANDER_CV_ENTRY ||
 		 newOwner == EmpiresActionOwner::LAWLIET_RUSH ||
 		 newOwner == EmpiresActionOwner::NONE);
+	p.clearUseBuild = true;
 	return p;
 }
 
@@ -825,6 +833,8 @@ inline void ClearCompetingEngineerModes(StateSnapshot& snap, EmpiresActionOwner 
 		snap.coverScheduleActive = false;
 	if (p.clearBarracksRepair)
 		snap.barracksRepairActive = false;
+	if (p.clearUseBuild)
+		snap.useBuildActive = false;
 }
 
 // True when life state, enemy sight, a 66-Hz foot-combat overlay, or any higher-priority

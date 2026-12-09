@@ -89,6 +89,18 @@ int main()
 		Expect(ClassifyFairSource(false, false, true, true) == SOURCE_CAMERA, "camera beats radar");
 		Expect(ClassifyFairSource(false, true, true, true) == SOURCE_SPOTTED, "game spotted beats sensors");
 		Expect(ClassifyFairSource(true, true, true, true) == SOURCE_SIGHT, "direct sight is top source");
+		Expect(Near(SightRangeForKind(CONTACT_INFANTRY), 3500.0f) &&
+			Near(SightRangeForKind(CONTACT_VEHICLE), 4000.0f) &&
+			Near(SightRangeForKind(CONTACT_BUILDING), 4800.0f) &&
+			Near(SightRangeForKind(CONTACT_ENEMY_CV), 4800.0f),
+			"fair sight range scales by target size (inf 3500, veh 4000, building/CV 4800)");
+		Expect(SightProbeCountForKind(CONTACT_INFANTRY) == 1 &&
+			SightProbeCountForKind(CONTACT_VEHICLE) == 1 &&
+			SightProbeCountForKind(CONTACT_BUILDING) == 2 &&
+			SightProbeCountForKind(CONTACT_ENEMY_CV) == 2 &&
+			Near(SightProbeHeightForKind(CONTACT_BUILDING, 0), 64.0f) &&
+			Near(SightProbeHeightForKind(CONTACT_BUILDING, 1), 150.0f),
+			"tall buildings/CV probe both +64 and +150 HU over low berms");
 	}
 
 	// 5. Capacity cap (32 slots): high-priority APC/CV never evicted by infantry spam.

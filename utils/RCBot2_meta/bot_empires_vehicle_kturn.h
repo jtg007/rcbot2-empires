@@ -189,6 +189,13 @@ struct KTurnStartInput
 	bool rearSafe = true;
 	float frontClearHU = 0.0f;
 	float rearClearHU = 0.0f;
+	// TODO 48 (Stage 2): Optional curved turning-arc clearances (>= 0 when probed).
+	// When supplied, StartKTurn evaluates the actual curved turning circle for both
+	// turn directions (nose LEFT vs nose RIGHT) instead of relying solely on straight rays.
+	float revLeftArcHU = -1.0f;
+	float revRightArcHU = -1.0f;
+	float fwdLeftArcHU = -1.0f;
+	float fwdRightArcHU = -1.0f;
 };
 
 struct KTurnStartResult
@@ -204,10 +211,43 @@ inline KTurnStartResult StartKTurn(KTurnState& st, const KTurnStartInput& in)
 {
 	KTurnStartResult res;
 	const float normErr = NormalizeYawDeg(in.errDeg);
-	const bool rearPreferred = in.rearSafe && in.rearClearHU >= kMinLegClearanceHU;
-	const bool frontPreferred = in.frontSafe && in.frontClearHU >= kMinLegClearanceHU;
-	const bool rearEmergency = in.rearSafe && in.rearClearHU >= kEmergencyMinClearanceHU;
-	const bool frontEmergency = in.frontSafe && in.frontClearHU >= kEmergencyMinClearanceHU;
+	const float absErr = std::fabs(normErr);
+	float chosenTurnSign = (normErr >= 0.0f) ? 1.0f : -1.0f;
+
+	const auto effRearFor = [&](const float sign) -> float {
+		const float arc = (sign >= 0.0f) ? in.revLeftArcHU : in.revRightArcHU;
+		return (arc >= 0.0f) ? (std::min)(in.rearClearHU, arc) : in.rearClearHU;
+	};
+	const auto effFrontFor = [&](const float sign) -> float {
+		const float arc = (sign >= 0.0f) ? in.fwdLeftArcHU : in.fwdRightArcHU;
+		return (arc >= 0.0f) ? (std::min)(in.frontClearHU, arc) : in.frontClearHU;
+	};
+
+	// When curved-arc clearances are provided, pick the turn direction whose actual circular arc
+	// fits cleanly if the preferred side is blocked or near a 180-deg turnaround (|err| >= 115 deg).
+	if (in.revLeftArcHU >= 0.0f || in.revRightArcHU >= 0.0f ||
+		in.fwdLeftArcHU >= 0.0f || in.fwdRightArcHU >= 0.0f)
+	{
+		const float prefBest = (std::max)(
+			in.rearSafe ? effRearFor(chosenTurnSign) : 0.0f,
+			in.frontSafe ? effFrontFor(chosenTurnSign) : 0.0f);
+		const float oppSign = -chosenTurnSign;
+		const float oppBest = (std::max)(
+			in.rearSafe ? effRearFor(oppSign) : 0.0f,
+			in.frontSafe ? effFrontFor(oppSign) : 0.0f);
+		if ((prefBest < kMinLegClearanceHU && oppBest > prefBest + 25.0f) ||
+			(absErr >= 115.0f && oppBest > prefBest + 80.0f))
+		{
+			chosenTurnSign = oppSign;
+		}
+	}
+
+	const float rearEff = effRearFor(chosenTurnSign);
+	const float frontEff = effFrontFor(chosenTurnSign);
+	const bool rearPreferred = in.rearSafe && rearEff >= kMinLegClearanceHU;
+	const bool frontPreferred = in.frontSafe && frontEff >= kMinLegClearanceHU;
+	const bool rearEmergency = in.rearSafe && rearEff >= kEmergencyMinClearanceHU;
+	const bool frontEmergency = in.frontSafe && frontEff >= kEmergencyMinClearanceHU;
 
 	Leg picked = Leg::NONE;
 	if (rearPreferred)
@@ -216,7 +256,7 @@ inline KTurnStartResult StartKTurn(KTurnState& st, const KTurnStartInput& in)
 		picked = Leg::FORWARD_ARC;
 	else if (rearEmergency || frontEmergency)
 	{
-		if (rearEmergency && (!frontEmergency || in.rearClearHU >= in.frontClearHU))
+		if (rearEmergency && (!frontEmergency || rearEff >= frontEff))
 			picked = Leg::REVERSE_ARC;
 		else
 			picked = Leg::FORWARD_ARC;
@@ -231,12 +271,12 @@ inline KTurnStartResult StartKTurn(KTurnState& st, const KTurnStartInput& in)
 	st.active = true;
 	st.leg = picked;
 	st.legCount = 1;
-	st.turnSign = (normErr >= 0.0f) ? 1.0f : -1.0f;
+	st.turnSign = chosenTurnSign;
 	st.startedAt = in.now;
 	st.legStartedAt = in.now;
 	st.legStartX = in.posX;
 	st.legStartY = in.posY;
-	st.legStartAbsErr = std::fabs(normErr);
+	st.legStartAbsErr = absErr;
 	st.progressAt = in.now;
 	st.progressX = in.posX;
 	st.progressY = in.posY;
@@ -265,6 +305,9 @@ struct KTurnStepInput
 	bool rearSafe = true;
 	float frontClearHU = 0.0f;
 	float rearClearHU = 0.0f;
+	// TODO 48 (Stage 2): Optional curved-arc clearances for the current leg & opposite leg (< 0 = unused).
+	float activeArcClearHU = -1.0f;
+	float oppArcClearHU = -1.0f;
 };
 
 struct KTurnStepResult
@@ -335,9 +378,11 @@ inline KTurnStepResult StepKTurn(KTurnState& st, const KTurnStepInput& in)
 
 	const bool curReverse = (st.leg == Leg::REVERSE_ARC);
 	const bool curDirSafe = curReverse ? in.rearSafe : in.frontSafe;
-	const float curDirClear = curReverse ? in.rearClearHU : in.frontClearHU;
+	const float curRawClear = curReverse ? in.rearClearHU : in.frontClearHU;
+	const float curDirClear = (in.activeArcClearHU >= 0.0f) ? (std::min)(curRawClear, in.activeArcClearHU) : curRawClear;
 	const bool oppDirSafe = curReverse ? in.frontSafe : in.rearSafe;
-	const float oppDirClear = curReverse ? in.frontClearHU : in.rearClearHU;
+	const float oppRawClear = curReverse ? in.frontClearHU : in.rearClearHU;
+	const float oppDirClear = (in.oppArcClearHU >= 0.0f) ? (std::min)(oppRawClear, in.oppArcClearHU) : oppRawClear;
 
 	const float legElapsed = (in.now >= st.legStartedAt) ? (in.now - st.legStartedAt) : 0.0f;
 	const float legMoved = Dist2DXY(st.legStartX, st.legStartY, in.posX, in.posY);

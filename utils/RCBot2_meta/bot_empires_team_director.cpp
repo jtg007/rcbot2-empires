@@ -72,6 +72,7 @@ struct TeamState
 	Board board;
 	float nextUpdate = 0.0f;
 	float nextLog = 0.0f;
+	float engineerQuotaNext = 0.0f;
 	float dynamicClassNext = 0.0f;
 	int armorSeen = 0; // most enemy vehicles known within rcbot_empires_armor_memory
 	float armorSeenAt = -1.0e9f;
@@ -353,6 +354,14 @@ void EmpiresTeamDirectorLevelReset()
 		state = TeamState();
 	for (float& t : s_vehicleBuyReadySince)
 		t = -1.0f;
+}
+
+void EmpiresTriggerEngineerQuotaNow(int team)
+{
+	if (team != EMP_TEAM_NF && team != EMP_TEAM_BE)
+		return;
+	s_team[team].engineerQuotaNext = 0.0f;
+	s_team[team].nextUpdate = 0.0f;
 }
 
 bool EmpiresFairIntelEnabled(int team)
@@ -722,11 +731,6 @@ bool EmpiresThreatBuildingBlocked(int team, edict_t* building)
 		gpGlobals->curtime, block);
 }
 
-namespace
-{
-float s_engineerQuotaNext[4] = {};
-} // namespace
-
 // Engineer quota (user 28.11.: at least one engineer per squad plus the commander, at 11 players rather 4 in
 // all). 10-bot DMZ 20261128-112725: the only engineer per team became commander, a refinery 10,500 HU from the
 // CV was never built, NF bought 1 vehicle and BE none. Counts field engineers (class or pending switch, not the
@@ -734,9 +738,13 @@ float s_engineerQuotaNext[4] = {};
 bool CBotEmpires::tickEmpiresEngineerQuota(int team, float now)
 {
 	const int setting = rcbot_empires_engineer_quota.GetInt();
-	if (setting == 0 || team < 0 || team >= 4 || now < s_engineerQuotaNext[team])
+	if (setting == 0 || team < 0 || team >= 4)
 		return false;
-	s_engineerQuotaNext[team] = now + 5.0f;
+	if (s_team[team].engineerQuotaNext > now + 10.0f)
+		s_team[team].engineerQuotaNext = 0.0f;
+	if (now < s_team[team].engineerQuotaNext)
+		return false;
+	s_team[team].engineerQuotaNext = now + 5.0f;
 	struct Candidate
 	{
 		CBotEmpires* bot;
@@ -1033,7 +1041,10 @@ void CBotEmpires::tickTeamDirector()
 			if (!p.alive)
 				continue;
 			if (p.team == team)
-				ownEyes.push_back(p.origin + Vector(0, 0, 64));
+			{
+				if (p.origin.LengthSqr() > 1.0f)
+					ownEyes.push_back(p.origin + Vector(0, 0, 64));
+			}
 			else if (p.team == enemyTeam)
 				intelPending.push_back({ p.edict, p.clientIndex, p.origin, EmpiresTeamIntel::CONTACT_INFANTRY,
 					DISPATCH_INFANTRY, true, "", false });
@@ -1059,7 +1070,11 @@ void CBotEmpires::tickTeamDirector()
 			if (info == nullptr || !info->IsConnected() || info->IsDead() || info->IsObserver() || info->GetHealth() <= 0)
 				continue;
 			if (info->GetTeamIndex() == team)
-				ownEyes.push_back(CBotGlobals::entityOrigin(e) + Vector(0, 0, 64));
+			{
+				const Vector pOrg = CBotGlobals::entityOrigin(e);
+				if (pOrg.LengthSqr() > 1.0f)
+					ownEyes.push_back(pOrg + Vector(0, 0, 64));
+			}
 			else if (info->GetTeamIndex() == enemyTeam)
 				intelPending.push_back({ e, i, CBotGlobals::entityOrigin(e), EmpiresTeamIntel::CONTACT_INFANTRY,
 					DISPATCH_INFANTRY, true, "", false });
@@ -1338,7 +1353,10 @@ void CBotEmpires::tickTeamDirector()
 			else
 				p.needsTrace = true;
 		}
-		// Line of sight from own cameras (1200) and living teammates (3500): at most
+		// Include own CV hull height as a fair eye point (seated commanders report origin (0,0,0)).
+		if (ownCvKnown)
+			ownEyes.push_back(ownCv + Vector(0, 0, 120));
+		// Line of sight from own cameras (1200) and living teammates (3500..4800 by target scale): at most
 		// kMaxTraceBudgetPerTick traces per update, starting at a rotating candidate, first hit ends.
 		const size_t n = intelPending.size();
 		int traces = 0;
@@ -1349,17 +1367,19 @@ void CBotEmpires::tickTeamDirector()
 			IntelPending& p = intelPending[(start + done) % n];
 			if (!p.needsTrace)
 				continue;
-			const Vector target = p.at + Vector(0, 0, p.kind == EmpiresTeamIntel::CONTACT_INFANTRY ? 48.0f : 64.0f);
+			const float sightRange = EmpiresTeamIntel::SightRangeForKind(p.kind);
+			const int probeCount = EmpiresTeamIntel::SightProbeCountForKind(p.kind);
+			const Vector targetLow = p.at + Vector(0, 0, EmpiresTeamIntel::SightProbeHeightForKind(p.kind, 0));
 			EmpiresTeamIntel::IntelSource source = EmpiresTeamIntel::SOURCE_NONE;
 			for (const EmpiresTeamIntel::Sensor& sensor : sensors)
 			{
 				const Vector eye(sensor.pos[0], sensor.pos[1], sensor.pos[2]);
-				if (sensor.isRadar || (eye - target).Length() > EmpiresTeamIntel::kCameraRange)
+				if (sensor.isRadar || (eye - targetLow).Length() > EmpiresTeamIntel::kCameraRange)
 					continue;
 				if (traces >= EmpiresTeamIntel::kMaxTraceBudgetPerTick)
 					break;
 				++traces;
-				if (CBotGlobals::isVisible(eye, target))
+				if (CBotGlobals::isVisible(eye, targetLow))
 				{
 					source = EmpiresTeamIntel::SOURCE_CAMERA;
 					break;
@@ -1367,13 +1387,18 @@ void CBotEmpires::tickTeamDirector()
 			}
 			for (size_t k = 0; source == EmpiresTeamIntel::SOURCE_NONE && k < ownEyes.size(); ++k)
 			{
-				if ((ownEyes[k] - target).Length() > EmpiresTeamIntel::kSightRange)
+				if ((ownEyes[k] - targetLow).Length() > sightRange)
 					continue;
-				if (traces >= EmpiresTeamIntel::kMaxTraceBudgetPerTick)
-					break;
-				++traces;
-				if (CBotGlobals::isVisible(ownEyes[k], target))
-					source = EmpiresTeamIntel::SOURCE_SIGHT;
+				for (int pi = 0; pi < probeCount && source == EmpiresTeamIntel::SOURCE_NONE; ++pi)
+				{
+					if (traces >= EmpiresTeamIntel::kMaxTraceBudgetPerTick)
+						break;
+					const Vector target = pi == 0 ? targetLow
+						: (p.at + Vector(0, 0, EmpiresTeamIntel::SightProbeHeightForKind(p.kind, pi)));
+					++traces;
+					if (CBotGlobals::isVisible(ownEyes[k], target))
+						source = EmpiresTeamIntel::SOURCE_SIGHT;
+				}
 			}
 			if (source != EmpiresTeamIntel::SOURCE_NONE)
 			{

@@ -71,7 +71,7 @@ No rewrite, no parallel "AI v2", no new framework without a measured gap.
 
 ```sh
 scripts/dev_build.sh                          # incremental build (~5 s), prints the .so path
-scripts/run_unit_tests.sh                     # 76 offline unit tests (~5 s, no SDK or server)
+scripts/run_unit_tests.sh                     # 77 offline unit tests (~5 s, no SDK or server)
 scripts/dev_check.sh                          # regression: unit + 5 parallel scenarios (6/6, ~1 min)
 scripts/dev.sh <map> <bots> <minutes>         # build, deploy, run, summary
 scripts/dev_quality.sh <fast|match|full|--audit RUN|--compare A B>  # quality & bug audit

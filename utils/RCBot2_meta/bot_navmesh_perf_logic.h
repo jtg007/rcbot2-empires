@@ -4,6 +4,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <limits>
+#include <queue>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -410,6 +413,106 @@ inline bool DetourCellFloorAllowed(const bool hasNavMeshFloor, const bool cellIn
 	if (!worldFloorHit)
 		return false;
 	return (cellZ - floorZ) <= kDetourMaxFloorDrop;
+}
+
+// TODO 48: A failed cross-map vehicle route (10,000+ HU) must not falsely return
+// VEHICLE_CLIP_BLOCKED just because a straight air-line from `near` to `walkGoal` crosses
+// an unrelated mid-map func_vehicleclip (caused u21 handbrake freeze in open emp_coast NF base).
+// Only classify as VEHICLE_CLIP_BLOCKED when `near` actually stops right before the clip.
+constexpr float kVehicleClipReportMaxGapHU = 1400.0f;
+
+inline bool ShouldReportVehicleClipBlocked(const float nearToGoalDist2D, const bool clipOnNearToGoal)
+{
+	return clipOnNearToGoal && nearToGoalDist2D <= kVehicleClipReportMaxGapHU;
+}
+
+// TODO 48 (Stage 1): Static per-area NavMesh vehicle clearance distance-field.
+// Computed once per map load via bounded multi-source Dijkstra from cliff edges, steep slopes,
+// deep water, and narrow/prop-choked areas. O(1) array lookup during A* steers vehicle routes
+// smoothly down the center of wide roads instead of hugging >45 deg cliff lips or roadside rocks.
+constexpr float kMaxVehicleClearanceHU = 450.0f;
+
+struct VehicleClearanceNode
+{
+	float centerX = 0.0f;
+	float centerY = 0.0f;
+	float minExtent = 0.0f;
+	bool hardHazard = false;     // steep >30 deg, crouch/jump, deep water, or static-narrow/prop-choked
+	bool openEdgeBorder = false; // missing drivable vehicle neighbor on at least one cardinal side
+};
+
+inline std::vector<float> ComputeVehicleClearanceField(const std::vector<VehicleClearanceNode>& nodes,
+	const std::vector<std::vector<int>>& undirectedAdj, const float maxDist = kMaxVehicleClearanceHU)
+{
+	const std::size_t n = nodes.size();
+	std::vector<float> dist(n, maxDist);
+	if (n == 0 || maxDist <= 0.0f)
+		return dist;
+
+	using Entry = std::pair<float, int>;
+	std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> pq;
+
+	for (std::size_t i = 0; i < n; ++i)
+	{
+		const VehicleClearanceNode& node = nodes[i];
+		float seed = maxDist;
+		if (node.hardHazard)
+			seed = 0.0f;
+		else if (node.openEdgeBorder)
+			seed = (std::min)(maxDist, (std::min)(120.0f, (std::max)(0.0f, node.minExtent * 0.5f)));
+		if (seed < dist[i])
+		{
+			dist[i] = seed;
+			pq.push(Entry(seed, static_cast<int>(i)));
+		}
+	}
+
+	while (!pq.empty())
+	{
+		const Entry cur = pq.top();
+		pq.pop();
+		const float d = cur.first;
+		const int u = cur.second;
+		if (u < 0 || static_cast<std::size_t>(u) >= n)
+			continue;
+		if (d > dist[static_cast<std::size_t>(u)] + 1e-3f)
+			continue;
+		if (static_cast<std::size_t>(u) >= undirectedAdj.size())
+			continue;
+		const VehicleClearanceNode& nu = nodes[static_cast<std::size_t>(u)];
+		for (const int v : undirectedAdj[static_cast<std::size_t>(u)])
+		{
+			if (v < 0 || static_cast<std::size_t>(v) >= n)
+				continue;
+			const VehicleClearanceNode& nv = nodes[static_cast<std::size_t>(v)];
+			const float dx = nv.centerX - nu.centerX;
+			const float dy = nv.centerY - nu.centerY;
+			const float step = std::sqrt(dx * dx + dy * dy);
+			const float nd = d + step;
+			if (nd < dist[static_cast<std::size_t>(v)])
+			{
+				dist[static_cast<std::size_t>(v)] = nd;
+				pq.push(Entry(nd, v));
+			}
+		}
+	}
+	return dist;
+}
+
+// Smooth quadratic A* centerline preference: zero cost in road centers (>= max(150, width * 0.85))
+// and near start/goal (<= 320 HU), ramping up to +0.45x dist right against a cliff lip or rock border
+// (strong ~10:1 preference over cliff-hugging diagonals while keeping A* heuristic expansion tight).
+inline float VehicleClearancePenaltyFactor(const float clearanceHU, const float vehicleWidth,
+	const float distToStart2D, const float distToGoal2D)
+{
+	if (distToStart2D <= 320.0f || distToGoal2D <= 320.0f)
+		return 0.0f;
+	const float desired = (std::max)(150.0f, vehicleWidth * 0.85f);
+	if (clearanceHU >= desired)
+		return 0.0f;
+	const float clamped = (std::max)(0.0f, clearanceHU);
+	const float t = (desired - clamped) / desired;
+	return 0.45f * t * t;
 }
 
 } // namespace RCBotNavPerf

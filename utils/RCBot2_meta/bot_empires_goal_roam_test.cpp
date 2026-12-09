@@ -117,6 +117,19 @@ int main()
 			"already close to pole: no pointless nudge");
 		Expect(TickCaptureHoldProgress(closeStuck, 21.1f, true, 50, 20.0f) == CAPTURE_HOLD_END_STALLED,
 			"already close and stalled 11 s: end hold");
+
+		// Regression (emp_coast 20261209-133436 #5): stage-1 nudge queues a walk schedule;
+		// the hold MUST stay alive while nudging instead of dropping and re-picking infinitely.
+		Expect(KeepCaptureHoldAlive(true, true, true, false),
+			"capture hold active when schedule is empty");
+		Expect(!KeepCaptureHoldAlive(true, false, true, false),
+			"non-nudged hold yields when another schedule is active");
+		Expect(KeepCaptureHoldAlive(true, false, true, true),
+			"nudged capture hold stays alive while nudge walk schedule runs");
+		Expect(!KeepCaptureHoldAlive(false, false, true, true),
+			"expired capture hold ends even if nudged");
+		Expect(!KeepCaptureHoldAlive(true, false, false, true),
+			"non-capture hold does not stay alive with active schedule");
 	}
 
 	// TODO 5.16 (AP 6): Gate-aware escalating no-path backoff & team gated-flag suppression.

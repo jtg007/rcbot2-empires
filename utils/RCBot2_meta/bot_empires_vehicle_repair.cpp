@@ -306,6 +306,8 @@ bool CBotEmpires::tickEmpiresVehicleRepairAssist(EmpiresVehicleTickContext& ctx)
 			}
 			VectorAngles(walkTo - eye, v.view);
 			v.view.x = 0.0f;
+			v.view.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(v.view.y);
+			v.view.z = 0.0f;
 			// The walk-up navigation still owns movement and makes setMoveTo
 			// a no-op (m_navigationMovementOwned; runs 224451-225918).
 			if (m_navGoal.active)
@@ -317,13 +319,30 @@ bool CBotEmpires::tickEmpiresVehicleRepairAssist(EmpiresVehicleTickContext& ctx)
 			v.assistOverride = false;
 			// Weld while passing only when hull still needs repair OR we are already on the damaged side
 			// (avoid draining kit energy on healthy sides when hull is already 100%).
-			if (kitActive && !buildItemArmed && kitHits && (!armorKnown ||
-				(rcbot_empires_repair_weld_passing.GetBool() && (!hullFullCheck || mySide == side))))
+			// Drive look/fire through the normal foot layer (never clobber setMoveTo() in alterOutgoingUserCmd).
+			const bool weldPassing = kitActive && !buildItemArmed && kitHits && (!armorKnown ||
+				(rcbot_empires_repair_weld_passing.GetBool() && (!hullFullCheck || mySide == side)));
+			if (weldPassing)
 			{
 				VectorAngles(kitAim - eye, v.view);
-				if (canWeldTick)
-					v.buttons = IN_ATTACK;
+				v.view.x = EmpiresActionArbitration::NormalizePitchDeg(v.view.x);
+				v.view.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(v.view.y);
+				v.view.z = 0.0f;
 				v.assistOverride = true;
+				setLookAt(kitAim);
+				setLookAtTask(LOOK_VECTOR);
+				m_vViewAngles = v.view;
+				if (canWeldTick)
+					primaryAttack(true, 0.2f);
+				else if (m_pButtons != nullptr)
+					m_pButtons->letGo(IN_ATTACK);
+			}
+			else
+			{
+				setLookAt(walkTo);
+				setLookAtTask(LOOK_VECTOR);
+				if (m_pButtons != nullptr)
+					m_pButtons->letGo(IN_ATTACK);
 			}
 			// No headway to the side (blocked corner, run 221432): try the next one.
 			if (Dist2D(getOrigin(), v.assistWalkFrom) > 40.0f)
@@ -365,10 +384,27 @@ bool CBotEmpires::tickEmpiresVehicleRepairAssist(EmpiresVehicleTickContext& ctx)
 		{
 			v.assistOverride = true;
 			VectorAngles(kitAim - eye, v.view);
-			if (kitActive && !buildItemArmed && canWeldTick)
-				v.buttons = IN_ATTACK;
+			v.view.x = EmpiresActionArbitration::NormalizePitchDeg(v.view.x);
+			v.view.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(v.view.y);
+			v.view.z = 0.0f;
 			if (now - v.assistLastRise > 1.5f * rateScale && kitHitDist > 30.0f)
-				v.forward = 150.0f;
+			{
+				cancelNavigationAttempt("vehicle-repair-nudge");
+				if (m_pSchedules != nullptr && !m_pSchedules->isEmpty())
+					m_pSchedules->freeMemory();
+				setMoveTo(kitAim);
+			}
+			else
+			{
+				haltEmpiresFootLocomotion("vehicle-repair-stand");
+			}
+			setLookAt(kitAim);
+			setLookAtTask(LOOK_VECTOR);
+			m_vViewAngles = v.view;
+			if (kitActive && !buildItemArmed && canWeldTick)
+				primaryAttack(true, 0.2f);
+			else if (m_pButtons != nullptr)
+				m_pButtons->letGo(IN_ATTACK);
 			if (now - v.assistLastRise > 4.0f * rateScale)
 			{
 				bool sideDmg[4] = {};

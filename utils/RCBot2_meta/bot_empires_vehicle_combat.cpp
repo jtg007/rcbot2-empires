@@ -546,6 +546,21 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 						return true;
 				return false;
 			};
+			auto projectToMeshTerrain = [&](const Vector& probe, float meshRadius, Vector& outMesh, float verticalSpan = 900.0f) -> bool {
+				if (RCBotNavMesh::ClosestPointOnMesh(probe, meshRadius, outMesh))
+					return true;
+				if (enginetrace == nullptr)
+					return false;
+				CTraceFilterWorldOnly worldOnly;
+				trace_t tr;
+				Ray_t ray;
+				ray.Init(Vector(probe.x, probe.y, probe.z + verticalSpan),
+					Vector(probe.x, probe.y, probe.z - verticalSpan));
+				enginetrace->TraceRay(ray, MASK_PLAYERSOLID_BRUSHONLY, &worldOnly, &tr);
+				if (tr.startsolid || tr.fraction >= 1.0f)
+					return false;
+				return RCBotNavMesh::ClosestPointOnMesh(tr.endpos, meshRadius, outMesh);
+			};
 			auto apcSpotClearOfOwn = [&](const Vector& spot) {
 				ensureOwnParkScan();
 				for (const Vector& at : ownParkBlockers)
@@ -670,10 +685,36 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 								ownCvOrigin.x, ownCvOrigin.y, enemyCvOrigin.x, enemyCvOrigin.y,
 								front.x, front.y, hasFriendlySiegeNearEnemyCv(), cx, cy))
 						{
-							RCBOT_DIAG("[RCBOT2] apc-cover-park clamp-enemy-base userid=%d raw=(%.0f %.0f) clamped=(%.0f %.0f)\n",
-								userId, front.x, front.y, cx, cy);
+							if (EmpiresVehicleAim::ShouldLogApcAnchorClamp(
+									v.hasClampedAnchor, v.lastClampedAnchor.x, v.lastClampedAnchor.y,
+									cx, cy, now, v.lastClampedAnchorLogAt))
+							{
+								RCBOT_DIAG("[RCBOT2] apc-cover-park clamp-enemy-base userid=%d raw=(%.0f %.0f) clamped=(%.0f %.0f)\n",
+									userId, front.x, front.y, cx, cy);
+								v.lastClampedAnchor = Vector(cx, cy, front.z);
+								v.hasClampedAnchor = true;
+								v.lastClampedAnchorLogAt = now;
+							}
 							front.x = cx;
 							front.y = cy;
+							// Re-project clamped 2D midfield anchor onto actual terrain/navmesh Z so
+							// hilly maps (emp_coast, emp_canyon) do not keep the shore CV Z 500 HU underground.
+							const float midZ = (ownCvOrigin.z + enemyCvOrigin.z) * 0.5f;
+							const float spanZ = (std::max)(1500.0f, std::fabs(ownCvOrigin.z - enemyCvOrigin.z) + 900.0f);
+							Vector snappedFront;
+							if (projectToMeshTerrain(Vector(cx, cy, midZ), 800.0f, snappedFront, spanZ))
+								front.z = snappedFront.z;
+							else if (enginetrace != nullptr)
+							{
+								CTraceFilterWorldOnly worldOnly;
+								trace_t tr;
+								Ray_t ray;
+								ray.Init(Vector(cx, cy, (std::max)(ownCvOrigin.z, enemyCvOrigin.z) + 1500.0f),
+									Vector(cx, cy, (std::min)(ownCvOrigin.z, enemyCvOrigin.z) - 1500.0f));
+								enginetrace->TraceRay(ray, MASK_PLAYERSOLID_BRUSHONLY, &worldOnly, &tr);
+								if (!tr.startsolid && tr.fraction < 1.0f)
+									front.z = tr.endpos.z;
+							}
 						}
 					}
 				}
@@ -704,11 +745,12 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 							v.rejectedPark = v.supportSpot;
 							v.rejectedParkUntil = now + 45.0f;
 							v.supportKnown = false;
+							v.nextParkSearch = now;
 							RCBOT_DIAG("[RCBOT2] stall-escalate who=apc-park stage=1 reason=%s\n", exposed ? "exposed" : "no-progress");
 						}
 					}
 					if ((!spawnApc && (changed || !v.supportKnown)) ||
-						(spawnApc && ((changed && v.supportKnown) || now >= v.nextParkSearch)))
+						(spawnApc && EmpiresVehicleAim::ShouldRefreshApcCoverPark(v.supportKnown, changed, now, v.nextParkSearch)))
 					{
 						// A periodic re-search that finds nothing keeps the current spot (run 20261125-105533:
 						// spot <-> staging every 5 s while an enemy saw the candidates); exposed/no-progress drop it above.
@@ -737,7 +779,6 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 							EmpiresSquadDoctrine::ClampFloat(1600.0f * frontDoc.standoffRangeScale, 1020.0f, 2200.0f),
 							EmpiresSquadDoctrine::ClampFloat(2000.0f * frontDoc.standoffRangeScale, 1020.0f, 2200.0f)
 						};
-						static const float kApcRadii[3] = {1600.0f, 1200.0f, 2000.0f};
 						const float s = frontDoc.preferredFlankSign != 0 ? static_cast<float>(frontDoc.preferredFlankSign) : 1.0f;
 						const float combatOffsets[7] = {
 							frontDoc.preferFlankAngles ? 30.0f * s : 0.0f,
@@ -748,12 +789,13 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 							90.0f * s,
 							-90.0f * s
 						};
-						const float* radii = spawnApc ? kApcRadii : combatRadii;
-						for (int rIdx = 0; rIdx < 3; ++rIdx)
+						const float* radii = spawnApc ? EmpiresVehicleAim::kApcCoverRadii : combatRadii;
+						const int radiiCount = spawnApc ? 4 : 3;
+						for (int rIdx = 0; rIdx < radiiCount; ++rIdx)
 						{
 							const float radius = radii[rIdx];
 							if (radius > 1900.0f && !enemyAnchor && spawnApc)
-								break; // third ring only around an enemy building (narrow Crossroads road)
+								break; // outer rings only around an enemy building / clamped front anchor
 							if (rIdx >= 2 && !enemyAnchor && !spawnApc)
 								break;
 							const float* offsets = spawnApc ? kFlanks : (frontDoc.role != EmpiresSquadDoctrine::VehicleRole::NEUTRAL ? combatOffsets : kOffsets);
@@ -766,8 +808,8 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 								Vector mesh;
 								const Vector probe = front + YawDir(homeYaw + offset) * radius;
 								// Room for a vehicle, not only infantry mesh (emp_coast: BE tank stuck at the bunker
-								// support spot (1650 1275), run 143630).
-								if (!RCBotNavMesh::ClosestPointOnMesh(probe, 400.0f, mesh) || Dist2D(mesh, front) < 900.0f ||
+								// support spot (1650 1275), run 143630). Project vertically onto terrain on sloped maps.
+								if (!projectToMeshTerrain(probe, 400.0f, mesh) || Dist2D(mesh, front) < 900.0f ||
 									!(spawnApc ? ApcParkSpotFree(mesh, v.width) : VehicleSpotFree(mesh)))
 								{
 									++rejMesh;
@@ -781,7 +823,7 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 								if (spawnApc)
 								{
 									const float walk = Dist2D(mesh, front);
-									if (walk < 1000 || walk > (enemyAnchor ? 2300.0f : 1800.0f) ||
+									if (walk < 1000 || walk > (enemyAnchor ? 2600.0f : 1800.0f) ||
 										(now < v.rejectedParkUntil && Dist2D(mesh, v.rejectedPark) < 400) ||
 										(best != nullptr && worldClear(EntityCenter(best), mesh + Vector(0, 0, 64))))
 									{
@@ -806,9 +848,9 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 									RCBotNavMesh::Path foot, drive;
 									Vector footGoal = front;
 									if (enemyAnchor)
-										RCBotNavMesh::ClosestPointOnMesh(front, 600.0f, footGoal);
+										projectToMeshTerrain(front, 600.0f, footGoal);
 									if (RCBotNavMesh::BuildPath(mesh, footGoal, foot) != RCBotNavMesh::PathResult::SUCCESS ||
-										foot.length > 2400 || foot.points.empty() || (foot.points.back() - footGoal).Length() > 250)
+										foot.length > (enemyAnchor ? 2800.0f : 2400.0f) || foot.points.empty() || (foot.points.back() - footGoal).Length() > 250)
 									{
 										++rejFoot;
 										continue;
@@ -873,22 +915,58 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 					}
 					if (spawnApc && !v.supportKnown && enemyAnchor)
 					{
-						// No hidden spot (yet): wait at a staging point 2500 HU before the enemy building on
-						// the own side instead of pushing into it (run 20261125-104323: push/cv into the base).
+						// No hidden spot (yet): stage off the main road (flank angles first, hidden preferred,
+						// verified free for an APC footprint) instead of parking on the Crossroads middle crossing.
 						Vector home = (ownCvKnown ? ownCvOrigin : origin) - front;
 						home.z = 0.0f;
+						const float stageHomeYaw = home.Length() > 1.0f ? RAD2DEG(std::atan2(home.y, home.x)) : 0.0f;
 						Vector stage = origin; // nothing on the mesh: hold here rather than push in
+						Vector exposedFallback = origin;
 						bool staged = false;
+						bool exposedFallbackKnown = false;
 						for (float back : {2500.0f, 3000.0f, 2000.0f, 3500.0f, 4500.0f})
-							if (!staged && home.Length() > 1.0f && rcbot_empires_apc_route_stage.GetInt() != 2 &&
-								RCBotNavMesh::ClosestPointOnMesh(front + home.Normalized() * back, 800.0f, stage) &&
-								Dist2D(stage, front) > 1500.0f)
+						{
+							if (staged || home.Length() <= 1.0f || rcbot_empires_apc_route_stage.GetInt() == 2)
+								break;
+							for (float angle : EmpiresVehicleAim::kApcStagingAngles)
 							{
-								if (apcSpotClearOfOwn(stage))
-									staged = true;
-								else
+								Vector cand;
+								const Vector probe = front + YawDir(stageHomeYaw + angle) * back;
+								if (!projectToMeshTerrain(probe, 600.0f, cand) || Dist2D(cand, front) <= 1500.0f)
+									continue;
+								if (!ApcParkSpotFree(cand, v.width))
+									continue;
+								const Vector waterProbe = cand + Vector(0, 0, (std::max)(1.0f, v.waterDepth));
+								if (enginetrace != nullptr && (enginetrace->GetPointContents(waterProbe) & MASK_WATER) != 0)
+									continue;
+								if (!apcSpotClearOfOwn(cand))
+								{
 									++rejOwnPark;
+									continue;
+								}
+								if (!exposedFallbackKnown)
+								{
+									exposedFallback = cand;
+									exposedFallbackKnown = true;
+								}
+								const bool seen =
+									worldClear(front + Vector(0, 0, EmpiresVehicleAim::kApcCoverLowSightZ),
+										cand + Vector(0, 0, EmpiresVehicleAim::kApcCoverLowSightZ)) ||
+									worldClear(front + Vector(0, 0, EmpiresVehicleAim::kApcCoverHighSightZ),
+										cand + Vector(0, 0, EmpiresVehicleAim::kApcCoverHullTopZ));
+								if (!seen)
+								{
+									stage = cand;
+									staged = true;
+									break;
+								}
 							}
+						}
+						if (!staged && exposedFallbackKnown)
+						{
+							stage = exposedFallback;
+							staged = true;
+						}
 						if (!staged && rcbot_empires_apc_route_stage.GetBool())
 						{
 							// Canyon/cliff maps: the straight line misses the mesh. Walk back along the own vehicle

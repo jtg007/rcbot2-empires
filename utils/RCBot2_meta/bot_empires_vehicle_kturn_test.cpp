@@ -451,6 +451,47 @@ void TestTurnModeArbitrationAndClipClamp()
 	Expect(ShouldClampVehicleClip(true, false, false, false, false, false, false, 368.0f),
 		"KTURN-40: clipBlockedRoute with empty route still clamps forward drive");
 }
+
+void TestCurvedArcSelectionAndBumperSwitch()
+{
+	// TODO 48 Stage 2 (u32 cliff-edge regression): err = -149 deg wants right turn (-1),
+	// but revRightArcHU is cliff-blocked (30 HU) while revLeftArcHU has 280 HU -> flip turnSign to +1!
+	KTurnState st;
+	KTurnStartInput sIn;
+	sIn.now = 50.0f;
+	sIn.posX = 1060.0f;
+	sIn.posY = 1098.0f;
+	sIn.errDeg = -149.0f;
+	sIn.frontSafe = true;
+	sIn.rearSafe = true;
+	sIn.frontClearHU = 145.0f;
+	sIn.rearClearHU = 420.0f;
+	sIn.revLeftArcHU = 280.0f;
+	sIn.revRightArcHU = 30.0f;
+	sIn.fwdLeftArcHU = 140.0f;
+	sIn.fwdRightArcHU = 40.0f;
+	const KTurnStartResult sRes = StartKTurn(st, sIn);
+	Expect(sRes.started && sRes.initialLeg == Leg::REVERSE_ARC && st.turnSign > 0.0f,
+		"KTURN-41: curved-arc start flips turnSign away from blocked cliff arc into open 280-HU reverse arc");
+
+	// During active leg, straight rearClearHU is wide open (400 HU) yet active curved arc drops to 25 HU
+	// (outer bumper about to hit roadside boulder) -> switches cleanly to FORWARD_ARC!
+	KTurnStepInput kIn;
+	kIn.now = 50.4f;
+	kIn.posX = 1020.0f;
+	kIn.posY = 1090.0f;
+	kIn.errDeg = -120.0f;
+	kIn.forwardSpeed = -120.0f;
+	kIn.frontSafe = true;
+	kIn.rearSafe = true;
+	kIn.frontClearHU = 240.0f;
+	kIn.rearClearHU = 400.0f;
+	kIn.activeArcClearHU = 25.0f;
+	kIn.oppArcClearHU = 210.0f;
+	const KTurnStepResult kRes = StepKTurn(st, kIn);
+	Expect(kRes.keepActive && kRes.switchedLeg && kRes.activeLeg == Leg::FORWARD_ARC,
+		"KTURN-42: curved outer-bumper block triggers immediate leg switch before rock collision");
+}
 } // namespace
 
 int main()
@@ -460,6 +501,7 @@ int main()
 	TestHysteresisAntiChatterAndZeroCrossingGuard();
 	TestBoundedEscalationAndEmergencyMargin();
 	TestTurnModeArbitrationAndClipClamp();
+	TestCurvedArcSelectionAndBumperSwitch();
 	if (g_failures != 0)
 		return 1;
 	std::printf("vehicle kturn tests passed\n");

@@ -119,6 +119,54 @@ void TestElevationAndWallReposition()
 	Expect(!cur.sideFlip && cur.tangentStep == 2, "step 5 shifts to q3 on original side");
 	cur = EmpiresTurretPlan::NextWallBuildReposition(cur.sideFlip, cur.tangentStep);
 	Expect(!cur.sideFlip && cur.tangentStep == 0, "step 6 wraps back to start");
+
+	// Wall click stand-off avoids 70-HU self-hull box collision while staying within 150-HU kit ray.
+	Expect(std::fabs(EmpiresTurretPlan::WallPointStandDistance(0) - 92.0f) < 0.1f,
+		"wall stand-off starts at 92 HU on try 0");
+	Expect(std::fabs(EmpiresTurretPlan::WallPointStandDistance(1) - 104.0f) < 0.1f,
+		"wall stand-off widens to 104 HU on try 1");
+	Expect(std::fabs(EmpiresTurretPlan::WallPointStandDistance(5) - 116.0f) < 0.1f,
+		"wall stand-off clamps to 116 HU");
+
+	// Bounded wall-chain-lost escalation prevents 360-s infinite loops.
+	Expect(EmpiresTurretPlan::EvaluateWallChainLoss(1, 0) == EmpiresTurretPlan::WallChainLossAction::RETRY_PREV_POINT,
+		"1st chain loss retries previous point");
+	Expect(EmpiresTurretPlan::EvaluateWallChainLoss(2, 1) == EmpiresTurretPlan::WallChainLossAction::RETRY_PREV_POINT,
+		"2nd chain loss retries previous point");
+	Expect(EmpiresTurretPlan::EvaluateWallChainLoss(3, 2) == EmpiresTurretPlan::WallChainLossAction::BUILD_PLACED_PIECES,
+		"3rd chain loss with placed pieces switches to building them up");
+	Expect(EmpiresTurretPlan::EvaluateWallChainLoss(3, 0) == EmpiresTurretPlan::WallChainLossAction::ABORT_JOB,
+		"3rd chain loss with 0 pieces aborts job cleanly");
+
+	// Building wall clearances keep walls off VF ramps, barracks doorways, and repair pads.
+	Expect(EmpiresTurretPlan::BuildingWallClearance("emp_building_vehiclefactory") >= 500.0f,
+		"VF requires >= 500 HU wall clearance");
+	Expect(EmpiresTurretPlan::BuildingWallClearance("emp_building_imp_barracks") >= 220.0f,
+		"barracks requires >= 220 HU wall clearance");
+	Expect(EmpiresTurretPlan::BuildingWallClearance("emp_building_repairstation") >= 220.0f,
+		"repair pad requires >= 220 HU wall clearance");
+	Expect(EmpiresTurretPlan::BuildingWallClearance("emp_building_mgturret") >= 80.0f,
+		"turret requires >= 80 HU wall clearance");
+	Expect(EmpiresTurretPlan::BuildingWallClearance("emp_building_vehicle_physbox") == 0.0f &&
+		EmpiresTurretPlan::BuildingWallClearance("emp_building_vehiclefactory_panel") == 0.0f,
+		"physbox and panel volumes are skipped from wall blocker list");
+
+	// Build-up LOS filter ignores non-solid resource/restriction/trigger volumes.
+	Expect(EmpiresTurretPlan::IsDeployableTraceIgnoredClass("emp_resource_point") &&
+		EmpiresTurretPlan::IsDeployableTraceIgnoredClass("emp_eng_restrict") &&
+		EmpiresTurretPlan::IsDeployableTraceIgnoredClass("trigger_multiple"),
+		"deployable LOS filter ignores resource/restrict/trigger volumes");
+	Expect(!EmpiresTurretPlan::IsDeployableTraceIgnoredClass("emp_eng_walls") &&
+		!EmpiresTurretPlan::IsDeployableTraceIgnoredClass("emp_building_refinery"),
+		"deployable LOS filter still hits real walls and refineries");
+
+	// Stage-5 wall build-up uses navmesh routing when out of kit reach & off stand (around solid walls/turrets).
+	Expect(EmpiresTurretPlan::ShouldNavigateToWallBuildSpot(173.0f, 173.0f),
+		"out-of-reach wall piece navigates via navmesh");
+	Expect(!EmpiresTurretPlan::ShouldNavigateToWallBuildSpot(40.0f, 120.0f),
+		"already on stand uses direct weld positioning");
+	Expect(!EmpiresTurretPlan::ShouldNavigateToWallBuildSpot(120.0f, 70.0f),
+		"already inside kit welding reach welds without leaving");
 }
 } // namespace
 

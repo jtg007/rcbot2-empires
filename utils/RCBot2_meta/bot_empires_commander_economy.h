@@ -527,13 +527,27 @@ inline Decision NextBuild(const Inventory& inventory, float resources, BuildType
 	return skippedForSite ? Decision::NoSite : Decision::Done;
 }
 
-// Per-lane coupled buildout contract (P1-b):
-// Each active outer lane (FLANK_A=1, FLANK_B=2, FLANK_C=3) is built as a coupled pair:
-//   1. Secure an outer refinery on that lane first,
-//   2. Follow promptly with at most ONE nearby forward barracks on that lane corridor (35-55% axis)
-//      before secondary base/duplicate structures (Armory, MG/ML turrets, extra refineries).
-// Home-base bootstrap protection (MATCH_FLOW.md M1-M5 / R1-R5): never starve Ref 1/2, Barracks 1,
-// Radar 1, unlocked VF 1, Repair Pad 1, or the first post-VF vehicle rollout (min 250 res).
+// Hold opening funds for Refinery 1/2 (do not spend ahead on Radar) only while a refinery site
+// is already ready OR an escortable resource point has at least one field engineer on the team
+// who can walk out and build it. When teamFieldEngineers == 0 and no refinery site is ready
+// (emp_crossroads 20261209-145403: NF stalled 226 s with 0 Radar / 0 Research / 843 res),
+// allow Radar & Research to proceed instead of deadlocking the opening economy.
+inline bool ShouldReserveForOpeningRefinery(bool reserveCvar, float curtime,
+	bool hasReadyRefinerySite, bool hasEscortSite, int teamFieldEngineers)
+{
+	if (!reserveCvar || curtime >= 300.0f)
+		return false;
+	if (hasReadyRefinerySite)
+		return true;
+	return hasEscortSite && teamFieldEngineers > 0;
+}
+
+// Per-lane coupled buildout contract (P1-b, updated per user 09.12.):
+// Opening order on multi-lane maps:
+//   1. Home Barracks (if missing) + Refineries 1/2 + outer lane refineries first,
+//   2. One coupled Forward Barracks per refined active lane (35-55% axis) BEFORE Radar,
+//   3. Home Radar -> Research -> unlocked VF -> Repair Pad -> first vehicle rollout (M2-M5 / R1-R5),
+//      followed by any remaining lane Forward Barracks ahead of secondary Armory/Turret builds.
 struct LaneBuildState
 {
 	bool active = false;
@@ -543,6 +557,7 @@ struct LaneBuildState
 	bool hasForwardBarracks = false;
 	bool hasForwardBarracksSpot = false;
 	bool forwardBarracksSpotHasEngineer = false;
+	bool forwardBarracksWalkInProgress = false;
 	float bestRefineryScore = 0.0f;
 	float bestBarracksRefDist = 1.0e9f;
 };
@@ -581,8 +596,8 @@ inline PerLaneBuildDecision DecidePerLaneBuildout(const PerLaneBuildInput& in)
 
 	const bool needRefOpening = in.inventory.count[Refinery] < 2;
 	const bool needHomeBarracks = in.inventory.count[Barracks] < 1;
-	const bool needHomeRadar = in.inventory.count[Radar] < 1 && in.inventory.siteAvailable[Radar];
-	const bool needHomeVf = in.vfFirstProtection && in.researchUnlocked &&
+	const bool preRadar = in.inventory.count[Radar] < 1;
+	const bool needHomeVf = in.vfFirstProtection && !preRadar && in.researchUnlocked &&
 		in.inventory.count[VehicleFactory] < 1 && in.inventory.siteAvailable[VehicleFactory];
 	const bool needHomeRepair = in.inventory.count[VehicleFactory] >= 1 &&
 		in.inventory.count[Repair] < 1 && in.inventory.siteAvailable[Repair];
@@ -591,8 +606,8 @@ inline PerLaneBuildDecision DecidePerLaneBuildout(const PerLaneBuildInput& in)
 	if (needHomeBarracks)
 		return out;
 
-	// Step 1 of coupled pair: prioritize securing the first outer refinery on any active lane
-	// that still lacks one (as long as Radar / unlocked VF is not starved).
+	// Step 1 of coupled pair: secure the first outer refinery on any active lane that still
+	// lacks one BEFORE Radar / secondary builds (protecting unlocked post-Radar VF).
 	int bestRefLane = 0;
 	float bestRefScore = -1.0f;
 	for (int lane = 1; lane <= 3; ++lane)
@@ -608,11 +623,9 @@ inline PerLaneBuildDecision DecidePerLaneBuildout(const PerLaneBuildInput& in)
 	}
 	if (bestRefLane > 0 && in.inventory.siteAvailable[Refinery] && in.resources >= kCost[Refinery])
 	{
-		const bool radarSafe = !needHomeRadar || needRefOpening ||
-			in.resources >= kCost[Radar] + kCost[Refinery];
 		const bool vfSafe = !needHomeVf || needRefOpening ||
 			in.resources >= kCost[VehicleFactory] + kCost[Refinery];
-		if (radarSafe && vfSafe)
+		if (vfSafe)
 		{
 			out.action = PerLaneAction::BuildLaneRefinery;
 			out.lane = bestRefLane;
@@ -620,9 +633,9 @@ inline PerLaneBuildDecision DecidePerLaneBuildout(const PerLaneBuildInput& in)
 		}
 	}
 
-	// Step 2 of coupled pair: once an active lane has secured its outer refinery and still lacks
-	// its 1 forward barracks, prioritize that forward barracks before secondary/duplicate builds,
-	// while protecting Home-Base Bootstrap (Ref 1/2, Radar 1, VF 1, Repair 1, first tank rollout).
+	// Step 2 of coupled pair: once Ref 1/2 are placed and an active lane has its outer refinery
+	// plus a forward-barracks spot, build that lane's Forward Barracks BEFORE Radar (user 09.12.).
+	// Once Radar is placed, protect unlocked VF, post-VF Repair Pad, and first-vehicle rollout.
 	if (needRefOpening || !in.inventory.siteAvailable[Barracks])
 		return out;
 
@@ -630,18 +643,13 @@ inline PerLaneBuildDecision DecidePerLaneBuildout(const PerLaneBuildInput& in)
 	if (in.totalForwardBarracks >= maxForward)
 		return out;
 
-	// Home-base Radar / unlocked VF / post-VF Repair Pad bootstrap protection:
-	if (needHomeRadar && in.resources < kCost[Radar] + kCost[Barracks])
-		return out;
-	if (needHomeVf && in.resources < kCost[VehicleFactory] + kCost[Barracks])
-		return out;
-	if (needHomeRepair && in.resources < kCost[Repair] + kCost[Barracks])
+	if (needHomeVf || needHomeRepair)
 		return out;
 
-	// Before VF exists: allow at most 1 pre-VF forward barracks and only with surplus budget
-	// (so VF research/placement is never starved and at least 1 post-VF forward barracks remains for M5).
+	// After Radar is placed but before VF exists: allow a forward barracks only with surplus
+	// budget (+200) so ongoing VF research / VF placement is not starved.
 	const bool preVf = in.inventory.count[VehicleFactory] < 1;
-	if (preVf && (in.totalForwardBarracks >= 1 || in.resources < kCost[Barracks] + 200.0f))
+	if (!preRadar && preVf && (in.totalForwardBarracks >= 1 || in.resources < kCost[Barracks] + 200.0f))
 		return out;
 
 	int bestBarLane = 0;
@@ -662,7 +670,25 @@ inline PerLaneBuildDecision DecidePerLaneBuildout(const PerLaneBuildInput& in)
 		}
 	}
 	if (bestBarLane <= 0)
+	{
+		// Before Radar, while a free engineer is actively walking out to the 35-55% zone
+		// for our first lane Forward Barracks (bounded by 60 s laneWalkUntil), hold Radar
+		// so the Forward Barracks lands first without deadlocking if no spot can be reached.
+		if (preRadar && in.totalForwardBarracks == 0)
+		{
+			for (int lane = 1; lane <= 3; ++lane)
+			{
+				const LaneBuildState& ls = in.lanes[lane];
+				if (ls.active && ls.hasOuterRefinery && !ls.hasForwardBarracks && ls.forwardBarracksWalkInProgress)
+				{
+					out.action = PerLaneAction::SaveForLaneBarracks;
+					out.lane = lane;
+					return out;
+				}
+			}
+		}
 		return out;
+	}
 
 	if (in.resources >= kCost[Barracks])
 	{
@@ -674,9 +700,9 @@ inline PerLaneBuildDecision DecidePerLaneBuildout(const PerLaneBuildInput& in)
 		return out;
 	}
 
-	// Save for the lane forward barracks only once home-base bootstrap (Radar + VF + Repair) is placed
-	// and at least one vehicle is alive, so secondary Armory/Turret spam cannot siphon the 300 res.
-	if (!preVf && !needHomeRadar && !needHomeRepair && !protectFirstVehicle)
+	// Save for the lane forward barracks both before Radar (refs + forward barracks -> radar)
+	// and post-VF once Repair Pad + first vehicle are live, so Armory/Turrets/Radar cannot siphon it.
+	if (preRadar || (!preVf && !needHomeRepair && !protectFirstVehicle))
 	{
 		out.action = PerLaneAction::SaveForLaneBarracks;
 		out.lane = bestBarLane;

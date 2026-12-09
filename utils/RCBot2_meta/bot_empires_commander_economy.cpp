@@ -1425,6 +1425,7 @@ bool CBotEmpires::adoptElectedCommanderSeatIfNeeded()
 	m_commanderEntry.spot = CBotGlobals::entityOrigin(teamCv);
 	m_commanderEconomy.entryAttempts = 0;
 	m_commanderEconomy.nextTick = 0.0f;
+	EmpiresTriggerEngineerQuotaNow(team);
 	RCBOT_DIAG("[RCBOT2] commander-entry result=COMPLETE reason=elected-spawn userid=%d vehicle=%d team=%d commander=1 m_bCommander=1\n",
 		m_commanderEntry.userId, engine->IndexOfEdict(teamCv), team);
 	return true;
@@ -3248,10 +3249,13 @@ void CBotEmpires::tickCommanderEconomy()
 		inventory.siteAvailable[VehicleFactory] = false;
 
 	BuildType type = Refinery;
-	// TODO 25 / Wave 1: while Refinery 1 and 2 are not yet placed (and free resource points exist),
-	// hold opening funds for them and do not spend ahead on Radar.
-	const bool wantRefineryReserve = rcbot_empires_commander_refinery_reserve.GetBool() &&
-		gpGlobals != nullptr && gpGlobals->curtime < 300.0f && (!refinerySites.empty() || !escortSites.empty());
+	// TODO 25 / Wave 1: while Refinery 1 and 2 are not yet placed (and free resource points exist
+	// with a ready site or at least one field engineer able to escort), hold opening funds for them
+	// and do not spend ahead on Radar.
+	const bool wantRefineryReserve = ShouldReserveForOpeningRefinery(
+		rcbot_empires_commander_refinery_reserve.GetBool(),
+		gpGlobals != nullptr ? gpGlobals->curtime : 300.0f,
+		!refinerySites.empty(), !escortSites.empty(), teamFieldEngineers);
 	Decision decision = NextBuild(inventory, resources, type, rcbot_empires_commander_first.GetInt(),
 		rcbot_empires_commander_refinery_first.GetBool(), wantRefineryReserve);
 	// Forward barracks after the factory (user 2026-11-20): when no spot beside the empty factory site was
@@ -3472,6 +3476,7 @@ void CBotEmpires::tickCommanderEconomy()
 				continue;
 			LaneBuildState& ls = laneIn.lanes[lane];
 			ls.hasOuterRefinery = !ownOuterLaneRefs[lane].empty();
+			ls.forwardBarracksWalkInProgress = (now < state.laneWalkUntil[lane]);
 			for (const Vector& b : ownBarracks)
 				if (laneOf(b) == lane && axisFraction(b) >= kLaneBarracksServedFraction)
 					ls.hasForwardBarracks = true;
@@ -3662,6 +3667,13 @@ void CBotEmpires::tickCommanderEconomy()
 			{
 				state.laneWalkUntil[lane] = now + 60.0f;
 				freeEngineers.erase(std::remove(freeEngineers.begin(), freeEngineers.end(), walker), freeEngineers.end());
+				// Hold pre-Radar placement on the very tick we dispatch the first lane Forward Barracks walker.
+				if (inventory.count[Radar] < 1 && laneIn.totalForwardBarracks == 0 &&
+					decision == Decision::Build && type == Radar)
+				{
+					type = Barracks;
+					decision = Decision::Saving;
+				}
 				RCBOT_DIAG("[RCBOT2] commander-econ lane-barracks-walk team=%d lane=%d engineer_userid=%d goal=(%.0f %.0f %.0f) fraction=%.2f\n",
 					team, lane, engine->GetPlayerUserId(walker->getEdict()), goal.x, goal.y, goal.z, axisFraction(target));
 			}

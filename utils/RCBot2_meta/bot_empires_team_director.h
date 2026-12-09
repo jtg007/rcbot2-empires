@@ -1610,6 +1610,9 @@ inline DynamicClassDecision DecideDynamicClassSwitch(const DynamicClassInput& in
 // Runtime (bot_empires_team_director.cpp). Board of team 2/3 or nullptr before the first update.
 const EmpiresTeamDirector::Board* EmpiresTeamDirectorBoard(int team);
 void EmpiresTeamDirectorLevelReset();
+// Immediately re-evaluate engineer quota on the next think (e.g. right after a team's sole
+// starting engineer enters the CV via commander election while teammates are still at spawn).
+void EmpiresTriggerEngineerQuotaNow(int team);
 // rcbot_empires_vehicle_vf_grace: seconds the team still waits before its first vehicle purchase (0 = free).
 float EmpiresTeamDirectorVehicleGraceLeft(int team);
 // Start the grace window immediately once a finished VF is observed (avoids the 1.5 s director tick race

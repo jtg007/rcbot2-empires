@@ -19,6 +19,7 @@
 #include "bot_empires_vehicle_retreat.h"
 #include "bot_empires_vehicle_corridor.h"
 #include "bot_empires_vehicle_kturn.h"
+#include "bot_empires_vehicle_escape.h"
 #include "bot_empires_vehicle_quarantine.h"
 #include "bot_empires_human_feel.h"
 #include "bot_empires_squad_doctrine.h"
@@ -296,6 +297,7 @@ struct EmpiresVehicleBrain
 	float pushSide = 0.0f;
 	Vector pushOrigin = Vector(0, 0, 0);
 	EmpiresContextSteer::PivotWatch pivotWatch;
+	EmpiresContextSteer::ThrottleCrawlWatch throttleCrawlWatch; // TODO 48: throttle-vs-speed crawl stall watch
 	EmpiresContextSteer::BackTurnWatch backTurnWatch;
 	int stuckReverses = 0;
 	bool clearBeforeExit = false; // 3.26 (3b): backed clear once before giving up
@@ -607,6 +609,9 @@ struct EmpiresVehicleBrain
 	Vector homePark = Vector(0, 0, 0);
 	Vector homeParkFor = Vector(0, 0, 0);
 	Vector park = Vector(0, 0, 0);
+	Vector lastClampedAnchor = Vector(0, 0, 0);
+	bool hasClampedAnchor = false;
+	float lastClampedAnchorLogAt = -100.0f;
 	float lastHealthRise = 0.0f;
 	float lastDamageAt = -1.0f;       // last hull/armor drop (10 s pad repair cooldown, CEmpTank::DoRepairs)
 	bool padDamageWaitLogged = false;
@@ -615,6 +620,7 @@ struct EmpiresVehicleBrain
 	EmpiresVehicleRetreat::ReverseRetreatState retreatCorridor;
 	EmpiresVehicleCorridor::CorridorReverseState corridorReverse;
 	EmpiresVehicleKTurn::KTurnState kTurn;
+	EmpiresVehicleEscape::EscapeState localEscape; // TODO 48: bounded local curved escape + open trail
 	EmpiresVehicleQuarantine::EncounterYieldState encounterYield;
 	// Engineer repairing a team vehicle (REPAIR_ASSIST).
 	MyEHandle assistVehicle;
@@ -1741,6 +1747,8 @@ private:
 	void interruptEmpiresEngineerSupportForCombat(const char* reason);
 	void interruptEmpiresEngineerResupplyForCombat(const char* reason);
 	void handleEmpiresEngineerRepairAction();
+	void completeEmpiresEngineerRepairAction(int healthAfter, int maxHealth,
+		const char* reason = "build-assign-complete");
 	void failEmpiresEngineerRepairAction(const char* reason);
 	void handleEmpiresEngineerBuildAction();
 	void failEmpiresEngineerBuildAction(const char* reason);

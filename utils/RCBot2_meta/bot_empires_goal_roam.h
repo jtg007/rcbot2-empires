@@ -111,6 +111,15 @@ inline CaptureHoldAction TickCaptureHoldProgress(CaptureHoldTracker& tr, float n
 	return CAPTURE_HOLD_WAIT;
 }
 
+// Keep an active capture-hold alive while a stage-1 nudge navigation walks the bot closer
+// to the flag pole; otherwise the queued nudge schedule makes m_pSchedules->isEmpty() false
+// on the very next tick, wiping holdUntil and triggering an infinite 0.0 s re-pick loop.
+inline bool KeepCaptureHoldAlive(bool holdActive, bool scheduleEmpty,
+	bool arrivedAtCapture, bool captureNudged)
+{
+	return holdActive && (scheduleEmpty || (arrivedAtCapture && captureNudged));
+}
+
 // TODO 5.16 (AP 6): Gate-aware escalating no-path avoid (emp_dmz_b1 closed func_movelinear gates).
 // Doubles avoid cooldown on repeated instant no-path failures (60 -> 120 -> 240 -> 300 s),
 // and expires immediately whenever RCBotNavMesh::BlockGeneration() changes (gate opened).

@@ -96,6 +96,8 @@ void CBotEmpires::endEmpiresUseBuild(const char* reason, float skipFor)
 	const float now = gpGlobals != nullptr ? gpGlobals->curtime : 0.0f;
 	if (m_pButtons != nullptr)
 		m_pButtons->letGo(IN_USE);
+	if (m_iLookTask == LOOK_VECTOR)
+		setLookAtTask(LOOK_NONE);
 	if (engine != nullptr && m_pEdict != nullptr)
 		RCBOT_DIAG("[RCBOT2] use-build end userid=%d building=%d reason=%s hp=%d->%d secs=%.1f\n",
 			engine->GetPlayerUserId(m_pEdict), m_useBuild.target, reason, m_useBuild.startHealth, m_useBuild.lastHealth,
@@ -106,6 +108,8 @@ void CBotEmpires::endEmpiresUseBuild(const char* reason, float skipFor)
 		m_useBuild.skipUntil = now + skipFor;
 	}
 	m_useBuild.target = 0;
+	m_useBuild.inReach = false;
+	m_useBuild.navIssued = false;
 	m_useBuild.nextSearch = now + 2.0f;
 }
 
@@ -242,6 +246,11 @@ bool CBotEmpires::handleEmpiresUseBuild()
 		RCBOT_DIAG("[RCBOT2] stall-escalate who=use-build stage=3 reason=timeout userid=%d building=%d hp=%d\n", userId,
 			m_useBuild.target, health);
 		endEmpiresUseBuild("timeout", kUseBuildSkip);
+		return false;
+	}
+	if (Dist2D(getOrigin(), m_useBuild.spot) > kUseBuildSearch * 1.5f)
+	{
+		endEmpiresUseBuild("too-far", 0.0f);
 		return false;
 	}
 

@@ -60,7 +60,7 @@ Each takes `[map] [timescale]` unless noted and ends at the observable result. P
 
 | Script | Checks | Approx. time |
 |---|---|---|
-| `dev_check.sh [map]` | **Regression (`6/6`)**: 76 offline unit tests plus 5 parallel scenarios (chain, move, pad, turret, revive); PASS/FAIL per test | 1-1.5 min |
+| `dev_check.sh [map]` | **Regression (`6/6`)**: 77 offline unit tests plus 5 parallel scenarios (chain, move, pad, turret, revive); PASS/FAIL per test | 1-1.5 min |
 | `dev_quality.sh <fast\|match\|full\|--audit\|--compare>` | Quality and bug audit (`dev_quality_audit.py`): close encounters without a kill, sniper scope, `no-armour-weapon`, CV retreat distance, refinery order distance, field class-switch suicides, vehicle clumping, goal loops, stuck/idle, `stall-escalate`, `MATCH_FLOW.md`, CPU spikes >= 15 ms; `--audit RUN_DIR` / `--compare OLD NEW` read saved runs | 1 s (audit), 3 min (fast), 10 min per match |
 | `dev_chain.sh` | Commander seat, barracks placement, engineer builds it | 1-2 min |
 | `dev_quick.sh [map] [min]` | Short targeted run: few bots (`QUICK_ROSTER`), instant purchase, 1x; `QUICK_PRE/CMDS/UNTIL/SHOW`, `QUICK_FAIR=1` fair tank start | 1-4 min |
@@ -89,7 +89,7 @@ Each takes `[map] [timescale]` unless noted and ends at the observable result. P
 | `manual_match.sh [map] [bots]` | Watch match with a person (production economy + `sv_cheats 0` by default, start resources as set by the map; `MANUAL_FAST_ECON=1` for fast test economy); records server.log, recorder and a SourceTV demo, writes `fehler.txt` error counts | - |
 | `update_rcbot2.sh`, `update_rcbot2.ps1` | Dedicated-server updaters for Linux (`bash`) and Windows (PowerShell 5.1+/7+), attached to GitHub Releases; SHA-256 verification, config preservation, SourceMod auto-detect, `--check`/`--rollback` (see [docs/UPDATING.md](../docs/UPDATING.md)) | - |
 | `run_updater_tests.sh [--live]` | Offline regression tests for `update_rcbot2.sh` + static parity check for `update_rcbot2.ps1` (`--live` also probes live GitHub `--check`; runs in `run_unit_tests.sh`) | about 1 s |
-| `run_unit_tests.sh` | All 76 offline unit tests in parallel (needs only a C++17 compiler and python3); runs inside `dev_check` | about 5 s |
+| `run_unit_tests.sh` | All 77 offline unit tests in parallel (needs only a C++17 compiler and python3); runs inside `dev_check` | about 5 s |
 | `run_*_tests.sh` | One header's unit tests (capture_retry, combat_relevance, lawliet, squad_*, team_director, vehicle_loadout ...) | - |
 | `publish_tree.sh ["subject"] ["extra"]` | Builds the public branch commit (internal notes excluded); pushing is a separate manual step | - |
 

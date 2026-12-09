@@ -249,6 +249,53 @@ void TestDetourVoidFloorGuard()
 	assert(RCBotNavPerf::DetourCellFloorAllowed(false, false, true, 272.0f, 144.0f));
 }
 
+void TestVehicleClipGapAndClearanceField()
+{
+	// TODO 48 Fix 0: Cross-map failed route (15,000 HU gap) must NEVER falsely return VEHICLE_CLIP_BLOCKED.
+	assert(!RCBotNavPerf::ShouldReportVehicleClipBlocked(15000.0f, true));
+	assert(!RCBotNavPerf::ShouldReportVehicleClipBlocked(1401.0f, true));
+	assert(RCBotNavPerf::ShouldReportVehicleClipBlocked(1400.0f, true));
+	assert(RCBotNavPerf::ShouldReportVehicleClipBlocked(400.0f, true));
+	assert(!RCBotNavPerf::ShouldReportVehicleClipBlocked(400.0f, false));
+
+	// TODO 48 Stage 1: Multi-source Dijkstra vehicle clearance field across a 7-cell road cross-section
+	// (x = 0, 100, 200, 300, 400, 500, 600): cell 0 is a cliff hazard, cell 6 is an open wall border (width 80).
+	std::vector<RCBotNavPerf::VehicleClearanceNode> nodes(7);
+	std::vector<std::vector<int>> adj(7);
+	for (int i = 0; i < 7; ++i)
+	{
+		nodes[i].centerX = static_cast<float>(i) * 100.0f;
+		nodes[i].centerY = 0.0f;
+		nodes[i].minExtent = 80.0f;
+		nodes[i].hardHazard = (i == 0);
+		nodes[i].openEdgeBorder = (i == 6);
+		if (i > 0)
+		{
+			adj[i].push_back(i - 1);
+			adj[i - 1].push_back(i);
+		}
+	}
+	const std::vector<float> field = RCBotNavPerf::ComputeVehicleClearanceField(nodes, adj, 450.0f);
+	assert(field.size() == 7u);
+	assert(field[0] == 0.0f);
+	assert(std::fabs(field[1] - 100.0f) < 1e-2f);
+	assert(std::fabs(field[2] - 200.0f) < 1e-2f);
+	assert(std::fabs(field[3] - 300.0f) < 1e-2f);
+	// Cell 6 seeds at min(120, 80*0.5) = 40 HU -> cell 5 = 140, cell 4 = 240, cell 3 = min(300, 340) = 300.
+	assert(std::fabs(field[6] - 40.0f) < 1e-2f);
+	assert(std::fabs(field[5] - 140.0f) < 1e-2f);
+	assert(std::fabs(field[4] - 240.0f) < 1e-2f);
+
+	// Centerline penalty: 0 in road center (>= 185.3 HU for 218-HU tank) and near start/goal,
+	// monotonically higher closer to cliff edge, and bounded (<= 0.45) to keep A* expansion tight.
+	assert(RCBotNavPerf::VehicleClearancePenaltyFactor(200.0f, 218.0f, 1000.0f, 1000.0f) == 0.0f);
+	assert(RCBotNavPerf::VehicleClearancePenaltyFactor(20.0f, 218.0f, 200.0f, 1000.0f) == 0.0f);
+	assert(RCBotNavPerf::VehicleClearancePenaltyFactor(20.0f, 218.0f, 1000.0f, 200.0f) == 0.0f);
+	const float penMid = RCBotNavPerf::VehicleClearancePenaltyFactor(120.0f, 218.0f, 1000.0f, 1000.0f);
+	const float penEdge = RCBotNavPerf::VehicleClearancePenaltyFactor(20.0f, 218.0f, 1000.0f, 1000.0f);
+	assert(penMid > 0.03f && penEdge > penMid * 3.0f && penEdge <= 0.45f);
+}
+
 } // namespace
 
 int main()
@@ -260,6 +307,7 @@ int main()
 	TestDirectedMainReachability();
 	TestLocalVisitedPointerSetAndGridEquivalence();
 	TestDetourVoidFloorGuard();
+	TestVehicleClipGapAndClearanceField();
 	std::puts("bot_navmesh_perf_logic_test: ALL PASS");
 	return 0;
 }

@@ -49,6 +49,25 @@ int main()
 	Expect(DecideLastExit(3, true, true) == LastExitAction::RESPAWN, "third trap at the same spot: respawn");
 	Expect(DecideLastExit(1, false, true) == LastExitAction::RESPAWN, "no way out: respawn");
 	Expect(DecideLastExit(1, false, false) == LastExitAction::WAIT, "no way out, respawn on cooldown: wait");
+	// Steep-curb box block guards (emp_crossroads 20261209-145403: #2/#10 count=1 last-exit-respawn).
+	Expect(!ShouldSkipBoxEdgeForEscapePoint(false, 0.0f, 0.0f, 10.0f, 0.0f, -50.0f, 0.0f),
+		"escape outside box uses segment test");
+	Expect(ShouldSkipBoxEdgeForEscapePoint(true, 0.0f, 0.0f, 0.2f, 0.0f, 50.0f, 0.0f),
+		"escape coincident with box center skips blocking exits");
+	Expect(ShouldSkipBoxEdgeForEscapePoint(true, 0.0f, 0.0f, 10.0f, 0.0f, -50.0f, 0.0f),
+		"escape inside box skips portal leading away from box center");
+	Expect(!ShouldSkipBoxEdgeForEscapePoint(true, 0.0f, 0.0f, 10.0f, 0.0f, 50.0f, 0.0f),
+		"escape inside box still allows blocking portal leading toward box center");
+	Expect(ShouldKeepLastExitOnPermanentInfantryBoxBlock(true, 0.0f, true, 0),
+		"permanent infantry box block preserves last open exit");
+	Expect(!ShouldKeepLastExitOnPermanentInfantryBoxBlock(true, 0.0f, true, 1),
+		"permanent infantry box block allowed when another exit stays open");
+	Expect(!ShouldKeepLastExitOnPermanentInfantryBoxBlock(true, 0.0f, false, 0),
+		"cvar off allows permanent infantry box block");
+	Expect(!ShouldKeepLastExitOnPermanentInfantryBoxBlock(false, 0.0f, true, 0),
+		"non-infantry-only door/gate box block unchanged");
+	Expect(!ShouldKeepLastExitOnPermanentInfantryBoxBlock(true, 60.0f, true, 0),
+		"timed box block unchanged");
 	// Vehicle embedded (palmbay 145417: engineer inside its own CV hull).
 	Expect(IsEmbeddingVehicleClass("emp_nf_commander") && IsEmbeddingVehicleClass("emp_imp_commander") &&
 		IsEmbeddingVehicleClass("emp_vehicle"), "CVs and vehicles embed");

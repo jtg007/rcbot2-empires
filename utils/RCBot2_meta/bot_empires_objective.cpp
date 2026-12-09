@@ -1425,6 +1425,16 @@ bool CBotEmpires::handleEmpiresTurretRocketFallback(edict_t* turret, const float
 		if (m_navGoal.active)
 			endEmpiresNavmeshGoal("drop", "turret-rpg", 0.0f);
 		haltEmpiresFootLocomotion("turret-rpg");
+		m_turretAttack.rocketAim.x = EmpiresActionArbitration::NormalizePitchDeg(m_turretAttack.rocketAim.x);
+		m_turretAttack.rocketAim.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(m_turretAttack.rocketAim.y);
+		m_turretAttack.rocketAim.z = 0.0f;
+		{
+			Vector aimFwd;
+			AngleVectors(m_turretAttack.rocketAim, &aimFwd);
+			setLookAt(getEyePosition() + aimFwd * 256.0f);
+			setLookAtTask(LOOK_VECTOR);
+			m_vViewAngles = m_turretAttack.rocketAim;
+		}
 		m_turretAttack.rocketTarget = turret;
 		m_turretAttack.rocketWeapon = launcher;
 		m_turretAttack.rocketAmmoType = ammoType;
@@ -1528,6 +1538,23 @@ void CBotEmpires::tickEmpiresTurretRocket()
 	}
 	edict_t* active = CClassInterface::getCurrentWeapon(m_pEdict);
 	const char* expected = getTeam() == EMP_TEAM_BE ? "weapon_emp_imp_rpg" : "weapon_emp_nf_rpg";
+	// Continuously refresh and sync precision rocket aim onto m_vViewAngles + LOOK_VECTOR
+	// so moving targets stay tracked during deploy/reload/flight and outgoing commands already
+	// carry the exact ballistic angles before alterOutgoingUserCmd() (0 view-overridden clobbers).
+	if (target != nullptr && !target->IsFree())
+	{
+		QAngle liveAim;
+		if (empiresTurretRocketAim(getEyePosition(), m_pEdict, target, liveAim, !threatMode))
+			m_turretAttack.rocketAim = liveAim;
+		m_turretAttack.rocketAim.x = EmpiresActionArbitration::NormalizePitchDeg(m_turretAttack.rocketAim.x);
+		m_turretAttack.rocketAim.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(m_turretAttack.rocketAim.y);
+		m_turretAttack.rocketAim.z = 0.0f;
+		Vector aimFwd;
+		AngleVectors(m_turretAttack.rocketAim, &aimFwd);
+		setLookAt(getEyePosition() + aimFwd * 256.0f);
+		setLookAtTask(LOOK_VECTOR);
+		m_vViewAngles = m_turretAttack.rocketAim;
+	}
 	if (active == nullptr || active->IsFree() || active->GetClassName() == nullptr ||
 		std::strcmp(active->GetClassName(), expected) != 0)
 	{
@@ -1570,6 +1597,14 @@ void CBotEmpires::tickEmpiresTurretRocket()
 		now >= nextPrimary && now >= nextAttack && rangeOk &&
 		empiresTurretRocketAim(getEyePosition(), m_pEdict, target, m_turretAttack.rocketAim, !threatMode))
 	{
+		m_turretAttack.rocketAim.x = EmpiresActionArbitration::NormalizePitchDeg(m_turretAttack.rocketAim.x);
+		m_turretAttack.rocketAim.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(m_turretAttack.rocketAim.y);
+		m_turretAttack.rocketAim.z = 0.0f;
+		Vector aimFwd;
+		AngleVectors(m_turretAttack.rocketAim, &aimFwd);
+		setLookAt(getEyePosition() + aimFwd * 256.0f);
+		setLookAtTask(LOOK_VECTOR);
+		m_vViewAngles = m_turretAttack.rocketAim;
 		m_pButtons->letGo(IN_RELOAD);
 		m_pButtons->tap(IN_ATTACK);
 	}
@@ -2079,7 +2114,16 @@ void CBotEmpires::armEmpiresRocket(edict_t* target, edict_t* launcher, int ammoT
 	haltEmpiresFootLocomotion("building-rpg");
 	m_turretAttack.rocketTarget = target;
 	m_turretAttack.rocketWeapon = launcher;
-	m_turretAttack.rocketAim = aim;
+	m_turretAttack.rocketAim.x = EmpiresActionArbitration::NormalizePitchDeg(aim.x);
+	m_turretAttack.rocketAim.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(aim.y);
+	m_turretAttack.rocketAim.z = 0.0f;
+	{
+		Vector aimFwd;
+		AngleVectors(m_turretAttack.rocketAim, &aimFwd);
+		setLookAt(getEyePosition() + aimFwd * 256.0f);
+		setLookAtTask(LOOK_VECTOR);
+		m_vViewAngles = m_turretAttack.rocketAim;
+	}
 	m_turretAttack.rocketAmmoType = ammoType;
 	m_turretAttack.rocketAmmo = getAmmo(ammoType);
 	m_turretAttack.rocketHealth = health;
@@ -3713,7 +3757,8 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 		else
 			handleEmpiresDefendMines(now);
 	}
-	if (m_navGoal.holdUntil > now && m_pSchedules->isEmpty())
+	if (EmpiresGoalRoam::KeepCaptureHoldAlive(m_navGoal.holdUntil > now, m_pSchedules->isEmpty(),
+		m_navGoal.arrivedAtCapture, m_navGoal.captureHoldNudged))
 	{
 		if (m_navGoal.arrivedAtCapture)
 		{
@@ -3726,6 +3771,9 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 				{
 					m_navGoal.arrivedAtCapture = false;
 					m_navGoal.holdUntil = 0.0f;
+					m_navGoal.captureHoldNudged = false;
+					cancelNavigationAttempt("capture-completed");
+					m_pSchedules->freeMemory();
 					const std::string detail = "point=" +
 						std::to_string(point.pointIndex) + ";navmesh-goal";
 					EmpiresAnalysis::RecordBotEvent(this, "CAPTURE_COMPLETED",
@@ -3757,6 +3805,10 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 						engine->GetPlayerUserId(m_pEdict), point.entityIndex, dist2D, point.progress);
 					m_navGoal.arrivedAtCapture = false;
 					m_navGoal.holdUntil = 0.0f;
+					m_navGoal.captureHoldNudged = false;
+					cancelNavigationAttempt("capture-hold-stalled");
+					m_pSchedules->freeMemory();
+					endEmpiresNavmeshGoal("fail", "capture-hold-stalled", kNavGoalFailAvoid);
 				}
 				break;
 			}
@@ -3766,6 +3818,7 @@ bool CBotEmpires::handleEmpiresNavmeshGoal()
 	}
 	m_navGoal.holdUntil = 0.0f;
 	m_navGoal.arrivedAtCapture = false;
+	m_navGoal.captureHoldNudged = false;
 	m_navGoal.defendHoldEntity = -1;
 	m_navGoal.defendMineAimUntil = 0.0f;
 

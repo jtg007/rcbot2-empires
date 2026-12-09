@@ -1126,6 +1126,18 @@ static void testStationarySpecialWeaponsVsFootCombatOverlayAndCover()
 		assert(pCmdMove.clearStationarySpecialWeapons);
 		assert(!pCmdMove.clearFootCombatOverlays);
 		assert(pCmdMove.clearCover);
+		assert(pCmdMove.clearUseBuild);
+
+		// Stale non-engineer use-build preemption (150924: #3 walked 11873 HU on commander-sector,
+		// then stale m_useBuild.target woke up and walked back across the map).
+		{
+			StateSnapshot sUse;
+			sUse.useBuildActive = true;
+			sUse.commanderMoveActive = true;
+			ClearCompetingEngineerModes(sUse, EmpiresActionOwner::COMMANDER_MOVE);
+			assert(!sUse.useBuildActive);
+			assert(sUse.commanderMoveActive);
+		}
 
 		const PreemptionPlan pVeh = ComputePreemptionPlan(EmpiresActionOwner::VEHICLE, false, false);
 		assert(pVeh.clearStationarySpecialWeapons);
@@ -1339,6 +1351,42 @@ void testBuildCoverSprintAndShelteredRepairZeroConflictZeroClobber()
 
 		ClearCompetingEngineerModes(sKit, EmpiresActionOwner::VEHICLE);
 		assert(!sKit.reviveActive && !sKit.reviveKitWork);
+	}
+
+	// 5) Refinery wall chain kit preservation: walking to point 0 holsters kit (preserveKitOnWalk=false),
+	//    while stepping 120..180 HU between stored wall chain points (segment > 0, !firstPoint) keeps kit
+	//    out (preserveKitOnWalk=true) so Holster() never wipes kit+0x5c4, while still keeping allowsFootWeapons
+	//    enabled so combat/hurt immediately switches to a firearm.
+	{
+		StateSnapshot sApproach;
+		sApproach.deployStage = 1;
+		sApproach.deployWallChainActive = false;
+		const EvaluationResult evalApproach = Evaluate(sApproach);
+		assert(!evalApproach.hasConflict);
+		assert(evalApproach.owner == EmpiresActionOwner::DEPLOYABLE_PLACE);
+		assert(evalApproach.capabilities.allowsFootWeapons);
+		assert(!evalApproach.capabilities.preserveKitOnWalk);
+
+		StateSnapshot sChain;
+		sChain.deployStage = 1;
+		sChain.deployWallChainActive = true;
+		const EvaluationResult evalChain = Evaluate(sChain);
+		assert(!evalChain.hasConflict);
+		assert(evalChain.owner == EmpiresActionOwner::DEPLOYABLE_PLACE);
+		assert(evalChain.capabilities.allowsFootWeapons);
+		assert(evalChain.capabilities.preserveKitOnWalk);
+
+		StateSnapshot sHeal;
+		sHeal.healActive = true;
+		const EvaluationResult evalHeal = Evaluate(sHeal);
+		assert(evalHeal.owner == EmpiresActionOwner::HEAL_REVIVE);
+		assert(evalHeal.capabilities.preserveKitOnWalk);
+
+		StateSnapshot sBuildWalk;
+		sBuildWalk.buildAssignStage = 1;
+		const EvaluationResult evalBuildWalk = Evaluate(sBuildWalk);
+		assert(evalBuildWalk.owner == EmpiresActionOwner::BUILD_ASSIGNMENT);
+		assert(!evalBuildWalk.capabilities.preserveKitOnWalk);
 	}
 }
 

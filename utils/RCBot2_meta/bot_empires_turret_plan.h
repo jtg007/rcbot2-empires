@@ -206,6 +206,78 @@ inline WallBuildReposition NextWallBuildReposition(const bool curSideFlip, const
 		return {false, 2};
 	return {false, 0};
 }
+
+// Refinery wall click stand-off: 70 HU clipped the engineer's player box in CompleteWalls on try=0
+// (Coast 20261209-141151: every segment failed try=0 and succeeded at 90 HU). 92..116 HU keeps the
+// engineer clear of the wall box while staying inside the kit's 150-HU 3D ray (~112..132 HU from eye).
+inline float WallPointStandDistance(const int tries)
+{
+	const int clamped = tries < 0 ? 0 : tries;
+	const float dist = 92.0f + 12.0f * static_cast<float>(clamped);
+	return dist < 116.0f ? dist : 116.0f;
+}
+
+// Bounded recovery when a wall chain loses kit+0x5c4 mid-placement (e.g. combat interruption):
+// prevents 360-second infinite point-0 <-> point-1 loops (Coast/Palmbay/Crossroads/Canyon logs).
+enum class WallChainLossAction
+{
+	RETRY_PREV_POINT = 0,
+	BUILD_PLACED_PIECES = 1,
+	ABORT_JOB = 2
+};
+
+constexpr int kMaxWallChainLosses = 3;
+
+inline WallChainLossAction EvaluateWallChainLoss(const int chainLosses, const int piecesPlaced,
+	const int maxChainLosses = kMaxWallChainLosses)
+{
+	const int limit = maxChainLosses > 0 ? maxChainLosses : 1;
+	if (chainLosses < limit)
+		return WallChainLossAction::RETRY_PREV_POINT;
+	return piecesPlaced > 0 ? WallChainLossAction::BUILD_PLACED_PIECES : WallChainLossAction::ABORT_JOB;
+}
+
+// Required clearance from existing buildings when placing refinery wall segments so walls never
+// encroach on vehicle factory ramps, barracks doorways, or repair pad entries (TODO 5.9).
+// Returns 0 for non-building sub-volumes (physbox/panel) so callers skip them.
+inline float BuildingWallClearance(const char* className)
+{
+	if (className == nullptr || std::strncmp(className, "emp_building_", 13) != 0)
+		return 0.0f;
+	if (std::strstr(className, "physbox") != nullptr || std::strstr(className, "panel") != nullptr)
+		return 0.0f;
+	if (std::strstr(className, "vehiclefactory") != nullptr)
+		return 520.0f;
+	if (std::strstr(className, "barracks") != nullptr || std::strstr(className, "repairstation") != nullptr)
+		return 240.0f;
+	if (std::strstr(className, "radar") != nullptr || std::strstr(className, "armory") != nullptr)
+		return 160.0f;
+	if (std::strstr(className, "turret") != nullptr)
+		return 85.0f;
+	return 120.0f;
+}
+
+// Non-solid trigger/volume classes ignored by deployable build-up world-LOS probes
+// (Coast 20261209-141151: emp_resource_point returned frac=0.00 during active wall welding).
+inline bool IsDeployableTraceIgnoredClass(const char* className)
+{
+	if (className == nullptr || className[0] == '\0')
+		return false;
+	return std::strcmp(className, "emp_resource_point") == 0 ||
+		std::strcmp(className, "emp_cap_point") == 0 ||
+		std::strcmp(className, "emp_eng_restrict") == 0 ||
+		std::strcmp(className, "emp_comm_restrict") == 0 ||
+		std::strcmp(className, "emp_building_vehicle_physbox") == 0 ||
+		std::strncmp(className, "trigger_", 8) == 0;
+}
+
+// During stage-5 wall build-up, use navmesh navigation (with ApplyBuildingDetours around finished
+// solid walls & refinery turrets) whenever the bot is outside kit welding reach and not already
+// beside the chosen work stand (prevents pressing straight into a finished wall on side-flip).
+inline bool ShouldNavigateToWallBuildSpot(const float distToWork, const float eyeDistToTarget)
+{
+	return distToWork > 65.0f && eyeDistToTarget > 95.0f;
+}
 } // namespace EmpiresTurretPlan
 
 #endif

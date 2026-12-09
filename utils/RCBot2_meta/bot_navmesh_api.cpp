@@ -112,6 +112,9 @@ std::unordered_map<unsigned, int> s_areaComponent;
 std::unordered_map<unsigned, int> s_areaDenseIdx;
 RCBotNavPerf::DirectedMainReachability s_directedReach;
 RCBotNavPerf::DirectedMainReachability s_vehicleDirectedReach;
+bool s_vehicleClearanceValid = false;
+unsigned s_vehicleClearanceAreaCount = 0;
+std::vector<float> s_areaVehicleClearanceVec;
 std::set<std::pair<unsigned, unsigned>> s_loggedIslandSnaps;
 std::set<std::pair<unsigned, unsigned>> s_crouchJumpRescueEdges;
 
@@ -123,6 +126,9 @@ void ResetNavComponents()
 	s_areaDenseIdx.clear();
 	s_directedReach = RCBotNavPerf::DirectedMainReachability{};
 	s_vehicleDirectedReach = RCBotNavPerf::DirectedMainReachability{};
+	s_vehicleClearanceValid = false;
+	s_vehicleClearanceAreaCount = 0;
+	s_areaVehicleClearanceVec.clear();
 	s_loggedIslandSnaps.clear();
 	s_crouchJumpRescueEdges.clear();
 }
@@ -896,7 +902,7 @@ void NotifyMapBrushBuilt(edict_t *brush)
 }
 
 int BlockEdgesThroughBox(const Vector &mins, const Vector &maxs, const float seconds, const bool learned,
-	const Vector *keepEscapeFrom, const int keepFromArea, const bool infantryOnly)
+	const Vector *keepEscapeFrom, const int keepFromArea, const bool infantryOnly, const bool keepLastExit)
 {
 	if (!IsLoaded())
 		return 0;
@@ -918,6 +924,7 @@ int BlockEdgesThroughBox(const Vector &mins, const Vector &maxs, const float sec
 			p.z >= mins.z && p.z <= maxs.z;
 	};
 	const Vector middle = (mins + maxs) * 0.5f;
+	const bool escapeInBox = keepEscapeFrom != nullptr && pointInBox(*keepEscapeFrom + Vector(0, 0, 20));
 	const float reach = (maxs - mins).Length() + 1500.0f;
 	Extent query;
 	query.lo = middle - Vector(reach, reach, reach);
@@ -929,7 +936,8 @@ int BlockEdgesThroughBox(const Vector &mins, const Vector &maxs, const float sec
 	{
 		CNavArea *area = candidates[i];
 		if (area == nullptr || (area->GetCenter() - middle).Length() > reach ||
-			(keepFromArea >= 0 && area->GetID() == static_cast<unsigned>(keepFromArea)))
+			(keepFromArea >= 0 && area->GetID() == static_cast<unsigned>(keepFromArea)) ||
+			(infantryOnly && seconds <= 0.0f && escapeArea != nullptr && area == escapeArea))
 			continue;
 		for (int dir = 0; dir < NUM_DIRECTIONS; ++dir)
 			for (int k = 0; k < area->GetAdjacentCount(static_cast<NavDirType>(dir)); ++k)
@@ -944,11 +952,20 @@ int BlockEdgesThroughBox(const Vector &mins, const Vector &maxs, const float sec
 					Vector portal;
 					float halfWidth = 0.0f;
 					area->ComputePortal(other, static_cast<NavDirType>(dir), &portal, &halfWidth);
-					if (!crosses(*keepEscapeFrom + Vector(0, 0, 20), portal + Vector(0, 0, 20)))
+					if (escapeInBox)
+					{
+						if (RCBotNavStuckBlock::ShouldSkipBoxEdgeForEscapePoint(
+							true, keepEscapeFrom->x, keepEscapeFrom->y, middle.x, middle.y, portal.x, portal.y))
+							continue;
+					}
+					else if (!crosses(*keepEscapeFrom + Vector(0, 0, 20), portal + Vector(0, 0, 20)))
 						continue;
 				}
 				if (infantryOnly && seconds <= 0.0f)
 				{
+					if (RCBotNavStuckBlock::ShouldKeepLastExitOnPermanentInfantryBoxBlock(
+						true, seconds, keepLastExit, OpenExitCount(area->GetID(), other->GetID())))
+						continue;
 					if (learned)
 						++s_blockGeneration;
 					s_infantryPermanentBlockedEdges.insert({area->GetID(), other->GetID()});
@@ -1183,6 +1200,9 @@ void LevelInit()
 
 namespace
 {
+void EnsureNavComponents();
+void EnsureVehicleClearanceField();
+
 // Ladders on Empires maps are world brushes with CONTENTS_LADDER, not entities,
 // so CNavMesh::BuildLadders (name search) finds none and the .nav files have no
 // ladders (as_escort: 25 ladder brushes, BE base exit and NF upper level).
@@ -1281,11 +1301,19 @@ void Frame(const bool simulating)
 		const NavErrorType result = TheNavMesh->Load();
 		Msg("[RCBOT2] NavMesh load result=%d areas=%u\n",
 			static_cast<int>(result), TheNavMesh->GetNavAreaCount());
-		if (TheNavMesh->IsLoaded() && TheNavMesh->GetLadders().Count() == 0)
+		if (TheNavMesh->IsLoaded())
 		{
-			// The call has effects: never put it inside RCBOT_DIAG (skipped with the log off).
-			const int added = AddLaddersFromBsp();
-			RCBOT_DIAG("[RCBOT2] navmesh-ladder bsp added=%d\n", added);
+			if (TheNavMesh->GetLadders().Count() == 0)
+			{
+				// The call has effects: never put it inside RCBOT_DIAG (skipped with the log off).
+				const int added = AddLaddersFromBsp();
+				RCBOT_DIAG("[RCBOT2] navmesh-ladder bsp added=%d\n", added);
+			}
+			// Precompute static nav components, BSP prop obstacles, and the vehicle
+			// clearance distance-field once at map load so the first vehicle route
+			// never pays a one-time cold-start spike during gameplay.
+			EnsureNavComponents();
+			EnsureVehicleClearanceField();
 		}
 		s_loadAttempted = true;
 	}
@@ -4528,6 +4556,137 @@ float AreaInclineTan(const CNavArea* area)
 	return tanVal;
 }
 
+// TODO 48 (Stage 1): Precompute static per-area NavMesh vehicle clearance distance-field once
+// per map load (< 4 ms, zero traces). Seeds boundary cliffs/walls, steep >30 deg slopes,
+// deep water, crouch/jump areas, and solid static props, then propagates bounded multi-source
+// Dijkstra up to kMaxVehicleClearanceHU so VehicleNavMeshCost prefers wide road centerlines.
+void EnsureVehicleClearanceField()
+{
+	SyncNavCachesToMeshRevision();
+	const unsigned count = static_cast<unsigned>(TheNavAreas.Count());
+	if (s_vehicleClearanceValid && s_vehicleClearanceAreaCount == count)
+		return;
+	s_areaVehicleClearanceVec.clear();
+	s_vehicleClearanceValid = true;
+	s_vehicleClearanceAreaCount = count;
+	if (count == 0)
+		return;
+
+	std::vector<CNavArea*> denseAreas;
+	denseAreas.reserve(count);
+	unsigned maxAreaId = 0;
+	FOR_EACH_VEC(TheNavAreas, i)
+	{
+		CNavArea* area = TheNavAreas[i];
+		if (area == nullptr)
+			continue;
+		denseAreas.push_back(area);
+		if (area->GetID() > maxAreaId)
+			maxAreaId = area->GetID();
+	}
+	const std::size_t n = denseAreas.size();
+	if (n == 0)
+		return;
+
+	std::vector<RCBotNavPerf::VehicleClearanceNode> nodes(n);
+	std::vector<std::vector<int>> adj(n);
+	for (std::size_t idx = 0; idx < n; ++idx)
+		adj[idx].reserve(6);
+	auto addUndirectedEdge = [&](std::size_t u, int v)
+	{
+		auto& list = adj[u];
+		if (std::find(list.begin(), list.end(), v) == list.end())
+			list.push_back(v);
+	};
+	for (std::size_t idx = 0; idx < n; ++idx)
+	{
+		CNavArea* area = denseAreas[idx];
+		const Vector c = area->GetCenter();
+		RCBotNavPerf::VehicleClearanceNode& node = nodes[idx];
+		node.centerX = c.x;
+		node.centerY = c.y;
+		node.minExtent = (std::min)(area->GetSizeX(), area->GetSizeY());
+		const bool badAttr = (area->GetAttributes() & (NAV_MESH_CROUCH | NAV_MESH_JUMP)) != 0;
+		const bool steep = AreaInclineTan(area) > 0.577f;
+		const bool deepWater = area->IsUnderwater() && AreaWaterDepth(area) > 32.0f;
+		node.hardHazard = badAttr || steep || deepWater;
+
+		int openSides = 0;
+		for (int d = 0; d < NUM_DIRECTIONS; ++d)
+		{
+			bool dirHasVehLink = false;
+			const int adjCount = area->GetAdjacentCount(static_cast<NavDirType>(d));
+			for (int k = 0; k < adjCount; ++k)
+			{
+				CNavArea* other = area->GetAdjacentArea(static_cast<NavDirType>(d), k);
+				if (other == nullptr || (other->GetAttributes() & (NAV_MESH_CROUCH | NAV_MESH_JUMP)) != 0)
+					continue;
+				const float dh = area->ComputeAdjacentConnectionHeightChange(other);
+				if (dh <= 30.0f && dh >= -160.0f)
+				{
+					dirHasVehLink = true;
+					const int otherIdx = DenseIndexOf(other);
+					if (otherIdx >= 0 && otherIdx != static_cast<int>(idx) &&
+						static_cast<std::size_t>(otherIdx) < n)
+					{
+						addUndirectedEdge(idx, otherIdx);
+						addUndirectedEdge(static_cast<std::size_t>(otherIdx), static_cast<int>(idx));
+					}
+				}
+			}
+			if (dirHasVehLink)
+				++openSides;
+		}
+		node.openEdgeBorder = (openSides < NUM_DIRECTIONS);
+	}
+
+	// Mark nav areas directly under/grazing BSP static props (trees, boulders, pillars).
+	const std::vector<StaticObstacle>& props = StaticPropObstacles();
+	if (TheNavMesh != nullptr && !props.empty())
+	{
+		for (const StaticObstacle& prop : props)
+		{
+			const float pad = prop.radius + 48.0f;
+			Extent query;
+			query.lo = Vector(prop.pos.x - pad, prop.pos.y - pad, prop.pos.z - 180.0f);
+			query.hi = Vector(prop.pos.x + pad, prop.pos.y + pad, prop.pos.z + 180.0f);
+			CUtlVector<CNavArea*> nearAreas;
+			TheNavMesh->CollectAreasOverlappingExtent(query, &nearAreas);
+			FOR_EACH_VEC(nearAreas, k)
+			{
+				CNavArea* a = nearAreas[k];
+				if (a == nullptr)
+					continue;
+				const Vector ac = a->GetCenter();
+				if (std::fabs(prop.pos.z - ac.z) < 180.0f && (prop.pos - ac).Length2D() < pad)
+				{
+					const int di = DenseIndexOf(a);
+					if (di >= 0 && static_cast<std::size_t>(di) < n)
+						nodes[static_cast<std::size_t>(di)].hardHazard = true;
+				}
+			}
+		}
+	}
+
+	const std::vector<float> field = RCBotNavPerf::ComputeVehicleClearanceField(
+		nodes, adj, RCBotNavPerf::kMaxVehicleClearanceHU);
+	s_areaVehicleClearanceVec.assign(static_cast<std::size_t>(maxAreaId) + 1u, RCBotNavPerf::kMaxVehicleClearanceHU);
+	int hazardCount = 0;
+	int borderCount = 0;
+	for (std::size_t idx = 0; idx < n; ++idx)
+	{
+		const unsigned id = denseAreas[idx]->GetID();
+		if (static_cast<std::size_t>(id) < s_areaVehicleClearanceVec.size())
+			s_areaVehicleClearanceVec[id] = field[idx];
+		if (nodes[idx].hardHazard)
+			++hazardCount;
+		else if (nodes[idx].openEdgeBorder)
+			++borderCount;
+	}
+	RCBOT_DIAG("[RCBOT2] navmesh-vehicle-clearance areas=%zu hazards=%d borders=%d props=%zu\n",
+		n, hazardCount, borderCount, props.size());
+}
+
 // P0-b: Exact epoch-keyed func_vehicleclip edge cache + per-area clip proximity bitset
 // + allocation-free vehicle unreachable / strict-bypass / partial-frontier caches.
 struct VehicleClipEdgeCache
@@ -4880,6 +5039,16 @@ public:
 		// No room for the vehicle: strongly prefer the way around (kept open, it may be the only one).
 		if (areaNarrow)
 			cost += dist * 8.0f + m_narrowCost;
+		// TODO 48 (Stage 1): Static clearance distance-field prefers wide road centerlines over
+		// cliff lips and roadside rocks without blocking genuine narrow gates.
+		if (static_cast<std::size_t>(areaId) < s_areaVehicleClearanceVec.size())
+		{
+			const float clearance = s_areaVehicleClearanceVec[areaId];
+			const float clearPen = RCBotNavPerf::VehicleClearancePenaltyFactor(
+				clearance, m_width, (area->GetCenter() - m_from).Length2D(), (area->GetCenter() - m_to).Length2D());
+			if (clearPen > 0.0f)
+				cost += dist * clearPen;
+		}
 		if (waterDepth > 0.0f)
 			cost += dist * (waterDepth > m_maxWaterDepth ? 4.0f : 0.5f);
 		if (m_useFlatHot)
@@ -5862,6 +6031,7 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 	path.goalAreaId = static_cast<int>(goalArea->GetID());
 
 	EnsureNavComponents();
+	EnsureVehicleClearanceField();
 	const int startDenseIdx = DenseIndexOf(startArea);
 	const int goalDenseIdx = DenseIndexOf(goalArea);
 	const int startVehScc = (startDenseIdx >= 0 &&
@@ -6414,9 +6584,14 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 		Vector near = from;
 		if (closestArea != nullptr)
 			closestArea->GetClosestPointOnArea(to, &near);
-		// A partial route that ends before a vehicle-only barrier can take
+		// A partial route that ends right before a vehicle-only barrier can take
 		// the driver up a ramp to a dead end while appearing to make progress.
-		if (ClipsBlockSegment(clips, near, walkGoal, width))
+		// TODO 48: Guard by near-to-goal gap so a failed cross-map route (10k+ HU) does not
+		// falsely trigger VEHICLE_CLIP_BLOCKED on an unrelated mid-map clip (u21 handbrake deadlock).
+		const float nearToGoal2D = (near - walkGoal).Length2D();
+		const bool clipOnTail = nearToGoal2D <= RCBotNavPerf::kVehicleClipReportMaxGapHU &&
+			ClipsBlockSegment(clips, near, walkGoal, width);
+		if (RCBotNavPerf::ShouldReportVehicleClipBlocked(nearToGoal2D, clipOnTail))
 		{
 			rememberNegResult(PathResult::VEHICLE_CLIP_BLOCKED, sawTimedBlock);
 			return PathResult::VEHICLE_CLIP_BLOCKED;

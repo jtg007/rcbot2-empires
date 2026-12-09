@@ -383,6 +383,27 @@ int main()
 			"AP5-2 minimum APC clearance half clamps to 80 HU");
 		Expect(Near(ApcParkClearanceHalf(320.0f), 140.0f, 0.5f),
 			"AP5-3 maximum APC clearance half clamps to 140 HU");
+
+		// TODO 8.4 / 5.14a: Spawn-APC cover-park refresh & clamp log debounce.
+		Expect(!ShouldRefreshApcCoverPark(true, false, 120.0f, 100.0f),
+			"APC with valid non-exposed cover spot does not re-search every 5 s");
+		Expect(ShouldRefreshApcCoverPark(true, true, 101.0f, 105.0f),
+			"APC refreshes immediately when anchor moves");
+		Expect(!ShouldRefreshApcCoverPark(false, false, 102.0f, 105.0f),
+			"APC without spot waits for nextParkSearch cooldown");
+		Expect(ShouldRefreshApcCoverPark(false, false, 105.0f, 105.0f),
+			"APC without spot retries once nextParkSearch is reached");
+
+		Expect(ShouldLogApcAnchorClamp(false, 0.0f, 0.0f, 1071.0f, 2085.0f, 10.0f, -100.0f),
+			"first clamped anchor always logs");
+		Expect(!ShouldLogApcAnchorClamp(true, 1071.0f, 2085.0f, 1071.0f, 2085.0f, 15.0f, 10.0f),
+			"identical clamped anchor does not spam within 30 s");
+		Expect(ShouldLogApcAnchorClamp(true, 1071.0f, 2085.0f, 1200.0f, 2085.0f, 15.0f, 10.0f),
+			"moved clamped anchor > 50 HU logs immediately");
+		Expect(ShouldLogApcAnchorClamp(true, 1071.0f, 2085.0f, 1071.0f, 2085.0f, 41.0f, 10.0f),
+			"clamped anchor logs again after 30 s heartbeat");
+		Expect(Near(kApcCoverRadii[3], 2400.0f, 0.1f) && Near(kApcStagingAngles[0], 25.0f, 0.1f),
+			"APC cover search reaches 2400 HU ring and staging prefers off-road flank angles");
 	}
 
 	// Etappe A3 (1/2): Shared multi-point building sight & 3D aimpoint contract (Befund 2).

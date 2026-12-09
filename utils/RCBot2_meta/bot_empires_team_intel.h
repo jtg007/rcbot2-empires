@@ -27,6 +27,8 @@ constexpr float kTtlDamageEvent = 15.0f;
 
 // Fair sensor detection radii (HU).
 constexpr float kSightRange = 3500.0f;
+constexpr float kVehicleSightRange = 4000.0f;
+constexpr float kBuildingSightRange = 4800.0f;
 constexpr float kCameraRange = 1200.0f; // requires line of sight
 constexpr float kRadarRange = 1800.0f;  // sweeps without LOS
 
@@ -66,6 +68,36 @@ inline float TtlForKind(ContactKind kind)
 	case CONTACT_ENEMY_CV: return kTtlEnemyCv;
 	default:               return 0.0f;
 	}
+}
+
+// Fair teammate line-of-sight range and probe heights by target scale: tall enemy buildings
+// (Refineries, Barracks, VFs, Radars: 180..350 HU) are spotted farther and over low terrain berms
+// instead of only probing origin+64 (TODO 3.20: thin building knowledge on Canyon/Crossroads).
+inline float SightRangeForKind(ContactKind kind)
+{
+	switch (kind)
+	{
+	case CONTACT_BUILDING:
+	case CONTACT_ENEMY_CV: return kBuildingSightRange;
+	case CONTACT_VEHICLE:
+	case CONTACT_APC:      return kVehicleSightRange;
+	case CONTACT_INFANTRY:
+	default:               return kSightRange;
+	}
+}
+
+inline int SightProbeCountForKind(ContactKind kind)
+{
+	return (kind == CONTACT_BUILDING || kind == CONTACT_ENEMY_CV) ? 2 : 1;
+}
+
+inline float SightProbeHeightForKind(ContactKind kind, int probeIdx)
+{
+	if (kind == CONTACT_INFANTRY)
+		return 48.0f;
+	if ((kind == CONTACT_BUILDING || kind == CONTACT_ENEMY_CV) && probeIdx > 0)
+		return 150.0f;
+	return 64.0f;
 }
 
 // Eviction priority when all 32 slots are occupied (higher = kept longer).

@@ -910,6 +910,32 @@ inline float ApcParkClearanceHalf(float vehicleWidth)
 {
 	return (std::max)(80.0f, (std::min)(140.0f, vehicleWidth * 0.5f + 12.0f));
 }
+
+// TODO 8.4 / 5.14a: Spawn-APC cover-park refresh, clamp-log debounce, and search rings/staging offsets.
+constexpr float kApcCoverRadii[4] = {1600.0f, 1200.0f, 2000.0f, 2400.0f};
+constexpr float kApcStagingAngles[5] = {25.0f, -25.0f, 45.0f, -45.0f, 0.0f};
+
+// Do not re-run 27+ navmesh/A* queries every 5 s while already holding a valid, non-exposed cover spot
+// for the same anchor (Coast 20261209-141151: userid=6 re-searched 25x in a row and flickered spots).
+inline bool ShouldRefreshApcCoverPark(bool hasValidSpot, bool anchorChanged, float now, float nextParkSearch)
+{
+	if (anchorChanged)
+		return true;
+	if (hasValidSpot)
+		return false;
+	return now >= nextParkSearch;
+}
+
+// Debounce apc-cover-park clamp-enemy-base diagnostic logging (156x spam in Coast 20261209-141151).
+inline bool ShouldLogApcAnchorClamp(bool hasPrevClamp, float prevX, float prevY,
+	float curX, float curY, float now, float lastLogAt)
+{
+	if (!hasPrevClamp || now < lastLogAt || now - lastLogAt >= 30.0f)
+		return true;
+	const float dx = curX - prevX;
+	const float dy = curY - prevY;
+	return (dx * dx + dy * dy) > 50.0f * 50.0f;
+}
 } // namespace EmpiresVehicleAim
 
 #endif

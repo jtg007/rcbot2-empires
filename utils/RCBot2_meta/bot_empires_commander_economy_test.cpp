@@ -81,6 +81,18 @@ int main()
 		start.siteAvailable[Refinery] = true;
 		Require(NextBuild(start, 450.0f, pick, -1, true, true) == Decision::Build && pick == Refinery,
 			"RFRES-6 refinery site available: refinery first");
+		// ShouldReserveForOpeningRefinery (emp_crossroads 20261209-145403 NF 226 s deadlock):
+		// hold Radar only when a refinery site is ready OR at least one field engineer exists to escort.
+		Require(ShouldReserveForOpeningRefinery(true, 60.0f, false, true, 1),
+			"RFRES-7 field engineer present with escort site: hold opening funds for Ref 1/2");
+		Require(!ShouldReserveForOpeningRefinery(true, 60.0f, false, true, 0),
+			"RFRES-8 zero field engineers and no ready ref site: do not deadlock Radar/Research");
+		Require(ShouldReserveForOpeningRefinery(true, 60.0f, true, false, 0),
+			"RFRES-9 ready refinery site still builds Refinery before Radar even with 0 field engineers");
+		Require(!ShouldReserveForOpeningRefinery(true, 305.0f, true, true, 2),
+			"RFRES-10 opening reserve expires after 300 s");
+		Require(!ShouldReserveForOpeningRefinery(false, 60.0f, true, true, 2),
+			"RFRES-11 cvar disabled turns off opening reserve");
 	}
 	{
 		// TODO 25 / Wave 1 lane barracks: own CV at (0,0), enemy CV at (10000,0).
@@ -797,7 +809,7 @@ int main()
 		Require(sEngNearRef > sEngFarRef && sEngNearRef > sRifleNearRef,
 			"PLB-4 lane forward barracks anchor prefers assignable engineer near own lane refinery");
 
-		// Tight round-start budget: Radar not built yet -> home bootstrap protected (returns None -> NextBuild builds Radar).
+		// Opening order (user 09.12.): Refs + Forward Barracks BEFORE Radar!
 		PerLaneBuildInput in;
 		in.inventory = AllSites();
 		in.inventory.count[Refinery] = 2;
@@ -805,7 +817,7 @@ int main()
 		in.inventory.count[Radar] = 0;
 		in.inventory.count[VehicleFactory] = 0;
 		in.researchUnlocked = false;
-		in.resources = 450.0f;
+		in.resources = 350.0f;
 		in.activeLaneCount = 2;
 		in.lanes[1].active = true;
 		in.lanes[1].hasOuterRefinery = true;
@@ -815,15 +827,59 @@ int main()
 		in.lanes[2].active = true;
 		in.lanes[2].hasOuterRefinery = false;
 		in.lanes[2].hasReadyRefinerySite = false;
+		const PerLaneBuildDecision dPreRadarBar = DecidePerLaneBuildout(in);
+		Require(dPreRadarBar.action == PerLaneAction::BuildLaneBarracks && dPreRadarBar.lane == 1,
+			"PLB-5 refined lane builds Forward Barracks BEFORE Radar once Ref 1/2 are placed (even at 350 res)");
+		// Under 300 res before Radar with a ready forward barracks spot -> saves for Forward Barracks ahead of Radar!
+		in.resources = 220.0f;
+		const PerLaneBuildDecision dPreRadarSave = DecidePerLaneBuildout(in);
+		Require(dPreRadarSave.action == PerLaneAction::SaveForLaneBarracks && dPreRadarSave.lane == 1,
+			"PLB-5b pre-Radar saves for ready lane Forward Barracks ahead of Radar");
+		// Even on emp_sv_research_complete 1 (researchUnlocked=true before Radar): Forward Barracks still precedes Radar!
+		in.researchUnlocked = true;
+		in.resources = 5000.0f;
+		const PerLaneBuildDecision dPreRadarFast = DecidePerLaneBuildout(in);
+		Require(dPreRadarFast.action == PerLaneAction::BuildLaneBarracks && dPreRadarFast.lane == 1,
+			"PLB-5c fast-econ pre-Radar still places ready Forward Barracks ahead of Radar");
+		// Unrefined active Lane B with ready refinery site beats Forward Barracks even before Radar (Refs first!).
+		in.lanes[2].hasReadyRefinerySite = true;
+		in.lanes[2].bestRefineryScore = 0.8f;
+		in.resources = 150.0f;
+		const PerLaneBuildDecision dPreRadarRef = DecidePerLaneBuildout(in);
+		Require(dPreRadarRef.action == PerLaneAction::BuildLaneRefinery && dPreRadarRef.lane == 2,
+			"PLB-5d outer lane Refinery takes priority before Forward Barracks and Radar");
+		in.lanes[2].hasReadyRefinerySite = false;
+		// While an engineer is walking out to the 35-55% spot for the first pre-Radar Forward Barracks,
+		// hold Radar briefly (SaveForLaneBarracks); once the bounded walk expires, fall through to Radar.
+		in.resources = 500.0f;
+		in.lanes[1].hasForwardBarracksSpot = false;
+		in.lanes[1].forwardBarracksWalkInProgress = true;
+		const PerLaneBuildDecision dPreRadarWalk = DecidePerLaneBuildout(in);
+		Require(dPreRadarWalk.action == PerLaneAction::SaveForLaneBarracks && dPreRadarWalk.lane == 1,
+			"PLB-5e pre-Radar holds Radar while engineer walks to first Forward Barracks spot");
+		in.lanes[1].forwardBarracksWalkInProgress = false;
 		Require(DecidePerLaneBuildout(in).action == PerLaneAction::None,
-			"PLB-5 tight early budget protects Home Radar bootstrap over lane forward barracks");
+			"PLB-5f once bounded walk expires without a spot, falls through cleanly to Radar (no deadlock)");
+		in.lanes[1].hasForwardBarracksSpot = true;
 
-		// VF unlocked with tight 550 budget -> Home VF (500) MUST NOT be starved by a 300 lane forward barracks!
+		// Once Radar is placed and VF is unlocked -> Home VF MUST be placed first regardless of budget (MATCH_FLOW M2)!
 		in.inventory.count[Radar] = 1;
 		in.researchUnlocked = true;
 		in.resources = 550.0f;
 		Require(DecidePerLaneBuildout(in).action == PerLaneAction::None,
-			"PLB-6 tight post-research budget protects Home VF bootstrap (MATCH_FLOW M2)");
+			"PLB-6 tight post-Radar/research budget protects Home VF bootstrap (MATCH_FLOW M2)");
+		in.resources = 5000.0f;
+		Require(DecidePerLaneBuildout(in).action == PerLaneAction::None,
+			"PLB-6b high post-Radar/research budget still protects Home VF placement ahead of lane forward barracks");
+
+		// Post-VF without Repair Pad -> Home Repair Pad MUST be placed first regardless of budget (MATCH_FLOW M5)!
+		in.inventory.count[VehicleFactory] = 1;
+		in.inventory.count[Repair] = 0;
+		in.resources = 5000.0f;
+		Require(DecidePerLaneBuildout(in).action == PerLaneAction::None,
+			"PLB-6c high post-VF budget still protects Home Repair Pad placement ahead of lane forward barracks");
+		in.inventory.count[VehicleFactory] = 0;
+		in.inventory.count[Repair] = 0;
 
 		// Unrefined active Lane B has a ready refinery site and ample funds (650 >= VF 500 + Ref 100) -> Lane B Refinery first!
 		in.resources = 650.0f;

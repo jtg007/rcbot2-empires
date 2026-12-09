@@ -1448,10 +1448,15 @@ void Frame()
 					// 32 around the hit; 96 along the face blocked too much (crossroads: 7 bridge stucks
 					// and 17/30 plan failures in 6 runs against 5 and 0 with 32).
 					// Keep infantry-only so a <20 HU pedestrian curb never permanently seals a wide vehicle gate
-					// (Crossroads stress24 20261206-192826: infantry steep-block at (3734 -4953) shut NF East Gate).
+					// (Crossroads stress24 20261206-192826: infantry steep-block at (3734 -4953) shut NF East Gate),
+					// and preserve the bot's exact standing area + last open exits so steep-block never creates
+					// a permanent 0-exit island that forces immediate count=1 last-exit-respawn (145403).
 					const Vector pad(32.0f, 32.0f, 0.0f);
+					const int exactSteepArea = RCBotNavMesh::GetAreaIdAtPosition(here);
+					const int keepSteepArea = exactSteepArea > 0 ? exactSteepArea : RCBotNavMesh::GetNearestAreaId(here);
 					const int links = RCBotNavMesh::BlockEdgesThroughBox(steepAt - pad - Vector(0, 0, 24),
-						steepAt + pad + Vector(0, 0, 48), 0.0f, true, &here, RCBotNavMesh::GetNearestAreaId(here), true);
+						steepAt + pad + Vector(0, 0, 48), 0.0f, true, &here, keepSteepArea, true,
+						rcbot_empires_nav_keep_last_exit.GetBool());
 					RCBOT_DIAG("[RCBOT2] navmesh-steep-block at=(%.0f %.0f %.0f) links=%d\n", steepAt.x, steepAt.y, steepAt.z, links);
 				}
 				if (worldBlocked)

@@ -46,7 +46,20 @@ class CTraceFilterSimpleLocal : public CTraceFilter
 {
 public:
 	explicit CTraceFilterSimpleLocal(const IHandleEntity* skip) : m_skip(skip) {}
-	bool ShouldHitEntity(IHandleEntity* entity, int) override { return entity != m_skip; }
+	bool ShouldHitEntity(IHandleEntity* entity, int) override
+	{
+		if (entity == nullptr || entity == m_skip)
+			return false;
+		if (servergameents != nullptr)
+		{
+			IServerUnknown* unk = static_cast<IServerUnknown*>(entity);
+			CBaseEntity* base = unk != nullptr ? unk->GetBaseEntity() : nullptr;
+			edict_t* ed = base != nullptr ? servergameents->BaseEntityToEdict(base) : nullptr;
+			if (ed != nullptr && EmpiresTurretPlan::IsDeployableTraceIgnoredClass(ed->GetClassName()))
+				return false;
+		}
+		return true;
+	}
 private:
 	const IHandleEntity* m_skip;
 };
@@ -408,8 +421,11 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 			else if (std::strcmp(cls, "emp_eng_walls") == 0 && t == team)
 				walls.push_back(CBotGlobals::entityOrigin(e));
 			else if (std::strncmp(cls, "emp_building_", 13) == 0)
-				blockers.push_back({CBotGlobals::entityOrigin(e),
-					std::strstr(cls, "turret") != nullptr ? 75.0f : 110.0f});
+			{
+				const float clearance = EmpiresTurretPlan::BuildingWallClearance(cls);
+				if (clearance > 0.0f)
+					blockers.push_back({CBotGlobals::entityOrigin(e), clearance});
+			}
 			else if (!haveHome && std::strcmp(cls, cvClass) == 0)
 			{
 				home = CBotGlobals::entityOrigin(e);
@@ -665,8 +681,8 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 	if (job.item == 6)
 	{
 		WallPoints(job.aim[0], job.aim[1], job.radius, pts);
-		// After a rejected point stand a bit farther back (the piece's box trace must not hit the bot).
-		job.stand = WallPointStand(pts, job.segment, job.aim[0], (std::min)(110.0f, 70.0f + 20.0f * static_cast<float>(job.tries)));
+		// Keep clear of the wall piece's CompleteWalls box trace even on try=0 (92..116 HU).
+		job.stand = WallPointStand(pts, job.segment, job.aim[0], EmpiresTurretPlan::WallPointStandDistance(job.tries));
 		Vector onMesh;
 		if (RCBotNavMesh::IsLoaded() && RCBotNavMesh::ClosestPointOnMesh(job.stand, 80.0f, onMesh))
 			job.stand = onMesh;
@@ -723,12 +739,15 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 		job.nextNav = 0.0f;
 	}
 
-	stopMoving();
-	// A path schedule or a navmesh goal would take the view (LOOK_WAYPOINT) while we aim.
-	if (m_navGoal.active)
-		endEmpiresNavmeshGoal("drop", "deploy-aim", 0.0f);
-	if (m_pSchedules != nullptr && !m_pSchedules->isEmpty())
-		m_pSchedules->freeMemory();
+	if (job.stage != 5)
+	{
+		stopMoving();
+		// A path schedule or a navmesh goal would take the view (LOOK_WAYPOINT) while we aim.
+		if (m_navGoal.active)
+			endEmpiresNavmeshGoal("drop", "deploy-aim", 0.0f);
+		if (m_pSchedules != nullptr && !m_pSchedules->isEmpty())
+			m_pSchedules->freeMemory();
+	}
 	const char* kit = team == EMP_TEAM_NF ? "weapon_emp_nf_engineer_kit" : "weapon_emp_imp_engineer_kit";
 	const edict_t* weapon = CClassInterface::getCurrentWeapon(m_pEdict);
 	const bool kitActive = weapon != nullptr && !weapon->IsFree() && weapon->GetClassName() != nullptr &&
@@ -774,6 +793,7 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 			job.aimAlt = false;
 			job.lastHealth = -1;
 			job.healthAt = now;
+			job.nextNav = 0.0f;
 			if (job.item == 6)
 			{
 				// Next unfinished new wall piece of this job.
@@ -830,6 +850,7 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 		{
 			job.sideFlip = !job.sideFlip;
 			job.reachAt = now;
+			job.nextNav = 0.0f;
 		}
 		if (job.sideFlip)
 			side = -side;
@@ -880,6 +901,7 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 					job.sideFlip = nextPose.sideFlip;
 					job.tangentStep = nextPose.tangentStep;
 					job.aimAlt = false;
+					job.nextNav = 0.0f;
 					RCBOT_DIAG("[RCBOT2] deploy build-up-flip userid=%d entity=%d reason=no-health flip=%d tangent=%d\n",
 						userId, job.built, job.sideFlip ? 1 : 0, job.tangentStep);
 				}
@@ -967,6 +989,7 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 				job.aimAlt = false;
 				job.healthAt = now;
 				job.reachAt = now;
+				job.nextNav = 0.0f;
 				workAt = SegmentStand(seg2, job.aim[0]);
 				if (job.sideFlip)
 					workAt = (seg2[0] + seg2[1]) * 0.5f * 2.0f - workAt;
@@ -982,13 +1005,50 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 			}
 		}
 		const float distToWork = Dist2D(getOrigin(), workAt);
-		if (distToWork > 45.0f || (distToWork > 30.0f && (c - eyeNow).Length() > 80.0f))
-			setMoveTo(workAt);
-		if (m_iLookTask != LOOK_VECTOR)
-			m_fLookSetTime = 0.0f;
-		setLookVector(c);
-		setLookAtTask(LOOK_VECTOR);
-		primaryAttack(true, 0.3f);
+		const float eyeDist = (c - eyeNow).Length();
+		if (EmpiresTurretPlan::ShouldNavigateToWallBuildSpot(distToWork, eyeDist))
+		{
+			// Route around finished solid walls / refinery turrets instead of pressing straight into them.
+			if (m_pButtons != nullptr)
+				m_pButtons->letGo(IN_ATTACK);
+			Vector navGoal = workAt;
+			if (RCBotNavMesh::IsLoaded())
+			{
+				Vector onMesh;
+				if (RCBotNavMesh::ClosestPointOnMesh(workAt, 100.0f, onMesh))
+					navGoal = onMesh;
+			}
+			const bool idle = m_pSchedules == nullptr || m_pSchedules->isEmpty();
+			if (now >= job.nextNav && (idle || now >= job.nextNav + 4.0f))
+			{
+				job.nextNav = now + 2.0f;
+				if (m_navGoal.active)
+					endEmpiresNavmeshGoal("drop", "deploy-buildup", 0.0f);
+				cancelNavigationAttempt("deploy-buildup");
+				if (m_pSchedules != nullptr && !m_pSchedules->isEmpty())
+					m_pSchedules->freeMemory();
+				if (!requestNavigation(navGoal, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
+					setMoveTo(navGoal);
+			}
+			else if (idle)
+			{
+				setMoveTo(navGoal);
+			}
+		}
+		else
+		{
+			cancelNavigationAttempt("deploy-buildup-weld");
+			if (m_pSchedules != nullptr && !m_pSchedules->isEmpty())
+				m_pSchedules->freeMemory();
+			stopMoving();
+			if (distToWork > 45.0f || (distToWork > 30.0f && eyeDist > 80.0f))
+				setMoveTo(workAt);
+			if (m_iLookTask != LOOK_VECTOR)
+				m_fLookSetTime = 0.0f;
+			setLookVector(c);
+			setLookAtTask(LOOK_VECTOR);
+			primaryAttack(true, 0.3f);
+		}
 		if (now >= job.nextLog)
 		{
 			job.nextLog = now + 5.0f;
@@ -1129,6 +1189,11 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 	{
 		if (now - job.stageAt < 0.5f || !kitActive)
 			return true;
+		// Wait for kit deploy/refire cooldown so clicks right after selecting the kit are not swallowed.
+		float nextAttack = 0.0f;
+		if (now - job.stageAt < 2.0f && readEmpiresFloatProperty(m_pEdict, "m_flNextAttack", nextAttack) &&
+			nextAttack > now + 0.02f)
+			return true;
 		// A player in the new piece's line makes CompleteWalls reject it (box trace, run 20261124-1250: the
 		// refinery guard 15 units from the wing): wait up to 6 s for the line to clear.
 		if (job.item == 6 && job.segment > 0 && now - job.stageAt < 6.0f)
@@ -1181,6 +1246,9 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 	}
 
 	// job.stage == 4: observe.
+	// Release IN_ATTACK after 0.08 s game-time (enough ticks to fire once at 1x or 4x, well before ~0.5 s refire).
+	if (now - job.stageAt >= 0.08f && m_pButtons != nullptr)
+		m_pButtons->letGo(IN_ATTACK);
 	if (job.item == 6)
 	{
 		if (now - job.stageAt < 0.5f)
@@ -1202,8 +1270,29 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 		}
 		if (!job.firstPoint && stored == 0 && pieces <= job.click)
 		{
-			// The chain was lost (weapon switch): start again from the previous point.
-			RCBOT_DIAG("[RCBOT2] deploy wall-chain-lost userid=%d point=%d\n", userId, job.segment);
+			// The chain was lost (combat holster or rejected click): bound retries via EvaluateWallChainLoss
+			// so a broken chain cannot loop between point 0 and point 1 until the 360-s job timeout.
+			++job.chainResets;
+			RCBOT_DIAG("[RCBOT2] deploy wall-chain-lost userid=%d point=%d resets=%d pieces=%d\n",
+				userId, job.segment, job.chainResets, job.click);
+			const EmpiresTurretPlan::WallChainLossAction lossAction =
+				EmpiresTurretPlan::EvaluateWallChainLoss(job.chainResets, job.click);
+			if (lossAction == EmpiresTurretPlan::WallChainLossAction::BUILD_PLACED_PIECES)
+			{
+				RCBOT_DIAG("[RCBOT2] stall-escalate who=deploy stage=4 reason=wall-chain-lost pieces=%d resets=%d\n",
+					job.click, job.chainResets);
+				job.built = 0;
+				job.stage = 5;
+				job.stageAt = now;
+				job.nextNav = 0.0f;
+				return true;
+			}
+			if (lossAction == EmpiresTurretPlan::WallChainLossAction::ABORT_JOB)
+			{
+				RCBOT_DIAG("[RCBOT2] stall-escalate who=deploy stage=4 reason=wall-chain-lost pieces=0 resets=%d\n",
+					job.chainResets);
+				return stop("wall-chain-lost", 120.0f, 10.0f);
+			}
 			job.segment = (std::max)(job.av ? 1 : 0, job.segment - 1);
 			job.firstPoint = true;
 			job.stage = 1;

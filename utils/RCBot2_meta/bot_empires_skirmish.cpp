@@ -29,6 +29,7 @@
 #include <cstring>
 
 int EmpiresVehiclePlayerVehicle(const CBotEmpires* bot, const edict_t* player); // bot_empires_vehicle.cpp
+bool EmpiresVehicleAlive(const CBotEmpires* bot, const edict_t* vehicle); // bot_empires_vehicle.cpp
 bool EmpiresVehicleDamageTotal(const edict_t* e, float& out);                  // bot_empires_vehicle.cpp
 
 extern IServerGameEnts* servergameents;
@@ -1386,6 +1387,16 @@ void CBotEmpires::trackEmpiresRocketShot(float now)
 		edict_t* target = m_pEnemy.get();
 		if (target != nullptr && CBotGlobals::entityIsValid(target))
 		{
+			// If the enemy is a seated driver, lock onto the vehicle itself so guidance tracks the
+			// hull center and survives driver ejection/death mid-flight.
+			const int targetIndex = engine->IndexOfEdict(target);
+			if (targetIndex > 0 && targetIndex <= gpGlobals->maxClients)
+			{
+				const int vehIdx = EmpiresVehiclePlayerVehicle(this, target);
+				edict_t* vehEdict = vehIdx > 0 ? INDEXENT(vehIdx) : nullptr;
+				if (vehEdict != nullptr && !vehEdict->IsFree() && EmpiresVehicleAlive(this, vehEdict))
+					target = vehEdict;
+			}
 			// Rocket speed 2000 (rpg-rocket.md); a little margin for the turn-in, at most 2.5 s.
 			const float dist = (CBotGlobals::entityOrigin(target) - getOrigin()).Length();
 			m_rpg.guideUntil = now + (std::min)(2.5f, dist / 2000.0f + 0.4f);
@@ -1824,7 +1835,11 @@ void CBotEmpires::beforePlayerCommand()
 	edict_t* target = m_rpg.guideTarget.get();
 	CBotWeapon* w = getCurrentWeapon();
 	const bool rpgInHand = w != nullptr && (w->getID() == 13 || w->getID() == 27);
-	const bool targetOk = target != nullptr && CBotGlobals::entityIsValid(target) && CBotGlobals::entityIsAlive(target);
+	const int index = target != nullptr ? engine->IndexOfEdict(target) : -1;
+	const bool player = index > 0 && index <= gpGlobals->maxClients;
+	const bool targetOk = target != nullptr && CBotGlobals::entityIsValid(target) &&
+		(player ? CBotGlobals::entityIsAlive(target) :
+			(EmpiresVehicleAlive(this, target) || CBotGlobals::entityIsAlive(target)));
 	if (now >= m_rpg.guideUntil || !isAlive() || !rpgInHand || !targetOk)
 	{
 		RCBOT_DIAG("[RCBOT2] rpg-guide end userid=%d reason=%s\n", engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
@@ -1833,9 +1848,9 @@ void CBotEmpires::beforePlayerCommand()
 		m_rpg.guideTarget = nullptr;
 		return;
 	}
-	const int index = engine->IndexOfEdict(target);
-	const bool player = index > 0 && index <= gpGlobals->maxClients;
-	const Vector aim = CBotGlobals::entityOrigin(target) + Vector(0.0f, 0.0f, player ? 40.0f : 60.0f);
+	const Vector aim = player
+		? (CBotGlobals::entityOrigin(target) + Vector(0.0f, 0.0f, 40.0f))
+		: CBotGlobals::worldCenter(target);
 	QAngle angles;
 	VectorAngles(aim - getEyePosition(), angles);
 	angles.x = EmpiresActionArbitration::NormalizePitchDeg(angles.x);

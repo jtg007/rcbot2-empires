@@ -1015,6 +1015,140 @@ void MeasureVehicleLongitudinalClearance(const edict_t* vehicle, const Vector& o
 	outRearClear = probeAxis(-fwd);
 }
 
+// TODO 48 (Stage 2): Probe curved turning-circle arc clearance (forward or reverse, left/straight/right)
+// along exact midpoint circular-arc chords using chassis minRadius. Checks world/props/buildings/vehicles,
+// outer-corner sweep, steep cliff drops, low roof clearance, and func_vehicleclip brushes.
+float MeasureVehicleCurvedArcClearance(const edict_t* vehicle, const Vector& origin, float headingDeg,
+	float vehicleWidth, int chassis, float forwardDir, float turnRateSign, float maxArcDist,
+	Vector* outEndPos, float* outEndHeading)
+{
+	if (outEndPos != nullptr)
+		*outEndPos = origin;
+	if (outEndHeading != nullptr)
+		*outEndHeading = headingDeg;
+	if (enginetrace == nullptr || maxArcDist <= 1.0f)
+		return maxArcDist;
+
+	constexpr int kArcSteps = 4;
+	const float stepDist = maxArcDist / static_cast<float>(kArcSteps);
+	const float turnRadius = EmpiresContextSteer::ProfileForChassis(chassis >= 0 ? chassis : 3).minRadius;
+	EmpiresContextSteer::CurvedArcPoint pts[kArcSteps];
+	const int nPts = EmpiresContextSteer::SampleCurvedArc(
+		origin.x, origin.y, headingDeg, forwardDir, turnRateSign, turnRadius, stepDist, kArcSteps, pts, kArcSteps);
+	if (nPts <= 0)
+		return 0.0f;
+
+	const float lift = VehicleTraceLift(vehicle);
+	const float roofLift = chassis >= 0 ? VehicleRoofTraceLift(vehicle, chassis) : -1.0f;
+	float halfLen = 125.0f;
+	edict_t* vehEdict = const_cast<edict_t*>(vehicle);
+	if (vehEdict != nullptr && !vehEdict->IsFree() && vehEdict->GetCollideable() != nullptr)
+	{
+		const Vector size = vehEdict->GetCollideable()->OBBMaxs() - vehEdict->GetCollideable()->OBBMins();
+		if (size.y > 80.0f && size.y < 500.0f)
+			halfLen = (std::max)(90.0f, (std::min)(175.0f, size.y * 0.5f));
+	}
+	const float halfWidth = (std::max)(40.0f, vehicleWidth * 0.5f);
+	const float sideProbe = (std::max)(24.0f, halfWidth * 0.60f);
+	const float clipProbeW = (std::max)(64.0f, vehicleWidth * 0.50f);
+	const float dirSign = (forwardDir >= 0.0f) ? 1.0f : -1.0f;
+
+	class CCurvedArcFilter : public CVehicleSightFilter
+	{
+	public:
+		explicit CCurvedArcFilter(const edict_t* self)
+			: CVehicleSightFilter(self, false, false), m_self(self) {}
+		bool ShouldHitEntity(IHandleEntity* handle, int contentsMask) override
+		{
+			if (CVehicleSightFilter::ShouldHitEntity(handle, contentsMask))
+				return true;
+			if (handle == nullptr)
+				return false;
+			IServerUnknown* unknown = static_cast<IServerUnknown*>(handle);
+			IServerNetworkable* net = unknown != nullptr ? unknown->GetNetworkable() : nullptr;
+			edict_t* e = net != nullptr ? net->GetEdict() : nullptr;
+			return e != nullptr && e != m_self && e->GetClassName() != nullptr &&
+				std::strcmp(e->GetClassName(), "emp_vehicle") == 0;
+		}
+	private:
+		const edict_t* m_self;
+	} filter(vehicle);
+
+	// Sweeping outer corner side: when driving forward turning left (+1), outer bumper is right (-1);
+	// when reversing turning nose left (+1), tail swings right (-1) so outer rear corner is right (-1).
+	const float outerLatSign = (turnRateSign > 0.1f) ? -1.0f : ((turnRateSign < -0.1f) ? 1.0f : 0.0f);
+
+	Vector prevPos = origin;
+	float prevHeading = headingDeg;
+	float clearDist = 0.0f;
+	for (int i = 0; i < nPts; ++i)
+	{
+		const Vector nextPos(pts[i].x, pts[i].y, origin.z);
+		const Vector curFwd = YawDir(pts[i].headingDeg);
+		const Vector prevFwd = YawDir(prevHeading);
+		const Vector prevLeft(-prevFwd.y, prevFwd.x, 0.0f);
+		const Vector curLeft(-curFwd.y, curFwd.x, 0.0f);
+
+		// Leading bumper point at the end of this chord (checks cliff drops & solid hits at real bumper extent).
+		const Vector bumperEnd = nextPos + curFwd * (dirSign * halfLen * 0.70f);
+		if (!GroundAt(nextPos, origin.z, 0.0f, true) || !GroundAt(bumperEnd, origin.z, 0.0f, true))
+			break;
+
+		// Centerline + outer sweeping corner trace along this arc chord.
+		const Vector segStartC = prevPos + Vector(0, 0, lift);
+		const Vector segEndC = nextPos + curFwd * (dirSign * halfLen * 0.55f) + Vector(0, 0, lift);
+		Ray_t rayC;
+		rayC.Init(segStartC, segEndC);
+		trace_t hitC;
+		enginetrace->TraceRay(rayC, MASK_PLAYERSOLID, &filter, &hitC);
+		float bestFrac = hitC.startsolid ? 0.0f : CtxWallFraction(hitC);
+
+		if (bestFrac > 0.0f && outerLatSign != 0.0f)
+		{
+			const Vector cornerStart = prevPos + prevLeft * (outerLatSign * sideProbe) + Vector(0, 0, lift);
+			const Vector cornerEnd = nextPos + curFwd * (dirSign * halfLen * 0.65f) +
+				curLeft * (outerLatSign * sideProbe) + Vector(0, 0, lift);
+			Ray_t rayS;
+			rayS.Init(cornerStart, cornerEnd);
+			trace_t hitS;
+			enginetrace->TraceRay(rayS, MASK_PLAYERSOLID, &filter, &hitS);
+			// Only trust corner trace if its start is not already inside a parallel wall.
+			if (!hitS.startsolid)
+				bestFrac = (std::min)(bestFrac, CtxWallFraction(hitS));
+		}
+
+		if (bestFrac > 0.0f && roofLift > lift)
+		{
+			Ray_t rayR;
+			rayR.Init(prevPos + Vector(0, 0, roofLift),
+				nextPos + curFwd * (dirSign * halfLen * 0.55f) + Vector(0, 0, roofLift));
+			trace_t hitR;
+			enginetrace->TraceRay(rayR, MASK_PLAYERSOLID, &filter, &hitR);
+			const float roofFrac = hitR.startsolid ? 0.0f : CtxWallFraction(hitR);
+			bestFrac = (std::min)(bestFrac, roofFrac);
+		}
+
+		if (bestFrac < 0.99f)
+		{
+			const float segLen = (segEndC - segStartC).Length2D();
+			const float partial = (std::max)(0.0f, bestFrac * segLen - halfLen * 0.55f);
+			clearDist += (std::min)(stepDist, partial);
+			break;
+		}
+		if (RCBotNavMesh::VehicleClipBlocks(prevPos, nextPos, clipProbeW))
+			break;
+
+		clearDist = pts[i].arcDist;
+		prevPos = nextPos;
+		prevHeading = pts[i].headingDeg;
+		if (outEndPos != nullptr)
+			*outEndPos = prevPos;
+		if (outEndHeading != nullptr)
+			*outEndHeading = prevHeading;
+	}
+	return clearDist;
+}
+
 // Full-lock turn response from the turn-test samples (20261119-103539/-103623, 1x,
 // full side input for 0.5 s): yaw starts after ~0.25 s and peaks at ~85 deg/s at
 // ~680 HU/s (NF Light) and ~67 deg/s at ~725 HU/s (BE AFV), i.e. about 1000 and
@@ -3223,6 +3357,8 @@ bool CBotEmpires::isEmpiresBillNye() const
 
 void CBotEmpires::resetEmpiresVehicle(const char* reason, float cooldown)
 {
+	if (m_vehicle.stage == EmpiresVehicleStage::REPAIR_ASSIST && m_pButtons != nullptr)
+		m_pButtons->letGo(IN_ATTACK);
 	if (m_vehicle.stage != EmpiresVehicleStage::NONE)
 		RCBOT_DIAG("[RCBOT2] vehicle reset userid=%d stage=%s reason=%s cooldown=%.0f\n",
 			engine->GetPlayerUserId(m_pEdict), StageName(m_vehicle.stage), reason, cooldown);
@@ -3274,11 +3410,10 @@ bool CBotEmpires::applyEmpiresVehicleCommand(CBotCmd& command)
 			return false;
 		break;
 	case EmpiresVehicleStage::REPAIR_ASSIST:
-		// Walking uses the normal movement (setMoveTo); a raw forwardmove did
-		// not move the engineer (run 224451). Only aiming/repairing overrides.
-		if (!m_vehicle.assistOverride)
-			return false;
-		break;
+		// REPAIR_ASSIST is an on-foot engineer action: movement (setMoveTo / haltEmpiresFootLocomotion),
+		// crisp kit look (applyCustomLookAngles + m_vViewAngles), weld fire (primaryAttack), and
+		// weaponselect flow through the normal foot command pipeline without clobbering alterOutgoingUserCmd().
+		return false;
 	default:
 		return false;
 	}
@@ -3290,8 +3425,7 @@ bool CBotEmpires::applyEmpiresVehicleCommand(CBotCmd& command)
 	// via setLookVector/LOOK_VECTOR; do not clobber the smoothed foot viewangles with m_vehicle.view.
 	if (m_vehicle.stage != EmpiresVehicleStage::BUYING)
 		command.viewangles = m_vehicle.view;
-	if (m_vehicle.stage == EmpiresVehicleStage::STUN_THROW ||
-		m_vehicle.stage == EmpiresVehicleStage::REPAIR_ASSIST)
+	if (m_vehicle.stage == EmpiresVehicleStage::STUN_THROW)
 		command.weaponselect = m_iSelectWeapon;
 	return true;
 }
@@ -4871,7 +5005,8 @@ EmpiresVehicleQuarantine::EncounterAction CBotEmpires::evaluateFriendlyVehicleEn
 			const EmpiresVehicleBrain& ov = otherBot->m_vehicle;
 			oReversing = oReversing || ctx.now < ov.reverseUntil || ov.cvBackUntil > 0.0f ||
 				ov.retreatCorridor.active ||
-				(ov.kTurn.active && ov.kTurn.leg == EmpiresVehicleKTurn::Leg::REVERSE_ARC);
+				(ov.kTurn.active && ov.kTurn.leg == EmpiresVehicleKTurn::Leg::REVERSE_ARC) ||
+				(ov.localEscape.active && ov.localEscape.stepIndex == 0 && ov.localEscape.plan.forwardDir < 0.0f);
 			oParked = ov.parkValid || ov.cvArrived;
 			oExiting = oExiting || ov.exitUntil > 0.0f || ov.padExitUntil > 0.0f;
 			oCombat = !ov.retreating && (ov.goalValid || ov.goalKind == 0 || ov.goalKind == 3 || ov.goalKind == 4);

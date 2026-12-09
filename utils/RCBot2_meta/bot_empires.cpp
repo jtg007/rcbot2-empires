@@ -2471,7 +2471,9 @@ void CBotEmpires::handleWeapons()
 
 	// User feedback 04.12.: while walking between engineer tasks (no active kit welding/placing),
 	// holster the calculator/kit back to an owned firearm so the bot is combat-ready immediately.
-	const bool activeKitWork = actionEval.owner == EmpiresActionOwner::HEAL_REVIVE;
+	// Active wall chains and heal/revive walks preserve the kit unless an enemy is visible or hurt
+	// (prevents CWeaponNFEngineerKit::Holster from clearing kit+0x5c4 mid-wall-chain).
+	const bool activeKitWork = actionEval.capabilities.preserveKitOnWalk;
 	holsterEmpiresEngineerKitIfNeeded("walk", activeKitWork, false);
 
 	const bool coverScheduleActive =
@@ -3834,6 +3836,7 @@ EmpiresActionArbitration::StateSnapshot CBotEmpires::captureEmpiresActionOwnerSn
 	s.buildAssignCoverSprint = (m_buildAssign.stage == 1 && m_buildAssign.cover.sprintingToShelter);
 	s.engineerRepairActionActive = isEmpiresEngineerRepairActionActive();
 	s.deployStage = m_deploy.stage;
+	s.deployWallChainActive = (m_deploy.stage == 1 && m_deploy.item == 6 && !m_deploy.firstPoint && m_deploy.segment > 0);
 	s.engineerBuildActionActive = isEmpiresEngineerBuildActionActive();
 	s.ammoCrateStage = m_ammoCrate.stage;
 	s.engineerResupplyActionActive = isEmpiresEngineerResupplyActionActive();
@@ -4001,6 +4004,8 @@ void CBotEmpires::releaseCompetingEmpiresEngineerModes(const EmpiresActionOwner 
 		m_engRepairAction.barracks = nullptr;
 		m_engRepairAction.barracksHoldUntil = 0.0f;
 	}
+	if (p.clearUseBuild && m_useBuild.target != 0)
+		endEmpiresUseBuild(why, 0.0f);
 }
 
 void CBotEmpires::observeEmpiresActionOwnerShadow(const char* phase,
@@ -4274,7 +4279,9 @@ void CBotEmpires::alterOutgoingUserCmd(CBotCmd& command)
 	if (m_turretAttack.rocketUntil > 0.0f)
 	{
 		command.forwardmove = command.sidemove = command.upmove = 0.0f;
-		command.viewangles = m_turretAttack.rocketAim;
+		command.viewangles.x = EmpiresActionArbitration::NormalizePitchDeg(m_turretAttack.rocketAim.x);
+		command.viewangles.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(m_turretAttack.rocketAim.y);
+		command.viewangles.z = 0.0f;
 		command.buttons = static_cast<int>(EmpiresActionArbitration::ApplyCapabilityButtons(
 			static_cast<unsigned>(command.buttons), actionEval.capabilities, actionSnap.onLadder, 0.0f, 0.0f));
 		return;
@@ -9761,7 +9768,12 @@ void CBotEmpires::tickEmpiresBuildAssignment()
 			}
 		}
 		if (isEmpiresEngineerRepairActionActive())
-			failEmpiresEngineerRepairAction("build-assign-ended");
+		{
+			if (std::strcmp(result, "COMPLETE") == 0)
+				completeEmpiresEngineerRepairAction(health, maxHealth, "build-assign-complete");
+			else
+				failEmpiresEngineerRepairAction("build-assign-ended");
+		}
 		completeEmpiresRefineryTurretHandoff(building, std::strcmp(result, "COMPLETE") == 0, health, maxHealth);
 		m_buildAssign.stage = 0;
 		m_buildAssign.building = nullptr;
@@ -13835,6 +13847,8 @@ int SyncCommKickVoteCommander(const int team, const float now, const bool forceL
 		RCBOT_DIAG("[RCBOT2] comm-vote-epoch-reset team=%d prev_cmd=%d new_cmd=%d seat_epoch=%llu\n",
 			team, prevCommanderUid, activeCommanderUid,
 			static_cast<unsigned long long>(s_commVote[team].seatEpoch));
+		if (activeCommanderUid > 0 && activeCommanderUid != prevCommanderUid)
+			EmpiresTriggerEngineerQuotaNow(team);
 	}
 	s_commVoteSyncTick[team] = tick;
 	s_commVoteSyncedCommander[team] = activeCommanderUid;
