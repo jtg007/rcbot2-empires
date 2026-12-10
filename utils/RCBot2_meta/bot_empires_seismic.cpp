@@ -175,6 +175,67 @@ Vector SeismicLandPoint(edict_t* building, const Vector& origin, const Vector& e
 }
 }
 
+void CBotEmpires::holsterEmpiresGrenadeIfHeld(const char* reason)
+{
+	if (engine == nullptr || m_pEdict == nullptr || m_pEdict->IsFree() || !isAlive())
+		return;
+	const edict_t* active = CClassInterface::getCurrentWeapon(m_pEdict);
+	const char* activeCls = (active != nullptr && !active->IsFree()) ? active->GetClassName() : nullptr;
+	if (!EmpiresSkirmishLogic::IsIdleGrenadeToHolster(activeCls, false, false, false))
+		return;
+	const int team = getTeam();
+	const int userId = engine->GetPlayerUserId(m_pEdict);
+	const char* back = team == EMP_TEAM_BE ? "weapon_emp_imp_pistol1" : "weapon_emp_nf_pistol";
+	if (m_pPrimaryWeapon != nullptr && m_pPrimaryWeapon->hasWeapon() &&
+		m_pPrimaryWeapon->getWeaponInfo() != nullptr &&
+		m_pPrimaryWeapon->getWeaponInfo()->getWeaponName() != nullptr &&
+		!m_pPrimaryWeapon->getWeaponInfo()->isGrenade() &&
+		!m_pPrimaryWeapon->getWeaponInfo()->isSpecial())
+	{
+		back = m_pPrimaryWeapon->getWeaponInfo()->getWeaponName();
+	}
+	else if (m_pWeapons != nullptr)
+	{
+		// Prefer any carried rifle/SMG/shotgun/pistol over falling back to default pistol name.
+		if (const CBaseHandle* weapons = CClassInterface::getWeaponList(m_pEdict))
+		{
+			const char* pistolFallback = nullptr;
+			for (int slot = 0; slot < MAX_WEAPONS; ++slot)
+			{
+				edict_t* wep = EmpiresCarriedWeapon(weapons[slot]);
+				const char* wc = wep != nullptr ? wep->GetClassName() : nullptr;
+				if (wc == nullptr || std::strstr(wc, "grenade") != nullptr ||
+					std::strstr(wc, "engineer_kit") != nullptr || std::strstr(wc, "binoculars") != nullptr ||
+					std::strstr(wc, "mortar") != nullptr)
+					continue;
+				if (std::strstr(wc, "pistol") != nullptr)
+				{
+					if (pistolFallback == nullptr)
+						pistolFallback = wc;
+					continue;
+				}
+				back = wc;
+				pistolFallback = nullptr;
+				break;
+			}
+			if (pistolFallback != nullptr)
+				back = pistolFallback;
+		}
+	}
+	selectWeaponName(back);
+	const bool isSeismic = activeCls != nullptr && std::strstr(activeCls, "seismic") != nullptr;
+	if (isSeismic)
+	{
+		RCBOT_DIAG("[RCBOT2] seismic holster userid=%d to=%s reason=%s\n",
+			userId, back, reason != nullptr ? reason : "done");
+	}
+	else
+	{
+		RCBOT_DIAG("[RCBOT2] grenade holster userid=%d from=%s to=%s reason=%s\n",
+			userId, activeCls != nullptr ? activeCls : "-", back, reason != nullptr ? reason : "done");
+	}
+}
+
 bool CBotEmpires::armEmpiresSeismicThrow(const float now, const int userId, const int team)
 {
 	const char* weaponName = SeismicWeaponName(team);
@@ -195,6 +256,7 @@ bool CBotEmpires::armEmpiresSeismicThrow(const float now, const int userId, cons
 	}
 	if (seismic == nullptr || ammoType < 0 || getAmmo(ammoType) <= 0)
 	{
+		holsterEmpiresGrenadeIfHeld("no-ammo");
 		m_buildingAttack.next = now + 3.0f;
 		return false;
 	}
@@ -308,17 +370,7 @@ bool CBotEmpires::armEmpiresSeismicThrow(const float now, const int userId, cons
 	if (best == nullptr)
 	{
 		// Nothing left to throw at: put the grenade away, back to the gun.
-		const edict_t* active = CClassInterface::getCurrentWeapon(m_pEdict);
-		if (active != nullptr && !active->IsFree() && active->GetClassName() != nullptr &&
-			std::strstr(active->GetClassName(), "seismic") != nullptr)
-		{
-			const char* back = team == EMP_TEAM_NF ? "weapon_emp_nf_pistol" : "weapon_emp_imp_pistol1";
-			if (m_pPrimaryWeapon != nullptr && m_pPrimaryWeapon->getWeaponInfo() != nullptr &&
-				m_pPrimaryWeapon->getWeaponInfo()->getWeaponName() != nullptr)
-				back = m_pPrimaryWeapon->getWeaponInfo()->getWeaponName();
-			selectWeaponName(back);
-			RCBOT_DIAG("[RCBOT2] seismic holster userid=%d to=%s\n", userId, back);
-		}
+		holsterEmpiresGrenadeIfHeld("no-target");
 		if (nearest != nullptr && nearestDist < 2500.0f && now >= m_seismic.noneLog)
 		{
 			m_seismic.noneLog = now + 5.0f;
@@ -353,6 +405,7 @@ bool CBotEmpires::armEmpiresSeismicThrow(const float now, const int userId, cons
 		m_seismic.skipUntil = now + 30.0f;
 		m_seismic.burstTarget = 0;
 		m_seismic.burstThrows = 0;
+		holsterEmpiresGrenadeIfHeld("no-damage");
 		m_buildingAttack.next = now + 1.0f;
 		return false;
 	}

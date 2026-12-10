@@ -294,6 +294,15 @@ void TestVehicleClipGapAndClearanceField()
 	const float penMid = RCBotNavPerf::VehicleClearancePenaltyFactor(120.0f, 218.0f, 1000.0f, 1000.0f);
 	const float penEdge = RCBotNavPerf::VehicleClearancePenaltyFactor(20.0f, 218.0f, 1000.0f, 1000.0f);
 	assert(penMid > 0.03f && penEdge > penMid * 3.0f && penEdge <= 0.45f);
+
+	// Wave 4A: Soft halo / embankment shoulder seedOverrideHU propagates into clearance field
+	// without overriding hardHazard = 0.
+	nodes[3].seedOverrideHU = 75.0f;
+	nodes[0].seedOverrideHU = 90.0f; // hardHazard stays 0!
+	const std::vector<float> haloField = RCBotNavPerf::ComputeVehicleClearanceField(nodes, adj, 450.0f);
+	assert(haloField[0] == 0.0f);
+	assert(std::fabs(haloField[3] - 75.0f) < 1e-2f);
+	assert(std::fabs(haloField[4] - 175.0f) < 1e-2f);
 }
 
 } // namespace

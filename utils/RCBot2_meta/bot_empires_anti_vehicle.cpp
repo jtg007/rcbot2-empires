@@ -481,6 +481,10 @@ bool CBotEmpires::handleEmpiresAntiVehicle()
 		return true;
 	if (action != Action::Cover || !cover)
 		return false;
+	if (EmpiresSkirmishLogic::BuildAssignBlocksHurtCover(
+		m_buildAssign.stage, isEmpiresEngineerRepairActionActive(),
+		(m_buildAssign.spot - origin).Length2D()))
+		return false;
 	const float pausedBefore = m_antiVehicle.cover.pausedUntil;
 	if (!m_antiVehicle.cover.Take(now))
 	{
@@ -530,9 +534,14 @@ CBotWeapon* CBotEmpires::getBestWeapon(edict_t* pEnemy, const bool bAllowMelee, 
 	best->setHasWeapon(true);
 	if (sidearm != nullptr)
 		return sidearm;
-	// Out of the sidearm's range: wait for the mortar while there are rockets for it.
-	return distanceFrom(pEnemy) > kMortarSoldierMin && best->getAmmo(this) > kRocketReserve && !empiresMortarUnusable() ?
-		nullptr : best;
+	// TODO 65: Out of sidearm's range, only defer the RPG to wait for mortar when mortar is usable
+	// and not on cooldown/blocked; otherwise keep shooting instead of standing weaponless.
+	const bool mortarReadySoon = gpGlobals != nullptr && gpGlobals->curtime >= m_mortar.soldierNext - 0.5f &&
+		!isEmpiresMortarActionActive() && !m_shaken.active &&
+		gpGlobals->curtime >= m_hurtCover.meshCoverUntil;
+	return EmpiresSkirmishLogic::ShouldGrenadierWaitForMortar(
+		distanceFrom(pEnemy), kMortarSoldierMin, best->getAmmo(this), kRocketReserve,
+		!empiresMortarUnusable(), mortarReadySoon) ? nullptr : best;
 }
 
 // Time acceleration bursts every shell at the muzzle (AGENTS.md); after two blocked arcs the rocket is better.

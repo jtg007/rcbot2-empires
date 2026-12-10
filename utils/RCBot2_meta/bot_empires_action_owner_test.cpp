@@ -1388,6 +1388,30 @@ void testBuildCoverSprintAndShelteredRepairZeroConflictZeroClobber()
 		assert(evalBuildWalk.owner == EmpiresActionOwner::BUILD_ASSIGNMENT);
 		assert(!evalBuildWalk.capabilities.preserveKitOnWalk);
 	}
+
+	// 6) TODO 69: COVER clears stale buildAssignCoverSprint (low-HP < 20 cover during paused stage-1 walk)
+	//    and HEAL_REVIVE clears non-strict commanderMoveActive -> zero owner-conflict in both paths.
+	{
+		StateSnapshot sCov;
+		sCov.buildAssignStage = 1;
+		sCov.buildAssignCoverSprint = true;
+		ClearCompetingEngineerModes(sCov, EmpiresActionOwner::COVER);
+		sCov.coverScheduleActive = true;
+		const EvaluationResult evalCov = Evaluate(sCov);
+		assert(!sCov.buildAssignCoverSprint);
+		assert(sCov.buildAssignStage == 1); // paused build walk preserved!
+		assert(!evalCov.hasConflict);
+		assert(evalCov.owner == EmpiresActionOwner::COVER);
+
+		StateSnapshot sRev;
+		sRev.commanderMoveActive = true;
+		ClearCompetingEngineerModes(sRev, EmpiresActionOwner::HEAL_REVIVE);
+		sRev.reviveActive = true;
+		const EvaluationResult evalRev = Evaluate(sRev);
+		assert(!sRev.commanderMoveActive);
+		assert(!evalRev.hasConflict);
+		assert(evalRev.owner == EmpiresActionOwner::HEAL_REVIVE);
+	}
 }
 
 int main()

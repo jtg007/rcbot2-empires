@@ -10,12 +10,14 @@
 #define BOT_EMPIRES_TEAM_DIRECTOR_H
 
 #include "bot_empires_anti_vehicle.h"
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace EmpiresTeamDirector
 {
 constexpr int kMaxClients = 65; // client indices 1..64
-constexpr int kMaxGoals = 3;
+constexpr int kMaxGoals = 4;
 
 enum Phase
 {
@@ -397,14 +399,16 @@ struct FlagPushProgress
 // for 438 s with 0 enemy contacts because no refinery was placed there). Once a living pusher
 // arrives and sees neither enemies nor an own engineer building for kResourceScoutClearSeconds,
 // release the node via pushAvoid so the push rotates to the next objective.
-constexpr float kResourceScoutArriveDist = 650.0f;
+constexpr float kResourceScoutArriveDist = 850.0f;
 constexpr float kResourceScoutClearSeconds = 45.0f;
+constexpr float kResourceScoutPostOpeningClearSeconds = 25.0f;
 
 struct ResourcePushScout
 {
 	float clearSince = -1.0f;
 
-	bool update(float now, bool arrived, bool contestedOrEngineerNear)
+	bool update(float now, bool arrived, bool contestedOrEngineerNear,
+		float clearSeconds = kResourceScoutClearSeconds)
 	{
 		if (!arrived || contestedOrEngineerNear)
 		{
@@ -413,7 +417,7 @@ struct ResourcePushScout
 		}
 		if (clearSince < 0.0f)
 			clearSince = now;
-		return now - clearSince >= kResourceScoutClearSeconds;
+		return now - clearSince >= clearSeconds;
 	}
 };
 
@@ -446,6 +450,35 @@ struct Stabilization
 			reason = trigger;
 		}
 	}
+};
+
+enum FlankSide
+{
+	FLANK_NONE = 0,
+	FLANK_A,  // left of the base axis (e.g. north for NF on coast/dmz)
+	FLANK_B,  // right of the base axis (e.g. south for NF on coast/dmz)
+	FLANK_C   // center along the map lateral span
+};
+constexpr float kFlankMinOffset = 1000.0f;
+
+inline const char* FlankName(int side)
+{
+	return side == FLANK_A ? "A" : (side == FLANK_B ? "B" : (side == FLANK_C ? "C" : "-"));
+}
+
+// TODO 60: Adaptive 3-lane lateral bounds derived from the map's actual resource/flag span
+// orthogonal to the canonical base-to-base axis. Fixes asymmetric CV layouts (e.g. emp_dmz_b1,
+// emp_slaughtered) where both CVs sit near one edge so raw lateral = ±1000 collapses Mid+South
+// into one side, while keeping symmetric/linear maps identical to classic ±kFlankMinOffset.
+struct LateralLaneBounds
+{
+	bool valid = false;
+	float latMin = -kFlankMinOffset;
+	float latMax = kFlankMinOffset;
+	float cutLow = -kFlankMinOffset;
+	float cutHigh = kFlankMinOffset;
+	float centerLat = 0.0f;
+	float span = 0.0f;
 };
 
 struct Goal
@@ -484,10 +517,41 @@ struct Board
 	int laneCount = 0;          // squad lanes in use (0 = no lanes)
 	int lanes[3] = {};          // FLANK_* of each lane
 	bool buildup = false;       // own half only until every lane has its refinery and the forward barracks stand
-	bool allDefend = false;     // >= 2 enemy vehicles at the own CV and the CV hit: all free infantry defend
+	bool allDefend = false;     // active main-base siege or CV critical defense: all free infantry defend
+	bool baseSiege = false;     // TODO 70: main-base siege mode (<= 3000 HU around CV/VF/base-rax/radar)
+	bool cvCriticalAllDefend = false; // TODO 32: CV itself losing hull with armor side gone
+	LateralLaneBounds laneBounds; // TODO 60: adaptive 3-lane lateral split bounds for this map
+	Goal laneDefend[4];           // TODO 63: finished own building < 50% HP per lane (FLANK_NONE = core base)
 };
 
-// Goal the client's role points to (push/hold/alert/base), nullptr without a role or goal.
+// TODO 63: Defend finished own buildings when health drops below 50% (hysteresis holds until >= 75%).
+// Unfinished new placements (fullyBuilt == false) NEVER trigger defense alarm.
+inline bool ShouldDefendDamagedBuilding(bool fullyBuilt, int health, int maxHealth, bool alreadyDefending)
+{
+	if (!fullyBuilt || health <= 0 || maxHealth <= 0)
+		return false;
+	if (alreadyDefending)
+		return health * 4 < maxHealth * 3;
+	return health * 2 < maxHealth;
+}
+
+// TODO 63: Return the damaged finished building defense goal for `client`, or nullptr if none applies.
+inline const Goal* LaneBuildingDefendGoal(const Board& board, int client)
+{
+	if (client <= 0 || client >= kMaxClients)
+		return nullptr;
+	const int myLane = board.flank[client];
+	if (myLane >= FLANK_A && myLane <= FLANK_C && board.laneDefend[myLane].valid())
+		return &board.laneDefend[myLane];
+	if (board.laneDefend[FLANK_NONE].valid() &&
+		(board.role[client] == ROLE_DEFENSE ||
+		 (!board.flanks && board.role[client] != ROLE_PUSH) ||
+		 (board.role[client] == ROLE_NONE && myLane == FLANK_NONE)))
+		return &board.laneDefend[FLANK_NONE];
+	return nullptr;
+}
+
+// Goal the client's role points to (push/hold/alert/laneDefend/base), nullptr without a role or goal.
 inline const Goal* RoleGoal(const Board& board, int client)
 {
 	if (client <= 0 || client >= kMaxClients)
@@ -496,12 +560,24 @@ inline const Goal* RoleGoal(const Board& board, int client)
 	switch (board.role[client])
 	{
 	case ROLE_PUSH:
+		if (!board.allDefend)
+		{
+			if (const Goal* ld = LaneBuildingDefendGoal(board, client))
+				return ld;
+		}
 		return g >= 0 && g < board.pushCount ? &board.push[g] : nullptr;
 	case ROLE_HOLD:
+		if (!board.allDefend)
+		{
+			if (const Goal* ld = LaneBuildingDefendGoal(board, client))
+				return ld;
+		}
 		return g >= 0 && g < board.holdCount ? &board.hold[g] : nullptr;
 	case ROLE_DEFENSE:
 		if (board.phase == PHASE_BASE_ALERT && board.alert.valid())
 			return &board.alert;
+		if (const Goal* ld = LaneBuildingDefendGoal(board, client))
+			return ld;
 		return board.base.valid() ? &board.base : nullptr;
 	default:
 		return nullptr;
@@ -692,14 +768,6 @@ inline int CountNearDeaths(const NearDeathRing& r, const float me[3], float now,
 // Bots without a squad or in a human-led squad are spread as before. Goals within kFlankMinOffset
 // of the base axis count as center (FLANK_C), so a linear map (emp_rainbowroad) keeps its rank
 // order; small teams (fewer than kFlankMinFree free infantry bots) stay together.
-enum FlankSide
-{
-	FLANK_NONE = 0,
-	FLANK_A,  // left of the base axis (e.g. north for NF on coast)
-	FLANK_B,  // right of the base axis (e.g. south for NF on coast)
-	FLANK_C   // center along the base axis
-};
-constexpr float kFlankMinOffset = 1000.0f;
 constexpr float kFlankMinGoalSeparation = 1600.0f;
 constexpr float kSquadLaneHysteresisSeconds = 30.0f;
 constexpr float kLaneRefineryMinFraction = 0.15f;
@@ -708,9 +776,58 @@ constexpr float kLaneOwnHalfResourceMinShare = 0.20f;
 constexpr int kFlankMinFree = 3;
 constexpr int kFlankThreeLaneMinFree = 6;
 
-inline const char* FlankName(int side)
+// Signed lateral coordinate of `p` orthogonal to the canonical 2D base axis.
+inline bool CanonicalLateralCoordinate(const float home[3], const float enemy[3], const float p[3], float& outLateral)
 {
-	return side == FLANK_A ? "A" : (side == FLANK_B ? "B" : (side == FLANK_C ? "C" : "-"));
+	const bool flip = (enemy[0] < home[0]) || (enemy[0] == home[0] && enemy[1] < home[1]);
+	const float* const base0 = flip ? enemy : home;
+	const float* const base1 = flip ? home : enemy;
+	const float ax = base1[0] - base0[0];
+	const float ay = base1[1] - base0[1];
+	const float length = std::sqrt(ax * ax + ay * ay);
+	if (length < 1.0f)
+		return false;
+	outLateral = (ax * (p[1] - base0[1]) - ay * (p[0] - base0[0])) / length;
+	return true;
+}
+
+// TODO 60: Compute map-adaptive lateral thirds from all resource and capture points.
+// On maps whose lateral span >= 3200 HU (e.g. emp_dmz_b1, emp_slaughtered, emp_coast, emp_crossroads),
+// splits [latMin, latMax] around its true center so North / Mid / South occupy distinct lanes even
+// when both CVs sit near one map edge. Narrow/linear maps keep valid=false (classic ±kFlankMinOffset).
+inline LateralLaneBounds ComputeMapLateralBounds(const float home[3], const float enemy[3],
+	const float (*pts)[3], int count)
+{
+	LateralLaneBounds b;
+	if (pts == nullptr || count < 3)
+		return b;
+	float lo = 1.0e30f;
+	float hi = -1.0e30f;
+	int validPts = 0;
+	for (int i = 0; i < count; ++i)
+	{
+		float lat = 0.0f;
+		if (!CanonicalLateralCoordinate(home, enemy, pts[i], lat))
+			return b;
+		if (lat < lo)
+			lo = lat;
+		if (lat > hi)
+			hi = lat;
+		++validPts;
+	}
+	const float span = hi - lo;
+	if (validPts < 3 || span < 3200.0f)
+		return b;
+	const float center = 0.5f * (lo + hi);
+	const float halfBand = (std::min)(span * 0.30f, (std::max)(kFlankMinOffset, span / 6.0f));
+	b.valid = true;
+	b.latMin = lo;
+	b.latMax = hi;
+	b.centerLat = center;
+	b.cutLow = center - halfBand;
+	b.cutHigh = center + halfBand;
+	b.span = span;
+	return b;
 }
 
 // Side of p relative to the canonical 2D axis between both bases (oriented from the
@@ -720,18 +837,28 @@ inline const char* FlankName(int side)
 // of the axis; FLANK_NONE without two distinct bases.
 inline int FlankSideOf(const float home[3], const float enemy[3], const float p[3], float minOffset = kFlankMinOffset)
 {
-	const bool flip = (enemy[0] < home[0]) || (enemy[0] == home[0] && enemy[1] < home[1]);
-	const float* const base0 = flip ? enemy : home;
-	const float* const base1 = flip ? home : enemy;
-	const float ax = base1[0] - base0[0];
-	const float ay = base1[1] - base0[1];
-	const float length = std::sqrt(ax * ax + ay * ay);
-	if (length < 1.0f)
+	float lateral = 0.0f;
+	if (!CanonicalLateralCoordinate(home, enemy, p, lateral))
 		return FLANK_NONE;
-	const float lateral = (ax * (p[1] - base0[1]) - ay * (p[0] - base0[0])) / length;
 	if (lateral >= minOffset)
 		return FLANK_A;
 	if (lateral <= -minOffset)
+		return FLANK_B;
+	return FLANK_C;
+}
+
+// TODO 60: Flank classification using map-adaptive lateral bounds when available.
+inline int FlankSideOfWithBounds(const float home[3], const float enemy[3], const float p[3],
+	const LateralLaneBounds& bounds)
+{
+	if (!bounds.valid)
+		return FlankSideOf(home, enemy, p);
+	float lateral = 0.0f;
+	if (!CanonicalLateralCoordinate(home, enemy, p, lateral))
+		return FLANK_NONE;
+	if (lateral >= bounds.cutHigh)
+		return FLANK_A;
+	if (lateral <= bounds.cutLow)
 		return FLANK_B;
 	return FLANK_C;
 }
@@ -802,16 +929,19 @@ inline int SquadMapLaneByRank(int botSquadRank, bool humanLed, const int* lanes,
 	return lanes[botSquadRank % laneCount];
 }
 
-// Persistent squad-to-lane binding with hysteresis (P1-b):
+// Persistent squad-to-lane binding with hysteresis (P1-b + Playtest 10.12. 4-squad balance):
 // - Pure-bot squads keep their bound lane while that lane remains active so temporary vehicle
 //   boarding or deaths never cause Flank A and Flank B to swap/collapse mid-match.
 // - Newly active squads bind to the least-occupied active lane (ensuring >= 1 squad per active
-//   lane whenever enough squads exist).
+//   lane whenever enough squads exist). When all active lanes already have >= 1 squad (e.g. a
+//   4th squad on a 3-lane map), tie-break by fewest total bot members first and then by optional
+//   lanePriority (e.g. contested/flag lane) instead of always piling Squad D onto lanes[0] (Flank A).
 // - Only if an active lane becomes empty while another holds >= 2 squads AND a squad's hysteresis
 //   window has elapsed (or it was never previously held) does one excess squad migrate.
 inline void AssignSquadLanesWithHysteresis(const bool activeBotSquad[kMaxClients],
 	const bool humanLed[kMaxClients], const int* lanes, int laneCount, float now,
-	int squadLane[kMaxClients], float squadLaneSince[kMaxClients])
+	int squadLane[kMaxClients], float squadLaneSince[kMaxClients],
+	const int* squadMembers = nullptr, const int* lanePriority = nullptr)
 {
 	auto laneActive = [&](int side) {
 		for (int l = 0; l < laneCount; ++l)
@@ -820,6 +950,7 @@ inline void AssignSquadLanesWithHysteresis(const bool activeBotSquad[kMaxClients
 		return false;
 	};
 	int laneLoad[4] = {};
+	int laneBotLoad[4] = {};
 	for (int sq = 1; sq < kMaxClients; ++sq)
 	{
 		if (!activeBotSquad[sq] || humanLed[sq] || laneCount < 2 || !laneActive(squadLane[sq]))
@@ -829,22 +960,39 @@ inline void AssignSquadLanesWithHysteresis(const bool activeBotSquad[kMaxClients
 			continue;
 		}
 		if (squadLane[sq] >= FLANK_A && squadLane[sq] <= FLANK_C)
+		{
 			++laneLoad[squadLane[sq]];
+			laneBotLoad[squadLane[sq]] += (squadMembers != nullptr && squadMembers[sq] > 0) ? squadMembers[sq] : 1;
+		}
 	}
 	if (laneCount < 2)
 		return;
-	// Bind newly active pure-bot squads to the least-occupied active lane (in canonical A, B, C order).
+	// Bind newly active pure-bot squads to the least-occupied active lane.
 	for (int sq = 1; sq < kMaxClients; ++sq)
 	{
 		if (!activeBotSquad[sq] || humanLed[sq] || squadLane[sq] != FLANK_NONE)
 			continue;
 		int bestLane = lanes[0];
 		for (int l = 1; l < laneCount; ++l)
-			if (laneLoad[lanes[l]] < laneLoad[bestLane])
-				bestLane = lanes[l];
+		{
+			const int cand = lanes[l];
+			if (laneLoad[cand] < laneLoad[bestLane])
+			{
+				bestLane = cand;
+			}
+			else if (laneLoad[cand] == laneLoad[bestLane] && laneLoad[cand] > 0)
+			{
+				if (laneBotLoad[cand] < laneBotLoad[bestLane])
+					bestLane = cand;
+				else if (laneBotLoad[cand] == laneBotLoad[bestLane] && lanePriority != nullptr &&
+					lanePriority[cand] > lanePriority[bestLane])
+					bestLane = cand;
+			}
+		}
 		squadLane[sq] = bestLane;
 		squadLaneSince[sq] = now;
 		++laneLoad[bestLane];
+		laneBotLoad[bestLane] += (squadMembers != nullptr && squadMembers[sq] > 0) ? squadMembers[sq] : 1;
 	}
 	// Anti-collapse rebalance: if any active lane has 0 squads while another lane has >= 2,
 	// migrate one excess squad once its hysteresis window has elapsed.
@@ -875,10 +1023,13 @@ inline void AssignSquadLanesWithHysteresis(const bool activeBotSquad[kMaxClients
 		}
 		if (donorSq > 0)
 		{
+			const int members = (squadMembers != nullptr && squadMembers[donorSq] > 0) ? squadMembers[donorSq] : 1;
 			--laneLoad[squadLane[donorSq]];
+			laneBotLoad[squadLane[donorSq]] -= members;
 			squadLane[donorSq] = emptyLane;
 			squadLaneSince[donorSq] = now;
 			++laneLoad[emptyLane];
+			laneBotLoad[emptyLane] += members;
 		}
 	}
 }
@@ -886,7 +1037,8 @@ inline void AssignSquadLanesWithHysteresis(const bool activeBotSquad[kMaxClients
 // Compute a corridor staging/advance point on a specific canonical flank (A/B/C) at `fraction`
 // along home -> enemyBase, guaranteed to map back to `laneSide` under FlankSideOf().
 inline bool ComputeLaneCorridorPoint(const float home[3], const float enemyBase[3],
-	int laneSide, float lateralMagnitude, float fraction, float outPos[3])
+	int laneSide, float lateralMagnitude, float fraction, float outPos[3],
+	const LateralLaneBounds* bounds = nullptr)
 {
 	const float dx = enemyBase[0] - home[0];
 	const float dy = enemyBase[1] - home[1];
@@ -902,8 +1054,21 @@ inline bool ComputeLaneCorridorPoint(const float home[3], const float enemyBase[
 	// Canonical lateral unit vector pointing toward FLANK_A (lateral > 0 in FlankSideOf).
 	const float perpX = -ay / len;
 	const float perpY = ax / len;
-	const float lat = (laneSide == FLANK_A) ? (std::max)(lateralMagnitude, kFlankMinOffset + 250.0f)
-		: (laneSide == FLANK_B ? -(std::max)(lateralMagnitude, kFlankMinOffset + 250.0f) : 0.0f);
+	float lat = 0.0f;
+	if (bounds != nullptr && bounds->valid)
+	{
+		if (laneSide == FLANK_A)
+			lat = (std::max)(bounds->cutHigh + 250.0f, 0.5f * (bounds->cutHigh + bounds->latMax));
+		else if (laneSide == FLANK_B)
+			lat = (std::min)(bounds->cutLow - 250.0f, 0.5f * (bounds->latMin + bounds->cutLow));
+		else
+			lat = bounds->centerLat;
+	}
+	else
+	{
+		lat = (laneSide == FLANK_A) ? (std::max)(lateralMagnitude, kFlankMinOffset + 250.0f)
+			: (laneSide == FLANK_B ? -(std::max)(lateralMagnitude, kFlankMinOffset + 250.0f) : 0.0f);
+	}
 	float t = fraction;
 	if (t < 0.25f)
 		t = 0.25f;
@@ -913,6 +1078,18 @@ inline bool ComputeLaneCorridorPoint(const float home[3], const float enemyBase[
 	outPos[1] = home[1] + dy * t + perpY * lat;
 	outPos[2] = home[2] + dz * t;
 	return true;
+}
+
+// Playtest 10.12.: Only pull a squad onto an alerted hold building if it belongs to that
+// building's lane (or that lane currently has no squad at all). Prevents pulling Flank A
+// Squad D 16,000 HU across emp_coast to answer a Flank B refinery alert.
+inline bool ShouldSquadAnswerHoldAlert(int botFlank, int alertHoldSide, bool alertLaneHasSquad)
+{
+	if (botFlank == FLANK_NONE || alertHoldSide == FLANK_NONE)
+		return true;
+	if (botFlank == alertHoldSide)
+		return true;
+	return !alertLaneHasSquad;
 }
 
 // TODO 39: Never pull a lane-assigned squad across the map to sit on another lane's single
@@ -934,6 +1111,48 @@ inline int ResolveLaneHoldRole(int assignedRole, int botFlank,
 		if (pushSide[g] == botFlank)
 			ownLaneHasPush = true;
 	return ownLaneHasPush ? ROLE_PUSH : ROLE_HOLD;
+}
+
+// Playtest 10.12.: When a lane's own flag was just captured (so it moved from push[] into hold[]
+// and push[] no longer has any real objective on `botFlank`), switch that lane's squad cleanly
+// to ROLE_HOLD on its own lane's flag while it is contested/unguarded instead of synthesizing
+// fake empty-grass `lane-advance:-1` spots or bouncing the squad back and forth between other flanks.
+inline bool ShouldHoldOwnLaneFlagWhenPushCleared(int botFlank, const int* pushSide, int pushCount,
+	const Goal* hold, const int* holdSide, int holdCount, int& outHoldIndex)
+{
+	outHoldIndex = -1;
+	if (botFlank == FLANK_NONE || hold == nullptr || holdSide == nullptr || holdCount <= 0)
+		return false;
+	for (int g = 0; g < pushCount; ++g)
+		if (pushSide != nullptr && pushSide[g] == botFlank)
+			return false;
+	for (int g = 0; g < holdCount; ++g)
+	{
+		if (holdSide[g] == botFlank && hold[g].valid() &&
+			hold[g].kind != nullptr && std::strcmp(hold[g].kind, "flag") == 0)
+		{
+			outHoldIndex = g;
+			return true;
+		}
+	}
+	return false;
+}
+
+// Playtest 10.12.: Smart buildup gate — never enforce a 480 s half-map wall on maps without real
+// own-half expansion objectives (e.g. emp_rainbowroad, where buildup invented fake buildup-rally:-1
+// spots and froze 3 bots for 453 s). Restrict buildup to the real opening expansion window only.
+constexpr float kBuildupEffectiveMaxSeconds = 150.0f;
+constexpr float kBuildupOneBarracksReleaseSeconds = 90.0f;
+inline bool ShouldRestrictBuildupToOwnHalf(bool buildupWanted, bool hasRealOwnHalfObjective,
+	float sinceStart, int forwardBarracks, int laneCount)
+{
+	if (!buildupWanted || !hasRealOwnHalfObjective || laneCount < 2)
+		return false;
+	if (sinceStart >= kBuildupEffectiveMaxSeconds)
+		return false;
+	if (forwardBarracks >= 1 && sinceStart >= kBuildupOneBarracksReleaseSeconds)
+		return false;
+	return true;
 }
 
 // TODO 39: Assign unassigned/fallback bots to the least-populated goal so squads + free bots
@@ -1086,6 +1305,151 @@ inline bool AllDefendTriggered(int enemyVehiclesNearCv, bool cvDamaged, bool arm
 	return enemyVehiclesNearCv >= 2 && cvDamaged && armorSideGone && hullShare < hullLimit;
 }
 
+// TODO 70 (Wave 2): Main-base BASE_SIEGE defense mode covering CV, main VF, base barracks,
+// and radar (<= 3000 HU around main-base core) with 18 s hysteresis, fair emergency kill-spawn
+// for up to 3 far out-of-sight Grenadiers/Engineers, and combat tank recall <= 5000 HU.
+constexpr float kBaseSiegeRadius = 3000.0f;
+constexpr float kBaseSiegeHold = 18.0f;
+constexpr float kBaseSiegeCoreHpShare = 0.60f;
+constexpr float kBaseSiegeVehicleRecallMinDist = 900.0f;
+constexpr float kBaseSiegeVehicleRecallDist = 5000.0f;
+constexpr int kBaseSiegeMaxKillSpawns = 3;
+constexpr int kBaseSiegeMaxRoleKillSpawns = 2;
+constexpr float kBaseSiegeKillSpawnMinDist = 3500.0f;
+constexpr float kBaseSiegeKillSpawnMinSaved = 2000.0f;
+
+inline bool IsMainBaseCoreKind(const char* kind)
+{
+	if (kind == nullptr)
+		return false;
+	return std::strcmp(kind, "cv") == 0 ||
+		std::strcmp(kind, "factory") == 0 ||
+		std::strcmp(kind, "barracks") == 0 ||
+		std::strcmp(kind, "radar") == 0;
+}
+
+struct BaseSiegeInput
+{
+	int enemyVehiclesNearBase = 0;
+	int enemyTotalNearBase = 0;
+	bool coreBuildingDamagedBelowThreshold = false;
+	bool cvUnderSiege = false;
+};
+
+inline bool BaseSiegeTriggered(const BaseSiegeInput& in)
+{
+	if (in.cvUnderSiege)
+		return true;
+	if (in.enemyVehiclesNearBase >= 2)
+		return true;
+	if (in.enemyTotalNearBase >= 4)
+		return true;
+	if (in.enemyVehiclesNearBase >= 1 && in.coreBuildingDamagedBelowThreshold)
+		return true;
+	return false;
+}
+
+struct BaseSiegeKillSpawnInput
+{
+	bool enabled = true;
+	bool baseSiegeActive = false;
+	bool alive = false;
+	bool onFoot = false;
+	bool isGrenadier = false;
+	bool isEngineer = false;
+	bool busy = false;
+	bool foreignOrder = false;
+	bool inEnemySight = false;
+	bool nearUncapturedFlag = false;
+	float sinceCombat = 0.0f;
+	float distToBase = 0.0f;
+	float savedDistance = 0.0f;
+	bool ticketsKnown = false;
+	float tickets = 0.0f;
+	float ticketsMax = 0.0f;
+	float sinceOwnKillSpawn = 1.0e9f;
+	float sinceTeamKillSpawn = 1.0e9f;
+	int siegeKillSpawnsUsed = 0;
+	int siegeGrenadiersUsed = 0;
+	int siegeEngineersUsed = 0;
+};
+
+// Fair-play emergency base-siege recall: strictly out of enemy sight & >= 6 s out of combat,
+// far from base (>= 3500 HU, saving >= 2000 HU), Grenadiers + Engineers only, capped at 3 per siege.
+inline const char* BaseSiegeKillSpawnBlock(const BaseSiegeKillSpawnInput& in)
+{
+	if (!in.enabled)
+		return "cvar-off";
+	if (!in.baseSiegeActive)
+		return "no-siege";
+	if (!in.alive)
+		return "dead";
+	if (!in.onFoot)
+		return "not-on-foot";
+	if (!in.isGrenadier && !in.isEngineer)
+		return "wrong-class";
+	if (in.siegeKillSpawnsUsed >= kBaseSiegeMaxKillSpawns)
+		return "siege-cap";
+	if (in.isGrenadier && in.siegeGrenadiersUsed >= kBaseSiegeMaxRoleKillSpawns)
+		return "grenadier-cap";
+	if (in.isEngineer && in.siegeEngineersUsed >= kBaseSiegeMaxRoleKillSpawns)
+		return "engineer-cap";
+	if (in.inEnemySight)
+		return "enemy-sight";
+	if (in.sinceCombat < kKillSpawnNoCombat)
+		return "combat";
+	if (in.busy)
+		return "busy";
+	if (in.foreignOrder)
+		return "foreign-order";
+	if (in.nearUncapturedFlag)
+		return "capturing-flag";
+	if (in.distToBase < kBaseSiegeKillSpawnMinDist)
+		return "near-base";
+	if (in.savedDistance < kBaseSiegeKillSpawnMinSaved)
+		return "too-close";
+	if (!in.ticketsKnown)
+		return "tickets-unknown";
+	if (in.tickets <= kKillSpawnMinTickets ||
+		(in.ticketsMax > 0.0f && in.tickets <= in.ticketsMax * kKillSpawnMinTicketShare))
+		return "tickets-low";
+	if (in.sinceOwnKillSpawn < kKillSpawnBotCooldown)
+		return "bot-cooldown";
+	if (in.sinceTeamKillSpawn < kKillSpawnEmergencyTeamCooldown)
+		return "team-cooldown";
+	return nullptr;
+}
+
+inline bool ShouldRecallVehicleForBaseSiege(bool baseSiege, bool cvCriticalAllDefend,
+	bool isCommanderCv, bool isLawlietCrew, bool isApc, bool canDamageArmour, float distToBase)
+{
+	if (isCommanderCv || isLawlietCrew || isApc || !canDamageArmour)
+		return false;
+	if (distToBase <= kBaseSiegeVehicleRecallMinDist)
+		return false;
+	if (cvCriticalAllDefend)
+		return true;
+	return baseSiege && distToBase <= kBaseSiegeVehicleRecallDist;
+}
+
+// TODO 72 (Wave 2): Short hold window on bot-commander sector orders to prevent back-and-forth
+// oscillation across push/hold/alert updates while still allowing immediate emergency/target-loss switches.
+constexpr float kSectorOrderMinHoldSeconds = 12.0f;
+constexpr float kSectorOrderNearKeepDist = 700.0f;
+constexpr float kSectorOrderNearMaxHoldSeconds = 22.0f;
+
+inline bool ShouldKeepSectorOrder(bool stillOurs, bool prevTargetValid, bool emergencySwitch,
+	float heldSeconds, float distToCurrentSpot)
+{
+	if (!stillOurs || !prevTargetValid || emergencySwitch)
+		return false;
+	if (heldSeconds < kSectorOrderMinHoldSeconds)
+		return true;
+	if (distToCurrentSpot < kSectorOrderNearKeepDist && heldSeconds < kSectorOrderNearMaxHoldSeconds)
+		return true;
+	return false;
+}
+
 inline bool ThreeLanesActive(bool enabled, int freeInfantry, int distinctBotSquads = 3)
 {
 	return enabled && freeInfantry >= kFlankThreeLaneMinFree && distinctBotSquads >= 3;
@@ -1158,18 +1522,63 @@ inline int FlankGoal(const int* goalSide, int goalCount, int botSide)
 	return -1;
 }
 
-// Spatially separated flank goal selection (P1-b): enforces minimum 2D separation between picked
-// corridor goals so Flank A and Flank B never collapse onto neighboring points near the centerline,
-// and prevents fallback picks from stacking two duplicate goals right beside each other.
+// Spatially separated flank goal selection (P1-b + Playtest 10.12. 4th distinct real objective):
+// enforces minimum 2D separation between picked corridor goals so Flank A and Flank B never
+// collapse onto neighboring points near the centerline, prevents fallback picks from stacking
+// duplicate goals right beside each other, and when maxPicks >= 4 (e.g. 4 bot squads on a large
+// map) picks up to maxPicks spatially distinct real objectives.
 inline int PickSeparatedFlankGoals(const PushCandidateSummary* cands, const int* side, int count,
-	bool flanks, bool threeLanes, float minGoalSep, int* pick)
+	bool flanks, bool threeLanes, float minGoalSep, int* pick, int maxPicks = 3)
 {
-	if (cands == nullptr || side == nullptr || count <= 0 || pick == nullptr)
+	if (cands == nullptr || side == nullptr || count <= 0 || pick == nullptr || maxPicks <= 0)
 		return 0;
+	if (maxPicks > kMaxGoals)
+		maxPicks = kMaxGoals;
 	auto dist2D = [&](int i, int j) {
 		const float dx = cands[i].pos[0] - cands[j].pos[0];
 		const float dy = cands[i].pos[1] - cands[j].pos[1];
 		return std::sqrt(dx * dx + dy * dy);
+	};
+	auto appendExtraSeparated = [&](int* picked, int n) {
+		while (n < maxPicks)
+		{
+			int extra = -1;
+			for (int i = 0; i < count; ++i)
+			{
+				bool already = false;
+				bool separated = true;
+				for (int k = 0; k < n; ++k)
+				{
+					if (picked[k] == i)
+					{
+						already = true;
+						break;
+					}
+					if (dist2D(i, picked[k]) < minGoalSep)
+					{
+						separated = false;
+						break;
+					}
+				}
+				if (!already && separated)
+				{
+					extra = i;
+					break;
+				}
+			}
+			if (extra < 0)
+				break;
+			picked[n++] = extra;
+		}
+		for (int i = 0; i < n; ++i)
+			for (int j = i + 1; j < n; ++j)
+				if (picked[j] < picked[i])
+				{
+					const int tmp = picked[i];
+					picked[i] = picked[j];
+					picked[j] = tmp;
+				}
+		return n;
 	};
 	if (flanks)
 	{
@@ -1217,21 +1626,26 @@ inline int PickSeparatedFlankGoals(const PushCandidateSummary* cands, const int*
 			if (c < 0)
 				c = firstC;
 
-			int lanes[3];
+			int lanes[kMaxGoals];
 			int n = 0;
-			if (a >= 0) lanes[n++] = a;
-			if (b >= 0) lanes[n++] = b;
-			if (c >= 0) lanes[n++] = c;
+			if (a >= 0 && n < maxPicks) lanes[n++] = a;
+			if (b >= 0 && n < maxPicks) lanes[n++] = b;
+			if (c >= 0 && n < maxPicks) lanes[n++] = c;
 			if (n >= 2)
 			{
-				for (int i = 0; i < n; ++i)
-					for (int j = i + 1; j < n; ++j)
-						if (lanes[j] < lanes[i])
-						{
-							const int tmp = lanes[i];
-							lanes[i] = lanes[j];
-							lanes[j] = tmp;
-						}
+				if (maxPicks > 3)
+					n = appendExtraSeparated(lanes, n);
+				else
+				{
+					for (int i = 0; i < n; ++i)
+						for (int j = i + 1; j < n; ++j)
+							if (lanes[j] < lanes[i])
+							{
+								const int tmp = lanes[i];
+								lanes[i] = lanes[j];
+								lanes[j] = tmp;
+							}
+				}
 				for (int i = 0; i < n; ++i)
 					pick[i] = lanes[i];
 				return n;
@@ -1239,30 +1653,44 @@ inline int PickSeparatedFlankGoals(const PushCandidateSummary* cands, const int*
 		}
 		if (a >= 0 && b >= 0)
 		{
-			pick[0] = a < b ? a : b;
-			pick[1] = a < b ? b : a;
-			return 2;
+			int pair[kMaxGoals] = { a < b ? a : b, a < b ? b : a };
+			int n = 2;
+			if (maxPicks > 2 && threeLanes)
+				n = appendExtraSeparated(pair, n);
+			for (int i = 0; i < n; ++i)
+				pick[i] = pair[i];
+			return n;
 		}
 	}
-	// Fallback: always take top-ranked goal, and only take a second goal if spatially distinct.
-	pick[0] = 0;
-	for (int i = 1; i < count; ++i)
+	// Fallback: always take top-ranked goal, and take additional goals only if spatially distinct.
+	int chosen[kMaxGoals];
+	chosen[0] = 0;
+	int n = 1;
+	const int fallbackMax = maxPicks < 2 ? maxPicks : 2;
+	for (int i = 1; i < count && n < fallbackMax; ++i)
 	{
-		if (dist2D(i, 0) >= minGoalSep)
-		{
-			pick[1] = i;
-			return 2;
-		}
+		bool separated = true;
+		for (int k = 0; k < n; ++k)
+			if (dist2D(i, chosen[k]) < minGoalSep)
+				separated = false;
+		if (separated)
+			chosen[n++] = i;
 	}
-	return 1;
+	for (int i = 0; i < n; ++i)
+		pick[i] = chosen[i];
+	return n;
 }
 
 // Corridor-bound goal choice for a squad/bot:
 // - Converges onto goal 0 when only a single final endgame target remains (e.g. enemy CV/base).
 // - Keeps Flank A on A and Flank B on B; if a flank temporarily lacks a goal while multiple exist,
 //   prefers Center (FLANK_C) before crossing over to the opposite outer flank.
+// - When stickyGoalEntity > 0 is still present in goals[] and no exact flank goal exists, keeps
+//   it to prevent squad ping-ponging across flanks; otherwise picks least-populated with locality tie-break.
 inline int SelectGoalForFlank(int botFlank, const int* goalSide, int goalCount,
-	const int* goalCounts, bool singleEndgameTarget = false)
+	const int* goalCounts, bool singleEndgameTarget = false,
+	const Goal* goals = nullptr, int stickyGoalEntity = -1,
+	const float* squadCentroid = nullptr)
 {
 	if (goalCount <= 0)
 		return -1;
@@ -1270,9 +1698,17 @@ inline int SelectGoalForFlank(int botFlank, const int* goalSide, int goalCount,
 		return 0;
 	if (botFlank != FLANK_NONE && goalSide != nullptr)
 	{
-		const int exact = FlankGoal(goalSide, goalCount, botFlank);
-		if (exact >= 0)
-			return exact;
+		// If multiple real goals exist on botFlank (e.g. 4-goal spread), take the least-populated one.
+		int bestExact = -1;
+		for (int g = 0; g < goalCount; ++g)
+		{
+			if (goalSide[g] != botFlank)
+				continue;
+			if (bestExact < 0 || (goalCounts != nullptr && goalCounts[g] < goalCounts[bestExact]))
+				bestExact = g;
+		}
+		if (bestExact >= 0)
+			return bestExact;
 		if (botFlank == FLANK_A || botFlank == FLANK_B)
 		{
 			const int center = FlankGoal(goalSide, goalCount, FLANK_C);
@@ -1280,7 +1716,39 @@ inline int SelectGoalForFlank(int botFlank, const int* goalSide, int goalCount,
 				return center;
 		}
 	}
-	return PickLeastPopulatedGoal(goalCounts, goalCount);
+	// Sticky fallback when this squad's flank has no push target: keep its current valid target
+	// instead of oscillating B -> A -> B every director update.
+	if (stickyGoalEntity > 0 && goals != nullptr)
+	{
+		for (int g = 0; g < goalCount; ++g)
+		{
+			if (goals[g].entity == stickyGoalEntity &&
+				(goalCounts == nullptr || goalCounts[g] <= 4))
+				return g;
+		}
+	}
+	// Least-populated real goal, breaking ties by locality (closest to squad centroid).
+	int best = 0;
+	auto distToCentroid = [&](int g) -> float {
+		if (squadCentroid == nullptr || goals == nullptr)
+			return 0.0f;
+		const float dx = goals[g].pos[0] - squadCentroid[0];
+		const float dy = goals[g].pos[1] - squadCentroid[1];
+		return std::sqrt(dx * dx + dy * dy);
+	};
+	float bestDist = distToCentroid(0);
+	for (int g = 1; g < goalCount; ++g)
+	{
+		const int cG = goalCounts != nullptr ? goalCounts[g] : 0;
+		const int cBest = goalCounts != nullptr ? goalCounts[best] : 0;
+		const float dG = distToCentroid(g);
+		if (cG < cBest || (cG == cBest && squadCentroid != nullptr && dG + 200.0f < bestDist))
+		{
+			best = g;
+			bestDist = dG;
+		}
+	}
+	return best;
 }
 
 // Effective tactical goal for autonomous goal-roam when no commander order is active:
@@ -1297,10 +1765,15 @@ inline const Goal* GoalForRoam(const Board& board, int client)
 		return nullptr;
 	if (board.role[client] == ROLE_PUSH || board.role[client] == ROLE_HOLD)
 		return RoleGoal(board, client);
-	if (board.role[client] == ROLE_NONE && board.flanks && board.flank[client] != FLANK_NONE)
+	if (board.role[client] == ROLE_NONE)
 	{
-		const int g = FlankGoal(board.pushSide, board.pushCount, board.flank[client]);
-		return g >= 0 && g < board.pushCount && board.push[g].valid() ? &board.push[g] : nullptr;
+		if (const Goal* ld = LaneBuildingDefendGoal(board, client))
+			return ld;
+		if (board.flanks && board.flank[client] != FLANK_NONE)
+		{
+			const int g = FlankGoal(board.pushSide, board.pushCount, board.flank[client]);
+			return g >= 0 && g < board.pushCount && board.push[g].valid() ? &board.push[g] : nullptr;
+		}
 	}
 	return nullptr;
 }
@@ -1309,6 +1782,22 @@ inline const Goal* GoalForRoam(const Board& board, int client)
 // factory in a match, its bots start no vehicle purchase for graceSeconds. Once per match: a later
 // rebuilt factory starts no new wait (reset only on map change). A known living enemy vehicle or APC
 // ends the wait at once. Before the first factory nothing is held (a debug-build server needs none).
+// Playtest 10.12.: Disabled on rainbowroad and monochromeroad maps (all versions/variants).
+inline bool MapDisablesVehicleGrace(const char* mapName)
+{
+	if (mapName == nullptr || mapName[0] == '\0')
+		return false;
+	char lower[128] = {};
+	int len = 0;
+	for (; mapName[len] != '\0' && len < 127; ++len)
+	{
+		const char ch = mapName[len];
+		lower[len] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+	}
+	lower[len] = '\0';
+	return std::strstr(lower, "rainbowroad") != nullptr ||
+		std::strstr(lower, "monochromeroad") != nullptr;
+}
 struct VehicleGrace
 {
 	float factoryAt = -1.0f;   // first finished own factory, -1 = not yet

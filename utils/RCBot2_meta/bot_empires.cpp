@@ -1,5 +1,6 @@
 #include "bot_empires.h"
 #include "bot_empires_fire_line.h"
+#include "bot_empires_goal_roam.h"
 #include "bot_empires_tank_spot.h"
 #include "bot_empires_barracks_execution.h"
 #include "bot_empires_turret_plan.h"
@@ -1129,6 +1130,7 @@ void CBotEmpires::setup()
 	m_capture.holdDeadline = 0.0f;
 	m_capture.rejectedUntil = 0.0f;
 	m_engSupport.nextTime = 0.0f;
+	m_engSupport.unbuiltAssistNext = 0.0f;
 	m_engSupport.rejectedUntil = 0.0f;
 	m_engSupport.nextResupplyTime = 0.0f;
 	m_mine.nextLastKnownTime = 0.0f;
@@ -1193,6 +1195,7 @@ void CBotEmpires::setup()
 	m_commanderMove.testTarget = vec3_origin;
 	m_commanderMove.routeIssued = false;
 	m_commanderMove.finished = false;
+	m_commanderMove.temporarilyPaused = false;
 	m_commanderMove.failed = false;
 	m_commanderMove.target = vec3_origin;
 	m_commanderMove.navigationIntentId = 0;
@@ -2308,15 +2311,20 @@ bool CBotEmpires::hurt(edict_t* pAttacker, const int iHealthNow,
 			if (meshCover)
 			{
 				releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::COVER, "hurt-cover");
+				const bool ownOrSyntheticOrder = m_commanderMove.synthetic ||
+					(engine != nullptr && m_pEdict != nullptr &&
+						EmpiresCommanderOrderIsOurs(getTeam(), engine->IndexOfEdict(m_pEdict)));
 				if (isEmpiresCommanderMoveActive() && rcbot_empires_navmesh_hurt_cover.GetBool() &&
 					RCBotNavMesh::IsLoaded() && engine != nullptr && m_pEdict != nullptr &&
-					EmpiresCommanderOrderIsOurs(getTeam(), engine->IndexOfEdict(m_pEdict)))
+					ownOrSyntheticOrder)
 				{
-					// Pause the sector order for the cover (including one just unpaused by endEmpiresSkirmish):
-					// its route would steer the bot straight back. The stuck-retry path re-plans the same
-					// order from the cover spot once the cover is over; the rearm leash waits as long.
+					// Pause the sector/escort order for the cover (including one just unpaused by endEmpiresSkirmish):
+					// its route would steer the bot straight back. Mark temporarilyPaused so cancelling nav does not
+					// emit a bogus commander-move FAIL or wipe synthetic testActive; the retry path resumes cleanly.
 					const float coverSeconds = m_antiVehicle.avoidCover ? kAvoidVehicleCoverMax : EmpiresSkirmishLogic::kHurtCoverMaxDuration;
+					m_commanderMove.temporarilyPaused = true;
 					cancelNavigationAttempt("hurt-cover");
+					m_commanderMove.temporarilyPaused = false;
 					m_commanderMove.failed = true;
 					m_commanderMove.stuck = true;
 					m_commanderMove.retries = (std::max)(0, m_commanderMove.retries - 1);
@@ -2330,6 +2338,8 @@ bool CBotEmpires::hurt(edict_t* pAttacker, const int iHealthNow,
 					// A strict non-sector order resumed after skirmish ended: do not overlap with cover.
 					return false;
 				}
+				if (m_navGoal.active)
+					endEmpiresNavmeshGoal("drop", "hurt-cover", 0.0f);
 				m_pSchedules->removeSchedule(SCHED_GOOD_HIDE_SPOT);
 				m_hurtCover.meshCoverUntil = gpGlobals->curtime +
 					(m_antiVehicle.avoidCover ? kAvoidVehicleCoverMax :
@@ -2389,6 +2399,9 @@ void CBotEmpires::handleWeapons()
 		if (moveEval.capabilities.allowsFootWeapons && EmpiresVehiclePlayerVehicle(this, m_pEdict) < 0)
 		{
 			holsterEmpiresEngineerKitIfNeeded("move-order", false, false);
+			if (m_buildingAttack.mode == 0 && (gpGlobals == nullptr || gpGlobals->curtime >= m_seismic.holdUntil) &&
+				m_infantryGrenade.throwUntil <= 0.0f)
+				holsterEmpiresGrenadeIfHeld("move-order");
 			handleEmpiresFootCombat();
 		}
 		return;
@@ -2475,6 +2488,9 @@ void CBotEmpires::handleWeapons()
 	// (prevents CWeaponNFEngineerKit::Holster from clearing kit+0x5c4 mid-wall-chain).
 	const bool activeKitWork = actionEval.capabilities.preserveKitOnWalk;
 	holsterEmpiresEngineerKitIfNeeded("walk", activeKitWork, false);
+	if (m_buildingAttack.mode == 0 && (gpGlobals == nullptr || gpGlobals->curtime >= m_seismic.holdUntil) &&
+		m_infantryGrenade.throwUntil <= 0.0f)
+		holsterEmpiresGrenadeIfHeld("walk");
 
 	const bool coverScheduleActive =
 		m_hurtCover.coverScheduleActive &&
@@ -3588,6 +3604,9 @@ void CBotEmpires::died(edict_t* pKiller, const char* pszWeapon)
 	if (m_navGoal.active)
 		endEmpiresNavmeshGoal("drop", "died", 0.0f);
 	m_navGoal.holdUntil = 0.0f;
+	m_navGoal.resumeEntity = -1;
+	m_navGoal.resumeType = -1;
+	m_navGoal.resumeUntil = 0.0f;
 
 	// The debug mine-trigger fixture positions the expected opposing bot on
 	// the deployed mine.  Empires can apply the blast to the target and the
@@ -3731,6 +3750,7 @@ void CBotEmpires::died(edict_t* pKiller, const char* pszWeapon)
 	m_capture.holdDeadline = 0.0f;
 	m_capture.rejectedUntil = 0.0f;
 	m_engSupport.nextTime = 0.0f;
+	m_engSupport.unbuiltAssistNext = 0.0f;
 	m_engSupport.rejectedUntil = 0.0f;
 	m_engSupport.nextResupplyTime = 0.0f;
 	m_mine.nextLastKnownTime = 0.0f;
@@ -3864,7 +3884,7 @@ EmpiresActionArbitration::StateSnapshot CBotEmpires::captureEmpiresActionOwnerSn
 
 	s.squadSpatialMoveActive = s.alive && ownsEmpiresSquadSpatialMovement();
 	s.commanderMoveActive = isEmpiresCommanderMoveActive();
-	s.coverScheduleActive = m_hurtCover.coverScheduleActive;
+	s.coverScheduleActive = m_hurtCover.coverScheduleActive || m_turretThreat.retreating;
 	s.skirmishPhase = m_skirmish.phase;
 	s.healPatientWaiting = s.alive && isEmpiresHealPatientWaiting();
 	s.seekMedicActive = s.alive && empiresSeekMedicActive();
@@ -3954,6 +3974,8 @@ void CBotEmpires::releaseCompetingEmpiresEngineerModes(const EmpiresActionOwner 
 		abortEmpiresWreckAndWallDeconstruct(why);
 	if (p.clearBuildAssignment && m_buildAssign.stage != 0)
 		abortEmpiresBuildAssignment(why);
+	else if (p.clearBuildCoverSprint)
+		m_buildAssign.cover.sprintingToShelter = false;
 	if (p.clearEngineerRepairAction && isEmpiresEngineerRepairActionActive())
 		failEmpiresEngineerRepairAction(why);
 	if (p.clearObjectiveAttack && m_buildingAttack.mode != 0)
@@ -3996,6 +4018,9 @@ void CBotEmpires::releaseCompetingEmpiresEngineerModes(const EmpiresActionOwner 
 	{
 		m_hurtCover.coverScheduleActive = false;
 		m_hurtCover.meshCoverUntil = 0.0f;
+		m_turretThreat.retreating = false;
+		m_turretThreat.retreatPending = false;
+		m_turretThreat.retreatIsLosCover = false;
 		if (m_pSchedules != nullptr)
 			m_pSchedules->removeSchedule(SCHED_GOOD_HIDE_SPOT);
 	}
@@ -4279,9 +4304,15 @@ void CBotEmpires::alterOutgoingUserCmd(CBotCmd& command)
 	if (m_turretAttack.rocketUntil > 0.0f)
 	{
 		command.forwardmove = command.sidemove = command.upmove = 0.0f;
-		command.viewangles.x = EmpiresActionArbitration::NormalizePitchDeg(m_turretAttack.rocketAim.x);
-		command.viewangles.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(m_turretAttack.rocketAim.y);
-		command.viewangles.z = 0.0f;
+		// TODO 65: When live beam-rider guidance (m_rpg.guideUntil) is steering a fired rocket,
+		// beforePlayerCommand() already placed the live target angles in command.viewangles;
+		// never overwrite them back to launch-time m_turretAttack.rocketAim.
+		if (m_rpg.guideUntil <= 0.0f)
+		{
+			command.viewangles.x = EmpiresActionArbitration::NormalizePitchDeg(m_turretAttack.rocketAim.x);
+			command.viewangles.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(m_turretAttack.rocketAim.y);
+			command.viewangles.z = 0.0f;
+		}
 		command.buttons = static_cast<int>(EmpiresActionArbitration::ApplyCapabilityButtons(
 			static_cast<unsigned>(command.buttons), actionEval.capabilities, actionSnap.onLadder, 0.0f, 0.0f));
 		return;
@@ -4739,7 +4770,8 @@ void CBotEmpires::onNavigationIntentTerminal(
 		m_squadSpatial.requestToken = 0;
 		return;
 	}
-	if ((m_skirmish.pausedOrder || m_engRepairAction.barracks.get() != nullptr) &&
+	if ((m_skirmish.pausedOrder || m_commanderMove.temporarilyPaused ||
+		m_engRepairAction.barracks.get() != nullptr) &&
 		result == RCBotNavigation::Result::CANCELLED)
 		return;
 	if (!m_commanderMove.shadow.HasActiveOrder() ||
@@ -4854,6 +4886,7 @@ void CBotEmpires::clearEmpiresCommanderMoveState(const char* reason)
 	m_commanderMove.testTarget = vec3_origin;
 	m_commanderMove.routeIssued = false;
 	m_commanderMove.finished = false;
+	m_commanderMove.temporarilyPaused = false;
 	m_commanderMove.failed = false;
 	m_commanderMove.target = vec3_origin;
 	m_commanderMove.generation = 0;
@@ -5349,6 +5382,36 @@ bool CBotEmpires::isEmpiresCommanderMoveActive() const
 		!m_skirmish.pausedOrder;
 }
 
+bool CBotEmpires::isNearUncapturedEmpiresFlag(const float maxDist2D) const
+{
+	if (m_pEdict == nullptr || m_pEdict->IsFree() || maxDist2D <= 0.0f)
+		return false;
+	if (m_navGoal.active && m_navGoal.arrivedAtCapture)
+		return true;
+	const int team = CClassInterface::getTeam(m_pEdict);
+	if (team != EMP_TEAM_NF && team != EMP_TEAM_BE)
+		return false;
+	const CEmpiresMod* pMod = static_cast<const CEmpiresMod*>(CBotGlobals::getCurrentMod());
+	if (pMod == nullptr)
+		return false;
+	const Vector origin = CBotGlobals::entityOrigin(m_pEdict);
+	for (const CEmpiresMod::CapturePointObservation& pt : pMod->getCapturePoints())
+	{
+		if (!pt.originKnown || pt.entityIndex <= 0)
+			continue;
+		if (pt.teamOwnerKnown && pt.teamOwner == team)
+			continue;
+		const bool capKnown = team == EMP_TEAM_NF ? pt.nfCappableKnown : pt.beCappableKnown;
+		const int capVal = team == EMP_TEAM_NF ? pt.nfCappable : pt.beCappable;
+		if (capKnown && capVal == 0)
+			continue;
+		const Vector anchor = pt.groundApproachKnown ? pt.groundApproachOrigin : pt.origin;
+		if ((origin - anchor).Length2D() < maxDist2D && std::fabs(origin.z - anchor.z) < 260.0f)
+			return true;
+	}
+	return false;
+}
+
 void CBotEmpires::logEmpiresCommanderMoveDiagnostic(const char* phase,
 	const CBotCmd* outgoing, const bool force)
 {
@@ -5808,6 +5871,11 @@ void CBotEmpires::getTasks(const unsigned iIgnore)
 		EmpiresPriority::HumanOrderAllowsSkirmishPause(true, humanOrderType, false);
 	if ((m_skirmish.pausedOrder || (orderActiveForSkirmish && rcbot_empires_skirmish_pause_order.GetBool() && allowOrderSkirmishPause)) &&
 		handleEmpiresSkirmish())
+		return;
+	// TODO 74 (Wave 3A): Handle enemy MG turret threats (incl. proactive Lv2/3 LOS cover)
+	// before resuming synthetic bot-director sector moves, while strictly respecting
+	// higher-priority action owners and explicit human commander orders inside.
+	if (handleEmpiresTurretThreat())
 		return;
 	if (handleEmpiresCommanderMoveProviderNeutral())
 	{
@@ -6606,6 +6674,29 @@ void CBotEmpires::getTasks(const unsigned iIgnore)
 			}
 		}
 
+		// Playtest 10.12.: Opportunistic build-assist — if a free Engineer passes within ~1000 HU
+		// of any unfinished friendly building (incl. human-placed structures), stop and help build
+		// it via requestEmpiresBuildAssignment (which picks an open stand spot and avoids crowding).
+		if (!m_engSupport.taskIssued &&
+			evaluateEmpiresActionOwner().owner == EmpiresActionOwner::NONE &&
+			engine->Time() >= m_engSupport.unbuiltAssistNext)
+		{
+			m_engSupport.unbuiltAssistNext = engine->Time() + 1.5f;
+			float unbuiltDist = 0.0f;
+			int unbuiltHp = 0, unbuiltMaxHp = 0;
+			if (edict_t* nearbyUnbuilt = findEmpiresNearbyUnbuiltBuilding(unbuiltDist, unbuiltHp, unbuiltMaxHp))
+			{
+				if (requestEmpiresBuildAssignment(nearbyUnbuilt))
+				{
+					RCBOT_DIAG("[RCBOT2] engineer nearby-unbuilt-assist userid=%d building=%d class=%s hp=%d/%d dist=%.0f\n",
+						engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(nearbyUnbuilt),
+						nearbyUnbuilt->GetClassName() != nullptr ? nearbyUnbuilt->GetClassName() : "?",
+						unbuiltHp, unbuiltMaxHp, unbuiltDist);
+					return;
+				}
+			}
+		}
+
 		const bool engineerSupportCanReplaceRoam =
 			m_pSchedules != nullptr &&
 			(m_pSchedules->isEmpty() ||
@@ -6728,9 +6819,6 @@ void CBotEmpires::getTasks(const unsigned iIgnore)
 					engine->GetPlayerUserId(m_pEdict));
 			return;
 		}
-
-		if (handleEmpiresTurretThreat())
-			return;
 
 		// A commander-bought EngiBot stays at the base: no revive/repair/ammo calls from across the
 		// map, no turrets of its own, capture, squad or roam.
@@ -7619,7 +7707,9 @@ void CBotEmpires::modThink()
 			const bool inCover = m_skirmish.phase == 4 || now < m_hurtCover.meshCoverUntil;
 			const bool closeEnemy = hasSomeConditions(CONDITION_SEE_CUR_ENEMY) && m_pEnemy.get() != nullptr &&
 				distanceFrom(m_pEnemy.get()) < 450.0f;
-			if (inCover && !closeEnemy)
+			const bool nearUncapturedFlag = isNearUncapturedEmpiresFlag(
+				EmpiresGoalRoam::kScoutHideSuppressNearFlagDist);
+			if (EmpiresGoalRoam::ShouldAllowScoutHide(inCover, closeEnemy, nearUncapturedFlag))
 			{
 				duck(true);
 				if (now >= m_footCombat.scoutHideCooldownUntil)
@@ -12586,35 +12676,6 @@ void CBotEmpires::observeEmpiresSquadRuntimeShadow()
 		// the neutral observed value; the order identity is derived by the
 		// adapter only when no protocol key is available.
 		input.parentOrder.deadline = 0.0;
-		input.parentOrder.orderState = RCBotOrder::OrderState::EXECUTING;
-	}
-	const RCBotOrder::OrderRecord protocolParent =
-		g_empireSquadMoveRecipient.ParentSnapshot();
-	const RCBotOrder::RecipientId scopedSquadId =
-		RCBotCommanderMoveTestFixture::TeamScopedSquadId(team,
-			static_cast<RCBotOrder::RecipientId>(squad));
-	const bool ownsCurrentParent =
-		g_empireSquadMoveRecipient.HasActiveParent() && protocolParent.valid &&
-		protocolParent.recipient.kind == RCBotOrder::RecipientKind::SQUAD &&
-		protocolParent.recipient.id == scopedSquadId;
-	if (ownsCurrentParent)
-	{
-		input.parentOrder.present = true;
-		input.parentOrder.parentOrder = {
-			protocolParent.orderId, protocolParent.generation };
-		input.parentOrder.target = protocolParent.target;
-		input.parentOrder.deadline = protocolParent.deadline;
-		input.parentOrder.orderState = protocolParent.state;
-	}
-	input.freezeSpatialPlanForActiveParent = ownsCurrentParent;
-
-	const RCBotEmpiresSquadRuntime::Result decision =
-		g_empireSquadRuntimeShadow.Observe(input,
-			RecordEmpiresSquadRuntimeTelemetry, this);
-	if (!ownsCurrentParent || !g_empireSquadMoveRecipient.HasActiveParent())
-		return;
-
-	const double now = input.now;
 	const RCBotOrder::OrderKey parentKey = {
 		protocolParent.orderId, protocolParent.generation };
 	(void)g_empireSquadMoveRecipient.Update(now);
@@ -12889,6 +12950,39 @@ void CBotEmpires::observeEmpiresSquadGameplay()
 
 	if (squad > 0)
 	{
+		// Playtest 10.12.: The bot commander stays outside pure-bot squads so it never occupies
+		// a squad slot or gets promoted to Squad 1 Leader while seated in the CV.
+		if ((m_commanderEntry.stage != 0 || m_commanderBuild.stage != 0 || commanderVehicleEntryActive()) &&
+			engine->Time() >= m_squad.nextActionTime)
+		{
+			bool sameSquadHuman = false;
+			for (int index = 1; index <= gpGlobals->maxClients; ++index)
+			{
+				edict_t* pPlayer = engine->PEntityOfEntIndex(index);
+				IPlayerInfo* pInfo = pPlayer != nullptr ?
+					playerinfomanager->GetPlayerInfo(pPlayer) : nullptr;
+				if (pPlayer == nullptr || pPlayer->IsFree() || pInfo == nullptr || pInfo->IsFakeClient())
+					continue;
+				int mateSq = 0;
+				if (readEmpiresEntityIntProperty(pPlayer, "m_iSquad", mateSq) &&
+					RCBotEmpiresVacancyRevive::IsReadableSquadMember(
+						pInfo->IsConnected(), pInfo->IsHLTV(),
+						pInfo->GetTeamIndex(), team, mateSq, squad, pInfo->IsObserver()))
+				{
+					sameSquadHuman = true;
+					break;
+				}
+			}
+			if (!sameSquadHuman)
+			{
+				helpers->ClientCommand(m_pEdict, "emp_squad_leave\n");
+				m_squad.nextActionTime = engine->Time() + 2.0f;
+				m_squad.joinAttempts = 0;
+				RCBOT_DIAG("[RCBOT2] squad-commander-leave userid=%d team=%d squad=%d\n",
+					engine->GetPlayerUserId(m_pEdict), team, squad);
+				return;
+			}
+		}
 		// Playtest 06.12.: when a human is on the server, keep bot squads at <= 4 players so a
 		// human always has a free slot. If a pure-bot squad already had 5 bots before the human
 		// joined, the 5th bot leaves and joins an open squad on the next tick.
@@ -12928,6 +13022,8 @@ void CBotEmpires::observeEmpiresSquadGameplay()
 		tickEmpiresSquadLeadershipPolicy();
 		return;
 	}
+	if (m_commanderEntry.stage != 0 || m_commanderBuild.stage != 0 || commanderVehicleEntryActive())
+		return;
 	if (engine->Time() < m_squad.nextActionTime ||
 		m_squad.joinAttempts >= 3)
 	{
@@ -13504,6 +13600,11 @@ void CBotEmpires::tickEmpiresSquadLeadershipPolicy()
 		{
 			CBot* otherBot = CBots::getBotPointer(pPlayer);
 			if (otherBot == nullptr)
+				continue;
+			const CBotEmpires* otherEmp = static_cast<const CBotEmpires*>(otherBot);
+			// Playtest 10.12.: Never promote a seated/entering bot commander to Squad Lead.
+			if (otherEmp->m_commanderEntry.stage != 0 || otherEmp->m_commanderBuild.stage != 0 ||
+				otherEmp->commanderVehicleEntryActive())
 				continue;
 		}
 		int mPos = -1;
@@ -16131,7 +16232,8 @@ bool CBotEmpires::resolveEmpiresLiveSpawnId(const int team, int& spawnId, edict_
 				(ownCvKnown && dist2D(anchor, ownCvOrigin) <= 3500.0f) ||
 				(!ownCvKnown && std::strcmp(board->alert.kind, "refinery") != 0);
 			if (EmpiresBarracksExecution::ShouldBaseAlertPullSpawn(
-				isDefenseRole, m_iDesiredClass == EMP_CLASS_ENGINEER, hasAssignedLane, alertIsCoreBase))
+				isDefenseRole, m_iDesiredClass == EMP_CLASS_ENGINEER, hasAssignedLane, alertIsCoreBase,
+				board->baseSiege))
 			{
 				float bestDist = 1.0e9f;
 				for (const SpawnCandidate& c : candidates)
@@ -16147,6 +16249,41 @@ bool CBotEmpires::resolveEmpiresLiveSpawnId(const int team, int& spawnId, edict_
 				}
 				if (chosen != nullptr)
 					reason = "base-alert";
+			}
+		}
+	}
+
+	// Rule 1b (TODO 63): Finished own building below 50% HP -> owning lane squad & lane engineer
+	// spawn at the nearest enabled spawn (e.g. that forward barracks itself or an adjacent APC/barracks)
+	// to defend and repair it.
+	if (chosen == nullptr && !hasConfiguredSpawnId && !wantVfSpawn && engine != nullptr)
+	{
+		const EmpiresTeamDirector::Board* board = EmpiresTeamDirectorBoard(team);
+		const int client = engine->IndexOfEdict(m_pEdict);
+		if (board != nullptr)
+		{
+			if (const EmpiresTeamDirector::Goal* ld = EmpiresTeamDirector::LaneBuildingDefendGoal(*board, client))
+			{
+				const Vector anchor(ld->pos[0], ld->pos[1], ld->pos[2]);
+				float bestDist = 1.0e9f;
+				for (const SpawnCandidate& c : candidates)
+				{
+					if (!candidateUsable(c) || !c.enabled)
+						continue;
+					const float d = dist2D(c.origin, anchor);
+					if (chosen == nullptr || d < bestDist)
+					{
+						chosen = &c;
+						bestDist = d;
+					}
+				}
+				if (chosen != nullptr)
+				{
+					reason = "lane-defend-building";
+					RCBOT_DIAG("[RCBOT2] spawn-select lane-defend-building userid=%d lane=%s building=%s:%d spawn_id=%d dist=%.0f\n",
+						engine->GetPlayerUserId(m_pEdict), EmpiresTeamDirector::FlankName(board->flank[client]),
+						ld->kind, ld->entity, chosen->id, bestDist);
+				}
 			}
 		}
 	}
@@ -16202,49 +16339,74 @@ bool CBotEmpires::resolveEmpiresLiveSpawnId(const int team, int& spawnId, edict_
 			reason = "vf-buyer";
 	}
 
-	// Rule 2b (TODO 31, user 29.11.): with squad lanes active a bot spawns at the most forward spawn of its own
-	// lane (forward barracks, APC, flag group), so it does not cross the map to reach its lane. Lanes as the team
-	// director draws them: own CV to enemy CV axis (FlankSideOf). Nothing forward in the lane: rules below.
-	if (chosen == nullptr && !hasConfiguredSpawnId && ownCvKnown && rcbot_empires_spawn_lane.GetBool() &&
-		engine != nullptr && gpGlobals != nullptr)
+	// Rule 2b (TODO 31 + Playtest 10.12.): With squad objectives/lanes active, spawn at the
+	// enabled forward spawn on the bot's own lane (or closest to its squad's active director goal
+	// when meaningfully closer than main base). Never pull a squad to a foreign flank's barracks.
+	int botSpawnLane = EmpiresTeamDirector::FLANK_NONE;
+	Vector enemyCvSpawnPos = vec3_origin;
+	bool enemyCvSpawnKnown = false;
+	const EmpiresTeamDirector::Goal* botSpawnDirGoal = nullptr;
+	if (engine != nullptr && gpGlobals != nullptr)
 	{
 		const EmpiresTeamDirector::Board* board = EmpiresTeamDirectorBoard(team);
 		const int client = engine->IndexOfEdict(m_pEdict);
-		const int myLane = board != nullptr && board->flanks && client > 0 && client < EmpiresTeamDirector::kMaxClients ?
-			board->flank[client] : EmpiresTeamDirector::FLANK_NONE;
-		const char* enemyCvClassLane = enemyTeam == EMP_TEAM_NF ? "emp_nf_commander" : "emp_imp_commander";
-		Vector enemyCvLane = vec3_origin;
-		bool enemyCvLaneKnown = false;
-		if (myLane != EmpiresTeamDirector::FLANK_NONE)
-			for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities && !enemyCvLaneKnown; ++i)
+		if (board != nullptr && client > 0 && client < EmpiresTeamDirector::kMaxClients)
+		{
+			if (board->flanks)
+				botSpawnLane = board->flank[client];
+			botSpawnDirGoal = EmpiresTeamDirector::GoalForRoam(*board, client);
+		}
+		if (ownCvKnown && botSpawnLane != EmpiresTeamDirector::FLANK_NONE)
+		{
+			const char* enemyCvClassLane = enemyTeam == EMP_TEAM_NF ? "emp_nf_commander" : "emp_imp_commander";
+			for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities && !enemyCvSpawnKnown; ++i)
 			{
 				edict_t* e = engine->PEntityOfEntIndex(i);
 				if (e != nullptr && !e->IsFree() && e->GetClassName() != nullptr &&
 					std::strcmp(e->GetClassName(), enemyCvClassLane) == 0)
 				{
-					enemyCvLane = CBotGlobals::entityOrigin(e);
-					enemyCvLaneKnown = true;
+					enemyCvSpawnPos = CBotGlobals::entityOrigin(e);
+					enemyCvSpawnKnown = true;
 				}
 			}
-		if (enemyCvLaneKnown)
+		}
+	}
+	if (chosen == nullptr && !hasConfiguredSpawnId && ownCvKnown && rcbot_empires_spawn_lane.GetBool() &&
+		engine != nullptr && gpGlobals != nullptr)
+	{
+		const EmpiresTeamDirector::Board* board = EmpiresTeamDirectorBoard(team);
+		if (board != nullptr && botSpawnLane != EmpiresTeamDirector::FLANK_NONE && enemyCvSpawnKnown)
 		{
 			const float h[3] = { ownCvOrigin.x, ownCvOrigin.y, ownCvOrigin.z };
-			const float en[3] = { enemyCvLane.x, enemyCvLane.y, enemyCvLane.z };
+			const float en[3] = { enemyCvSpawnPos.x, enemyCvSpawnPos.y, enemyCvSpawnPos.z };
+			const bool hasGoalPos = botSpawnDirGoal != nullptr && botSpawnDirGoal->valid();
+			const Vector goalPos = hasGoalPos
+				? Vector(botSpawnDirGoal->pos[0], botSpawnDirGoal->pos[1], botSpawnDirGoal->pos[2])
+				: vec3_origin;
+			const float baseGoalDist = hasGoalPos ? dist2D(ownCvOrigin, goalPos) : 1.0e9f;
+			float bestScore = 1.0e9f;
 			for (const SpawnCandidate& c : candidates)
 			{
 				if (!candidateUsable(c) || !c.enabled || dist2D(c.origin, ownCvOrigin) < 2500.0f)
 					continue;
 				const float q[3] = { c.origin.x, c.origin.y, c.origin.z };
-				if (EmpiresTeamDirector::FlankSideOf(h, en, q) != myLane)
+				const bool sameLane = EmpiresTeamDirector::FlankSideOfWithBounds(h, en, q, board->laneBounds) == botSpawnLane;
+				const float goalDist = hasGoalPos ? dist2D(c.origin, goalPos) : c.frontDist2D;
+				const bool muchCloserToGoal = hasGoalPos && goalDist + 2000.0f < baseGoalDist;
+				if (!sameLane && !muchCloserToGoal)
 					continue;
-				if (chosen == nullptr || c.frontDist2D < chosen->frontDist2D)
+				const float score = hasGoalPos ? goalDist : c.frontDist2D;
+				if (chosen == nullptr || score < bestScore)
+				{
 					chosen = &c;
+					bestScore = score;
+				}
 			}
 			if (chosen != nullptr)
 			{
 				reason = "lane";
 				RCBOT_DIAG("[RCBOT2] spawn-select lane userid=%d lane=%d spawn_id=%d at=(%.0f %.0f) front=%.0f\n",
-					engine->GetPlayerUserId(m_pEdict), myLane, chosen->id, chosen->origin.x, chosen->origin.y,
+					engine->GetPlayerUserId(m_pEdict), botSpawnLane, chosen->id, chosen->origin.x, chosen->origin.y,
 					chosen->frontDist2D);
 			}
 		}
@@ -16317,7 +16479,7 @@ bool CBotEmpires::resolveEmpiresLiveSpawnId(const int team, int& spawnId, edict_
 						const float h[3] = { ownCvOrigin.x, ownCvOrigin.y, ownCvOrigin.z };
 						const float en[3] = { fbEnemyCv.x, fbEnemyCv.y, fbEnemyCv.z };
 						const float q[3] = { c.origin.x, c.origin.y, c.origin.z };
-						if (EmpiresTeamDirector::FlankSideOf(h, en, q) == fbLane)
+						if (EmpiresTeamDirector::FlankSideOfWithBounds(h, en, q, fbBoard->laneBounds) == fbLane)
 							fc.ownLaneBarracks = true;
 					}
 					break;
@@ -16396,17 +16558,38 @@ bool CBotEmpires::resolveEmpiresLiveSpawnId(const int team, int& spawnId, edict_
 	}
 
 	// Rule 4: Front-nearest valid spawn (including Commander forward barracks).
-	// User feedback 04.12.: when >= 2 forward barracks exist (>= 2500 HU from CV, within 2000 HU
-	// of the foremost one), distribute bots across them by squad/client instead of stacking on one.
+	// User feedback 04.12. + Playtest 10.12.: when >= 2 distinct forward barracks exist (>= 2500 HU
+	// from CV, within 2000 HU of the foremost one), distribute unassigned bots across them by
+	// squad/client. For lane-assigned bots with an active squad goal, never pick a foreign-flank
+	// forward barracks that is farther from their squad goal than spawning at main base.
 	if (chosen == nullptr)
 	{
+		const EmpiresTeamDirector::Board* r4Board = EmpiresTeamDirectorBoard(team);
+		const bool filterForeignRax = ownCvKnown && enemyCvSpawnKnown && r4Board != nullptr &&
+			botSpawnLane != EmpiresTeamDirector::FLANK_NONE &&
+			botSpawnDirGoal != nullptr && botSpawnDirGoal->valid();
+		const Vector r4GoalPos = filterForeignRax
+			? Vector(botSpawnDirGoal->pos[0], botSpawnDirGoal->pos[1], botSpawnDirGoal->pos[2])
+			: vec3_origin;
+		const float r4BaseGoalDist = filterForeignRax ? dist2D(ownCvOrigin, r4GoalPos) : 1.0e9f;
+		auto isForeignWorseBarracks = [&](const SpawnCandidate& c) -> bool {
+			if (!filterForeignRax || c.isCapPoint || dist2D(c.origin, ownCvOrigin) < 2500.0f)
+				return false;
+			const float h[3] = { ownCvOrigin.x, ownCvOrigin.y, ownCvOrigin.z };
+			const float en[3] = { enemyCvSpawnPos.x, enemyCvSpawnPos.y, enemyCvSpawnPos.z };
+			const float q[3] = { c.origin.x, c.origin.y, c.origin.z };
+			if (EmpiresTeamDirector::FlankSideOfWithBounds(h, en, q, r4Board->laneBounds) == botSpawnLane)
+				return false;
+			return dist2D(c.origin, r4GoalPos) + 1200.0f >= r4BaseGoalDist;
+		};
+
 		if (ownCvKnown && m_normalStart.spawnExcludeId < 0)
 		{
 			EmpiresBarracksExecution::ForwardSpawnOption fopts[16];
 			int fcount = 0;
 			for (const SpawnCandidate& c : candidates)
 			{
-				if (!candidateUsable(c) || fcount >= 16)
+				if (!candidateUsable(c) || isForeignWorseBarracks(c) || fcount >= 16)
 					continue;
 				EmpiresBarracksExecution::ForwardSpawnOption o;
 				o.spawnId = c.id;
@@ -16437,7 +16620,7 @@ bool CBotEmpires::resolveEmpiresLiveSpawnId(const int team, int& spawnId, edict_
 		{
 			for (const SpawnCandidate& c : candidates)
 			{
-				if (!candidateUsable(c))
+				if (!candidateUsable(c) || isForeignWorseBarracks(c))
 					continue;
 				if (chosen == nullptr || (c.enabled && !chosen->enabled) ||
 					(c.enabled == chosen->enabled && c.frontScore < chosen->frontScore) ||
@@ -16445,6 +16628,21 @@ bool CBotEmpires::resolveEmpiresLiveSpawnId(const int team, int& spawnId, edict_
 						c.frontDist2D + 200.0f < chosen->frontDist2D))
 				{
 					chosen = &c;
+				}
+			}
+			if (chosen == nullptr)
+			{
+				for (const SpawnCandidate& c : candidates)
+				{
+					if (!candidateUsable(c))
+						continue;
+					if (chosen == nullptr || (c.enabled && !chosen->enabled) ||
+						(c.enabled == chosen->enabled && c.frontScore < chosen->frontScore) ||
+						(c.enabled == chosen->enabled && c.frontScore == chosen->frontScore &&
+							c.frontDist2D + 200.0f < chosen->frontDist2D))
+					{
+						chosen = &c;
+					}
 				}
 			}
 			if (m_normalStart.spawnExcludeId >= 0)
@@ -17763,6 +17961,9 @@ void CBotEmpires::freeMapMemory()
 	m_navGoal.active = false;
 	m_navGoal.holdUntil = 0.0f;
 	m_navGoal.nextPick = 0.0f;
+	m_navGoal.resumeEntity = -1;
+	m_navGoal.resumeType = -1;
+	m_navGoal.resumeUntil = 0.0f;
 	m_normalStart.initialRolloutStaggered = false;
 	m_normalStart.deadSpawnValidateNext = 0.0f;
 	m_sniper.lastWeaponIndex = -1;
@@ -17828,6 +18029,7 @@ void CBotEmpires::freeMapMemory()
 	m_engSupport.waypointOrigin = vec3_origin;
 	m_engSupport.resupplyWaypointOrigin = vec3_origin;
 	m_engSupport.nextTime = 0.0f;
+	m_engSupport.unbuiltAssistNext = 0.0f;
 	m_engSupport.rejectedUntil = 0.0f;
 	m_engSupport.nextResupplyTime = 0.0f;
 	m_hurtCover.meshCoverUntil = 0;
@@ -18069,15 +18271,22 @@ void CBotEmpires::freeMapMemory()
 	m_navGoal.defendMineNext = 0.0f;
 	m_navGoal.defendMineAimUntil = 0.0f;
 	m_navGoal.defendMineFullLogged = false;
+	m_navGoal.resumeEntity = -1;
+	m_navGoal.resumeType = -1;
+	m_navGoal.resumeUntil = 0.0f;
 	m_hurtCover.lastHealth = 0;
 	m_turretThreat.entity = 0;
 	m_turretThreat.origin = vec3_origin;
 	m_turretThreat.range = 0.0f;
+	m_turretThreat.level = 1;
 	m_turretThreat.until = 0.0f;
 	m_turretThreat.retreatPending = false;
 	m_turretThreat.retreating = false;
+	m_turretThreat.retreatIsLosCover = false;
 	m_turretThreat.retreatPoint = vec3_origin;
 	m_turretThreat.retreatDeadline = 0.0f;
+	m_turretThreat.proactiveCheckAt = 0.0f;
+	m_turretThreat.proactiveCooldownUntil = 0.0f;
 	m_turretThreat.hitBy = nullptr;
 	m_turretThreat.fireTarget = nullptr;
 	m_turretAttack.rocketTarget = nullptr;

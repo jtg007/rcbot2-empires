@@ -253,6 +253,53 @@ int main()
 			"invalidated reservation stays fulfilled even after human jeep later dies");
 	}
 
+	// TODO 56: Commanderless vehicle arena vs escort vs standard CV map classification & driver cap.
+	{
+		Check(ClassifyVehicleMapMode("emp_vehicletraining_2013", false, true, true, -1) ==
+			VehicleMapMode::COMMANDERLESS_VEHICLE_ARENA,
+			"TODO56-1 emp_vehicletraining_2013 without CVs and with both VFs -> arena");
+		Check(ClassifyVehicleMapMode("as_escort", false, true, false, -1) ==
+			VehicleMapMode::ESCORT_OR_INFANTRY_OBJECTIVE,
+			"TODO56-2 as_escort stays escort/infantry-balanced");
+		Check(ClassifyVehicleMapMode("emp_escort", false, true, true, -1) ==
+			VehicleMapMode::ESCORT_OR_INFANTRY_OBJECTIVE,
+			"TODO56-3 emp_escort stays escort/infantry-balanced");
+		Check(ClassifyVehicleMapMode("emp_crossroads", true, true, true, -1) ==
+			VehicleMapMode::STANDARD_COMMANDER,
+			"TODO56-4 standard CV map stays STANDARD_COMMANDER");
+		Check(ClassifyVehicleMapMode("emp_crossroads", true, true, true, 1) ==
+			VehicleMapMode::COMMANDERLESS_VEHICLE_ARENA,
+			"TODO56-5 cvarOverride=1 forces arena mode");
+		Check(ClassifyVehicleMapMode("emp_vehicletraining_2013", false, true, true, 0) ==
+			VehicleMapMode::STANDARD_COMMANDER,
+			"TODO56-6 cvarOverride=0 disables arena auto-detection");
+		Check(VehicleDriverLimit(8, -1, 100.0f, true) == 8 &&
+			CanAddVehicleDriver(8, 7, 0, -1, 100.0f, false, true),
+			"TODO56-7 arenaAllVehicles lifts 50% infantry cap so every bot can buy a vehicle");
+	}
+
+	// TODO 57: Sequential VF bay slot queue, heartbeat, release + post-spawn clear, lateral staging.
+	{
+		FactoryBaySlot bay;
+		Check(TryClaimFactoryBay(bay, 310, 11, 50.0f), "TODO57-1 first buyer claims VF bay");
+		Check(IsFactoryBayHeldByOther(bay, 310, 12, 51.0f), "TODO57-2 second buyer sees bay held by first");
+		Check(!TryClaimFactoryBay(bay, 310, 12, 52.0f), "TODO57-3 second buyer cannot steal active bay");
+		RefreshFactoryBay(bay, 310, 11, 53.0f);
+		Check(!TryClaimFactoryBay(bay, 310, 12, 55.5f), "TODO57-4 refreshed heartbeat holds bay");
+		ReleaseFactoryBay(bay, 11, 56.0f, true);
+		Check(IsFactoryBayInPostSpawnClear(bay, 310, 56.5f), "TODO57-5 post-spawn clear window active right after spawn");
+		Check(!TryClaimFactoryBay(bay, 310, 12, 56.5f), "TODO57-6 next buyer waits for post-spawn clear window");
+		Check(TryClaimFactoryBay(bay, 310, 12, 58.0f), "TODO57-7 next buyer claims bay cleanly once clear elapsed");
+		// Stalled heartbeat expires cleanly after kFactoryBayHeartbeatTtl.
+		Check(TryClaimFactoryBay(bay, 310, 13, 58.0f + kFactoryBayHeartbeatTtl + 0.5f),
+			"TODO57-8 expired heartbeat releases bay to next queued buyer");
+		float back0 = 0.0f, side0 = 0.0f, back1 = 0.0f, side1 = 0.0f;
+		ComputeFactoryQueueWaitOffset(0, back0, side0);
+		ComputeFactoryQueueWaitOffset(1, back1, side1);
+		Check(back0 >= 150.0f && side0 > 0.0f && side1 < 0.0f,
+			"TODO57-9 queue wait offsets stagger left/right outside the bay exit axis");
+	}
+
 	if (failures == 0)
 		std::printf("team economy tests passed\n");
 	return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

@@ -220,6 +220,26 @@ void TestCombatPolish()
 		"brief recoil pause during 0.55..0.73 s window at 900 HU");
 	Expect(!ShouldPauseForLongRangeBurst(900.0f, true, false, 0.80f),
 		"next burst resumes after 0.73 s");
+
+	// TODO 61: 3-zone spread-matched burst control (<350 continuous, 350..750 mid burst, >750 short burst).
+	Expect(!ShouldPauseForCombatBurst(250.0f, true, false, true, 0.50f),
+		"TODO61-1 close range (<350 HU) fires continuous full-auto with zero burst stutter");
+	Expect(!ShouldPauseForCombatBurst(550.0f, true, false, true, 0.30f),
+		"TODO61-2 mid range (550 HU) actively fires during 0..0.36 s high-bloom burst");
+	Expect(ShouldPauseForCombatBurst(550.0f, true, false, true, 0.42f),
+		"TODO61-3 mid range (550 HU) pauses 0.36..0.54 s to reset spread bloom");
+	Expect(!ShouldPauseForCombatBurst(550.0f, true, false, true, 0.58f),
+		"TODO61-4 mid range resumes next burst cleanly after bloom reset");
+	Expect(!ShouldPauseForCombatBurst(950.0f, true, false, true, 0.25f),
+		"TODO61-5 long range (>750 HU) fires crisp 0.30 s burst");
+	Expect(ShouldPauseForCombatBurst(950.0f, true, false, true, 0.38f),
+		"TODO61-6 long range pauses 0.30..0.52 s to reset bloom");
+	Expect(!ShouldPauseForCombatBurst(950.0f, false, false, true, 0.38f),
+		"TODO61-7 semi-auto/burst weapons never pause under automatic burst gate");
+	Expect(ShouldAllowCombatFire(500.0f, 0.905f, 0.95f, 0.0f, false, false),
+		"TODO61-8 relaxed duel fire cone allows immediate shot at dot=0.905 (~25 deg)");
+	Expect(ShouldAllowCombatFire(500.0f, 0.87f, 0.0f, 0.30f, false, false),
+		"TODO61-9 faster 0.28 s safety valve prevents lingering fire-hold align stalls");
 }
 
 void TestWalkFace()

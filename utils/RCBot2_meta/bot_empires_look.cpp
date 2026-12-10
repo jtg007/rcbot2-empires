@@ -273,7 +273,10 @@ void CBotEmpires::faceEmpiresWalkDirection()
 	const bool ownRecent = m_pLastEnemy.get() != nullptr && !m_footCombat.lastEnemyReported && m_fLastSeeEnemy > 0.0f &&
 		now - m_fLastSeeEnemy < EmpiresLookLogic::kLastEnemyHoldSec;
 	const bool engaged = seen && m_footCombat.engaged;
-	in.holdView = m_skirmish.active || m_shaken.active || (engaged && distanceFrom(m_pEnemy.get()) < 900.0f);
+	// TODO 61: Never rip a walking bot's gaze away from an enemy it is actively fighting or
+	// clearly seeing within 1800 HU (previously WalkFace broke FOV after 1.5 s at > 900 HU).
+	in.holdView = m_skirmish.active || m_shaken.active || engaged ||
+		(seen && distanceFrom(m_pEnemy.get()) < 1800.0f);
 	in.fightTarget = engaged || (ownRecent && !seen) || (m_iLookTask == LOOK_HURT_ORIGIN && now < m_fLookSetTime);
 	in.actionTarget = seen || m_iLookTask == LOOK_VECTOR || m_iLookTask == LOOK_EDICT;
 	const float moveYaw = std::atan2(vel.y, vel.x) * EmpiresLookLogic::kRadToDeg;
@@ -339,8 +342,26 @@ bool CBotEmpires::handleCustomLookAtTask(const eLookTask lookTask, const float f
 
 bool CBotEmpires::applyCustomLookAngles(const QAngle& requiredAngles, QAngle& viewAngles)
 {
-	// Etappe 4: Apply mortar & turret-rocket precision aim at the look layer so outgoing
-	// commands already carry the exact ballistic angles before alterOutgoingUserCmd().
+	// Etappe 4 / TODO 65: Apply guided RPG, mortar & turret-rocket precision aim at the look layer so
+	// outgoing commands already carry the exact angles before alterOutgoingUserCmd() (0 view-overridden).
+	if (m_rpg.guideUntil > 0.0f && gpGlobals != nullptr && gpGlobals->curtime < m_rpg.guideUntil)
+	{
+		edict_t* guideTarget = m_rpg.guideTarget.get();
+		if (guideTarget != nullptr && CBotGlobals::entityIsValid(guideTarget) && engine != nullptr)
+		{
+			const int targetIdx = engine->IndexOfEdict(guideTarget);
+			const bool targetIsPlayer = targetIdx > 0 && targetIdx <= gpGlobals->maxClients;
+			const Vector aim = targetIsPlayer
+				? (CBotGlobals::entityOrigin(guideTarget) + Vector(0.0f, 0.0f, 40.0f))
+				: CBotGlobals::worldCenter(guideTarget);
+			QAngle guideAngles;
+			VectorAngles(aim - getEyePosition(), guideAngles);
+			viewAngles.x = EmpiresActionArbitration::NormalizePitchDeg(guideAngles.x);
+			viewAngles.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(guideAngles.y);
+			viewAngles.z = 0.0f;
+			return true;
+		}
+	}
 	if (m_turretAttack.rocketUntil > 0.0f)
 	{
 		viewAngles.x = EmpiresActionArbitration::NormalizePitchDeg(m_turretAttack.rocketAim.x);
@@ -674,7 +695,17 @@ bool CBotEmpires::empiresCombatFireReady(edict_t* pEnemy, CBotWeapon* pWeapon)
 
 	const float now = engine->Time();
 	const Vector eye = getEyePosition();
-	const Vector targetPos = CBotGlobals::entityOrigin(pEnemy) + Vector(0.0f, 0.0f, 36.0f);
+	const int enemyIdx = engine->IndexOfEdict(pEnemy);
+	Vector targetPos = CBotGlobals::entityOrigin(pEnemy) + Vector(0.0f, 0.0f, 36.0f);
+	if (enemyIdx > 0 && enemyIdx <= gpGlobals->maxClients)
+	{
+		const bool enemyDucking = (CClassInterface::getPlayerFlags(pEnemy) & FL_DUCKING) != 0;
+		targetPos = CBotGlobals::entityOrigin(pEnemy) + Vector(0.0f, 0.0f, enemyDucking ? 22.0f : 44.0f);
+	}
+	else if (ICollideable* col = pEnemy->GetCollideable())
+	{
+		targetPos = CBotGlobals::entityOrigin(pEnemy) + (col->OBBMins() + col->OBBMaxs()) * 0.5f;
+	}
 	Vector toEnemy = targetPos - eye;
 	const float dist2D = toEnemy.Length2D();
 	const float dist3D = toEnemy.Length();
@@ -689,7 +720,6 @@ bool CBotEmpires::empiresCombatFireReady(edict_t* pEnemy, CBotWeapon* pWeapon)
 	// Check whether the enemy is facing us (players only; buildings/vehicles count as facing us
 	// so we never delay anti-turret/vehicle fire).
 	float enemyDot = 1.0f;
-	const int enemyIdx = engine->IndexOfEdict(pEnemy);
 	if (enemyIdx > 0 && enemyIdx <= gpGlobals->maxClients && playerinfomanager != nullptr)
 	{
 		IPlayerInfo* info = playerinfomanager->GetPlayerInfo(pEnemy);
@@ -731,11 +761,17 @@ bool CBotEmpires::empiresCombatFireReady(edict_t* pEnemy, CBotWeapon* pWeapon)
 
 	m_look.combatOffTargetSince = -1.0f;
 
-	// Long-range automatic burst cadence (> 750 HU): short recoil pause to improve hit rate.
+	// TODO 61: 3-zone automatic burst cadence matched to Empires weapon bloom/decrement.
 	const bool automatic = pWeapon->mustHoldAttack() && !melee && !pWeapon->isExplosive();
+	const char* wName = pWeapon->getWeaponInfo()->getWeaponName();
+	const bool highBloom = wName != nullptr &&
+		(std::strcmp(wName, "weapon_emp_nf_rifle") == 0 ||
+		 std::strcmp(wName, "weapon_emp_imp_rifle2") == 0 ||
+		 std::strcmp(wName, "weapon_emp_nf_smg3") == 0);
 	if (m_look.combatBurstStart < 0.0f)
 		m_look.combatBurstStart = now;
-	if (EmpiresLookLogic::ShouldPauseForLongRangeBurst(dist2D, automatic, scoped, now - m_look.combatBurstStart))
+	if (EmpiresLookLogic::ShouldPauseForCombatBurst(dist2D, automatic, scoped, highBloom,
+		now - m_look.combatBurstStart))
 		return false;
 
 	return true;

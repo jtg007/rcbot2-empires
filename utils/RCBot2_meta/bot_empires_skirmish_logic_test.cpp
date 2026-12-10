@@ -147,6 +147,50 @@ int main()
 		const SkirmishBandResult rp = ComputeSkirmishBand(in);
 		Expect(Near(rp.nearDist, 180.0f) && Near(rp.farDist, 650.0f),
 			"grenadier sidearm without rockets uses SMG/pistol band");
+
+		// TODO 65: Grenadier fighting infantry with sidearm/shot-pistol even while carrying RPG
+		// keeps sidearm nearDist (does not backpedal to 400 HU).
+		in.hasRocket = true;
+		in.weaponMaxRange = 900.0f;
+		const SkirmishBandResult rsp = ComputeSkirmishBand(in);
+		Expect(Near(rsp.nearDist, 110.0f) && Near(rsp.farDist, 380.0f),
+			"TODO65-1 grenadier shot-pistol vs infantry keeps 110..380 close band");
+		in.weaponMaxRange = 1850.0f;
+		const SkirmishBandResult rp2 = ComputeSkirmishBand(in);
+		Expect(Near(rp2.nearDist, 180.0f) && Near(rp2.farDist, 650.0f),
+			"TODO65-2 grenadier pistol vs infantry keeps 180..650 band");
+
+		// TODO 65: Guided RPG flight duration scales up to 6 s for vehicles and 4 s for buildings.
+		Expect(Near(ComputeRpgGuideDurationSec(500.0f, true), 1.5f),
+			"TODO65-3 close vehicle RPG holds at least 1.5 s");
+		Expect(ComputeRpgGuideDurationSec(3200.0f, true) > 3.2f && ComputeRpgGuideDurationSec(3200.0f, true) < 3.6f,
+			"TODO65-4 3200 HU vehicle RPG guides ~3.4 s instead of old 2.5 s cutoff");
+		Expect(Near(ComputeRpgGuideDurationSec(9000.0f, true), 6.0f),
+			"TODO65-5 long vehicle RPG caps at 6.0 s");
+		Expect(Near(ComputeRpgGuideDurationSec(8000.0f, false), 4.0f),
+			"TODO65-6 static building RPG caps at 4.0 s");
+
+		// TODO 65: Grenadier mortar wait never withholds weapon when mortar is on cooldown/blocked.
+		Expect(ShouldGrenadierWaitForMortar(1500.0f, 700.0f, 4, 2, true, true),
+			"TODO65-7 waits for mortar when usable & ready soon with surplus rockets");
+		Expect(!ShouldGrenadierWaitForMortar(1500.0f, 700.0f, 4, 2, true, false),
+			"TODO65-8 does not return null weapon while mortar is on cooldown/blocked");
+		Expect(!ShouldGrenadierWaitForMortar(1500.0f, 700.0f, 2, 2, true, true),
+			"TODO65-9 does not defer when at rocket reserve");
+
+		// TODO 66 & 67: Sticky draw distance and idle grenade holster checks.
+		Expect(ShouldDrawVehicleGrenadeAtDistance(300.0f) && !ShouldDrawVehicleGrenadeAtDistance(600.0f),
+			"TODO67-1 sticky/stun drawn only within 340 HU, not at 600 HU approach");
+		Expect(IsIdleGrenadeToHolster("weapon_emp_nf_seismic_grenade", false, false, false),
+			"TODO66-1 idle seismic grenade holsters back to primary weapon");
+		Expect(IsIdleGrenadeToHolster("weapon_emp_nf_sticky_Stun_grenade", false, false, false),
+			"TODO66-2 idle NF mixed-case sticky stun grenade holsters");
+		Expect(!IsIdleGrenadeToHolster("weapon_emp_nf_seismic_grenade", true, false, false),
+			"TODO66-3 active seismic throw does not prematurely holster");
+		Expect(!IsIdleGrenadeToHolster("weapon_emp_nf_seismic_grenade", false, true, false),
+			"TODO66-4 inter-throw seismic hold does not holster");
+		Expect(!IsIdleGrenadeToHolster("weapon_emp_nf_smg1", false, false, false),
+			"TODO66-5 normal firearm is never holstered");
 	}
 
 	// 6. Unknown / zero weaponMaxRange falls back cleanly to SMG-class band (1200 HU).
@@ -169,8 +213,8 @@ int main()
 	// 8. Crouch cadence.
 	Expect(ShouldCrouchPause(true, false, 200.0f, 0, 0.1f, 0.99f), "stage1Blocked always crouches");
 	Expect(!ShouldCrouchPause(false, true, 450.0f, 1, 0.35f, 0.01f), "never crouch-pause below 500 HU");
-	Expect(!ShouldCrouchPause(false, true, 600.0f, 1, 0.35f, 0.25f), "500..700 HU caps crouch chance at 0.20");
-	Expect(ShouldCrouchPause(false, true, 600.0f, 1, 0.35f, 0.15f), "500..700 HU pauses below 0.20");
+	Expect(!ShouldCrouchPause(false, true, 600.0f, 1, 0.35f, 0.48f), "500..700 HU caps crouch chance at 0.45");
+	Expect(ShouldCrouchPause(false, true, 600.0f, 1, 0.35f, 0.30f), "500..700 HU pauses below 0.35 (under 0.45 cap)");
 	Expect(ShouldCrouchPause(false, true, 900.0f, 1, 0.35f, 0.30f), ">700 HU uses full sniper crouch chance 0.35");
 	Expect(!ShouldCrouchPause(false, false, 900.0f, 1, 0.35f, 0.05f), "non-strafe mode does not crouch-pause");
 	Expect(!ShouldCrouchPause(false, true, 900.0f, 2, 0.35f, 0.05f), "only phase 1 transitions into crouch-pause");
@@ -486,6 +530,29 @@ int main()
 			Near(ClampInfantryGrenadePitchDeg(kInf), 0.0f) &&
 			Near(ClampInfantryGrenadePitchDeg(-kInf), 0.0f),
 			"Etappe3b-13 non-finite pitch guards cleanly to 0 deg");
+
+		// TODO 61: Real Empires HMG/.50cal crouch classification, fire-first contact cover,
+		// and aggressive corner pursuit vs defensive sight grace.
+		Expect(IsHeavyAutoOrPrecisionRifle("weapon_emp_nf_hmg") &&
+			IsHeavyAutoOrPrecisionRifle("weapon_emp_imp_hmg") &&
+			IsHeavyAutoOrPrecisionRifle("weapon_emp_nf_50cal") &&
+			!IsHeavyAutoOrPrecisionRifle("weapon_emp_nf_rifle") &&
+			!IsHeavyAutoOrPrecisionRifle("weapon_emp_nf_smg1") &&
+			!IsHeavyAutoOrPrecisionRifle(nullptr),
+			"TODO61-SK1 real HMG and NF .50cal classnames activate heavy-auto crouch accuracy");
+		Expect(!ShouldTryContactCoverAfterOpening(true, 0, 0, 600.0f, 300.0f, false, false, false, false),
+			"TODO61-SK2 unpressured fresh contact opens fire first before ducking into cover");
+		Expect(ShouldTryContactCoverAfterOpening(true, 1, 0, 600.0f, 300.0f, false, false, false, false),
+			"TODO61-SK3 after opening exchange (steps==1) contact cover activates cleanly");
+		Expect(ShouldTryContactCoverAfterOpening(true, 0, 0, 600.0f, 300.0f, false, false, true, false) &&
+			ShouldTryContactCoverAfterOpening(true, 0, 0, 600.0f, 300.0f, false, false, false, true),
+			"TODO61-SK4 hurt or outnumbered bot still takes immediate step-0 contact cover");
+		Expect(Near(SkirmishSightGraceEx(true, false, 0.90f, false, false), kSkirmishAggressivePushSightGrace),
+			"TODO61-SK5 healthy unpressured bot pushes corners quickly after 0.70 s sight loss");
+		Expect(Near(SkirmishSightGraceEx(true, false, 0.45f, false, false), kSkirmishDefensiveSightGrace) &&
+			Near(SkirmishSightGraceEx(true, false, 0.95f, true, false), kSkirmishDefensiveSightGrace) &&
+			Near(SkirmishSightGraceEx(true, false, 0.95f, false, true), kSkirmishDefensiveSightGrace),
+			"TODO61-SK6 hurt, outnumbered, or reloading bot keeps 1.60 s defensive sight grace");
 	}
 
 	if (g_failures != 0)

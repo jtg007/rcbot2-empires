@@ -500,6 +500,156 @@ inline bool ShouldApplyRetreatHandbrake(bool retreating, bool parkValid, bool am
 	       std::fabs(sideMove) < 1.0f && std::fabs(forwardSpeed) < 120.0f;
 }
 
+// ---------------------------------------------------------------------------
+// 7. Repair-Pad occupancy queue, lateral wait spot & park-to-pad retry (TODO 62 / TODO 64)
+// ---------------------------------------------------------------------------
+constexpr float kPadOccupancyRadiusHU = 340.0f;
+constexpr float kPadOccupancyReleaseRadiusHU = 520.0f; // TODO 64: hysteresis so exiting tanks clear pad before queue releases
+constexpr float kPadQueueEnterSelfDistHU = 1850.0f;
+constexpr float kPadQueueStaySelfDistHU = 2350.0f;     // TODO 64: 500 HU self-distance hysteresis prevents wait/enter ping-pong
+constexpr float kPadQueueMinHoldSec = 3.5f;            // TODO 64: short minimum wait hold while occupant is still nearby
+constexpr float kPadQueueMaxWaitSec = 45.0f;
+constexpr float kPadParkRetryDelaySec = 12.0f;
+constexpr float kPadParkRetryCooldownSec = 15.0f;
+
+// Strict asymmetric tie-break when two friendly vehicles want the same repair pad:
+// a vehicle already on/entering/exiting the pad always keeps priority; otherwise closer vehicle
+// wins (tie-break by lower entity index) so the second vehicle pulls off laterally to wait.
+inline bool ShouldYieldRepairPadToOther(bool selfOnOrInsidePad, float selfDistToPad, int selfVehIdx,
+                                        bool otherOnOrInsidePad, float otherDistToPad, int otherVehIdx)
+{
+	if (otherVehIdx <= 0 || otherVehIdx == selfVehIdx)
+		return false;
+	if (selfOnOrInsidePad)
+		return false;
+	if (otherOnOrInsidePad)
+		return true;
+	if (otherDistToPad + 40.0f < selfDistToPad)
+		return true;
+	if (std::fabs(otherDistToPad - selfDistToPad) <= 40.0f && otherVehIdx < selfVehIdx)
+		return true;
+	return false;
+}
+
+// TODO 64: Hysteresis for staying in pad-queue-wait once already queued.
+// Prevents 66x/65x wait<->enter ping-pong when the occupant sits near the 340 HU boundary or
+// the waiting tank's lateral staging point lies near the enter-distance threshold.
+inline bool ShouldKeepRepairPadQueueWait(bool currentlyWaiting, bool occupantPresent,
+                                         bool occupantCommitted, float occupantDistToPad,
+                                         float waitElapsedSec)
+{
+	if (!currentlyWaiting)
+		return false;
+	if (waitElapsedSec >= kPadQueueMaxWaitSec)
+		return false;
+	if (!occupantPresent)
+		return false;
+	if (occupantCommitted || occupantDistToPad < kPadOccupancyReleaseRadiusHU)
+		return true;
+	if (waitElapsedSec >= 0.0f && waitElapsedSec < kPadQueueMinHoldSec &&
+	    occupantDistToPad < kPadOccupancyReleaseRadiusHU + 180.0f)
+		return true;
+	return false;
+}
+
+// Computes a staging point off the repair-pad entrance/exit corridor: `backOffset` HU from the pad
+// along the entry axis and `sideSign * lateralOffset` HU sideways so exiting tanks roll straight off.
+inline void ComputePadLateralWaitPoint(float padX, float padY, float entryX, float entryY,
+                                       float sideSign, float backOffset, float lateralOffset,
+                                       float& outX, float& outY)
+{
+	float ax = entryX - padX;
+	float ay = entryY - padY;
+	const float len = std::sqrt(ax * ax + ay * ay);
+	if (len > 1.0f)
+	{
+		ax /= len;
+		ay /= len;
+	}
+	else
+	{
+		ax = 1.0f;
+		ay = 0.0f;
+	}
+	const float s = (sideSign >= 0.0f) ? 1.0f : -1.0f;
+	const float px = -ay * s;
+	const float py = ax * s;
+	outX = padX + ax * backOffset + px * lateralOffset;
+	outY = padY + ay * backOffset + py * lateralOffset;
+}
+
+// When a damaged tank fell back to homePark/parkValid because a pad was skipped, and no engineer
+// has claimed or repaired it for >= 12 s, allow retrying the pad once per 15 s instead of sitting idle.
+inline bool ShouldRetrySkippedPadFromPark(bool hasAnyOwnFinishedPad, bool engineerClaimed,
+                                          float now, float parkSince, float lastActiveRepairAt,
+                                          float lastPadRetryAt)
+{
+	if (!hasAnyOwnFinishedPad || engineerClaimed)
+		return false;
+	if (lastPadRetryAt > 0.0f && now >= lastPadRetryAt && (now - lastPadRetryAt) < kPadParkRetryCooldownSec)
+		return false;
+	const float waitRef = (lastActiveRepairAt > parkSince) ? lastActiveRepairAt : parkSince;
+	return waitRef > 0.0f && now >= waitRef && (now - waitRef) >= kPadParkRetryDelaySec;
+}
+
+// Playtest 10.12.: Proactive APC armor-flee when alone near an enemy combat tank (LT/AFV/MT/HT/Arty).
+// Previously, APCs only fled after losing >= 10% total HP+armor within 5 s AND any lone infantryman
+// within 1500 HU cancelled flee; undamaged APCs also immediately aborted retreat on `hull >= 95%`.
+constexpr float kApcArmorFleeVisibleDistHU = 2400.0f;
+constexpr float kApcArmorFleeKnownDistHU = 1700.0f;
+constexpr float kApcArmorFleeFriendlyTankCoverDistHU = 2200.0f;
+constexpr float kApcArmorFleeFriendlyAtInfantryDistHU = 1000.0f;
+constexpr float kApcArmorFleeHoldSec = 18.0f;
+constexpr float kApcArmorFleeMinRunSec = 6.0f;
+constexpr float kApcArmorFleeSafeDistHU = 3200.0f;
+
+inline bool IsCombatArmorChassis(int chassis)
+{
+	return (chassis >= 2 && chassis <= 5) || (chassis >= 10 && chassis <= 13);
+}
+
+struct ApcArmorFleeInput
+{
+	bool isSpawnApc = false;
+	bool canDamageArmour = false;
+	bool nearestEnemyArmorKnown = false;
+	bool nearestEnemyArmorVisible = false;
+	float nearestEnemyArmorDist = 1.0e9f;
+	int friendlyCombatTanksNear = 0;
+	int friendlyAtInfantryNear = 0;
+};
+
+inline bool ShouldApcFleeEnemyArmor(const ApcArmorFleeInput& in)
+{
+	if (!in.isSpawnApc || in.canDamageArmour || !in.nearestEnemyArmorKnown)
+		return false;
+	if (in.friendlyCombatTanksNear > 0 || in.friendlyAtInfantryNear >= 2)
+		return false;
+	const float triggerDist = in.nearestEnemyArmorVisible
+		? kApcArmorFleeVisibleDistHU
+		: kApcArmorFleeKnownDistHU;
+	return in.nearestEnemyArmorDist <= triggerDist;
+}
+
+// While an undamaged APC is executing an armor-flee retreat (now < fleeUntil), hold retreat
+// until it has run at least kApcArmorFleeMinRunSec AND escaped past kApcArmorFleeSafeDistHU
+// (or arrived at a safe friendly pad/home base, or friendly combat armor took over cover).
+inline bool ShouldHoldApcArmorFlee(float now, float fleeStart, float fleeUntil,
+                                   bool enemyStillClose, int friendlyCombatTanksNear,
+                                   bool arrivedAtSafeBaseOrPad)
+{
+	if (fleeUntil <= 0.0f || now >= fleeUntil)
+		return false;
+	if (arrivedAtSafeBaseOrPad)
+		return false;
+	const float elapsed = now - fleeStart;
+	if (elapsed < kApcArmorFleeMinRunSec)
+		return true;
+	if (friendlyCombatTanksNear > 0)
+		return false;
+	return enemyStillClose;
+}
+
 } // namespace EmpiresVehicleRetreat
 
 #endif // BOT_EMPIRES_VEHICLE_RETREAT_H

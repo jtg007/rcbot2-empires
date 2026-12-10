@@ -263,10 +263,13 @@ bool CBotEmpires::handleEmpiresSkirmish()
 	const bool seen = enemy != nullptr && hasSomeConditions(CONDITION_SEE_CUR_ENEMY) &&
 		!hasSomeConditions(CONDITION_ENEMY_DEAD) && CBotGlobals::entityIsValid(enemy) &&
 		CBotGlobals::entityIsAlive(enemy) && isEnemy(enemy, false) && isVisible(enemy);
-	// Sight flickers for a moment during every side-step (run 20261123-130203: fights ended after
-	// 0.4-1.5 s with enemy-lost). Keep the fight movement for a short grace while he is alive.
-	const float sightGrace = EmpiresSkirmishLogic::SkirmishSightGrace(
-		rcbot_empires_skirmish_continuity.GetBool(), m_skirmish.pausedOrder);
+	// Sight flickers for a moment during every side-step; healthy unpressured bots hand off to
+	// corner pursuit after 0.70 s instead of strafing 2.5 s in front of an empty wall (TODO 61).
+	const bool reloadCheck = getCurrentWeapon() != nullptr && getCurrentWeapon()->getWeaponEntity() != nullptr &&
+		([&]() { bool r = false; return readEmpiresEntityBoolProperty(getCurrentWeapon()->getWeaponEntity(), "m_bInReload", r) && r; })();
+	const float sightGrace = EmpiresSkirmishLogic::SkirmishSightGraceEx(
+		rcbot_empires_skirmish_continuity.GetBool(), m_skirmish.pausedOrder,
+		getHealthPercent(), m_skirmish.enemies > m_skirmish.allies + 1, reloadCheck);
 	if (seen)
 		m_skirmish.lastSeen = now;
 	else if (m_skirmish.active && (now - m_skirmish.lastSeen < sightGrace ||
@@ -750,9 +753,7 @@ bool CBotEmpires::handleEmpiresSkirmish()
 			weapon->getWeaponInfo()->getWeaponName() : nullptr;
 		const bool rifleCrouchEnable = rcbot_empires_rifle_crouch_fire.GetBool();
 		const bool isRifleman = (classId == EMP_CLASS_RIFLEMAN);
-		const bool isLmg = heldWepName != nullptr &&
-			(std::strcmp(heldWepName, "emp_nf_50cal") == 0 ||
-			 std::strcmp(heldWepName, "emp_imp_hmachinegun") == 0);
+		const bool isLmg = EmpiresSkirmishLogic::IsHeavyAutoOrPrecisionRifle(heldWepName);
 		const float effCrouchChance = (rifleCrouchEnable && isRifleman)
 			? (std::max)(band.crouchChance, isLmg ? 0.85f : 0.65f)
 			: band.crouchChance;
@@ -812,9 +813,9 @@ bool CBotEmpires::handleEmpiresSkirmish()
 			((reloading && !breacherDelayReloadCover) || hurtBadly || outnumbered) &&
 			rcbot_empires_fight_cover.GetBool();
 		const bool initialCover = !pause && !tacticalCover && rcbot_empires_fight_cover.GetBool() &&
-			EmpiresSkirmishLogic::ShouldTryInitialContactCover(rcbot_empires_skirmish_contact_cover.GetBool(),
+			EmpiresSkirmishLogic::ShouldTryContactCoverAfterOpening(rcbot_empires_skirmish_contact_cover.GetBool(),
 				m_skirmish.steps, m_skirmish.covers, dist, nearDist, rocketStandoff,
-				now < m_skirmish.contactCoverCooldownUntil);
+				now < m_skirmish.contactCoverCooldownUntil, recentlyHurt(2.0f), outnumbered);
 		if ((tacticalCover || initialCover) && findEmpiresSkirmishCover(origin, enemy, toEnemy, target) &&
 			stepWithinLeash(target))
 		{
@@ -930,9 +931,7 @@ bool CBotEmpires::handleEmpiresSkirmish()
 		const CBotWeapon* curWep = getCurrentWeapon();
 		const char* curWepName = (curWep != nullptr && curWep->getWeaponInfo() != nullptr) ?
 			curWep->getWeaponInfo()->getWeaponName() : nullptr;
-		const bool curIsLmg = curWepName != nullptr &&
-			(std::strcmp(curWepName, "emp_nf_50cal") == 0 ||
-			 std::strcmp(curWepName, "emp_imp_hmachinegun") == 0);
+		const bool curIsLmg = EmpiresSkirmishLogic::IsHeavyAutoOrPrecisionRifle(curWepName);
 		const bool crouchForRifle = EmpiresSkirmishLogic::ShouldRifleCrouchFire(
 			rcbot_empires_rifle_crouch_fire.GetBool(), classId, curIsLmg, dist, true, false);
 		if (((m_skirmish.phase == 2 && dist > kCrouchRange) || crouchForRifle) && m_pButtons != nullptr)
@@ -1385,6 +1384,8 @@ void CBotEmpires::trackEmpiresRocketShot(float now)
 	if (fired && rcbot_empires_rpg_guide.GetBool())
 	{
 		edict_t* target = m_pEnemy.get();
+		if (target == nullptr || !CBotGlobals::entityIsValid(target))
+			target = m_turretAttack.rocketTarget.get();
 		if (target != nullptr && CBotGlobals::entityIsValid(target))
 		{
 			// If the enemy is a seated driver, lock onto the vehicle itself so guidance tracks the
@@ -1397,9 +1398,16 @@ void CBotEmpires::trackEmpiresRocketShot(float now)
 				if (vehEdict != nullptr && !vehEdict->IsFree() && EmpiresVehicleAlive(this, vehEdict))
 					target = vehEdict;
 			}
-			// Rocket speed 2000 (rpg-rocket.md); a little margin for the turn-in, at most 2.5 s.
+			// TODO 65: Scale guided RPG flight-hold with target distance & closing speed (up to 6 s
+			// for moving vehicles) so long/retreating shots stay guided until impact.
+			const char* tCls = target->GetClassName();
+			const bool targetIsVehicle = tCls != nullptr &&
+				(std::strcmp(tCls, "emp_vehicle") == 0 ||
+				 std::strcmp(tCls, "emp_nf_commander") == 0 ||
+				 std::strcmp(tCls, "emp_imp_commander") == 0);
 			const float dist = (CBotGlobals::entityOrigin(target) - getOrigin()).Length();
-			m_rpg.guideUntil = now + (std::min)(2.5f, dist / 2000.0f + 0.4f);
+			const float holdSec = EmpiresSkirmishLogic::ComputeRpgGuideDurationSec(dist, targetIsVehicle);
+			m_rpg.guideUntil = now + holdSec;
 			m_rpg.guideTarget = target;
 			RCBOT_DIAG("[RCBOT2] rpg-guide start userid=%d target=%d dist=%.0f hold=%.1f\n", engine->GetPlayerUserId(m_pEdict),
 				engine->IndexOfEdict(target), dist, m_rpg.guideUntil - now);
@@ -1408,6 +1416,8 @@ void CBotEmpires::trackEmpiresRocketShot(float now)
 	if (!fired || m_rpg.shotVehicle > 0)
 		return;
 	edict_t* enemy = m_pEnemy.get();
+	if (enemy == nullptr || !CBotGlobals::entityIsValid(enemy))
+		enemy = m_turretAttack.rocketTarget.get();
 	if (enemy == nullptr || !CBotGlobals::entityIsValid(enemy))
 		return;
 	const int enemyIndex = engine->IndexOfEdict(enemy);
@@ -1420,14 +1430,14 @@ void CBotEmpires::trackEmpiresRocketShot(float now)
 	float before = 0.0f;
 	if (v == nullptr || !EmpiresVehicleDamageTotal(v, before))
 		return;
-	// Beyond the RPG range (3200) the drop is no aimed shot at it (respawn, weapon swap).
+	// Beyond the RPG range (3500) the drop is no aimed shot at it (respawn, weapon swap).
 	const float dist = (CBotGlobals::entityOrigin(v) - getOrigin()).Length2D();
 	if (dist > 3500.0f)
 		return;
 	m_rpg.shotVehicle = vehicle;
 	m_rpg.shotBefore = before;
 	m_rpg.shotDist = dist;
-	m_rpg.shotCheck = now + 3.0f;
+	m_rpg.shotCheck = now + (std::max)(3.0f, EmpiresSkirmishLogic::ComputeRpgGuideDurationSec(dist, true) + 0.4f);
 }
 
 bool CBotEmpires::empiresHasRocket() const
@@ -1830,33 +1840,62 @@ void CBotEmpires::beforePlayerCommand()
 			return;
 		}
 	}
-	if (m_rpg.guideUntil <= 0.0f)
-		return;
-	edict_t* target = m_rpg.guideTarget.get();
-	CBotWeapon* w = getCurrentWeapon();
-	const bool rpgInHand = w != nullptr && (w->getID() == 13 || w->getID() == 27);
-	const int index = target != nullptr ? engine->IndexOfEdict(target) : -1;
-	const bool player = index > 0 && index <= gpGlobals->maxClients;
-	const bool targetOk = target != nullptr && CBotGlobals::entityIsValid(target) &&
-		(player ? CBotGlobals::entityIsAlive(target) :
-			(EmpiresVehicleAlive(this, target) || CBotGlobals::entityIsAlive(target)));
-	if (now >= m_rpg.guideUntil || !isAlive() || !rpgInHand || !targetOk)
+	if (m_rpg.guideUntil > 0.0f)
 	{
-		RCBOT_DIAG("[RCBOT2] rpg-guide end userid=%d reason=%s\n", engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
-			now >= m_rpg.guideUntil ? "time" : (!isAlive() ? "dead" : (!rpgInHand ? "weapon" : "target")));
-		m_rpg.guideUntil = 0.0f;
-		m_rpg.guideTarget = nullptr;
+		edict_t* target = m_rpg.guideTarget.get();
+		CBotWeapon* w = getCurrentWeapon();
+		const bool rpgInHand = w != nullptr && (w->getID() == 13 || w->getID() == 27);
+		const int index = target != nullptr ? engine->IndexOfEdict(target) : -1;
+		const bool player = index > 0 && index <= gpGlobals->maxClients;
+		const bool targetOk = target != nullptr && CBotGlobals::entityIsValid(target) &&
+			(player ? CBotGlobals::entityIsAlive(target) :
+				(EmpiresVehicleAlive(this, target) || CBotGlobals::entityIsAlive(target)));
+		if (now >= m_rpg.guideUntil || !isAlive() || !rpgInHand || !targetOk)
+		{
+			RCBOT_DIAG("[RCBOT2] rpg-guide end userid=%d reason=%s\n", engine != nullptr ? engine->GetPlayerUserId(m_pEdict) : -1,
+				now >= m_rpg.guideUntil ? "time" : (!isAlive() ? "dead" : (!rpgInHand ? "weapon" : "target")));
+			m_rpg.guideUntil = 0.0f;
+			m_rpg.guideTarget = nullptr;
+		}
+		else
+		{
+			const Vector aim = player
+				? (CBotGlobals::entityOrigin(target) + Vector(0.0f, 0.0f, 40.0f))
+				: CBotGlobals::worldCenter(target);
+			QAngle angles;
+			VectorAngles(aim - getEyePosition(), angles);
+			angles.x = EmpiresActionArbitration::NormalizePitchDeg(angles.x);
+			angles.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(angles.y);
+			angles.z = 0.0f;
+			m_vViewAngles = angles;
+			// TODO 65: Keep turret/building RPG aim synced with live beam-rider guidance so
+			// alterOutgoingUserCmd() never overwrites live tracking back to stale launch angles.
+			if (m_turretAttack.rocketUntil > 0.0f)
+			{
+				m_turretAttack.rocketAim = angles;
+				m_fForwardSpeed = m_fSideSpeed = m_fUpSpeed = 0.0f;
+			}
+			m_iButtons |= IN_ATTACK;
+			m_iSelectWeapon = 0;
+			return;
+		}
+	}
+	// TODO 65: Apply stationary rocket/mortar precision aim before CBot::runPlayerMove() builds
+	// cmd so outgoing commands carry exact angles prior to alterOutgoingUserCmd() (0 view-overridden).
+	if (m_turretAttack.rocketUntil > 0.0f && isAlive())
+	{
+		m_vViewAngles.x = EmpiresActionArbitration::NormalizePitchDeg(m_turretAttack.rocketAim.x);
+		m_vViewAngles.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(m_turretAttack.rocketAim.y);
+		m_vViewAngles.z = 0.0f;
+		m_fForwardSpeed = m_fSideSpeed = m_fUpSpeed = 0.0f;
 		return;
 	}
-	const Vector aim = player
-		? (CBotGlobals::entityOrigin(target) + Vector(0.0f, 0.0f, 40.0f))
-		: CBotGlobals::worldCenter(target);
-	QAngle angles;
-	VectorAngles(aim - getEyePosition(), angles);
-	angles.x = EmpiresActionArbitration::NormalizePitchDeg(angles.x);
-	angles.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(angles.y);
-	angles.z = 0.0f;
-	m_vViewAngles = angles;
-	m_iButtons |= IN_ATTACK;
-	m_iSelectWeapon = 0;
+	if (isEmpiresMortarActionActive() && m_mortar.aimRequested && m_mortar.aimComputed && isAlive())
+	{
+		m_vViewAngles.x = EmpiresActionArbitration::NormalizePitchDeg(m_mortar.aimAngles.x);
+		m_vViewAngles.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(m_mortar.aimAngles.y);
+		m_vViewAngles.z = 0.0f;
+		m_fForwardSpeed = m_fSideSpeed = m_fUpSpeed = 0.0f;
+		return;
+	}
 }

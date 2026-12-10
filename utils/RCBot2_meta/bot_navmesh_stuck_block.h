@@ -501,6 +501,42 @@ struct ObservedInfantryEdgeRegistry
 	}
 };
 
+// TODO 54: Ramp / walkable incline navigation safety.
+// Source Engine treats surfaces with normalZ >= 0.70 (sv_walkable_normal) as walkable floors/ramps.
+// A horizontal stuck-trace sweeping into an ascending ramp floor MUST NOT classify it as a solid
+// wall, and steep-curb box blocks on ramps or during ally jostling MUST NOT permanently seal a ramp.
+constexpr float kWalkableSlopeNormalZ = 0.70f;
+constexpr float kRampSteepBlockSeconds = 30.0f;
+constexpr float kRampAllyConflictRadius = 72.0f;
+
+inline bool IsWalkableRampSurface(float normalZ)
+{
+	return normalZ >= kWalkableSlopeNormalZ;
+}
+
+inline bool IsWalkableRampIncline(float botZ, float targetZ, float dist2D)
+{
+	if (dist2D < 12.0f)
+		return false;
+	const float dz = std::fabs(targetZ - botZ);
+	if (dz < 10.0f)
+		return false;
+	return (dz / dist2D) <= 1.05f;
+}
+
+inline bool ShouldSuppressSteepBlockForRampOrAlly(bool allyConflictNear, bool onWalkableRampIncline,
+	int repeatHitsAtSpot)
+{
+	if (allyConflictNear)
+		return true;
+	return onWalkableRampIncline && repeatHitsAtSpot < 2;
+}
+
+inline float SteepBlockDurationSeconds(bool onWalkableRampIncline)
+{
+	return onWalkableRampIncline ? kRampSteepBlockSeconds : 0.0f;
+}
+
 } // namespace RCBotNavStuckBlock
 
 #endif // BOT_NAVMESH_STUCK_BLOCK_H

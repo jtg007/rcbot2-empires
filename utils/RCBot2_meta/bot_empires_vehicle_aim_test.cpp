@@ -874,6 +874,100 @@ int main()
 		}
 	}
 
+	// TODO 58 & TODO 59: Cross-group infantry targeting, immediate runover without anti-inf MG,
+	// and ignoring unmanned enemy vehicles unless blocking or human-ordered.
+	{
+		// Missile tank starts in Group 1 (activeMgLeft=false), MG sits in Group 2 (anyAntiInfMgLeft=true).
+		Expect(CanTargetInfantryFromVehicle(true, false, true, true, true, true, false, false, false),
+			"TODO58-1 missile tank in Group 1 still acquires infantry because MG exists in Group 2");
+		// Tank with only cannon (no MG at all) still acquires infantry for cannon splash / runover.
+		Expect(CanTargetInfantryFromVehicle(true, false, false, false, true, true, false, false, false),
+			"TODO58-2 cannon-only tank still acquires infantry for cannon-inf splash");
+		// Empty unarmed tank with runOverEnabled still acquires infantry to ram, except CV.
+		Expect(CanTargetInfantryFromVehicle(true, false, false, false, false, false, false, true, false),
+			"TODO58-3 unarmed combat vehicle with runOverEnabled acquires infantry to ram");
+		Expect(!CanTargetInfantryFromVehicle(true, false, false, false, false, false, false, true, true),
+			"TODO58-4 unarmed CV does not hunt infantry for runover");
+
+		// Immediate runover triggers without waiting 2 s when no anti-inf MG is available.
+		Expect(ShouldRunOverInfantryNow(false, false, true, false, true, 180.0f),
+			"TODO58-5 no anti-inf MG inside cannon self-splash dead-zone (<260 HU) triggers immediate runover");
+		Expect(!ShouldRunOverInfantryNow(false, false, true, false, true, 500.0f),
+			"TODO58-6 no anti-inf MG with cannon at 500 HU shoots cannon splash first");
+		Expect(ShouldRunOverInfantryNow(false, false, true, false, false, 500.0f),
+			"TODO58-7 no anti-inf MG and no cannon left at 500 HU triggers immediate runover");
+		Expect(!ShouldRunOverInfantryNow(false, false, true, true, true, 180.0f),
+			"TODO58-8 tank with working anti-inf MG does not prematurely ram before noDamage/belowGun");
+
+		// TODO 59: Ignore unmanned enemy vehicles (including unmanned APCs) unless blocking or ordered.
+		Expect(ShouldTargetUnmannedEnemyVehicle(true, false, false, false, false, false),
+			"TODO59-1 enemy CV is always targeted even if unmanned");
+		Expect(ShouldTargetUnmannedEnemyVehicle(false, true, false, false, false, false),
+			"TODO59-2 manned enemy vehicle is always targeted");
+		Expect(!ShouldTargetUnmannedEnemyVehicle(false, false, false, false, false, false),
+			"TODO59-3 unmanned enemy vehicle/APC in open field is ignored");
+		Expect(ShouldTargetUnmannedEnemyVehicle(false, false, true, false, false, false),
+			"TODO59-4 unmanned enemy vehicle explicitly ordered by human commander is targeted");
+		Expect(ShouldTargetUnmannedEnemyVehicle(false, false, false, true, false, false),
+			"TODO59-5 unmanned enemy vehicle blocking own progress is targeted");
+		Expect(ShouldTargetUnmannedEnemyVehicle(false, false, false, false, true, false),
+			"TODO59-6 unmanned enemy vehicle blocking base/VF/pad entrance is targeted");
+		Expect(ShouldTargetUnmannedEnemyVehicle(false, false, false, false, false, true),
+			"TODO59-7 unmanned enemy vehicle blocking active route is targeted");
+	}
+
+	// TODO 68 & TODO 69: Armed vehicle infantry scan limits (1650 HU, dz 450 HU) and
+	// reloading-missile classification (no false no-armour-weapon while heavyLeft=true).
+	{
+		float maxRange = 0.0f, maxDz = 0.0f;
+		VehicleInfantryScanLimits(true, false, maxRange, maxDz);
+		Expect(Near(maxRange, 1650.0f) && Near(maxDz, 450.0f),
+			"TODO68-1 MG-armed tank scans visible infantry to 1650 HU and dz 450 HU ahead of refineries");
+		VehicleInfantryScanLimits(false, true, maxRange, maxDz);
+		Expect(Near(maxRange, 1650.0f) && Near(maxDz, 450.0f),
+			"TODO68-2 cannon-only tank also scans visible infantry to 1650 HU and dz 450 HU");
+		VehicleInfantryScanLimits(false, false, maxRange, maxDz);
+		Expect(Near(maxRange, 900.0f) && Near(maxDz, 160.0f),
+			"TODO68-3 unarmed runover-only vehicle keeps 900 HU and 160 HU vertical cap");
+
+		const char* why = nullptr;
+		Expect(SelectArmourWeaponButton(1, true, 712.0f, why) == 1 && std::strcmp(why, "armour") == 0,
+			"TODO69-1 loaded armour weapon fires and reports armour");
+		Expect(SelectArmourWeaponButton(0, true, 712.0f, why) == 0 && std::strcmp(why, "reloading") == 0,
+			"TODO69-2 empty clip with reserve missile (0/1 -> heavyLeft=true) reports reloading, not no-armour-weapon");
+		Expect(SelectArmourWeaponButton(0, false, 712.0f, why) == 0 && std::strcmp(why, "no-armour-weapon") == 0,
+			"TODO69-3 truly out-of-ammo tank reports no-armour-weapon");
+		Expect(SelectArmourWeaponButton(1, true, 4500.0f, why) == 0 && std::strcmp(why, "too-far") == 0,
+			"TODO69-4 beyond 4200 HU reports too-far");
+	}
+
+	// TODO 74 (Wave 3A): Tank target-priority & strategic push answer to upgraded enemy MG/ML turrets.
+	{
+		const float refScore = BuildingTargetScoreOffset("emp_building_refinery", 1, false, false, false);
+		const float lv1Mg = BuildingTargetScoreOffset("emp_building_mgturret", 1, false, false, false);
+		const float lv2Mg = BuildingTargetScoreOffset("emp_building_nf_mgturret", 2, false, false, false);
+		const float lv3Mg = BuildingTargetScoreOffset("emp_building_imp_mgturret", 3, false, false, false);
+		const float lv3MgThreat = BuildingTargetScoreOffset("emp_building_imp_mgturret", 3, false, false, true);
+		const float lv3Ml = BuildingTargetScoreOffset("emp_building_mlturret", 3, false, false, false);
+		const float ordered = BuildingTargetScoreOffset("emp_building_refinery", 1, true, false, false);
+		Expect(ordered < lv3MgThreat && lv3MgThreat < lv3Mg && lv3Mg < lv2Mg && lv2Mg < lv1Mg && lv1Mg < refScore,
+			"TODO74-V1 tanks prioritize ordered targets > team-threat Lv3 MG > Lv3 MG > Lv2 MG > Lv1 MG > refinery");
+		Expect(lv3Ml < lv2Mg, "TODO74-V2 Lv3 ML turret has high anti-tank threat priority");
+
+		float bonus = 0.0f;
+		Expect(ShouldTankPushEnemyMgTurret(3, 5000.0f, true, false, true, bonus) && bonus >= 1400.0f,
+			"TODO74-V3 armed combat tank pushes active team-threat Lv3 MG turret up to 5500 HU");
+		Expect(ShouldTankPushEnemyMgTurret(2, 4200.0f, false, false, true, bonus) && bonus >= 600.0f,
+			"TODO74-V4 armed combat tank pushes known Lv2 MG turret up to 4500 HU");
+		Expect(!ShouldTankPushEnemyMgTurret(3, 3000.0f, true, true, true, bonus),
+			"TODO74-V5 Spawn-APC does not abandon cover-park to push enemy turrets");
+		Expect(!ShouldTankPushEnemyMgTurret(3, 3000.0f, true, false, false, bonus),
+			"TODO74-V6 vehicle without armour ammo does not push enemy turrets");
+		Expect(!ShouldTankPushEnemyMgTurret(1, 2000.0f, false, false, true, bonus) &&
+			ShouldTankPushEnemyMgTurret(1, 2500.0f, true, false, true, bonus),
+			"TODO74-V7 Lv1 MG turret pushed only when actively threatening team within 3200 HU");
+	}
+
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "%d failure(s)\n", g_failures);

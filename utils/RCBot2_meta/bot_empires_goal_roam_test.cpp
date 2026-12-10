@@ -172,6 +172,74 @@ int main()
 			"does not reassign when director entity is invalid/avoided");
 	}
 
+	// TODO 71 (Wave 2): Bunker-flag discipline (scout-hide disabled < 400 HU, flag capturer < 500 HU
+	// protected from distant refinery alerts unless BASE_SIEGE).
+	{
+		Expect(ShouldAllowScoutHide(true, false, false),
+			"TODO71-1 scout-hide allowed in cover far from uncaptured flag");
+		Expect(!ShouldAllowScoutHide(true, false, true),
+			"TODO71-2 scout-hide disabled within < 400 HU of uncaptured enemy/neutral flag");
+		Expect(!ShouldAllowScoutHide(true, true, false),
+			"TODO71-3 scout-hide disabled with close enemy in sight");
+		Expect(ShouldProtectFlagCapturerFromAlert(true, false, true, 5200.0f),
+			"TODO71-4 bot at/in enemy flag (< 500 HU) ignores distant refinery alert (> 1500 HU)");
+		Expect(!ShouldProtectFlagCapturerFromAlert(true, true, true, 5200.0f),
+			"TODO71-5 BASE_SIEGE still overrides flag capturer protection");
+		Expect(!ShouldProtectFlagCapturerFromAlert(true, false, true, 1200.0f),
+			"TODO71-6 nearby refinery alert (<= 1500 HU) is not suppressed");
+		Expect(!ShouldProtectFlagCapturerFromAlert(true, false, false, 5200.0f),
+			"TODO71-7 non-refinery core alert is not suppressed");
+	}
+
+	// TODO 72 (Wave 2): Goal-hold resume memory after brief tactical interruptions (hurt-cover/revive/heal).
+	{
+		Expect(IsTransientGoalDropReason("hurt-cover") && IsTransientGoalDropReason("revive") &&
+			IsTransientGoalDropReason("heal") && IsTransientGoalDropReason("skirmish"),
+			"TODO72-1 transient tactical drop reasons trigger goal resume memory");
+		Expect(!IsTransientGoalDropReason("died") && !IsTransientGoalDropReason("captured-by-team") &&
+			!IsTransientGoalDropReason("entity-gone"),
+			"TODO72-2 terminal drop reasons do not save stale resume memory");
+		Expect(ShouldResumeInterruptedGoal(169, 1, 110.0f, 120.0f, true, false),
+			"TODO72-3 resumes valid saved objective within 20 s memory window");
+		Expect(!ShouldResumeInterruptedGoal(169, 1, 125.0f, 120.0f, true, false),
+			"TODO72-4 expired resume memory is ignored");
+		Expect(!ShouldResumeInterruptedGoal(169, 1, 110.0f, 120.0f, false, false),
+			"TODO72-5 invalid/captured saved objective is not resumed");
+		Expect(!ShouldResumeInterruptedGoal(169, 1, 110.0f, 120.0f, true, true),
+			"TODO72-6 urgent defense/repair override takes priority over saved resume goal");
+	}
+
+	// Playtest 10.12.: 1-flag defend-share cap + lane-scoped engineer roam repair.
+	{
+		// On a 1-flag map (owned=1, total=1), passive defend share is capped to <= 30% of unassigned bots.
+		int passiveDefenders = 0;
+		for (int rank = 0; rank < 10; ++rank)
+		{
+			if (ShouldBotDefendOwnedFlag(false, false, false, true, 5000.0f, 1, 1, rank, 10))
+				++passiveDefenders;
+		}
+		Expect(passiveDefenders <= 3 && passiveDefenders >= 2,
+			"PT1012-1 1-flag map caps passive flag defenders to <= 30% instead of 100%");
+		Expect(!ShouldBotDefendOwnedFlag(false, false, true, false, 5000.0f, 1, 1, 0, 10),
+			"PT1012-2 bot with other active TeamDirector goal never gets hijacked by passive flag defend");
+		Expect(!ShouldBotDefendOwnedFlag(false, true, false, true, 9000.0f, 1, 1, 0, 10),
+			"PT1012-3 field engineer > 2000 HU away does not walk cross-map for passive flag defend");
+		Expect(ShouldBotDefendOwnedFlag(true, false, true, true, 6000.0f, 1, 1, 5, 10),
+			"PT1012-4 active capture alarm still alerts same-flank defenders");
+		Expect(!ShouldBotDefendOwnedFlag(true, false, true, false, 9000.0f, 1, 1, 5, 10),
+			"PT1012-5 active capture alarm does not pull opposite-flank squad from 9000 HU");
+
+		// Engineer roam repair keeps lane engineers on their own sector/flank.
+		Expect(ShouldEngineerRoamRepairBuilding(true, 1, 1, 8000.0f, false, 9000.0f, 5000.0f),
+			"PT1012-6 lane engineer repairs buildings on its own flank");
+		Expect(!ShouldEngineerRoamRepairBuilding(true, 1, 2, 13700.0f, false, 14000.0f, 6000.0f),
+			"PT1012-7 lane engineer skips 13,700 HU opposite-flank turret repair");
+		Expect(ShouldEngineerRoamRepairBuilding(true, 1, 2, 2800.0f, false, 8000.0f, 7000.0f),
+			"PT1012-8 lane engineer still repairs close nearby buildings <= 4000 HU");
+		Expect(ShouldEngineerRoamRepairBuilding(false, 0, 2, 13700.0f, false, 14000.0f, 6000.0f),
+			"PT1012-9 unassigned engineer keeps full map repair coverage");
+	}
+
 	if (g_failures == 0)
 		std::printf("goal roam tests: PASS\n");
 	return g_failures == 0 ? 0 : 1;

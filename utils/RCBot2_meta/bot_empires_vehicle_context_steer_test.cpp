@@ -260,6 +260,15 @@ void TestRepairPadApproachAndRampClimb()
 		"high-speed aligned approach toward pad flips padInside");
 	Expect(PadEntryAligned(500.0f, 60.0f, 0.0f, 0.0f, 500.0f, 0.0f, 90.0f, 40.0f, true),
 		"slow/stopped vehicle at entry may flip padInside and pivot on open ground");
+	// Regression guard for 95..140 HU deadzone (Crossroads 182822: origin (818,-12418) vs entry (681,-12403)):
+	// kPadEntryArriveRadiusHU must stay < 95 HU so any slowed tank inside arrive is guaranteed PadEntryAligned.
+	Expect(kPadEntryArriveRadiusHU < 95.0f, "kPadEntryArriveRadiusHU strictly inside 95 HU lateral capture box");
+	for (int deg = -180; deg < 180; deg += 45)
+	{
+		Expect(PadEntryAligned(681.0f + 60.0f, -12403.0f, 688.0f, -11212.0f, 681.0f, -12403.0f,
+			static_cast<float>(deg), 40.0f, true),
+			"any slowed tank inside kPadEntryArriveRadiusHU flips padInside=true without deadlocking");
+	}
 	Expect(!PadInsideStillAligned(600.0f, 180.0f),
 		"overshoot > 150 HU lateral before ramp resets padInside");
 	Expect(PadInsideStillAligned(300.0f, 180.0f),
@@ -482,15 +491,32 @@ void TestCurvedArcsPurePursuitAndThrottleCrawl()
 		Near(clamped.y, 0.0f, 1.0f) && Near(clamped.x, 250.0f, 2.0f),
 		"TODO48-13 stopIdx clamps lookahead before tight gate anchor");
 
-	// TODO 48 Stage 3: Throttle-vs-actual-speed slope-crawl watch (emp_coast u34 regression).
+	// TODO 48 Stage 3 + TODO 55: Hardened throttle-vs-actual-speed slope-crawl watch (2.6 s, < 55 HU/s, < 45 deg).
 	ThrottleCrawlWatch cw;
 	Expect(!cw.update(true, 1.0f, 0.0f, 0.0f, 0.0f, 10.0f), "TODO48-14 crawl watch starts");
-	Expect(!cw.update(true, 1.0f, 20.0f, 0.0f, 2.0f, 11.5f), "TODO48-15 1.5 s wait");
-	Expect(cw.update(true, 1.0f, 35.0f, 5.0f, 4.0f, 11.9f),
-		"TODO48-16 crawling 35 HU in 1.9 s under full throttle triggers crawl stall");
-	Expect(!cw.update(true, 1.0f, 35.0f, 5.0f, 4.0f, 12.2f), "TODO48-17 fires once per window");
-	Expect(!cw.update(true, 1.0f, 120.0f, 5.0f, 4.0f, 14.0f), "TODO48-18 healthy forward motion resets watch");
-	Expect(!cw.update(true, 1.0f, 125.0f, 5.0f, 30.0f, 16.0f), "TODO48-19 active turning >= 18 deg resets watch");
+	Expect(!cw.update(true, 1.0f, 20.0f, 0.0f, 2.0f, 11.9f), "TODO48-15 1.9 s does not false-trigger on slow climb");
+	Expect(cw.update(true, 1.0f, 35.0f, 5.0f, 4.0f, 12.7f),
+		"TODO48-16 crawling 35 HU in 2.7 s under full throttle triggers crawl stall");
+	Expect(!cw.update(true, 1.0f, 35.0f, 5.0f, 4.0f, 13.0f), "TODO48-17 fires once per window");
+	Expect(!cw.update(true, 1.0f, 120.0f, 5.0f, 4.0f, 15.8f), "TODO48-18 healthy forward motion resets watch");
+	Expect(!cw.update(true, 1.0f, 125.0f, 5.0f, 30.0f, 18.6f), "TODO48-19 active turning >= 18 deg resets watch");
+
+	// TODO 55: ShouldArmThrottleCrawlWatch skips healthy climbs, turning, near-arrival, and combat.
+	Expect(ShouldArmThrottleCrawlWatch(true, false, false, false, false, false, false, false,
+		false, false, false, false, false, false, 400.0f, 450.0f, 30.0f, 15.0f, false),
+		"TODO55-1 arms on aligned slow crawl (< 55 HU/s, < 45 deg)");
+	Expect(!ShouldArmThrottleCrawlWatch(true, false, false, false, false, false, false, false,
+		false, false, false, false, false, false, 400.0f, 450.0f, 70.0f, 15.0f, false),
+		"TODO55-2 does NOT arm on normal 70 HU/s uphill climb");
+	Expect(!ShouldArmThrottleCrawlWatch(true, false, false, false, false, false, false, false,
+		false, false, false, false, false, false, 400.0f, 450.0f, 30.0f, 60.0f, false),
+		"TODO55-3 does NOT arm while executing wide 60 deg turn");
+	Expect(!ShouldArmThrottleCrawlWatch(true, false, false, false, false, false, false, false,
+		false, false, false, false, false, false, 400.0f, 450.0f, 30.0f, 15.0f, true),
+		"TODO55-4 does NOT arm near destination arrival");
+	Expect(!ShouldArmThrottleCrawlWatch(true, false, false, false, false, false, false, false,
+		false, false, false, false, false, true, 400.0f, 450.0f, 30.0f, 15.0f, false),
+		"TODO55-5 does NOT arm during active combat target");
 }
 } // namespace
 

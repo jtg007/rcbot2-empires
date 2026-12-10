@@ -627,6 +627,29 @@ void TestVfAndRefineryUnderFireLeewardBackside()
 			"TRIG-3 critically low HP without reachable shelter yields to generic survival COVER");
 	}
 }
+
+void TestNearbyUnbuiltBuildingAssist()
+{
+	// Free engineer <= 1000 HU from an unfinished friendly building assists immediately.
+	Require(ShouldAssistNearbyUnbuiltBuilding(true, false, false, false, 20, 400, 650.0f, 40.0f, 0, false),
+		"UNBUILT-1 free engineer <= 1000 HU assists unfinished barracks");
+	Require(ShouldAssistNearbyUnbuiltBuilding(true, false, false, false, 20, 400, 990.0f, 120.0f, 2, false),
+		"UNBUILT-2 up to 3 builders allowed on major unfinished building");
+	Require(!ShouldAssistNearbyUnbuiltBuilding(true, false, false, false, 20, 400, 650.0f, 40.0f, 3, false),
+		"UNBUILT-3 major building builder cap (3) respected");
+	Require(!ShouldAssistNearbyUnbuiltBuilding(true, false, false, false, 20, 200, 400.0f, 20.0f, 2, true),
+		"UNBUILT-4 minor turret builder cap (2) respected");
+	Require(!ShouldAssistNearbyUnbuiltBuilding(true, false, false, true, 200, 400, 300.0f, 0.0f, 0, false),
+		"UNBUILT-5 finished damaged building is NOT treated as unbuilt-assist");
+	Require(!ShouldAssistNearbyUnbuiltBuilding(true, false, false, false, 20, 400, 1250.0f, 0.0f, 0, false),
+		"UNBUILT-6 beyond 1000 HU is ignored");
+	Require(!ShouldAssistNearbyUnbuiltBuilding(true, false, false, false, 20, 400, 500.0f, 320.0f, 0, false),
+		"UNBUILT-7 different floor (> 260 HU dz) is ignored");
+	Require(!ShouldAssistNearbyUnbuiltBuilding(true, true, false, false, 20, 400, 200.0f, 0.0f, 0, false),
+		"UNBUILT-8 busy/higher-duty engineer is never interrupted");
+	Require(!ShouldAssistNearbyUnbuiltBuilding(true, false, true, false, 20, 400, 200.0f, 0.0f, 0, false),
+		"UNBUILT-9 engineer in active combat does not stop fighting to weld");
+}
 } // namespace
 
 int main()
@@ -637,6 +660,7 @@ int main()
 	TestFireProofContactAndSectorRotation();
 	TestBarracksUnderFireInteriorShelterAndEgress();
 	TestVfAndRefineryUnderFireLeewardBackside();
+	TestNearbyUnbuiltBuildingAssist();
 	std::cout << "PASS engineer surface contract\n";
 	return 0;
 }

@@ -140,6 +140,9 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 				tIdx > 0 && tIdx < gpGlobals->maxEntities ? engine->PEntityOfEntIndex(tIdx) : nullptr;
 			ReadVehicleWeapons(this, turret, v);
 		}
+		int hOrderType = 0, hOrderTarget = 0;
+		const bool hasHumanAttack = hasActiveHumanCommanderOrder(&hOrderType, &hOrderTarget) &&
+			hOrderType == EmpiresPriority::kOrderAttackTarget && hOrderTarget > 0;
 		const bool canDamageArmour = !rcbot_empires_vehicle_weapon_target_filter.GetBool() ||
 			EmpiresVehicleAim::CanDamageArmour(v.weaponsKnown, v.weaponArmour, v.weaponHeavyLeft);
 		if (v.billNye || (armed && canDamageArmour))
@@ -165,7 +168,7 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 				}
 				else if (std::strncmp(aname, "emp_building_", 13) == 0 &&
 					(std::strstr(aname, "refinery") != nullptr || std::strstr(aname, "barracks") != nullptr ||
-					 std::strstr(aname, "vehiclefactory") != nullptr))
+					 std::strstr(aname, "vehiclefactory") != nullptr || std::strstr(aname, "repairstation") != nullptr))
 				{
 					int bTeam = EmpiresVehicleReadInt(this, ae, "m_iTeamNum", -1);
 					if (bTeam != 2 && bTeam != 3)
@@ -189,22 +192,51 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 					continue;
 				const float dist = Dist2D(origin, at);
 				const int eChassis = IsClass(e, "emp_vehicle") ? EmpiresVehicleReadInt(this, e, "m_iChassis", -1) : -1;
+				const bool isEnemyCv = enemyCommander || IsCommanderChassis(eChassis);
 				const bool isApc = !v.billNye && IsApcChassis(eChassis);
 				float score = dist;
 				float assetDist = 1.0e9f;
 				Vector candAim(0, 0, 0);
 				bool candAimValid = false;
-				if (!v.billNye && !enemyCommander)
+				if (!v.billNye && !isEnemyCv)
 				{
-					int driver = -1;
-					const bool empty = !readEmpiresEntityHandleProperty(e, "m_hPassengers", 0, driver) || driver < 0;
+					// TODO 59: Check ALL passenger seats for any living occupant. Unmanned enemy
+					// vehicles (incl. empty APCs) are ignored unless blocking or explicitly ordered.
+					const bool hasOccupant = EmpiresVehicleHasLivingOccupant(this, e);
+					const bool isOrdered = hasHumanAttack && i == hOrderTarget;
 					// Enemy armour first, but only within cannon range (user: tanks first when in
 					// range, then infantry).
-					if (dist >= 3500.0f || !inSight(e, candAim, candAimValid))
+					if ((!isOrdered && dist >= 3500.0f) || !inSight(e, candAim, candAimValid))
 						continue;
-					if (empty && !isApc)
+					if (!hasOccupant)
 					{
-						if (dist < bestEmptyScore)
+						const bool blockingOwnProgress = (v.slowSince > 0.0f && dist < 520.0f) ||
+							(v.stuckReverses > 0 && dist < 680.0f);
+						bool blockingOwnEntrance = false;
+						for (const Vector& asset : combatAssets)
+						{
+							if (Dist2D(asset, at) < 420.0f)
+							{
+								blockingOwnEntrance = true;
+								break;
+							}
+						}
+						bool blockingActiveRoute = false;
+						if (dist < 600.0f && !v.route.empty() && v.routeIndex < v.route.size())
+						{
+							const std::size_t maxCheck = (std::min)(v.route.size(), v.routeIndex + 3u);
+							for (std::size_t rk = v.routeIndex; rk < maxCheck; ++rk)
+							{
+								if (Dist2D(v.route[rk], at) < 220.0f)
+								{
+									blockingActiveRoute = true;
+									break;
+								}
+							}
+						}
+						if (EmpiresVehicleAim::ShouldTargetUnmannedEnemyVehicle(
+							false, false, isOrdered, blockingOwnProgress, blockingOwnEntrance, blockingActiveRoute) &&
+							dist < bestEmptyScore)
 						{
 							bestEmptyScore = dist;
 							bestEmpty = e;
@@ -239,12 +271,19 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 				}
 			}
 		}
-		// Enemy infantry on the ground: shoot with anti-infantry MG, or cannon splash when the tank
-		// carries no anti-infantry MG (TODO 43), with target-finish hysteresis to kill low-HP targets.
+		// Enemy infantry on the ground: shoot with anti-infantry MG (checking across ALL fire groups
+		// so missile tanks in Group 1 still acquire infantry and switch to Group 2 MG, TODO 58),
+		// cannon splash when no anti-infantry MG is carried (TODO 43), or run-over fallback.
 		const bool allowCannonInf = armed && v.weaponsKnown && !v.weaponAntiInfMgLeft && v.weaponHeavyLeft;
-		if (best == nullptr && (!v.weaponsKnown || v.weaponMgLeft || allowCannonInf || v.billNye))
+		const bool hasAnyMg = !v.weaponsKnown || v.weaponMgLeft || v.weaponAnyMgLeft || v.weaponAntiInfMgLeft;
+		const bool runOverAllowed = rcbot_empires_vehicle_runover.GetBool() && !v.commanderCV;
+		if (best == nullptr && EmpiresVehicleAim::CanTargetInfantryFromVehicle(
+			v.weaponsKnown, v.weaponMgLeft, v.weaponAnyMgLeft, v.weaponAntiInfMgLeft,
+			v.weaponHeavyLeft, armed, v.billNye, runOverAllowed, v.commanderCV))
 		{
-			const float maxInfRange = allowCannonInf ? 1600.0f : kVehicleMgInfantryRange;
+			float maxInfRange = kVehicleMgInfantryRange;
+			float maxInfDz = EmpiresVehicleAim::kVehicleInfantryMaxDeltaZRunOver;
+			EmpiresVehicleAim::VehicleInfantryScanLimits(hasAnyMg, allowCannonInf, maxInfRange, maxInfDz);
 			for (int i = 1; i <= gpGlobals->maxClients; ++i)
 			{
 				edict_t* e = engine->PEntityOfEntIndex(i);
@@ -258,7 +297,7 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 				if (CEmpiresMod::readCommanderFlag(e, seatedCommander) && seatedCommander)
 					continue;
 				const Vector at = CBotGlobals::entityOrigin(e);
-				if (std::fabs(at.z - origin.z) > 160.0f)
+				if (std::fabs(at.z - origin.z) > maxInfDz)
 					continue;
 				const float dist = Dist2D(origin, at);
 				Vector candAim(0, 0, 0);
@@ -287,9 +326,6 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 		if (best == nullptr && armed && canDamageArmour)
 		{
 			const char* cv = enemyTeam == 2 ? "emp_nf_commander" : "emp_imp_commander";
-			int hOrderType = 0, hOrderTarget = 0;
-			const bool hasHumanAttack = hasActiveHumanCommanderOrder(&hOrderType, &hOrderTarget) &&
-				hOrderType == EmpiresPriority::kOrderAttackTarget && hOrderTarget > 0;
 			for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 			{
 				edict_t* e = engine->PEntityOfEntIndex(i);
@@ -325,8 +361,17 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 					continue;
 				if (isBuilding && EmpiresVehicleReadInt(this, e, "m_iHealth", 1) <= 0)
 					continue;
+				int turretLvl = 1;
+				if (isBuilding && (EmpiresThreatMap::IsEmpiresMgTurretClass(name) || EmpiresThreatMap::IsEmpiresMlTurretClass(name)))
+				{
+					IServerEntity* se = e->GetIServerEntity();
+					const char* mdl = se != nullptr ? STRING(se->GetModelName()) : nullptr;
+					turretLvl = EmpiresThreatMap::TurretLevelFromModel(mdl);
+				}
+				const bool isTeamThreatTurret = isBuilding && EmpiresThreatMap::IsEmpiresMgTurretClass(name) &&
+					EmpiresIsTeamTurretThreat(team, i);
 				const float score = Dist2D(origin, CBotGlobals::entityOrigin(e)) +
-					(isOrdered ? -2000.0f : (isCv ? 0.0f : 500.0f));
+					EmpiresVehicleAim::BuildingTargetScoreOffset(name, turretLvl, isOrdered, isCv, isTeamThreatTurret);
 				// Last resort only (vehicles and infantry come first, user 20.11.), and only what the
 				// driver can see: no shelling through hills and other buildings.
 				Vector candAim(0, 0, 0);
@@ -446,9 +491,8 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 					!EmpiresVehicleAlive(this, e) || IsCommanderChassis(eChassis))
 					continue;
 				const bool isApc = IsApcChassis(eChassis);
-				int driver = -1;
-				if (!isApc && (!readEmpiresEntityHandleProperty(e, "m_hPassengers", 0, driver) || driver < 0))
-					continue; // empty wrecks and parked non-APC vehicles are not a threat
+				if (!EmpiresVehicleHasLivingOccupant(this, e))
+					continue; // TODO 59: unmanned enemy vehicles (incl. empty APCs) are not active threats
 				Vector at = CBotGlobals::entityOrigin(e);
 				if (fairIntel && !EmpiresTeamIntelKnownPos(team, e, at))
 					continue; // 3.20 part B: armour nobody on the team has seen (20 s memory)
@@ -1013,6 +1057,8 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 										Vector mesh = at;
 										if (!RCBotNavMesh::ClosestPointOnMesh(at, 300.0f, mesh))
 											continue;
+										if (RCBotNavMesh::IsVehicleParkSpotClutteredByTrees(mesh, v.width))
+											continue;
 										if (!apcSpotClearOfOwn(mesh))
 										{
 											++rejRouteOwn;
@@ -1096,7 +1142,9 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 						std::strstr(name, "physbox") != nullptr ||
 						std::strstr(name, "panel") != nullptr)
 						continue;
-					if (std::strstr(name, "refinery") == nullptr &&
+					const bool isEnemyMgTurret = EmpiresThreatMap::IsEmpiresMgTurretClass(name);
+					if (!isEnemyMgTurret &&
+						std::strstr(name, "refinery") == nullptr &&
 						std::strstr(name, "barracks") == nullptr &&
 						std::strstr(name, "vehiclefactory") == nullptr &&
 						std::strstr(name, "radar") == nullptr)
@@ -1108,14 +1156,27 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 					if (buildingTeam != enemyTeam || EmpiresVehicleReadInt(this, e, "m_iHealth", 1) <= 0)
 						continue;
 					Vector at = CBotGlobals::entityOrigin(e);
-					if (fairIntel && !EmpiresTeamIntelKnownPos(team, e, at))
+					const bool isTeamThreatTurret = isEnemyMgTurret && EmpiresIsTeamTurretThreat(team, i);
+					if (fairIntel && !isTeamThreatTurret && !EmpiresTeamIntelKnownPos(team, e, at))
 						continue;
 					if (now < v.pushAvoidUntil && Dist2D(at, v.pushAvoidFor) < 50.0f)
 						continue;
 					const float d = Dist2D(origin, at);
-					if (d < bestBldgDist)
+					float score = d;
+					if (isEnemyMgTurret)
 					{
-						bestBldgDist = d;
+						IServerEntity* se = e->GetIServerEntity();
+						const char* mdl = se != nullptr ? STRING(se->GetModelName()) : nullptr;
+						const int turretLvl = EmpiresThreatMap::TurretLevelFromModel(mdl);
+						float turretBonus = 0.0f;
+						if (!EmpiresVehicleAim::ShouldTankPushEnemyMgTurret(
+							turretLvl, d, isTeamThreatTurret, spawnApc, canDamageArmour, turretBonus))
+							continue;
+						score = d - turretBonus;
+					}
+					if (score < bestBldgDist)
+					{
+						bestBldgDist = score;
 						v.goal = at;
 						v.goalValid = true;
 						goalKind = 3;
@@ -1352,19 +1413,25 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 			v.goalValid = true;
 			goalKind = 4;
 		}
-		// TODO 32 all-in base defense (user 29.11.): vehicles out in the field do not kill-spawn (only infantry does)
-		// but drive home to the threatened CV; the normal targeting fights the attackers on the way and there.
-		if (rcbot_empires_base_defense_all.GetBool() && !v.commanderCV && !EmpiresLawlietIsCrew(team, client))
+		// TODO 32 / TODO 70 (BASE_SIEGE): combat vehicles within <= 5000 HU of the besieged main base
+		// (or anywhere when the CV itself is critically losing hull) drive home to defend the base;
+		// Spawn-APCs and Lawliet rush crew are excluded.
+		if (rcbot_empires_base_defense_all.GetBool())
 		{
 			const EmpiresTeamDirector::Board* defendBoard = EmpiresTeamDirectorBoard(team);
-			if (defendBoard != nullptr && defendBoard->allDefend && defendBoard->alert.valid())
+			if (defendBoard != nullptr && (defendBoard->baseSiege || defendBoard->allDefend) &&
+				defendBoard->alert.valid())
 			{
 				const Vector home(defendBoard->alert.pos[0], defendBoard->alert.pos[1], defendBoard->alert.pos[2]);
-				if (Dist2D(origin, home) > 2500.0f)
+				const float distToHome = Dist2D(origin, home);
+				if (EmpiresTeamDirector::ShouldRecallVehicleForBaseSiege(
+					defendBoard->baseSiege, defendBoard->cvCriticalAllDefend,
+					v.commanderCV, EmpiresLawlietIsCrew(team, client),
+					IsApcChassis(chassis), canDamageArmour, distToHome))
 				{
 					if (!v.goalValid || goalKind != 0 || Dist2D(v.goal, home) > 500.0f)
-						RCBOT_DIAG("[RCBOT2] vehicle all-defend userid=%d veh=%d home=(%.0f %.0f %.0f) dist=%.0f\n", userId,
-							v.vehicleIndex, home.x, home.y, home.z, Dist2D(origin, home));
+						RCBOT_DIAG("[RCBOT2] vehicle all-defend userid=%d veh=%d home=(%.0f %.0f %.0f) dist=%.0f siege=%d\n", userId,
+							v.vehicleIndex, home.x, home.y, home.z, distToHome, defendBoard->baseSiege ? 1 : 0);
 					v.goal = home;
 					v.goalValid = true;
 					goalKind = 0;
@@ -1842,12 +1909,11 @@ void CBotEmpires::tickEmpiresVehicleCombatFire(EmpiresVehicleTickContext& ctx)
 						chassis, align.yawErrorDeg, alignIn.aimedForSeconds, minYaw, maxYaw);
 				}
 			}
-			if (lineClear && aimReady && heat < 80.0f && now >= v.pitchLimitUntil)
+			// TODO 58: Refresh turret weapons and switch fire groups as soon as we have a clear target
+			// (overlapping turret rotation instead of waiting for aimReady first).
+			bool fireGroupHold = false;
+			if (lineClear && heat < 80.0f && now >= v.pitchLimitUntil)
 			{
-				// Fallback when the turret arrays cannot be read: the bot's 2+2 loadout has the
-				// cannon on IN_ATTACK (Primary) and the MG on IN_ATTACK2 (Secondary; APC has MG on IN_ATTACK).
-				const int kCannon = IN_ATTACK;
-				const int kMachineGun = IsApcChassis(chassis) ? IN_ATTACK : IN_ATTACK2;
 				if (now - v.weaponReadAt >= 0.25f || v.weaponReadAt > now)
 				{
 					v.weaponReadAt = now;
@@ -1856,13 +1922,6 @@ void CBotEmpires::tickEmpiresVehicleCombatFire(EmpiresVehicleTickContext& ctx)
 						turretIndex > 0 && turretIndex < gpGlobals->maxEntities ? engine->PEntityOfEntIndex(turretIndex) : nullptr;
 					ReadVehicleWeapons(this, turret, v);
 				}
-				// 3.10f: fire group 1 (index 0: cannon + missile + MG) against vehicles and
-				// buildings, group 2 (index 1: cannon + MG) against infantry, so the missiles are
-				// kept for armour. emp_change_vehicweap <1..6> selects group N-1 for the driver
-				// (CEmpPlayer::ChangeVehicleWeapon 0x663160; ignored for an empty group).
-				// 3.10f: no shot in the switch tick nor in the 0.35 s until the turret reports the new
-				// group (it would fire the old group: missiles at infantry, or no missile at armour).
-				bool fireGroupHold = false;
 				if (helpers != nullptr)
 				{
 					const EmpiresVehicleAim::FireGroupDecision groupDecision = EmpiresVehicleAim::DecideFireGroupSwitch(
@@ -1885,23 +1944,25 @@ void CBotEmpires::tickEmpiresVehicleCombatFire(EmpiresVehicleTickContext& ctx)
 						v.weaponReadAt = -1.0f; // read the new group on the next tick
 					}
 				}
+			}
+			if (lineClear && aimReady && heat < 80.0f && now >= v.pitchLimitUntil)
+			{
+				// Fallback when the turret arrays cannot be read: the bot's 2+2 loadout has the
+				// cannon on IN_ATTACK (Primary) and the MG on IN_ATTACK2 (Secondary; APC has MG on IN_ATTACK).
+				const int kCannon = IN_ATTACK;
+				const int kMachineGun = IsApcChassis(chassis) ? IN_ATTACK : IN_ATTACK2;
 				const char* why = "fallback";
 				if (infantry)
 				{
 					buttons |= EmpiresVehicleAim::SelectInfantryWeaponButton(
 						v.weaponsKnown, v.weaponAntiInfMgPure, v.weaponMgPure, v.weaponMgMixed,
 						v.weaponMgLeft, v.weaponAntiInfMgLeft, v.weaponHeavyInf, distance,
-						kVehicleMgInfantryRange, kMachineGun, why);
+						EmpiresVehicleAim::kVehicleMgInfantryAcquireRange, kMachineGun, why);
 				}
 				else if (v.weaponsKnown)
 				{
-					if (distance < 4200.0f && v.weaponArmour != 0)
-					{
-						buttons |= v.weaponArmour;
-						why = "armour";
-					}
-					else
-						why = "no-armour-weapon";
+					buttons |= EmpiresVehicleAim::SelectArmourWeaponButton(
+						v.weaponArmour, v.weaponHeavyLeft, distance, why);
 				}
 				else if (distance < 4000.0f)
 					buttons |= kCannon;
@@ -1991,7 +2052,8 @@ void CBotEmpires::tickEmpiresVehicleCombatFire(EmpiresVehicleTickContext& ctx)
 				// 3.21 diagnosis: one line per MG engagement on infantry (fire time, time the target
 				// moved > 80 u/s, health at start and end).
 				{
-					const bool mgFire = infantry && std::strcmp(why, "mg") == 0;
+					const bool mgFire = infantry && (std::strcmp(why, "mg") == 0 ||
+						std::strcmp(why, "cannon-inf") == 0 || std::strcmp(why, "mg-ap-fallback") == 0);
 					const bool gap = now - v.mgEngLastTick > 2.0f;
 					if (v.mgEngTarget >= 0 && (gap || (mgFire && targetIndex != v.mgEngTarget)))
 					{

@@ -437,6 +437,7 @@ struct VehicleClearanceNode
 	float centerX = 0.0f;
 	float centerY = 0.0f;
 	float minExtent = 0.0f;
+	float seedOverrideHU = -1.0f; // >= 0: soft hazard/halo seed (e.g. tree halo, >21 deg shoulder)
 	bool hardHazard = false;     // steep >30 deg, crouch/jump, deep water, or static-narrow/prop-choked
 	bool openEdgeBorder = false; // missing drivable vehicle neighbor on at least one cardinal side
 };
@@ -460,6 +461,8 @@ inline std::vector<float> ComputeVehicleClearanceField(const std::vector<Vehicle
 			seed = 0.0f;
 		else if (node.openEdgeBorder)
 			seed = (std::min)(maxDist, (std::min)(120.0f, (std::max)(0.0f, node.minExtent * 0.5f)));
+		if (!node.hardHazard && node.seedOverrideHU >= 0.0f)
+			seed = (std::min)(seed, (std::min)(maxDist, node.seedOverrideHU));
 		if (seed < dist[i])
 		{
 			dist[i] = seed;

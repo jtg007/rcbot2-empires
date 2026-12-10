@@ -118,13 +118,15 @@ inline int SelectDeadFallbackSpawn(const SpawnFallbackCandidate* candidates, int
 	return best->spawnId;
 }
 
-// User feedback 04.12. (2nd forward barracks unused): base-alert spawn pull only applies to
-// designated defenders (ROLE_DEFENSE) or unassigned engineers when the alert threatens the CV or
-// core base (<= 3500 HU from CV / not a distant field refinery).
+// User feedback 04.12. (2nd forward barracks unused) + TODO 70 (BASE_SIEGE): base-alert spawn
+// pull applies to designated defenders (ROLE_DEFENSE), unassigned engineers on core-base alerts,
+// and all respawning defenders/engineers during an active main-base BASE_SIEGE.
 inline bool ShouldBaseAlertPullSpawn(bool isDefenseRole, bool isEngineer, bool hasAssignedLane,
-	bool alertIsCoreBase)
+	bool alertIsCoreBase, bool baseSiege = false)
 {
 	if (isDefenseRole)
+		return true;
+	if (baseSiege && alertIsCoreBase && isEngineer)
 		return true;
 	return isEngineer && !hasAssignedLane && alertIsCoreBase;
 }
@@ -138,10 +140,12 @@ struct ForwardSpawnOption
 	bool enabled = false;
 };
 
-// User feedback 04.12.: when multiple forward barracks exist (>= 2500 HU from own CV) within a
-// 2000-HU front band of the foremost one, distribute bots without a lane-specific spawn across
-// them by squad/client hash instead of stacking 100% on a single forward barracks.
-// Returns the chosen spawnId, or -1 if fewer than 2 eligible forward barracks exist.
+// User feedback 04.12. + Playtest 10.12.: when multiple DISTINCT forward barracks exist
+// (>= 2500 HU from own CV) within a 2000-HU front band of the foremost one, distribute bots
+// without a lane-specific spawn across them by squad/client hash instead of stacking 100% on
+// one forward barracks. Deduplicates spawnId (each barracks has 5 spawn entities sharing one
+// pointNumber) so a single forward barracks NEVER triggers spread onto a foreign flank.
+// Returns the chosen spawnId, or -1 if fewer than 2 distinct eligible forward barracks exist.
 inline int SelectDistributedForwardSpawn(const ForwardSpawnOption* opts, int count, int selectorKey)
 {
 	if (opts == nullptr || count < 2)
@@ -162,7 +166,18 @@ inline int SelectDistributedForwardSpawn(const ForwardSpawnOption* opts, int cou
 	{
 		if (!opts[i].enabled || opts[i].isCapPoint || opts[i].spawnId < 0 || opts[i].cvDist2D < 2500.0f)
 			continue;
-		if (opts[i].frontDist2D <= bestFront + 2000.0f)
+		if (opts[i].frontDist2D > bestFront + 2000.0f)
+			continue;
+		bool dup = false;
+		for (int k = 0; k < n; ++k)
+		{
+			if (eligible[k] == opts[i].spawnId)
+			{
+				dup = true;
+				break;
+			}
+		}
+		if (!dup)
 			eligible[n++] = opts[i].spawnId;
 	}
 	if (n < 2)

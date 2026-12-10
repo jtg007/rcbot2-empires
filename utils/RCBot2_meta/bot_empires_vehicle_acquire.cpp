@@ -50,14 +50,18 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 				return true;
 			}
 		}
-		// TODO 11 / 3.11: Horn & squad ride-along passenger monitor (runs even if rcbot_empires_vehicles 0).
+		// TODO 11 / 3.11 / 75: Horn, squad & lane-carpool ride-along passenger monitor (runs even if rcbot_empires_vehicles 0).
 		if (v.hornRideAlong || v.squadRideAlong)
 		{
 			const bool isHorn = v.hornRideAlong;
+			const bool isCarpool = !isHorn && v.laneCarpool;
 			if (inVehicle < 0)
 			{
 				v.hornRideAlong = false;
 				v.squadRideAlong = false;
+				v.laneCarpool = false;
+				v.carpoolGoalValid = false;
+				v.carpoolBestGoalDist = 1.0e9f;
 				v.hornDriverUserId = -1;
 				v.hornStationarySince = 0.0f;
 			}
@@ -75,6 +79,9 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 				{
 					v.hornRideAlong = false;
 					v.squadRideAlong = false;
+					v.laneCarpool = false;
+					v.carpoolGoalValid = false;
+					v.carpoolBestGoalDist = 1.0e9f;
 					v.hornDriverUserId = -1;
 					v.hornStationarySince = 0.0f;
 				}
@@ -82,7 +89,8 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 				{
 					const Vector at = CBotGlobals::entityOrigin(seat);
 					const bool sampled = v.passengerSeat == inVehicle && v.lastSampleTime > 0.0f && now > v.lastSampleTime;
-					const float speed = sampled ? Dist2D(at, v.lastVehicleOrigin) / (now - v.lastSampleTime) : -1.0f;
+					const Vector prevSeatPos = v.lastVehicleOrigin;
+					const float speed = sampled ? Dist2D(at, prevSeatPos) / (now - v.lastSampleTime) : -1.0f;
 					if (v.passengerSeat != inVehicle || v.passengerSince <= 0.0f)
 						v.passengerSince = now;
 					v.passengerSeat = inVehicle;
@@ -164,6 +172,24 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 					rideIn.enemyNear = enemyNear;
 					rideIn.nearHotspot = nearHotspot;
 					const char* dismountReason = EmpiresHumanFeel::RideAlongDisembarkReason(rideIn);
+					if (dismountReason == nullptr && isCarpool && v.carpoolGoalValid)
+					{
+						const float goalDistNow = Dist2D(at, v.carpoolGoal);
+						if (goalDistNow < v.carpoolBestGoalDist)
+							v.carpoolBestGoalDist = goalDistNow;
+						float vehDot = 1.0f;
+						if (sampled && speed >= 60.0f)
+						{
+							bool dotValid = false;
+							const float d = EmpiresHumanFeel::ComputeDirectionDot2D(
+								at.x - prevSeatPos.x, at.y - prevSeatPos.y,
+								v.carpoolGoal.x - at.x, v.carpoolGoal.y - at.y, dotValid);
+							if (dotValid)
+								vehDot = d;
+						}
+						dismountReason = EmpiresHumanFeel::LaneCarpoolDisembarkReason(
+							goalDistNow, v.carpoolBestGoalDist, rideIn.seatedSeconds, vehDot, speed);
+					}
 					if (dismountReason == nullptr && !isHorn)
 					{
 						if (m_buildAssign.stage > 0 || hasActiveHumanCommanderOrder() || commanderDutyBlocksSideTasks())
@@ -174,14 +200,19 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 					if (dismountReason != nullptr)
 					{
 						RCBOT_DIAG("[RCBOT2] %s dismount userid=%d veh=%d reason=%s speed=%.0f seated=%.1f cv_dist=%.0f\n",
-							isHorn ? "horn-board" : "squad-ride",
+							isCarpool ? "lane-carpool" : (isHorn ? "horn-board" : "squad-ride"),
 							userId, inVehicle, dismountReason, speed, rideIn.seatedSeconds, distFromOwnCv);
 						v.hornRideAlong = false;
 						v.squadRideAlong = false;
+						v.laneCarpool = false;
+						v.carpoolGoalValid = false;
+						v.carpoolBestGoalDist = 1.0e9f;
 						v.hornDriverUserId = -1;
 						v.hornStationarySince = 0.0f;
 						if (!isHorn)
-							v.squadRideCooldownUntil = now + EmpiresHumanFeel::kSquadRideCooldownSeconds;
+							v.squadRideCooldownUntil = now + (isCarpool ?
+								EmpiresHumanFeel::kLaneCarpoolCooldownSeconds :
+								EmpiresHumanFeel::kSquadRideCooldownSeconds);
 						v.vehicle = seat;
 						v.vehicleIndex = inVehicle;
 						v.passengerExit = true;
@@ -193,6 +224,256 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 			}
 			else
 				return true;
+		}
+		// TODO 3.11 / 3.11a / 75: Squad ride-along & team-wide lane carpooling (0.5 s scan cadence,
+		// independent of the 2 s buy throttle and active even when rcbot_empires_vehicles 0 so free
+		// infantry can board passing human- or bot-driven multi-seat vehicles heading the same way).
+		if (inVehicle < 0 && rcbot_empires_squad_ride_along.GetBool() && (team == 2 || team == 3) &&
+			now >= v.nextRideScan && now >= v.cooldownUntil && now >= v.squadRideCooldownUntil &&
+			!EmpiresIsEngibot(m_pEdict) &&
+			!(client > 0 && EmpiresLawlietBlocksSideTasks(team, client)) &&
+			!(client > 0 && EmpiresLawlietWantsApcBuy(team, client)))
+		{
+			v.nextRideScan = now + 0.5f;
+			const bool busyForRide = commanderDutyBlocksSideTasks() || commanderVehicleEntryActive() ||
+				m_buildAssign.stage > 0 || m_revive.target > 0 || m_heal.target != 0 ||
+				m_useBuild.target != 0 || m_engRepairAction.buildingIndex > 0 ||
+				empiresVehicleRepairClaimed() || m_deploy.stage > 0 ||
+				m_turretBuild.refinery != 0 || m_turretBuild.building != 0 ||
+				m_doorButton.button >= 0 || hasActiveHumanCommanderOrder() ||
+				m_commanderMove.testActive || m_turretThreat.retreating ||
+				m_hurtCover.coverScheduleActive || m_shaken.active ||
+				(isEmpiresEngineerClass() && RepairRequestVehicle(team) != nullptr);
+			const bool enemyVis = hasSomeConditions(CONDITION_SEE_CUR_ENEMY) || hasEnemy();
+			if (!busyForRide && !enemyVis)
+			{
+				int mySquad = 0;
+				(void)readEmpiresEntityIntProperty(m_pEdict, "m_iSquad", mySquad);
+				const char* mapName = gpGlobals != nullptr ? STRING(gpGlobals->mapname) : nullptr;
+				const bool isRainbowEarly = mapName != nullptr &&
+					std::strstr(mapName, "rainbowroad") != nullptr && now < 150.0f;
+				const Vector myPos = getOrigin();
+				bool hasBotGoal = false;
+				Vector botGoal(0, 0, 0);
+				if (isEmpiresCommanderMoveActive() && !m_commanderMove.testActive &&
+					EmpiresCommanderOrderIsOurs(team, client))
+				{
+					hasBotGoal = true;
+					botGoal = m_commanderMove.target;
+				}
+				else if (m_capture.approachIssued)
+				{
+					hasBotGoal = true;
+					botGoal = m_capture.approachOrigin;
+				}
+				else if (m_navGoal.active)
+				{
+					hasBotGoal = true;
+					botGoal = m_navGoal.origin;
+				}
+				else if (const EmpiresTeamDirector::Board* board = EmpiresTeamDirectorBoard(team))
+				{
+					if (const EmpiresTeamDirector::Goal* dirGoal = EmpiresTeamDirector::GoalForRoam(*board, client))
+					{
+						hasBotGoal = true;
+						botGoal = Vector(dirGoal->pos[0], dirGoal->pos[1], dirGoal->pos[2]);
+					}
+				}
+				const float goalDist = hasBotGoal ? Dist2D(myPos, botGoal) : 1.0e9f;
+				edict_t* bestRide = nullptr;
+				int bestRideIdx = -1;
+				int bestRideDriverUid = -1;
+				int bestRideChassis = -1;
+				float bestRideScore = 1.0e9f;
+				float bestRideDist = 1.0e9f;
+				bool bestRideIsCarpool = false;
+				float bestRideDot = 0.0f;
+				for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+				{
+					edict_t* e = engine->PEntityOfEntIndex(i);
+					if (!IsClass(e, "emp_vehicle") || EmpiresVehicleReadInt(this, e, "m_iTeamNum", -1) != team ||
+						!EmpiresVehicleAlive(this, e))
+						continue;
+					const int ch = EmpiresVehicleReadInt(this, e, "m_iChassis", -1);
+					const int totalSeats = EmpiresHumanFeel::ChassisTotalSeats(ch);
+					if (totalSeats < 2)
+						continue;
+					int driver = -1;
+					if (!readEmpiresEntityHandleProperty(e, "m_hPassengers", 0, driver) ||
+						driver <= 0 || driver > gpGlobals->maxClients)
+						continue;
+					edict_t* drvEdict = engine->PEntityOfEntIndex(driver);
+					if (drvEdict == nullptr || drvEdict->IsFree() || CClassInterface::getTeam(drvEdict) != team)
+						continue;
+					int drvSquad = 0;
+					(void)readEmpiresEntityIntProperty(drvEdict, "m_iSquad", drvSquad);
+					const bool sameSquad = mySquad > 0 && drvSquad == mySquad;
+					const bool earlyJeep = isRainbowEarly && (ch == 0 || ch == 8);
+					const Vector vehPos = CBotGlobals::entityOrigin(e);
+					bool vehRetreating = false;
+					bool vehInCombat = false;
+					bool vehParkedFront = false;
+					bool hasVehDir = false;
+					float vehDirX = 0.0f, vehDirY = 0.0f;
+					float vehGoalDist = 1.0e9f;
+					Vector vel(0, 0, 0);
+					CClassInterface::getVelocity(e, &vel);
+					const float vSpeed = vel.Length2D();
+					CBot* drvBotRaw = CBots::getBotPointer(drvEdict);
+					if (drvBotRaw != nullptr)
+					{
+						CBotEmpires* drvBot = static_cast<CBotEmpires*>(drvBotRaw);
+						if (drvBot->m_vehicle.retreating || drvBot->m_vehicle.commanderCV)
+							continue;
+						if (!drvBot->m_vehicle.exitChecked || now < drvBot->m_vehicle.exitUntil)
+							continue;
+						vehInCombat = drvBot->m_vehicle.target.get() != nullptr &&
+							(now - drvBot->m_vehicle.fightSight) < 2.5f;
+						const bool apcParked = IsApcChassis(ch) && drvBot->m_vehicle.supportKnown &&
+							Dist2D(vehPos, drvBot->m_vehicle.supportSpot) < 450.0f;
+						const bool tankParked = drvBot->m_vehicle.goalValid &&
+							Dist2D(vehPos, drvBot->m_vehicle.goal) < 500.0f;
+						if (apcParked)
+							continue;
+						vehParkedFront = tankParked;
+						if (drvBot->m_vehicle.goalValid)
+						{
+							vehDirX = drvBot->m_vehicle.goal.x - vehPos.x;
+							vehDirY = drvBot->m_vehicle.goal.y - vehPos.y;
+							vehGoalDist = Dist2D(vehPos, drvBot->m_vehicle.goal);
+							hasVehDir = vehGoalDist >= 100.0f;
+						}
+						else if (!drvBot->m_vehicle.route.empty())
+						{
+							const Vector& rEnd = drvBot->m_vehicle.route.back();
+							vehDirX = rEnd.x - vehPos.x;
+							vehDirY = rEnd.y - vehPos.y;
+							vehGoalDist = Dist2D(vehPos, rEnd);
+							hasVehDir = vehGoalDist >= 100.0f;
+						}
+						else if (vSpeed >= 60.0f)
+						{
+							vehDirX = vel.x;
+							vehDirY = vel.y;
+							vehGoalDist = 3000.0f;
+							hasVehDir = true;
+						}
+					}
+					else if (vSpeed >= 60.0f)
+					{
+						vehDirX = vel.x;
+						vehDirY = vel.y;
+						vehGoalDist = 3000.0f;
+						hasVehDir = true;
+					}
+					int freeSeats = 0;
+					for (int s = 1; s < totalSeats; ++s)
+					{
+						int occ = -1;
+						if (readEmpiresEntityHandleProperty(e, "m_hPassengers", s, occ) && occ <= 0)
+							++freeSeats;
+					}
+					for (int slot = 0; slot < RCBOT_MAXPLAYERS && freeSeats > 0; ++slot)
+					{
+						CBot* ob = CBots::getBot(slot);
+						if (ob == nullptr || ob == this || !ob->inUse())
+							continue;
+						const EmpiresVehicleBrain& ov = static_cast<const CBotEmpires*>(ob)->m_vehicle;
+						if ((ov.hornRideAlong || ov.squadRideAlong) && ov.vehicleIndex == i &&
+							(ov.stage == EmpiresVehicleStage::APPROACH || ov.stage == EmpiresVehicleStage::ENTERING))
+							--freeSeats;
+					}
+					if (freeSeats <= 0)
+						continue;
+					const float d = Dist2D(myPos, vehPos);
+					EmpiresHumanFeel::SquadRideAlongInput sr;
+					sr.enabled = true;
+					sr.sameSquad = sameSquad;
+					sr.rainbowroadEarlyJeep = earlyJeep;
+					sr.chassis = ch;
+					sr.driverPresent = true;
+					sr.freeSeats = freeSeats;
+					sr.dist2d = d;
+					sr.vehicleSpeed = vSpeed;
+					sr.botBusy = false;
+					sr.enemyVisible = false;
+					sr.hasGoal = hasBotGoal;
+					sr.goalDist = goalDist;
+					const bool squadOk = EmpiresHumanFeel::ShouldBoardSquadVehicle(sr);
+
+					bool carpoolOk = false;
+					float dirDot = -1.0f;
+					if (!squadOk && hasBotGoal && hasVehDir)
+					{
+						bool dotValid = false;
+						dirDot = EmpiresHumanFeel::ComputeDirectionDot2D(
+							botGoal.x - myPos.x, botGoal.y - myPos.y, vehDirX, vehDirY, dotValid);
+						EmpiresHumanFeel::LaneCarpoolInput lc;
+						lc.enabled = true;
+						lc.sameTeam = true;
+						lc.chassis = ch;
+						lc.driverPresent = true;
+						lc.vehicleRetreating = vehRetreating;
+						lc.vehicleInCombat = vehInCombat;
+						lc.vehicleParkedFront = vehParkedFront;
+						lc.freeSeats = freeSeats;
+						lc.dist2d = d;
+						lc.vehicleSpeed = vSpeed;
+						lc.botBusy = false;
+						lc.enemyVisible = false;
+						lc.hasGoal = hasBotGoal;
+						lc.goalDist = goalDist;
+						lc.hasVehicleDir = dotValid;
+						lc.directionDot = dirDot;
+						lc.vehicleGoalDist = vehGoalDist;
+						carpoolOk = EmpiresHumanFeel::ShouldBoardFriendlyLaneVehicle(lc);
+					}
+					if (!squadOk && !carpoolOk)
+						continue;
+					const float candScore = d - (squadOk ? 150.0f : 0.0f);
+					if (candScore < bestRideScore)
+					{
+						bestRide = e;
+						bestRideIdx = i;
+						bestRideDriverUid = engine->GetPlayerUserId(drvEdict);
+						bestRideChassis = ch;
+						bestRideScore = candScore;
+						bestRideDist = d;
+						bestRideIsCarpool = !squadOk;
+						bestRideDot = dirDot;
+					}
+				}
+				if (bestRide != nullptr)
+				{
+					if (ctx.directorOrder)
+						m_commanderMove.temporarilyPaused = true;
+					takeEmpiresVehicleMovement(ctx.directorOrder);
+					m_commanderMove.temporarilyPaused = false;
+					v.vehicle = bestRide;
+					v.vehicleIndex = bestRideIdx;
+					v.squadRideAlong = true;
+					v.laneCarpool = bestRideIsCarpool;
+					v.carpoolGoal = botGoal;
+					v.carpoolGoalValid = hasBotGoal;
+					v.carpoolBestGoalDist = goalDist;
+					v.hornRideAlong = false;
+					v.hornDriverUserId = bestRideDriverUid;
+					v.hornStationarySince = 0.0f;
+					v.hornRouteGoal = Vector(0, 0, 0);
+					v.billNye = false;
+					v.passengerExit = false;
+					setEmpiresVehicleStage(EmpiresVehicleStage::APPROACH, bestRideIsCarpool ? 8.0f : 14.0f);
+					v.nextAction = now;
+					requestEmpiresForwardSprint(bestRideIsCarpool ? 3.5f : 5.0f);
+					if (bestRideIsCarpool)
+						RCBOT_DIAG("[RCBOT2] lane-carpool assign userid=%d driver=%d veh=%d chassis=%d dist=%.0f goal_dist=%.0f dot=%.2f\n",
+							userId, bestRideDriverUid, bestRideIdx, bestRideChassis, bestRideDist, goalDist, bestRideDot);
+					else
+						RCBOT_DIAG("[RCBOT2] squad-ride assign userid=%d driver=%d veh=%d chassis=%d squad=%d dist=%.0f\n",
+							userId, bestRideDriverUid, bestRideIdx, bestRideChassis, mySquad, bestRideDist);
+					return true;
+				}
+			}
 		}
 		if (now < v.nextDecision || now < v.cooldownUntil ||
 			(!rcbot_empires_vehicles.GetBool() && !EmpiresIsEngibot(m_pEdict) && !isEmpiresEngineerClass()))
@@ -342,9 +623,12 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 				}
 			}
 		}
+		const EmpiresTeamEconomy::VehicleMapMode mapMode = DetectEmpiresVehicleMapMode(this, team);
+		const bool arenaAllVehicles = (mapMode == EmpiresTeamEconomy::VehicleMapMode::COMMANDERLESS_VEHICLE_ARENA);
 		if (skip == nullptr && isEmpiresEngineerClass() && !(client > 0 && EmpiresLawlietWantsApcBuy(team, client)))
 		{
-			skip = "engineer";
+			if (!arenaAllVehicles)
+				skip = "engineer";
 			if (!(client > 0 && EmpiresLawlietBlocksSideTasks(team, client)) && !commanderDutyBlocksSideTasks())
 			{
 				edict_t* hurt = empiresRepairCallAllowed(RepairRequestVehicle(team)) ? RepairRequestVehicle(team) : nullptr;
@@ -429,133 +713,6 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 					return true;
 			}
 		}
-		// TODO 3.11 / 3.11a: Squad ride-along — free infantry near a squadmate's multi-seat vehicle
-		// (or an early jeep on emp_rainbowroad) proactively boards a free passenger seat instead of
-		// walking across the map alone.
-		if (inVehicle < 0 && rcbot_empires_squad_ride_along.GetBool() && (team == 2 || team == 3) &&
-			now >= v.squadRideCooldownUntil && !EmpiresIsEngibot(m_pEdict) &&
-			!(client > 0 && EmpiresLawlietBlocksSideTasks(team, client)) &&
-			!(client > 0 && EmpiresLawlietWantsApcBuy(team, client)))
-		{
-			const bool busyForRide = commanderDutyBlocksSideTasks() || commanderVehicleEntryActive() ||
-				m_buildAssign.stage > 0 || m_revive.target > 0 || m_heal.target != 0 ||
-				m_useBuild.target != 0 || m_engRepairAction.buildingIndex > 0 ||
-				empiresVehicleRepairClaimed() || m_deploy.stage > 0 ||
-				m_turretBuild.refinery != 0 || m_turretBuild.building != 0 ||
-				m_doorButton.button >= 0 || hasActiveHumanCommanderOrder();
-			const bool enemyVis = hasSomeConditions(CONDITION_SEE_CUR_ENEMY) || hasEnemy();
-			if (!busyForRide && !enemyVis)
-			{
-				int mySquad = 0;
-				(void)readEmpiresEntityIntProperty(m_pEdict, "m_iSquad", mySquad);
-				const char* mapName = gpGlobals != nullptr ? STRING(gpGlobals->mapname) : nullptr;
-				const bool isRainbowEarly = mapName != nullptr &&
-					std::strstr(mapName, "rainbowroad") != nullptr && now < 150.0f;
-				const bool hasGoal = m_navGoal.active;
-				const float goalDist = hasGoal ? Dist2D(getOrigin(), m_navGoal.origin) : 1.0e9f;
-				edict_t* bestRide = nullptr;
-				int bestRideIdx = -1;
-				int bestRideDriverUid = -1;
-				int bestRideChassis = -1;
-				float bestRideDist = 1.0e9f;
-				for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
-				{
-					edict_t* e = engine->PEntityOfEntIndex(i);
-					if (!IsClass(e, "emp_vehicle") || EmpiresVehicleReadInt(this, e, "m_iTeamNum", -1) != team ||
-						!EmpiresVehicleAlive(this, e))
-						continue;
-					const int ch = EmpiresVehicleReadInt(this, e, "m_iChassis", -1);
-					const int totalSeats = EmpiresHumanFeel::ChassisTotalSeats(ch);
-					if (totalSeats < 2)
-						continue;
-					int driver = -1;
-					if (!readEmpiresEntityHandleProperty(e, "m_hPassengers", 0, driver) ||
-						driver <= 0 || driver > gpGlobals->maxClients)
-						continue;
-					edict_t* drvEdict = engine->PEntityOfEntIndex(driver);
-					if (drvEdict == nullptr || drvEdict->IsFree() || CClassInterface::getTeam(drvEdict) != team)
-						continue;
-					int drvSquad = 0;
-					(void)readEmpiresEntityIntProperty(drvEdict, "m_iSquad", drvSquad);
-					const bool sameSquad = mySquad > 0 && drvSquad == mySquad;
-					const bool earlyJeep = isRainbowEarly && (ch == 0 || ch == 8);
-					if (!sameSquad && !earlyJeep)
-						continue;
-					// Skip APCs already parked at a front cover spot or retreating to a pad.
-					CBot* drvBotRaw = CBots::getBotPointer(drvEdict);
-					if (drvBotRaw != nullptr)
-					{
-						const CBotEmpires* drvBot = static_cast<const CBotEmpires*>(drvBotRaw);
-						if (drvBot->m_vehicle.retreating || drvBot->m_vehicle.commanderCV ||
-							(IsApcChassis(ch) && drvBot->m_vehicle.supportKnown &&
-							 Dist2D(CBotGlobals::entityOrigin(e), drvBot->m_vehicle.supportSpot) < 400.0f))
-							continue;
-					}
-					int freeSeats = 0;
-					for (int s = 1; s < totalSeats; ++s)
-					{
-						int occ = -1;
-						if (readEmpiresEntityHandleProperty(e, "m_hPassengers", s, occ) && occ <= 0)
-							++freeSeats;
-					}
-					for (int slot = 0; slot < RCBOT_MAXPLAYERS && freeSeats > 0; ++slot)
-					{
-						CBot* ob = CBots::getBot(slot);
-						if (ob == nullptr || ob == this || !ob->inUse())
-							continue;
-						const EmpiresVehicleBrain& ov = static_cast<const CBotEmpires*>(ob)->m_vehicle;
-						if ((ov.hornRideAlong || ov.squadRideAlong) && ov.vehicleIndex == i &&
-							(ov.stage == EmpiresVehicleStage::APPROACH || ov.stage == EmpiresVehicleStage::ENTERING))
-							--freeSeats;
-					}
-					if (freeSeats <= 0)
-						continue;
-					Vector vel(0, 0, 0);
-					CClassInterface::getVelocity(e, &vel);
-					const float vSpeed = vel.Length2D();
-					const float d = Dist2D(getOrigin(), CBotGlobals::entityOrigin(e));
-					EmpiresHumanFeel::SquadRideAlongInput sr;
-					sr.enabled = true;
-					sr.sameSquad = sameSquad;
-					sr.rainbowroadEarlyJeep = earlyJeep;
-					sr.chassis = ch;
-					sr.driverPresent = true;
-					sr.freeSeats = freeSeats;
-					sr.dist2d = d;
-					sr.vehicleSpeed = vSpeed;
-					sr.botBusy = false;
-					sr.enemyVisible = false;
-					sr.hasGoal = hasGoal;
-					sr.goalDist = goalDist;
-					if (EmpiresHumanFeel::ShouldBoardSquadVehicle(sr) && d < bestRideDist)
-					{
-						bestRide = e;
-						bestRideIdx = i;
-						bestRideDriverUid = engine->GetPlayerUserId(drvEdict);
-						bestRideChassis = ch;
-						bestRideDist = d;
-					}
-				}
-				if (bestRide != nullptr)
-				{
-					takeEmpiresVehicleMovement(ctx.directorOrder);
-					v.vehicle = bestRide;
-					v.vehicleIndex = bestRideIdx;
-					v.squadRideAlong = true;
-					v.hornRideAlong = false;
-					v.hornDriverUserId = bestRideDriverUid;
-					v.hornStationarySince = 0.0f;
-					v.hornRouteGoal = Vector(0, 0, 0);
-					v.billNye = false;
-					v.passengerExit = false;
-					setEmpiresVehicleStage(EmpiresVehicleStage::APPROACH, 14.0f);
-					v.nextAction = now;
-					RCBOT_DIAG("[RCBOT2] squad-ride assign userid=%d driver=%d veh=%d chassis=%d squad=%d dist=%.0f\n",
-						userId, bestRideDriverUid, bestRideIdx, bestRideChassis, mySquad, bestRideDist);
-					return true;
-				}
-			}
-		}
 		if (skip != nullptr)
 		{
 			if (now >= v.nextLog)
@@ -600,12 +757,12 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 			const int configuredLimit = rcbot_empires_vehicle_drivers.GetInt();
 			if (debugBuy && configuredLimit < 0)
 			{
-				const int debugLimit = (std::max)(2, EmpiresTeamEconomy::VehicleDriverLimit(sat.totalPlayers, configuredLimit, teamPool));
+				const int debugLimit = (std::max)(2, EmpiresTeamEconomy::VehicleDriverLimit(sat.totalPlayers, configuredLimit, teamPool, arenaAllVehicles));
 				if (botDrivers + sat.humanDrivers >= debugLimit)
 					return true;
 			}
 			else if (!EmpiresTeamEconomy::CanAddVehicleDriver(
-					sat.totalPlayers, botDrivers, sat.humanDrivers, configuredLimit, teamPool, sat.needFirstApc))
+					sat.totalPlayers, botDrivers, sat.humanDrivers, configuredLimit, teamPool, sat.needFirstApc, arenaAllVehicles))
 				return true;
 		}
 		if (rcbot_empires_vehicle_debug_team.GetInt() > 0 && team != rcbot_empires_vehicle_debug_team.GetInt())
@@ -727,15 +884,19 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 		if (hasFactory)
 			EmpiresTeamDirectorNotifyFactoryReady(team);
 		// Infantry opening: no purchase in the first rcbot_empires_vehicle_vf_grace seconds after the
-		// team's first finished factory, unless an enemy vehicle is known (team director).
-		if (const float graceLeft = EmpiresTeamDirectorVehicleGraceLeft(team); graceLeft > 0.0f)
+		// team's first finished factory, unless an enemy vehicle is known (team director) or on a
+		// commanderless VF vehicle arena (TODO 56).
+		if (!arenaAllVehicles)
 		{
-			if (now >= v.nextLog)
+			if (const float graceLeft = EmpiresTeamDirectorVehicleGraceLeft(team); graceLeft > 0.0f)
 			{
-				v.nextLog = now + 20.0f;
-				RCBOT_DIAG("[RCBOT2] vehicle skip userid=%d reason=vf-grace left=%.0f\n", userId, graceLeft);
+				if (now >= v.nextLog)
+				{
+					v.nextLog = now + 20.0f;
+					RCBOT_DIAG("[RCBOT2] vehicle skip userid=%d reason=vf-grace left=%.0f\n", userId, graceLeft);
+				}
+				return true;
 			}
-			return true;
 		}
 		if (hasFactory)
 		{
@@ -757,8 +918,8 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 			float pool = -1.0f;
 			EmpiresTeamResources(team, pool);
 			const float wages = EmpiresPlayerWages(m_pEdict);
-			const float reserve = EmpiresTeamEconomy::ActiveReserve(money, gpGlobals->curtime);
-			if (!lawlietBuyer && !EmpiresTeamEconomy::PurchaseAllowed(wages, pool, money.vehicleCost, reserve))
+			const float reserve = arenaAllVehicles ? 0.0f : EmpiresTeamEconomy::ActiveReserve(money, gpGlobals->curtime);
+			if (!lawlietBuyer && !arenaAllVehicles && !EmpiresTeamEconomy::PurchaseAllowed(wages, pool, money.vehicleCost, reserve))
 			{
 				EmpiresTeamDirectorVehicleBuyWait(team, false, true);
 				if (now >= v.nextLog)
@@ -773,10 +934,10 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 			const EmpiresVehicleLoadout::VehicleResourceTierDecision tierEval =
 				EmpiresVehicleLoadout::EvaluateVehicleResourceTiers(
 					pool, wages, money.vehicleCost, reserve,
-					rcbot_empires_vehicle_min_res.GetFloat(),
-					rcbot_empires_vehicle_heavy_min_res.GetFloat(),
+					arenaAllVehicles ? 0.0f : rcbot_empires_vehicle_min_res.GetFloat(),
+					arenaAllVehicles ? 0.0f : rcbot_empires_vehicle_heavy_min_res.GetFloat(),
 					sat.humanCommander, baseAlert, sat.needFirstApc);
-			if (!lawlietBuyer && !v.billNye && !openingJeepCandidate &&
+			if (!lawlietBuyer && !v.billNye && !openingJeepCandidate && !arenaAllVehicles &&
 				!tierEval.allowCombatTank && !tierEval.apcOnlyException)
 			{
 				EmpiresTeamDirectorVehicleBuyWait(team, false, true);
@@ -791,7 +952,7 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 			// Wave 3 (Task 4) + Wave 4b deadlock guard: When Medium or Heavy tank is researched and
 			// funds are moderately close, save briefly instead of immediately buying a Light/AFV
 			// (disabled during base alert OR when Medium/Heavy are locked by heavy_min_res).
-			if (!lawlietBuyer && !v.billNye && !openingJeepCandidate && rcbot_empires_vehicle_save_tier.GetBool() && pool >= 0.0f)
+			if (!lawlietBuyer && !v.billNye && !openingJeepCandidate && !arenaAllVehicles && rcbot_empires_vehicle_save_tier.GetBool() && pool >= 0.0f)
 			{
 				static float s_tierSaveSince[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
 				bool researchDone[EmpiresCommanderEconomy::kResearchItemCount] = {};
@@ -962,7 +1123,7 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 				return c;
 			};
 
-			if (!lawlietBuyer)
+			if (!lawlietBuyer && !arenaAllVehicles)
 			{
 				TeamBuyerSnap selfSnap;
 				if (selfSnapIndex >= 0)
@@ -1023,8 +1184,8 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 						userId, team, selfCand.vfDist, buyWait);
 			}
 			// Wave 4b: Weighted per-bot purchase decision by personality & team pool, with 45-60 s
-			// skip_infantry cooldown (bypassed for 1st Spawn-APC, explicit test forcing, or 0 bought).
-			if (!lawlietBuyer && !v.billNye && !openingJeepCandidate)
+			// skip_infantry cooldown (bypassed for 1st Spawn-APC, explicit test forcing, 0 bought, or VF arena).
+			if (!lawlietBuyer && !v.billNye && !openingJeepCandidate && !arenaAllVehicles)
 			{
 				const EmpiresHumanFeel::Personality personality = getEmpiresPersonality();
 				const EmpiresHumanFeel::VehicleBuyRollResult rollRes = EmpiresHumanFeel::EvaluateVehicleBuyRoll(
@@ -1102,12 +1263,33 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 			const float toEnemy = YawTo(me, enemy);
 			float bestScore = 1.0e9f;
 			Vector bestSpot = me;
+			const auto claimedByOtherDebugBuyer = [&](const Vector& cand) -> bool
+			{
+				for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
+				{
+					CBot* other = CBots::getBot(slot);
+					if (other == nullptr || other == this || !other->inUse())
+						continue;
+					const EmpiresVehicleBrain& ov = static_cast<CBotEmpires*>(other)->m_vehicle;
+					if (!ov.buyInPlace)
+						continue;
+					if (ov.stage != EmpiresVehicleStage::GOTO_FACTORY &&
+						ov.stage != EmpiresVehicleStage::BUYING &&
+						ov.stage != EmpiresVehicleStage::WAIT_SPAWN)
+					{
+						continue;
+					}
+					if (Dist2D(cand, ov.goal) < 440.0f)
+						return true;
+				}
+				return false;
+			};
 			for (float radius = 0.0f; radius <= 1600.0f; radius += 400.0f)
 				for (int k = 0; k < (radius == 0.0f ? 1 : 16); ++k)
 				{
 					const float yaw = toEnemy + k * 22.5f;
 					const Vector spot = me + YawDir(yaw) * radius;
-					if (!VehicleSpotFree(spot))
+					if (claimedByOtherDebugBuyer(spot) || !VehicleSpotFree(spot))
 						continue;
 					// Only a spot the buyer can walk to (emp_coast centre bunker: three 40 s timeouts).
 					Vector mesh;
@@ -1202,19 +1384,42 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 		if (v.hornRideAlong || v.squadRideAlong)
 		{
 			const bool isHorn = v.hornRideAlong;
+			const bool isCarpool = !isHorn && v.laneCarpool;
+			const char* rideTag = isCarpool ? "lane-carpool" : (isHorn ? "horn-board" : "squad-ride");
 			RCBOT_DIAG("[RCBOT2] stall-escalate who=%s userid=%d stage=2 reason=timeout veh=%d\n",
-				isHorn ? "horn-board" : "squad-ride", userId, v.vehicleIndex);
+				rideTag, userId, v.vehicleIndex);
 			if (!isHorn)
-				v.squadRideCooldownUntil = now + EmpiresHumanFeel::kSquadRideCooldownSeconds;
-			resetEmpiresVehicle(isHorn ? "horn-board-timeout" : "squad-ride-timeout", 4.0f);
+				v.squadRideCooldownUntil = now + (isCarpool ?
+					EmpiresHumanFeel::kLaneCarpoolCooldownSeconds :
+					EmpiresHumanFeel::kSquadRideCooldownSeconds);
+			resetEmpiresVehicle(isCarpool ? "lane-carpool-timeout" :
+				(isHorn ? "horn-board-timeout" : "squad-ride-timeout"), 4.0f);
+			return true;
+		}
+		// TODO 57: If WAIT_SPAWN timed out while another vehicle physically occupied the VF bay
+		// (e.g. a human drove into the bay mid-purchase), never falsely mark chassis-restricted
+		// or abort the buy — return cleanly to GOTO_FACTORY queue wait instead.
+		const bool purchaseFailure = v.stage == EmpiresVehicleStage::BUYING || v.stage == EmpiresVehicleStage::WAIT_SPAWN;
+		const bool bayBlockedAtTimeout = purchaseFailure && !v.buyInPlace &&
+			IsFactoryBayBlockedByVehicle(this, v.factory.get());
+		if (bayBlockedAtTimeout && v.queueWait.vfBlockedRetries < 2)
+		{
+			++v.queueWait.vfBlockedRetries;
+			if (team >= 0 && team < EmpiresTeamEconomy::kTeams)
+				EmpiresTeamEconomy::ReleaseFactoryBay(EmpiresTeamEconomy::Team(team).factoryBay, userId, now, false);
+			v.purchaseStep = 1;
+			v.queueWait.vfWaitSince = now;
+			setEmpiresVehicleStage(EmpiresVehicleStage::GOTO_FACTORY, 60.0f);
+			RCBOT_DIAG("[RCBOT2] stall-escalate who=buyer stage=1 reason=vf-bay-blocked-requeue userid=%d retry=%d\n",
+				userId, v.queueWait.vfBlockedRetries);
 			return true;
 		}
 		++v.failures;
 		// Wave 3 (Task 4): Never force an emergency jeep (wantJeep) when the failure was only a
 		// walk/pathing error (GOTO_FACTORY walk-timeout / corner-unreachable); only fall back to
 		// jeep when the actual vehicle purchase/spawn failed repeatedly.
-		const bool purchaseFailure = v.stage == EmpiresVehicleStage::BUYING || v.stage == EmpiresVehicleStage::WAIT_SPAWN;
-		if (purchaseFailure && !v.buyInPlace && !EmpiresTeamEconomy::IsJeepChassis(v.purchaseLoadout.chassis) &&
+		if (purchaseFailure && !bayBlockedAtTimeout && !v.buyInPlace &&
+			!EmpiresTeamEconomy::IsJeepChassis(v.purchaseLoadout.chassis) &&
 			v.purchaseLoadout.chassis >= 0 && v.purchaseLoadout.chassis < 16 &&
 			team >= 0 && team < 4)
 		{
@@ -1297,6 +1502,69 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 			// sells to a player standing on the factory floor.
 			Vector entrance, inside;
 			FactoryPoints(factory, entrance, inside);
+			// TODO 57: Sequential VF bay queue. While another buyer holds the factory build slot,
+			// the bay is in its brief post-spawn clear window, or any vehicle occupies the bay,
+			// wait at a staggered lateral staging point outside the ramp so newly built vehicles
+			// exit freely and queued buyers never abort or hit #emp_vehicle_blocked.
+			EmpiresTeamEconomy::FactoryBaySlot& baySlot = EmpiresTeamEconomy::Team(team).factoryBay;
+			const bool bayHeldByOther = EmpiresTeamEconomy::IsFactoryBayHeldByOther(baySlot, v.factoryIndex, userId, now);
+			const bool bayInCooldown = EmpiresTeamEconomy::IsFactoryBayInPostSpawnClear(baySlot, v.factoryIndex, now) &&
+				baySlot.ownerUserId != userId;
+			int bayBlockerVeh = -1;
+			const bool bayHasVehicle = IsFactoryBayBlockedByVehicle(this, factory, &bayBlockerVeh);
+			const bool mustQueueWait = bayHeldByOther || bayInCooldown || bayHasVehicle;
+			if (mustQueueWait && (v.purchaseStep >= 1 || distanceFrom(entrance) < 480.0f))
+			{
+				if (v.queueWait.vfWaitSince <= 0.0f)
+				{
+					v.queueWait.vfWaitSince = now;
+					RCBOT_DIAG("[RCBOT2] vehicle vf-queue-wait userid=%d factory=%d held=%d cd=%d veh=%d\n",
+						userId, v.factoryIndex, bayHeldByOther ? 1 : 0, bayInCooldown ? 1 : 0, bayBlockerVeh);
+				}
+				if (now - v.queueWait.vfWaitSince < 120.0f)
+				{
+					v.stageUntil = (std::max)(v.stageUntil, now + 20.0f);
+					v.walkBestAt = now;
+				}
+				int queueRank = 0;
+				for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
+				{
+					CBot* ob = CBots::getBot(slot);
+					if (ob == nullptr || ob == this || !ob->inUse() || ob->getEdict() == nullptr ||
+						CClassInterface::getTeam(ob->getEdict()) != team)
+						continue;
+					const CBotEmpires* other = static_cast<const CBotEmpires*>(ob);
+					if (other->m_vehicle.stage != EmpiresVehicleStage::GOTO_FACTORY ||
+						other->m_vehicle.factoryIndex != v.factoryIndex)
+						continue;
+					const int oUid = engine->GetPlayerUserId(ob->getEdict());
+					if (other->m_vehicle.stageSince < v.stageSince - 0.1f ||
+						(std::fabs(other->m_vehicle.stageSince - v.stageSince) <= 0.1f && oUid < userId))
+					{
+						++queueRank;
+					}
+				}
+				Vector away = entrance - inside;
+				away.z = 0.0f;
+				if (away.Length2D() > 1.0f)
+					away /= away.Length2D();
+				else
+					away = Vector(1.0f, 0.0f, 0.0f);
+				const Vector sideDir(-away.y, away.x, 0.0f);
+				float backHU = 160.0f, sideHU = 150.0f;
+				EmpiresTeamEconomy::ComputeFactoryQueueWaitOffset(queueRank, backHU, sideHU);
+				Vector waitSpot = entrance + away * backHU + sideDir * sideHU;
+				waitSpot.z = entrance.z;
+				Vector onMesh;
+				if (RCBotNavMesh::IsLoaded() && RCBotNavMesh::ClosestPointOnMesh(waitSpot, 160.0f, onMesh))
+					waitSpot = onMesh;
+				if (Dist2D(getOrigin(), waitSpot) > 85.0f)
+					setMoveTo(waitSpot);
+				else
+					haltEmpiresFootLocomotion(nullptr);
+				return true;
+			}
+			v.queueWait.vfWaitSince = 0.0f;
 			ready = v.purchaseStep >= 1 && StandingInFactory(m_pEdict, factory);
 			// A failed scan costs about 25 ms (2000 rays into the factory) and ran every frame while the bay
 			// stayed occupied (Palmbay 30 bots 20261205-151730: 94 frames over 15 ms from one buyer).
@@ -1357,6 +1625,16 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 		{
 			if (!v.buyInPlace)
 			{
+				EmpiresTeamEconomy::FactoryBaySlot& baySlot = EmpiresTeamEconomy::Team(team).factoryBay;
+				if (IsFactoryBayBlockedByVehicle(this, factory) ||
+					!EmpiresTeamEconomy::TryClaimFactoryBay(baySlot, v.factoryIndex, userId, now))
+				{
+					// Another buyer claimed the slot or a vehicle entered the bay on this tick: hold outside.
+					v.queueWait.vfWaitSince = v.queueWait.vfWaitSince > 0.0f ? v.queueWait.vfWaitSince : now;
+					v.stageUntil = (std::max)(v.stageUntil, now + 20.0f);
+					haltEmpiresFootLocomotion(nullptr);
+					return true;
+				}
 				bool solid = false;
 				float fraction = 1.0f;
 				edict_t* hitEdict = GameFactoryTraceHit(getOrigin(), &solid, &fraction);
@@ -1424,6 +1702,8 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 	// ------------------------------------------------------------ purchase
 	if (v.stage == EmpiresVehicleStage::BUYING)
 	{
+		if (!v.buyInPlace && team >= 0 && team < EmpiresTeamEconomy::kTeams)
+			EmpiresTeamEconomy::RefreshFactoryBay(EmpiresTeamEconomy::Team(team).factoryBay, v.factoryIndex, userId, now);
 		haltEmpiresFootLocomotion(nullptr);
 		Vector enemy;
 		float buyYaw = m_vViewAngles.y;
@@ -1494,8 +1774,10 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 			}
 			const TeamVehicleSaturation buySat = ScanTeamVehicleSaturation(this, team, 1);
 			const bool wantApc = lawlietBuyer || (!jeep && !v.buyInPlace && buySat.needFirstApc);
+			const bool buyArenaMode = DetectEmpiresVehicleMapMode(this, team) ==
+				EmpiresTeamEconomy::VehicleMapMode::COMMANDERLESS_VEHICLE_ARENA;
 			bool allowHeavyTier = true;
-			if (!v.buyInPlace && !lawlietBuyer && !jeep)
+			if (!v.buyInPlace && !lawlietBuyer && !jeep && !buyArenaMode)
 			{
 				const EmpiresTeamEconomy::TeamState& moneyNow = EmpiresTeamEconomy::Team(team);
 				const EmpiresVehicleLoadout::VehicleResourceTierDecision buyTier =
@@ -1577,6 +1859,18 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 				snprintf(command, sizeof(command), "emp_vehicle_factory %d\n", v.factoryIndex);
 			break;
 		case 7:
+			// TODO 57: Final bay-occupancy guard right before emp_vehicle_build so a vehicle rolling
+			// into the bay during the 1.0 s buy menu sequence requeues cleanly instead of failing.
+			if (!v.buyInPlace && IsFactoryBayBlockedByVehicle(this, v.factory.get()))
+			{
+				if (team >= 0 && team < EmpiresTeamEconomy::kTeams)
+					EmpiresTeamEconomy::ReleaseFactoryBay(EmpiresTeamEconomy::Team(team).factoryBay, userId, now, false);
+				v.purchaseStep = 1;
+				v.queueWait.vfWaitSince = now;
+				setEmpiresVehicleStage(EmpiresVehicleStage::GOTO_FACTORY, 60.0f);
+				RCBOT_DIAG("[RCBOT2] vehicle vf-queue-defer userid=%d reason=bay-occupied-before-build\n", userId);
+				return true;
+			}
 			// Diagnostic: production purchases never spawned a vehicle (run 103144).
 			LogEmpiresFactoryProbe("buy", userId, m_pEdict, v.factoryIndex);
 			LogEmpiresVehicleEcon("before", userId, getTeam(), m_pEdict);
@@ -1598,6 +1892,8 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 
 	if (v.stage == EmpiresVehicleStage::WAIT_SPAWN)
 	{
+		if (!v.buyInPlace && team >= 0 && team < EmpiresTeamEconomy::kTeams)
+			EmpiresTeamEconomy::RefreshFactoryBay(EmpiresTeamEconomy::Team(team).factoryBay, v.factoryIndex, userId, now);
 		if (v.factoryProbeAt > 0.0f && now >= v.factoryProbeAt)
 		{
 			v.factoryProbeAt = 0.0f;
@@ -1697,6 +1993,8 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 	// ------------------------------------------------------- enter vehicle
 	if (v.stage == EmpiresVehicleStage::APPROACH || v.stage == EmpiresVehicleStage::ENTERING)
 	{
+		if (!v.buyInPlace && v.factoryIndex > 0 && team >= 0 && team < EmpiresTeamEconomy::kTeams)
+			EmpiresTeamEconomy::RefreshFactoryBay(EmpiresTeamEconomy::Team(team).factoryBay, v.factoryIndex, userId, now);
 		const bool rideAlong = v.hornRideAlong || v.squadRideAlong;
 		const bool isHorn = v.hornRideAlong;
 		if (vehicle == nullptr || vehicle->IsFree() || !EmpiresVehicleAlive(this, vehicle))
@@ -1734,10 +2032,11 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 				}
 				if (acceptSquadRide)
 				{
-					// TODO 11 / 3.11: Boarded friendly multi-seat vehicle as a passenger — stay seated until hotspot/combat.
+					// TODO 11 / 3.11 / 75: Boarded friendly multi-seat vehicle as a passenger — stay seated until hotspot/combat/goal.
 					const int chassis = EmpiresVehicleReadInt(this, vehicle, "m_iChassis", -1);
+					const bool isCarpool = !isHorn && v.laneCarpool;
 					RCBOT_DIAG("[RCBOT2] %s boarded userid=%d veh=%d driver=%d chassis=%d\n",
-						isHorn ? "horn-board" : "squad-ride",
+						isCarpool ? "lane-carpool" : (isHorn ? "horn-board" : "squad-ride"),
 						userId, v.vehicleIndex, driver, chassis);
 					stopMoving();
 					v.stage = EmpiresVehicleStage::NONE;
@@ -1760,6 +2059,9 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 			}
 			v.hornRideAlong = false;
 			v.squadRideAlong = false;
+			v.laneCarpool = false;
+			v.carpoolGoalValid = false;
+			v.carpoolBestGoalDist = 1.0e9f;
 			stopMoving();
 			v.lastVehicleOrigin = CBotGlobals::entityOrigin(vehicle);
 			v.lastSampleTime = now;
@@ -1772,11 +2074,16 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 		const bool hasDriver = readEmpiresEntityHandleProperty(vehicle, "m_hPassengers", 0, driver) && driver >= 0;
 		if (rideAlong)
 		{
+			const bool isCarpool = !isHorn && v.laneCarpool;
+			const float rideCd = isCarpool ?
+				EmpiresHumanFeel::kLaneCarpoolCooldownSeconds :
+				EmpiresHumanFeel::kSquadRideCooldownSeconds;
 			if (!hasDriver)
 			{
 				if (v.squadRideAlong)
-					v.squadRideCooldownUntil = now + EmpiresHumanFeel::kSquadRideCooldownSeconds;
-				resetEmpiresVehicle(isHorn ? "horn-no-driver" : "squad-no-driver", 4.0f);
+					v.squadRideCooldownUntil = now + rideCd;
+				resetEmpiresVehicle(isCarpool ? "lane-carpool-no-driver" :
+					(isHorn ? "horn-no-driver" : "squad-no-driver"), 4.0f);
 				return true;
 			}
 			const int totalSeats = EmpiresHumanFeel::ChassisTotalSeats(EmpiresVehicleReadInt(this, vehicle, "m_iChassis", -1));
@@ -1790,8 +2097,9 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 			if (freeSeats <= 0)
 			{
 				if (v.squadRideAlong)
-					v.squadRideCooldownUntil = now + EmpiresHumanFeel::kSquadRideCooldownSeconds;
-				resetEmpiresVehicle(isHorn ? "horn-vehicle-full" : "squad-vehicle-full", 4.0f);
+					v.squadRideCooldownUntil = now + rideCd;
+				resetEmpiresVehicle(isCarpool ? "lane-carpool-full" :
+					(isHorn ? "horn-vehicle-full" : "squad-vehicle-full"), 4.0f);
 				return true;
 			}
 		}
@@ -1804,17 +2112,25 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 		const Vector nearest = NearestOnVehicle(vehicle, getEyePosition());
 		const float distance = Dist2D(getOrigin(), center);
 		const float hullDist = (nearest - getEyePosition()).Length2D();
-		if (rideAlong && distance > (isHorn ? EmpiresHumanFeel::kHornBoardAbortDist : EmpiresHumanFeel::kSquadRideRainbowMaxDist + 200.0f))
+		const float rideAbortDist = isHorn ? EmpiresHumanFeel::kHornBoardAbortDist :
+			(v.laneCarpool ? EmpiresHumanFeel::kLaneCarpoolAbortDist : (EmpiresHumanFeel::kSquadRideRainbowMaxDist + 200.0f));
+		if (rideAlong && distance > rideAbortDist)
 		{
+			const bool isCarpool = !isHorn && v.laneCarpool;
 			RCBOT_DIAG("[RCBOT2] stall-escalate who=%s userid=%d stage=2 reason=vehicle-left dist=%.0f\n",
-				isHorn ? "horn-board" : "squad-ride", userId, distance);
+				isCarpool ? "lane-carpool" : (isHorn ? "horn-board" : "squad-ride"), userId, distance);
 			if (v.squadRideAlong)
-				v.squadRideCooldownUntil = now + EmpiresHumanFeel::kSquadRideCooldownSeconds;
-			resetEmpiresVehicle(isHorn ? "horn-vehicle-left" : "squad-vehicle-left", 4.0f);
+				v.squadRideCooldownUntil = now + (isCarpool ?
+					EmpiresHumanFeel::kLaneCarpoolCooldownSeconds :
+					EmpiresHumanFeel::kSquadRideCooldownSeconds);
+			resetEmpiresVehicle(isCarpool ? "lane-carpool-left" :
+				(isHorn ? "horn-vehicle-left" : "squad-vehicle-left"), 4.0f);
 			return true;
 		}
 		if (v.stage == EmpiresVehicleStage::APPROACH)
 		{
+			if (rideAlong)
+				requestEmpiresForwardSprint(0.6f);
 			if (distance > kEnterDistance && hullDist > 95.0f)
 			{
 				if (distance > (rideAlong ? 250.0f : 400.0f) && RCBotNavMesh::IsLoaded())
@@ -1935,11 +2251,15 @@ bool CBotEmpires::tickEmpiresVehicleFactoryExit(EmpiresVehicleTickContext& ctx)
 		{
 			RCBOT_DIAG("[RCBOT2] vehicle factory-exit end userid=%d reason=%s dist=%.0f pos=(%.0f %.0f)\n", userId,
 				clearedAtSafeSpeed ? "reached" : "timeout", Dist2D(origin, v.exitPoint), origin.x, origin.y);
+			if (team >= 0 && team < EmpiresTeamEconomy::kTeams)
+				EmpiresTeamEconomy::ReleaseFactoryBay(EmpiresTeamEconomy::Team(team).factoryBay, userId, now, true);
 			v.exitUntil = 0.0f;
 			v.nextReplan = 0.0f;
 		}
 		else
 		{
+			if (team >= 0 && team < EmpiresTeamEconomy::kTeams && v.factoryIndex > 0)
+				EmpiresTeamEconomy::RefreshFactoryBay(EmpiresTeamEconomy::Team(team).factoryBay, v.factoryIndex, userId, now);
 			// Normal route arrival and steering must wait until the vehicle clears the factory.
 			const float look = (std::max)(160.0f, speed * 0.6f);
 			const bool safe = SafeHeading(origin, heading, look) &&

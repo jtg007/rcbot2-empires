@@ -370,6 +370,10 @@ void TestForwardBarracksDistributionAndBaseAlertPull()
 		"LT8 unassigned engineer NOT pulled by distant refinery alert");
 	Require(!ShouldBaseAlertPullSpawn(false, true, true, true),
 		"LT8 lane-assigned engineer stays on lane forward barracks");
+	Require(ShouldBaseAlertPullSpawn(false, true, true, true, true),
+		"LT8 lane-assigned engineer pulled to main base during active BASE_SIEGE");
+	Require(!ShouldBaseAlertPullSpawn(false, true, true, false, true),
+		"LT8 lane-assigned engineer not pulled to distant non-core refinery even if baseSiege flag passed");
 
 	ForwardSpawnOption opts[3];
 	opts[0] = { 10, 9500.0f, 800.0f, false, true };  // base barracks (ignored, cvDist < 2500)
@@ -382,6 +386,14 @@ void TestForwardBarracksDistributionAndBaseAlertPull()
 	opts[2].frontDist2D = 7500.0f; // outside +2000 HU band
 	Require(SelectDistributedForwardSpawn(opts, 3, 3) == -1,
 		"LT8 falls back to normal nearest when 2nd barracks is far behind");
+
+	// Playtest 10.12.: 5 spawn entities sharing one pointNumber (single forward barracks)
+	// must deduplicate to 1 distinct barracks and return -1 (no false forward-rax-spread).
+	ForwardSpawnOption dupes[5];
+	for (int i = 0; i < 5; ++i)
+		dupes[i] = { 33, 11200.0f, 8000.0f, false, true };
+	Require(SelectDistributedForwardSpawn(dupes, 5, 2) == -1,
+		"LT8 duplicate spawn points of 1 forward barracks do not trigger spread");
 	std::cout << "LT8 PASS\n";
 }
 

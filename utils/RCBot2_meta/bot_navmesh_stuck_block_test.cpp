@@ -723,6 +723,27 @@ int main()
 		}
 	}
 
+	// TODO 54: Ramp walkable slope & steep-block / ally-jostle safety.
+	{
+		Expect(IsWalkableRampSurface(0.70f) && IsWalkableRampSurface(0.88f) && !IsWalkableRampSurface(0.65f) &&
+			!IsWalkableRampSurface(0.0f),
+			"TODO54-1 walkable ramp surface matches Source sv_walkable_normal >= 0.70");
+		Expect(IsWalkableRampIncline(100.0f, 128.0f, 64.0f) && IsWalkableRampIncline(140.0f, 112.0f, 64.0f),
+			"TODO54-2 ascending and descending ramp segments detected as walkable ramp incline");
+		Expect(!IsWalkableRampIncline(100.0f, 102.0f, 64.0f) && !IsWalkableRampIncline(100.0f, 220.0f, 32.0f),
+			"TODO54-3 flat ground and vertical walls/ladders are NOT classified as ramp incline");
+		Expect(ShouldSuppressSteepBlockForRampOrAlly(true, false, 5),
+			"TODO54-4 nearby ally jostling (<72 HU) suppresses permanent steep-block");
+		Expect(ShouldSuppressSteepBlockForRampOrAlly(false, true, 1) &&
+			!ShouldSuppressSteepBlockForRampOrAlly(false, true, 2),
+			"TODO54-5 ramp incline suppresses first steep-curb hit for centerline nudge, allows timed block on repeat");
+		Expect(!ShouldSuppressSteepBlockForRampOrAlly(false, false, 1),
+			"TODO54-6 solo flat-ground steep curb keeps immediate block");
+		Expect(SteepBlockDurationSeconds(true) == kRampSteepBlockSeconds &&
+			SteepBlockDurationSeconds(false) == 0.0f,
+			"TODO54-7 ramp steep-block uses bounded 30 s TTL while flat impassable curb stays permanent");
+	}
+
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "%d nav stuck block test(s) failed\n", g_failures);

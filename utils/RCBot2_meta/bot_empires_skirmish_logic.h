@@ -7,6 +7,7 @@
 #include "bot_empires_action_owner.h"
 
 #include <algorithm>
+#include <cstring>
 
 namespace EmpiresSkirmishLogic
 {
@@ -30,11 +31,48 @@ constexpr float kSkirmishCoverMaxDuration = 3.5f;
 
 // Scout sticky stun / rifleman sticky on an enemy vehicle, also under a bot order (user 04.12.: "only when
 // the opportunity allows"). Inside throw range almost always; walking up to it only with a real chance.
+// TODO 67: Approach with primary weapon and only draw sticky/stun within kVehicleGrenadeDrawDist (340 HU).
 constexpr float kScoutStunThrowDist = 250.0f;
-constexpr float kRiflemanStickyThrowDist = 350.0f;
-constexpr float kScoutVehicleApproach = 1200.0f;
-constexpr float kRiflemanVehicleApproach = 900.0f;
+constexpr float kRiflemanStickyThrowDist = 300.0f;
+constexpr float kVehicleGrenadeDrawDist = 340.0f;
+constexpr float kScoutVehicleApproach = 1050.0f;
+constexpr float kRiflemanVehicleApproach = 750.0f;
 constexpr float kVehicleChaseMaxSpeed = 150.0f;
+
+inline bool ShouldDrawVehicleGrenadeAtDistance(float distHU)
+{
+	return distHU >= 0.0f && distHU <= kVehicleGrenadeDrawDist;
+}
+
+// TODO 66: Holster idle seismic/sticky grenades whenever no building-attack throw, inter-throw hold,
+// or infantry HE lob is active (prevents engineers/riflemen from running around holding grenades).
+inline bool IsIdleGrenadeToHolster(const char* activeWeaponName, bool buildingActionActive,
+	bool seismicHoldActive, bool infantryGrenadeActive)
+{
+	if (buildingActionActive || seismicHoldActive || infantryGrenadeActive ||
+		activeWeaponName == nullptr || activeWeaponName[0] == '\0')
+		return false;
+	auto containsCi = [](const char* haystack, const char* needle) -> bool {
+		for (const char* p = haystack; *p != '\0'; ++p)
+		{
+			const char* h = p;
+			const char* n = needle;
+			while (*h != '\0' && *n != '\0')
+			{
+				const char ch = (*h >= 'A' && *h <= 'Z') ? static_cast<char>(*h - 'A' + 'a') : *h;
+				const char cn = (*n >= 'A' && *n <= 'Z') ? static_cast<char>(*n - 'A' + 'a') : *n;
+				if (ch != cn)
+					break;
+				++h;
+				++n;
+			}
+			if (*n == '\0')
+				return true;
+		}
+		return false;
+	};
+	return containsCi(activeWeaponName, "seismic") || containsCi(activeWeaponName, "sticky");
+}
 
 struct VehicleGrenadeInput
 {
@@ -140,7 +178,7 @@ inline SkirmishBandResult ComputeSkirmishBand(const SkirmishBandInput& in)
 		out.crouchChance = 0.10f;
 		isShotgun = true;
 	}
-	else if (maxRange <= 1800.0f)
+	else if (maxRange <= 1850.0f)
 	{
 		out.nearDist = 180.0f;
 		out.farDist = 650.0f;
@@ -156,7 +194,9 @@ inline SkirmishBandResult ComputeSkirmishBand(const SkirmishBandInput& in)
 	if (in.classId == kClassGrenadier)
 	{
 		out.farDist = (std::min)(out.farDist, 880.0f);
-		if (in.grenadierRpgEnabled && in.hasRocket)
+		// TODO 65: Only enforce 400 HU explosive self-damage floor when actually fighting with the
+		// RPG (maxRange > 1850), not when fighting infantry with a pistol/shot-pistol/machine-pistol.
+		if (in.grenadierRpgEnabled && in.hasRocket && maxRange > 1850.0f)
 			out.nearDist = (std::max)(out.nearDist, 400.0f);
 	}
 	if (in.minDistOverride > 0.0f && !isShotgun)
@@ -204,8 +244,21 @@ inline bool ShouldCrouchPause(bool stage1Blocked, bool strafing, float dist, int
 		return true;
 	if (!strafing || phase != 1 || dist <= kCrouchRange)
 		return false;
-	const float effectiveChance = dist > kLongCrouchRange ? crouchChance : (std::min)(crouchChance, 0.20f);
+	// TODO 61: At mid-range (500..700 HU) allow up to 0.45 crouched burst-pause chance so rifles
+	// exploit Empires' 2x-5x crouched spread reduction instead of strafing at full speed 80% of the time.
+	const float effectiveChance = dist > kLongCrouchRange ? crouchChance : (std::min)(crouchChance, 0.45f);
 	return roll01 >= 0.0f && roll01 < effectiveChance;
+}
+
+// TODO 61: Exact Empires registry weapon names for heavy LMGs / .50 cal precision rifle whose
+// moving spread penalty (+0.04..+0.1415 in scripts_000.vpk) demands planting/crouching to hit.
+inline bool IsHeavyAutoOrPrecisionRifle(const char* weaponName)
+{
+	if (weaponName == nullptr)
+		return false;
+	return std::strcmp(weaponName, "weapon_emp_nf_50cal") == 0 ||
+		std::strcmp(weaponName, "weapon_emp_nf_hmg") == 0 ||
+		std::strcmp(weaponName, "weapon_emp_imp_hmg") == 0;
 }
 
 // Wave 8: Rifleman & LMG/HMG crouch-to-fire rule. In Empires, crouching halves rifle/LMG recoil
@@ -491,19 +544,49 @@ inline bool ShouldTryInitialContactCover(bool enabled, int steps, int covers,
 	return dist >= nearDist + 80.0f && dist >= 240.0f;
 }
 
+// TODO 61: Never duck into cover on fresh first-sight contact before firing an opening burst
+// unless the bot already took fire or is outnumbered; otherwise open fire first and only seek
+// contact cover after the opening exchange (steps >= 1) or under pressure.
+inline bool ShouldTryContactCoverAfterOpening(bool enabled, int steps, int covers,
+	float dist, float nearDist, bool rocketStandoff, bool onCooldown,
+	bool recentlyHurt, bool outnumbered)
+{
+	if (!enabled || onCooldown || covers > 0 || rocketStandoff)
+		return false;
+	if (dist < nearDist + 80.0f || dist < 240.0f)
+		return false;
+	if (steps == 0)
+		return recentlyHurt || outnumbered;
+	return steps == 1;
+}
+
 inline bool ShouldEscalateSkirmishNoProgress(float elapsedSinceProgress)
 {
 	return elapsedSinceProgress >= kSkirmishNoProgressSeconds;
 }
 
-// TODO 26 (AP 6): Continuous skirmish sight grace so brief 1-2 s corner strafe flickers
-// do not prematurely end free skirmishes and trigger stop-and-go restarts.
+// TODO 26 (AP 6) / TODO 61: Continuous skirmish sight grace.
+// Healthy, unpressured bots hand off to corner pursuit (APPROACH_ENEMY / FOLLOW_LAST_ENEMY) after
+// 0.70 s of sight loss instead of strafing 2.5 s in front of an empty wall; hurt/outnumbered/reloading
+// bots retain 1.6 s so cover/reload completes cleanly.
 constexpr float kSkirmishBaseSightGrace = 1.0f;
 constexpr float kSkirmishContinuousSightGrace = 2.5f;
+constexpr float kSkirmishAggressivePushSightGrace = 0.70f;
+constexpr float kSkirmishDefensiveSightGrace = 1.60f;
 
 inline float SkirmishSightGrace(bool continuity, bool pausedOrder)
 {
 	return (continuity || pausedOrder) ? kSkirmishContinuousSightGrace : kSkirmishBaseSightGrace;
+}
+
+inline float SkirmishSightGraceEx(bool continuity, bool pausedOrder, float healthFrac,
+	bool outnumbered, bool reloading)
+{
+	if (!continuity && !pausedOrder)
+		return kSkirmishBaseSightGrace;
+	if (reloading || outnumbered || healthFrac < 0.65f)
+		return kSkirmishDefensiveSightGrace;
+	return kSkirmishAggressivePushSightGrace;
 }
 
 // TODO 3.25 (AP 6): Rifleman HE/explosive grenades against clustered infantry or enemies
@@ -548,6 +631,38 @@ inline bool ShouldThrowInfantryGrenade(const InfantryGrenadeInput& in)
 	if (in.clusteredEnemies >= 2)
 		return true;
 	return in.enemyDuckedInCover && in.dist <= 800.0f;
+}
+
+// TODO 65: Guided infantry RPG flight-hold duration (scripts_dir.vpk: Velocity = 2000 u/s,
+// Turning Speed = 1.5 rad/s). Moving/retreating vehicles reduce closing speed (~1350 u/s) and
+// require turn-in arc margin, so hold primary fire & beam guidance up to 6.0 s instead of cutting
+// off at 2.5 s while the rocket is still in flight.
+constexpr float kRpgGuideVehicleClosingSpeed = 1350.0f;
+constexpr float kRpgGuideStaticClosingSpeed = 1800.0f;
+constexpr float kRpgGuideVehicleMinSec = 1.5f;
+constexpr float kRpgGuideVehicleMaxSec = 6.0f;
+constexpr float kRpgGuideStaticMinSec = 1.2f;
+constexpr float kRpgGuideStaticMaxSec = 4.0f;
+
+inline float ComputeRpgGuideDurationSec(float distHU, bool targetIsVehicle)
+{
+	const float d = distHU > 0.0f ? distHU : 0.0f;
+	if (targetIsVehicle)
+	{
+		const float raw = d / kRpgGuideVehicleClosingSpeed + 1.0f;
+		return (std::max)(kRpgGuideVehicleMinSec, (std::min)(kRpgGuideVehicleMaxSec, raw));
+	}
+	const float raw = d / kRpgGuideStaticClosingSpeed + 0.7f;
+	return (std::max)(kRpgGuideStaticMinSec, (std::min)(kRpgGuideStaticMaxSec, raw));
+}
+
+// TODO 65: Only withhold the Grenadier's RPG in getBestWeapon() to wait for an anti-infantry
+// mortar shot when the mortar is actually usable and ready soon — never leave the Grenadier
+// holding no weapon while mortar is on cooldown/blocked/unusable.
+inline bool ShouldGrenadierWaitForMortar(float enemyDist, float mortarMinDist, int rocketAmmo,
+	int rocketReserve, bool mortarUsable, bool mortarReadySoon)
+{
+	return mortarUsable && mortarReadySoon && enemyDist > mortarMinDist && rocketAmmo > rocketReserve;
 }
 } // namespace EmpiresSkirmishLogic
 

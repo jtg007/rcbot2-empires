@@ -452,6 +452,23 @@ void RefreshWorldSnapshot(const int currentTick)
 			// 200 (as_escort 20261204-163417, vehicle 572), so engineers "cleared" living tanks in a loop.
 			v.alive = EmpiresVehicleAlive(nullptr, e);
 			EmpiresPropCache::ReadEntityHandle(e, "m_hPassengers", 0, v.driverClient);
+			v.hasLivingOccupant = false;
+			const int totalSeats = v.isCV ? 1 : EmpiresHumanFeel::ChassisTotalSeats(v.chassis);
+			const int seatScan = totalSeats > 0 ? totalSeats : 8;
+			for (int seat = 0; seat < seatScan && seat < 8; ++seat)
+			{
+				int occ = -1;
+				if (!EmpiresPropCache::ReadEntityHandle(e, "m_hPassengers", seat, occ) ||
+					occ <= 0 || occ > gpGlobals->maxClients)
+					continue;
+				edict_t* pe = engine->PEntityOfEntIndex(occ);
+				if (pe != nullptr && !pe->IsFree() && CBotGlobals::entityIsAlive(pe) &&
+					!EmpiresPlayerLifeStateDead(pe))
+				{
+					v.hasLivingOccupant = true;
+					break;
+				}
+			}
 			if (col != nullptr)
 			{
 				v.solid = col->GetSolid() != SOLID_NONE;

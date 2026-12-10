@@ -180,6 +180,102 @@ void TestVehicleDangerMemory()
 		"28c-6 distant loss opens a separate slot");
 	Expect(mem.slots[1].active(135.0f), "28c-7 distant loss occupies slot 1");
 }
+
+void TestUpgradedTurretThreats()
+{
+	// TODO 74 (Wave 3A): Class matching (incl. map-placed NF/BE turrets), Lv1/2/3 scaling,
+	// multi-slot threat registry, proactive LOS cover, retreat termination, and Grenadier weapon choice.
+	Expect(IsEmpiresMgTurretClass("emp_building_mgturret") &&
+		IsEmpiresMgTurretClass("emp_building_nf_mgturret") &&
+		IsEmpiresMgTurretClass("emp_building_imp_mgturret") &&
+		!IsEmpiresMgTurretClass("emp_building_mgturret_physbox") &&
+		!IsEmpiresMgTurretClass("emp_building_mlturret"),
+		"TODO74-1 MG turret class helper matches player- and map-placed turrets, rejects physbox/ML");
+	Expect(IsEmpiresMlTurretClass("emp_building_mlturret") &&
+		IsEmpiresMlTurretClass("emp_building_nf_mlturret") &&
+		IsEmpiresMlTurretClass("emp_building_imp_mlturret") &&
+		!IsEmpiresMlTurretClass("emp_building_mgturret"),
+		"TODO74-2 ML turret class helper matches player- and map-placed turrets");
+
+	Expect(TurretLevelFromModel("models/NF/turrets/mg_lvl1/nf_turret_mg_lvl1.mdl") == 1 &&
+		TurretLevelFromModel("models/NF/turrets/mg_lvl2/nf_turret_mg_lvl2.mdl") == 2 &&
+		TurretLevelFromModel("models/imperial/turrets/mg_lvl3/imp_turret_mg_lvl3.mdl") == 3 &&
+		TurretLevelFromModel(nullptr) == 1,
+		"TODO74-3 TurretLevelFromModel parses Lv1/Lv2/Lv3 cleanly");
+	Expect(Near(MgTurretRangeForLevel(1), 2000.0f) &&
+		Near(MgTurretRangeForLevel(2), 3000.0f) &&
+		Near(MgTurretRangeForLevel(3), 4000.0f) &&
+		Near(MlTurretRangeForLevel(1), 4500.0f) &&
+		Near(MlTurretRangeForLevel(2), 4750.0f) &&
+		Near(MlTurretRangeForLevel(3), 5000.0f),
+		"TODO74-4 MG and ML turret ranges match scripts_000.vpk");
+
+	// Threat map weight scales up with Lv2 (3.5) and Lv3 (5.0) vs Lv1 (2.5).
+	auto m1 = std::make_unique<Map>();
+	auto m2 = std::make_unique<Map>();
+	auto m3 = std::make_unique<Map>();
+	const float cx = CellCentre(32), cy = CellCentre(32);
+	AddSource(*m1, SRC_TURRET, cx, cy, 0.0f, 0.0f, kMgTurretRangeLv1);
+	AddSource(*m2, SRC_TURRET, cx, cy, 0.0f, 0.0f, kMgTurretRangeLv2);
+	AddSource(*m3, SRC_TURRET, cx, cy, 0.0f, 0.0f, kMgTurretRangeLv3);
+	Expect(Near(Sample(*m1, cx, cy), kTurretWeight) &&
+		Near(Sample(*m2, cx, cy), kTurretWeightLv2) &&
+		Near(Sample(*m3, cx, cy), kTurretWeightLv3),
+		"TODO74-5 threat map scales turret weight by Lv1/Lv2/Lv3 (2.5 / 3.5 / 5.0)");
+	Expect(Sample(*m1, cx + 2600.0f, cy) == 0.0f &&
+		Sample(*m2, cx + 2600.0f, cy) > 0.0f &&
+		Sample(*m3, cx + 3400.0f, cy) > 0.5f,
+		"TODO74-6 Lv2/Lv3 turrets project real danger at 2600-3400 HU");
+
+	// Multi-slot team turret threat table: Lv3 never evicted by Lv1 when full, upgrades in place.
+	TurretThreatEntry slots[kMaxTeamTurretThreats];
+	Expect(UpsertTurretThreat(slots, kMaxTeamTurretThreats, 267, 0.0f, 0.0f, 0.0f, 4000.0f, 3, 100.0f, true) == 0,
+		"TODO74-7a inserts Lv3 turret in slot 0");
+	UpsertTurretThreat(slots, kMaxTeamTurretThreats, 268, 1000.0f, 0.0f, 0.0f, 3000.0f, 2, 110.0f, false);
+	UpsertTurretThreat(slots, kMaxTeamTurretThreats, 269, 2000.0f, 0.0f, 0.0f, 3000.0f, 2, 120.0f, false);
+	UpsertTurretThreat(slots, kMaxTeamTurretThreats, 270, 3000.0f, 0.0f, 0.0f, 4000.0f, 3, 130.0f, true);
+	Expect(UpsertTurretThreat(slots, kMaxTeamTurretThreats, 271, 4000.0f, 0.0f, 0.0f, 2000.0f, 1, 150.0f, false) < 0,
+		"TODO74-7b Lv1 turret never evicts Lv2/Lv3 turrets from full table");
+	Expect(UpsertTurretThreat(slots, kMaxTeamTurretThreats, 268, 1000.0f, 0.0f, 0.0f, 4000.0f, 3, 160.0f, true) == 1 &&
+		slots[1].level == 3 && Near(slots[1].range, 4000.0f) && slots[1].confirmedHit,
+		"TODO74-7c existing turret upgrades Lv2->Lv3 in place");
+
+	// Proactive cover & LOS-cover preference.
+	Expect(ShouldTriggerProactiveTurretCover(3, 4000.0f, 4015.0f, true, false, false) &&
+		!ShouldTriggerProactiveTurretCover(3, 4000.0f, 4050.0f, true, false, false),
+		"TODO74-8 Lv3 triggers proactive cover up to 4020 HU with LOS without nudging Grenadiers at 4050 HU");
+	Expect(ShouldTriggerProactiveTurretCover(2, 3000.0f, 2900.0f, true, false, false) &&
+		!ShouldTriggerProactiveTurretCover(2, 3000.0f, 3200.0f, true, false, false),
+		"TODO74-9 Lv2 triggers proactive cover inside 3000 HU with LOS, not outside");
+	Expect(!ShouldTriggerProactiveTurretCover(3, 4000.0f, 2000.0f, false, false, false) &&
+		!ShouldTriggerProactiveTurretCover(3, 4000.0f, 2000.0f, true, true, false) &&
+		!ShouldTriggerProactiveTurretCover(3, 4000.0f, 2000.0f, true, false, true) &&
+		!ShouldTriggerProactiveTurretCover(1, 2000.0f, 1500.0f, true, false, false),
+		"TODO74-10 proactive cover respects LOS, vehicle, higher action owner, and Lv1 reactivity");
+	Expect(ShouldPreferLosCoverOverExit(2200.0f, 4000.0f, 3) &&
+		!ShouldPreferLosCoverOverExit(3700.0f, 4000.0f, 3),
+		"TODO74-11 deep inside Lv3 prefers local LOS cover; near rim steps directly outside");
+
+	// Retreat termination (fixes 12,000 HU timeout bug when already outside range).
+	Expect(std::strcmp(TurretRetreatEndReason(12124.0f, 13283.0f, 4000.0f, false, false, false, 10.0f, 20.0f), "outside") == 0,
+		"TODO74-12 bot already outside range + 150 ends retreat immediately even with active schedule");
+	Expect(std::strcmp(TurretRetreatEndReason(180.0f, 2400.0f, 4000.0f, true, false, false, 10.0f, 20.0f), "cover") == 0,
+		"TODO74-13 LOS-cover retreat ends cleanly once LOS is broken near cover spot");
+	Expect(TurretRetreatEndReason(400.0f, 2400.0f, 4000.0f, true, true, false, 10.0f, 20.0f) == nullptr,
+		"TODO74-14 keeps retreating while still exposed in LOS and far from cover");
+
+	// Grenadier counter-weapon decision.
+	Expect(DecideGrenadierTurretWeapon(3, 4000.0f, 4500.0f, true, true, 4050.0f, 0, false) == GrenadierTurretWeapon::RPG,
+		"TODO74-15 Lv3 chooses beam-guided RPG first even without personal hitBy");
+	Expect(DecideGrenadierTurretWeapon(3, 4000.0f, 4500.0f, true, false, 4400.0f, 0, false) == GrenadierTurretWeapon::MORTAR,
+		"TODO74-16 Lv3 uphill mortar fallback works when no RPG ammo");
+	Expect(DecideGrenadierTurretWeapon(2, 3000.0f, 3500.0f, true, true, 4050.0f, 0, false) == GrenadierTurretWeapon::MORTAR &&
+		DecideGrenadierTurretWeapon(2, 3000.0f, 3500.0f, true, true, 4050.0f, 2, false) == GrenadierTurretWeapon::RPG,
+		"TODO74-17 Lv2 uses mortar first then falls back to RPG without personal hitBy");
+	Expect(DecideGrenadierTurretWeapon(1, 2000.0f, 15783.0f, true, true, 4050.0f, 0, false) == GrenadierTurretWeapon::NONE &&
+		DecideGrenadierTurretWeapon(3, 4000.0f, 7000.0f, true, true, 4050.0f, 0, false) == GrenadierTurretWeapon::NONE,
+		"TODO74-18 cross-map Grenadiers beyond 4200/6500 HU do not hike across the entire map");
+}
 } // namespace
 
 int main()
@@ -191,6 +287,7 @@ int main()
 	TestBlocks();
 	TestUpdateCost();
 	TestVehicleDangerMemory();
+	TestUpgradedTurretThreats();
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "%d threat map test(s) failed\n", g_failures);

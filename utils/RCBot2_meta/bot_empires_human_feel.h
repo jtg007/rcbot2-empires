@@ -1097,6 +1097,92 @@ constexpr float kSquadPickupMaxDist = 850.0f;
 constexpr float kSquadPickupMaxWaitSeconds = 5.0f;
 constexpr float kSquadPickupCooldownSeconds = 20.0f;
 
+// =============================================================================
+// TODO 75 (Wave 3B): Team-wide lane carpooling for free infantry near passing
+// friendly multi-seat vehicles heading in the same direction (dot >= 0.70,
+// own objective > 2000 HU, brief max 3 s driver pickup brake).
+// =============================================================================
+
+constexpr float kLaneCarpoolMaxDist = 700.0f;
+constexpr float kLaneCarpoolAbortDist = 950.0f;
+constexpr float kLaneCarpoolMaxVehicleSpeed = 680.0f;
+constexpr float kLaneCarpoolMinGoalDist = 2000.0f;
+constexpr float kLaneCarpoolMinDirectionDot = 0.70f;
+constexpr float kLaneCarpoolMinVehGoalDist = 1200.0f;
+constexpr float kLaneCarpoolPickupMaxWaitSeconds = 3.0f;
+constexpr float kLaneCarpoolPickupCooldownSeconds = 18.0f;
+constexpr float kLaneCarpoolCooldownSeconds = 20.0f;
+constexpr float kLaneCarpoolNearGoalDisembarkDist = 850.0f;
+constexpr float kLaneCarpoolDivergeExtraDist = 450.0f;
+
+inline float ComputeDirectionDot2D(float ax, float ay, float bx, float by, bool& validOut)
+{
+	validOut = false;
+	const float lenA = std::sqrt(ax * ax + ay * ay);
+	const float lenB = std::sqrt(bx * bx + by * by);
+	if (!(lenA >= 1.0f) || !(lenB >= 1.0f))
+		return 0.0f;
+	validOut = true;
+	const float dot = (ax * bx + ay * by) / (lenA * lenB);
+	return dot < -1.0f ? -1.0f : (dot > 1.0f ? 1.0f : dot);
+}
+
+struct LaneCarpoolInput
+{
+	bool enabled = true;
+	bool sameTeam = true;
+	int chassis = -1;
+	bool driverPresent = false;
+	bool vehicleRetreating = false;
+	bool vehicleInCombat = false;
+	bool vehicleParkedFront = false;
+	int freeSeats = 0;
+	float dist2d = 1.0e9f;
+	float vehicleSpeed = 0.0f;
+	bool botBusy = false;
+	bool enemyVisible = false;
+	bool hasGoal = false;
+	float goalDist = 0.0f;
+	bool hasVehicleDir = false;
+	float directionDot = -1.0f;
+	float vehicleGoalDist = 1.0e9f;
+};
+
+inline bool ShouldBoardFriendlyLaneVehicle(const LaneCarpoolInput& in)
+{
+	if (!in.enabled || !in.sameTeam || !in.driverPresent || in.freeSeats <= 0 ||
+		in.vehicleRetreating || in.vehicleInCombat || in.vehicleParkedFront ||
+		in.botBusy || in.enemyVisible)
+		return false;
+	if (ChassisTotalSeats(in.chassis) < 2)
+		return false;
+	if (in.dist2d < 0.0f || in.dist2d > kLaneCarpoolMaxDist)
+		return false;
+	if (in.vehicleSpeed < 0.0f || in.vehicleSpeed > kLaneCarpoolMaxVehicleSpeed)
+		return false;
+	if (!in.hasGoal || in.goalDist <= kLaneCarpoolMinGoalDist)
+		return false;
+	if (!in.hasVehicleDir || in.directionDot < kLaneCarpoolMinDirectionDot)
+		return false;
+	if (in.vehicleGoalDist < kLaneCarpoolMinVehGoalDist)
+		return false;
+	return true;
+}
+
+inline const char* LaneCarpoolDisembarkReason(float distToGoal, float minDistToGoalSeen,
+	float seatedSeconds, float vehHeadingDotToGoal, float vehSpeed)
+{
+	if (seatedSeconds < kHornRideGraceSeconds)
+		return nullptr;
+	if (distToGoal >= 0.0f && distToGoal <= kLaneCarpoolNearGoalDisembarkDist)
+		return "near-goal";
+	if (minDistToGoalSeen < 1.0e8f && distToGoal > minDistToGoalSeen + kLaneCarpoolDivergeExtraDist)
+		return "diverged";
+	if (seatedSeconds >= 5.0f && vehSpeed >= 120.0f && vehHeadingDotToGoal < 0.0f)
+		return "diverged";
+	return nullptr;
+}
+
 struct SquadRideAlongInput
 {
 	bool enabled = true;
@@ -1145,7 +1231,9 @@ struct SquadPickupWaitState
 		since = 0.0f;
 	}
 
-	BuddyWaitEvent update(float now, bool enabled, bool valid, bool approaching, int uid, float dist)
+	BuddyWaitEvent update(float now, bool enabled, bool valid, bool approaching, int uid, float dist,
+		float maxWaitSeconds = kSquadPickupMaxWaitSeconds,
+		float cooldownSeconds = kSquadPickupCooldownSeconds)
 	{
 		if (!enabled || !valid)
 		{
@@ -1161,10 +1249,11 @@ struct SquadPickupWaitState
 				reset();
 				return BuddyWaitEvent::ENDED_DONE;
 			}
-			if (now - since >= kSquadPickupMaxWaitSeconds)
+			const float waitCap = maxWaitSeconds > 0.0f ? maxWaitSeconds : kSquadPickupMaxWaitSeconds;
+			if (now - since >= waitCap)
 			{
 				reset();
-				cooldownUntil = now + kSquadPickupCooldownSeconds;
+				cooldownUntil = now + (cooldownSeconds > 0.0f ? cooldownSeconds : kSquadPickupCooldownSeconds);
 				return BuddyWaitEvent::ENDED_TIMEOUT;
 			}
 			return BuddyWaitEvent::NONE;

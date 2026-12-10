@@ -106,6 +106,7 @@ struct EmpiresSnapshotVehicle
 	int health = 0;
 	int maxHealth = 0;
 	int driverClient = -1;
+	bool hasLivingOccupant = false;
 	bool solid = false;
 	int solidFlags = 0;
 	Vector origin = Vector(0.0f, 0.0f, 0.0f);

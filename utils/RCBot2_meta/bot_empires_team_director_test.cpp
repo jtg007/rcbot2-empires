@@ -841,6 +841,258 @@ int main()
 			Check(GoalForRoam(rb, 4) == &rb.push[1], "P1B-13c idle field engineer on Flank B follows Flank B push goal");
 			Check(GoalForRoam(rb, 5) == nullptr, "P1B-13d ROLE_DEFENSE leaves defense handling untouched");
 		}
+
+		// TODO 60: Real emp_dmz_b1.bsp coordinates — both CVs sit in the North (Y ~ 6016..6336)
+		// so classic ±1000 collapses Mid & South into FLANK_B; ComputeMapLateralBounds splits
+		// North -> A, Mid -> C, South -> B cleanly (and ComputeLaneCorridorPoint matches each lane).
+		{
+			const float nfCv[3] = { 12768.0f, 6016.0f, 978.0f };
+			const float beCv[3] = { -12032.0f, 6336.0f, 897.0f };
+			const float dmzPts[][3] = {
+				{      0.0f,  13248.0f, 0.0f }, // northflag
+				{   7424.0f,   9232.0f, 0.0f }, // north ref NF
+				{  -7424.0f,   9232.0f, 0.0f }, // north ref BE
+				{      0.0f,  -2624.0f, 0.0f }, // midflag
+				{   5696.0f,  -1984.0f, 0.0f }, // mid ref NF
+				{  -5696.0f,  -1984.0f, 0.0f }, // mid ref BE
+				{  13044.0f,  -1520.0f, 0.0f }, // mid outer ref NF
+				{ -13044.0f,  -1520.0f, 0.0f }, // mid outer ref BE
+				{      0.0f, -11776.0f, 0.0f }, // southflag
+				{   3132.0f, -10816.0f, 0.0f }, // south ref NF
+				{  -3132.0f, -10816.0f, 0.0f }, // south ref BE
+				{  13182.0f,  -8824.0f, 0.0f }, // south outer ref NF
+				{ -13182.0f,  -8824.0f, 0.0f }  // south outer ref BE
+			};
+			const LateralLaneBounds b = ComputeMapLateralBounds(nfCv, beCv, dmzPts, 13);
+			Check(b.valid && b.span > 24000.0f, "TODO60-1 emp_dmz_b1 computes valid adaptive lateral bounds");
+			Check(FlankSideOfWithBounds(nfCv, beCv, dmzPts[0], b) == FLANK_A &&
+				FlankSideOfWithBounds(nfCv, beCv, dmzPts[1], b) == FLANK_A,
+				"TODO60-2 emp_dmz_b1 North flag & North ref map to FLANK_A");
+			Check(FlankSideOfWithBounds(nfCv, beCv, dmzPts[3], b) == FLANK_C &&
+				FlankSideOfWithBounds(nfCv, beCv, dmzPts[4], b) == FLANK_C,
+				"TODO60-3 emp_dmz_b1 Mid flag & Mid ref map to FLANK_C");
+			Check(FlankSideOfWithBounds(nfCv, beCv, dmzPts[8], b) == FLANK_B &&
+				FlankSideOfWithBounds(nfCv, beCv, dmzPts[9], b) == FLANK_B,
+				"TODO60-4 emp_dmz_b1 South flag & South ref map to FLANK_B");
+			// Identical mapping seen from BE's perspective too!
+			Check(FlankSideOfWithBounds(beCv, nfCv, dmzPts[0], b) == FLANK_A &&
+				FlankSideOfWithBounds(beCv, nfCv, dmzPts[3], b) == FLANK_C &&
+				FlankSideOfWithBounds(beCv, nfCv, dmzPts[8], b) == FLANK_B,
+				"TODO60-5 emp_dmz_b1 lane sides are symmetric between NF and BE");
+			// Synthetic corridor points land back in their own lane even on offset CV maps.
+			float cA[3] = {}, cB[3] = {}, cC[3] = {};
+			Check(ComputeLaneCorridorPoint(nfCv, beCv, FLANK_A, 2500.0f, 0.50f, cA, &b) &&
+				FlankSideOfWithBounds(nfCv, beCv, cA, b) == FLANK_A &&
+				ComputeLaneCorridorPoint(nfCv, beCv, FLANK_B, 2500.0f, 0.50f, cB, &b) &&
+				FlankSideOfWithBounds(nfCv, beCv, cB, b) == FLANK_B &&
+				ComputeLaneCorridorPoint(nfCv, beCv, FLANK_C, 2500.0f, 0.50f, cC, &b) &&
+				FlankSideOfWithBounds(nfCv, beCv, cC, b) == FLANK_C,
+				"TODO60-6 ComputeLaneCorridorPoint with LateralLaneBounds stays inside each lane A/B/C");
+			// Narrow linear map stays valid=false (classic behavior preserved).
+			const float linHome[3] = { -5000.0f, 0.0f, 0.0f };
+			const float linEnemy[3] = { 5000.0f, 0.0f, 0.0f };
+			const float linPts[][3] = { { -2000.0f, 200.0f, 0.0f }, { 0.0f, -300.0f, 0.0f }, { 2000.0f, 100.0f, 0.0f } };
+			Check(!ComputeMapLateralBounds(linHome, linEnemy, linPts, 3).valid,
+				"TODO60-7 narrow linear map leaves LateralLaneBounds invalid (classic ±1000 fallback)");
+		}
+
+		// TODO 63: Finished own building < 50% HP triggers squad defense with 75% hysteresis;
+		// unfinished placements NEVER trigger false defense alarms.
+		{
+			Check(!ShouldDefendDamagedBuilding(false, 40, 250, false),
+				"TODO63-1 unfinished building at 16% HP never triggers defense");
+			Check(!ShouldDefendDamagedBuilding(true, 130, 250, false),
+				"TODO63-2 finished building at 52% HP does not trigger defense");
+			Check(ShouldDefendDamagedBuilding(true, 120, 250, false),
+				"TODO63-3 finished building at 48% HP (< 50%) triggers defense");
+			Check(ShouldDefendDamagedBuilding(true, 170, 250, true),
+				"TODO63-4 hysteresis holds defense at 68% HP until repaired >= 75%");
+			Check(!ShouldDefendDamagedBuilding(true, 190, 250, true),
+				"TODO63-5 defense clears cleanly once repaired to 76% HP (>= 75%)");
+
+			Board db;
+			db.flanks = true;
+			db.pushCount = 2;
+			db.push[0].entity = 100; db.push[0].kind = "flag"; db.pushSide[0] = FLANK_A;
+			db.push[1].entity = 101; db.push[1].kind = "flag"; db.pushSide[1] = FLANK_B;
+			db.laneDefend[FLANK_B].entity = 555;
+			db.laneDefend[FLANK_B].kind = "barracks";
+			db.role[2] = ROLE_PUSH; db.goal[2] = 0; db.flank[2] = FLANK_A; // Squad A keeps pushing A
+			db.role[3] = ROLE_PUSH; db.goal[3] = 1; db.flank[3] = FLANK_B; // Squad B defends B barracks
+			db.role[4] = ROLE_NONE; db.goal[4] = -1; db.flank[4] = FLANK_B; // Lane B Engineer repairs B barracks
+			Check(RoleGoal(db, 2) == &db.push[0] && LaneBuildingDefendGoal(db, 2) == nullptr,
+				"TODO63-6 Flank A squad keeps pushing Flank A while Flank B defends its own barracks");
+			Check(RoleGoal(db, 3) == &db.laneDefend[FLANK_B] && GoalForRoam(db, 3) == &db.laneDefend[FLANK_B],
+				"TODO63-7 Flank B squad redirects immediately to defend Flank B damaged barracks");
+			Check(GoalForRoam(db, 4) == &db.laneDefend[FLANK_B] && LaneBuildingDefendGoal(db, 4) == &db.laneDefend[FLANK_B],
+				"TODO63-8 Flank B field Engineer rushes to repair & defend Flank B damaged barracks");
+		}
+
+		// TODO 70 (Wave 2): BASE_SIEGE main-base defense mode, fair emergency kill-spawn, tank recall <= 5000 HU.
+		{
+			Check(IsMainBaseCoreKind("cv") && IsMainBaseCoreKind("factory") &&
+				IsMainBaseCoreKind("barracks") && IsMainBaseCoreKind("radar") &&
+				!IsMainBaseCoreKind("refinery") && !IsMainBaseCoreKind("armory") &&
+				!IsMainBaseCoreKind("repairpad"),
+				"TODO70-1 IsMainBaseCoreKind covers only CV/VF/Barracks/Radar");
+
+			BaseSiegeInput bs;
+			Check(!BaseSiegeTriggered(bs), "TODO70-2 calm base does not trigger BASE_SIEGE");
+			bs.enemyVehiclesNearBase = 1; bs.enemyTotalNearBase = 3; bs.coreBuildingDamagedBelowThreshold = false;
+			Check(!BaseSiegeTriggered(bs), "TODO70-3 1 vehicle + healthy base + 3 total enemies stays normal BASE_ALERT");
+			bs.enemyVehiclesNearBase = 2; bs.enemyTotalNearBase = 2;
+			Check(BaseSiegeTriggered(bs), "TODO70-4 >= 2 enemy vehicles in main base triggers BASE_SIEGE");
+			bs = BaseSiegeInput(); bs.enemyTotalNearBase = 4;
+			Check(BaseSiegeTriggered(bs), "TODO70-5 >= 4 total enemies in main base triggers BASE_SIEGE");
+			bs = BaseSiegeInput(); bs.enemyVehiclesNearBase = 1; bs.enemyTotalNearBase = 1;
+			bs.coreBuildingDamagedBelowThreshold = true;
+			Check(BaseSiegeTriggered(bs), "TODO70-6 >= 1 enemy vehicle + core building < 60% HP triggers BASE_SIEGE");
+			bs = BaseSiegeInput(); bs.cvUnderSiege = true;
+			Check(BaseSiegeTriggered(bs), "TODO70-7 legacy CV-critical all-defend also activates BASE_SIEGE");
+
+			BaseSiegeKillSpawnInput ks;
+			ks.enabled = true; ks.baseSiegeActive = true; ks.alive = true; ks.onFoot = true;
+			ks.isGrenadier = true; ks.sinceCombat = 8.0f; ks.distToBase = 6500.0f; ks.savedDistance = 5500.0f;
+			ks.ticketsKnown = true; ks.tickets = 180.0f; ks.ticketsMax = 285.0f;
+			Check(BaseSiegeKillSpawnBlock(ks) == nullptr,
+				"TODO70-8 far out-of-sight Grenadier (>= 6 s out of combat) may emergency kill-spawn during BASE_SIEGE");
+			BaseSiegeKillSpawnInput kTest = ks;
+			kTest.isGrenadier = false; kTest.isEngineer = true;
+			Check(BaseSiegeKillSpawnBlock(kTest) == nullptr,
+				"TODO70-9 far out-of-sight Engineer may emergency kill-spawn to repair besieged base");
+			kTest = ks; kTest.isGrenadier = false; kTest.isEngineer = false;
+			Check(std::strcmp(BaseSiegeKillSpawnBlock(kTest), "wrong-class") == 0,
+				"TODO70-10 Rifleman/Scout never emergency kill-spawn during BASE_SIEGE");
+			kTest = ks; kTest.inEnemySight = true;
+			Check(std::strcmp(BaseSiegeKillSpawnBlock(kTest), "enemy-sight") == 0,
+				"TODO70-11 strict fair-play blocks kill-spawn in enemy sight");
+			kTest = ks; kTest.sinceCombat = 4.5f;
+			Check(std::strcmp(BaseSiegeKillSpawnBlock(kTest), "combat") == 0,
+				"TODO70-12 strict fair-play blocks kill-spawn < 6 s after combat");
+			kTest = ks; kTest.nearUncapturedFlag = true;
+			Check(std::strcmp(BaseSiegeKillSpawnBlock(kTest), "capturing-flag") == 0,
+				"TODO70-13 bot capturing enemy flag does not kill-spawn");
+			kTest = ks; kTest.siegeKillSpawnsUsed = 3;
+			Check(std::strcmp(BaseSiegeKillSpawnBlock(kTest), "siege-cap") == 0,
+				"TODO70-14 siege kill-spawn capped at max 3 bots per siege");
+			kTest = ks; kTest.siegeGrenadiersUsed = 2;
+			Check(std::strcmp(BaseSiegeKillSpawnBlock(kTest), "grenadier-cap") == 0,
+				"TODO70-15 max 2 Grenadiers leaves room for an Engineer to repair");
+			kTest = ks; kTest.distToBase = 2800.0f;
+			Check(std::strcmp(BaseSiegeKillSpawnBlock(kTest), "near-base") == 0,
+				"TODO70-16 bot < 3500 HU from base walks back instead of kill-spawning");
+
+			Check(ShouldRecallVehicleForBaseSiege(true, false, false, false, false, true, 3200.0f),
+				"TODO70-17 combat tank <= 5000 HU drives home during BASE_SIEGE");
+			Check(!ShouldRecallVehicleForBaseSiege(true, false, false, false, false, true, 6500.0f),
+				"TODO70-18 combat tank > 5000 HU stays at front during normal BASE_SIEGE");
+			Check(ShouldRecallVehicleForBaseSiege(true, true, false, false, false, true, 9000.0f),
+				"TODO70-19 CV-critical all-defend still recalls distant combat tanks");
+			Check(!ShouldRecallVehicleForBaseSiege(true, false, false, false, true, true, 3200.0f),
+				"TODO70-20 Spawn-APC is not recalled into enemy base-siege tanks");
+			Check(!ShouldRecallVehicleForBaseSiege(true, false, false, false, false, true, 600.0f),
+				"TODO70-21 tank already <= 900 HU at base keeps normal combat targeting");
+		}
+
+		// TODO 72 (Wave 2): Sector-order hold window prevents back-and-forth oscillation.
+		{
+			Check(ShouldKeepSectorOrder(true, true, false, 6.0f, 3500.0f),
+				"TODO72-1 holds active sector order during 12 s minimum hold window");
+			Check(!ShouldKeepSectorOrder(true, true, false, 14.0f, 3500.0f),
+				"TODO72-2 allows goal switch after 12 s when still far from old spot");
+			Check(ShouldKeepSectorOrder(true, true, false, 16.0f, 450.0f),
+				"TODO72-3 keeps order up to 22 s when bot is already < 700 HU from arrival");
+			Check(!ShouldKeepSectorOrder(true, true, true, 2.0f, 300.0f),
+				"TODO72-4 emergency switch (BASE_SIEGE / core alert / APC focus) bypasses hold window");
+			Check(!ShouldKeepSectorOrder(true, false, false, 2.0f, 300.0f),
+				"TODO72-5 lost/captured previous target bypasses hold window immediately");
+		}
+
+		// Playtest 10.12.: Smart buildup gate, 4-squad lane balancing, 4th distinct real goal,
+		// local alertHold, own-lane flag hold after capture, sticky locality fallback, and VF grace map exemption.
+		{
+			// Zero own-half expansion objectives (e.g. emp_rainbowroad) never trigger buildup lockdown.
+			Check(!ShouldRestrictBuildupToOwnHalf(true, false, 20.0f, 0, 2),
+				"PT1012-1 no buildup lockdown when map has no own-half expansion objectives");
+			Check(ShouldRestrictBuildupToOwnHalf(true, true, 40.0f, 0, 3),
+				"PT1012-2 buildup active early when real own-half objectives exist");
+			Check(!ShouldRestrictBuildupToOwnHalf(true, true, 95.0f, 1, 3),
+				"PT1012-3 buildup releases after 90 s once 1 forward barracks stands");
+			Check(!ShouldRestrictBuildupToOwnHalf(true, true, 155.0f, 0, 3),
+				"PT1012-4 buildup releases after 150 s ceiling even without forward barracks");
+
+			// 4th squad balances by member headcount / flag-lane priority instead of always piling onto A.
+			bool active4[kMaxClients] = {};
+			bool human4[kMaxClients] = {};
+			int members4[kMaxClients] = {};
+			int sqLane4[kMaxClients] = {};
+			float sqSince4[kMaxClients] = {};
+			const int threeLanesArr[3] = { FLANK_A, FLANK_B, FLANK_C };
+			const int lanePrio[4] = { 0, 0, 0, 3 }; // Center C has capture flag
+			active4[1] = active4[2] = active4[3] = active4[4] = true;
+			members4[1] = 4; members4[2] = 3; members4[3] = 4; members4[4] = 3;
+			AssignSquadLanesWithHysteresis(active4, human4, threeLanesArr, 3, 10.0f, sqLane4, sqSince4, members4, lanePrio);
+			Check(sqLane4[1] == FLANK_A && sqLane4[2] == FLANK_B && sqLane4[3] == FLANK_C && sqLane4[4] == FLANK_B,
+				"PT1012-5 4th squad joins least-populated lane (B with 3 bots) instead of stacking on A (4 bots)");
+
+			// Equal member count -> 4th squad breaks tie toward flag-priority lane C.
+			int sqLane4b[kMaxClients] = {};
+			float sqSince4b[kMaxClients] = {};
+			members4[2] = 4;
+			AssignSquadLanesWithHysteresis(active4, human4, threeLanesArr, 3, 10.0f, sqLane4b, sqSince4b, members4, lanePrio);
+			Check(sqLane4b[4] == FLANK_C,
+				"PT1012-6 with equal lane headcount, 4th squad reinforces flag-priority lane C");
+
+			// PickSeparatedFlankGoals with maxPicks=4 picks 4th spatially distinct real goal.
+			PushCandidateSummary fourCands[4];
+			fourCands[0] = { 10, { 0.0f, 6000.0f, 0.0f }, "enemy-refinery", 1.0f };
+			fourCands[1] = { 11, { 0.0f, -6000.0f, 0.0f }, "enemy-refinery", 2.0f };
+			fourCands[2] = { 12, { 0.0f, 0.0f, 0.0f }, "flag", 3.0f };
+			fourCands[3] = { 13, { 4000.0f, 6000.0f, 0.0f }, "enemy-rax", 4.0f };
+			const int fourSides[4] = { FLANK_A, FLANK_B, FLANK_C, FLANK_A };
+			int fourPick[kMaxGoals] = {};
+			Check(PickSeparatedFlankGoals(fourCands, fourSides, 4, true, true, kFlankMinGoalSeparation, fourPick, kMaxGoals) == 4,
+				"PT1012-7 PickSeparatedFlankGoals picks 4th distinct real objective when maxPicks=4");
+
+			// alertHold locality: only owning flank answers if that flank has a squad.
+			Check(ShouldSquadAnswerHoldAlert(FLANK_B, FLANK_B, true),
+				"PT1012-8 owning lane squad answers hold alert");
+			Check(!ShouldSquadAnswerHoldAlert(FLANK_A, FLANK_B, true),
+				"PT1012-9 opposite lane squad is NOT pulled cross-map when alert lane has a squad");
+			Check(ShouldSquadAnswerHoldAlert(FLANK_A, FLANK_B, false),
+				"PT1012-10 other lane helps only when alert lane has no squad");
+
+			// Own-lane flag hold after capture (emp_coast flag:169 captured -> FLANK_C moves to hold[]).
+			Goal holdGoals[2];
+			holdGoals[0].entity = 169; holdGoals[0].kind = "flag";
+			holdGoals[1].entity = 397; holdGoals[1].kind = "own-refinery";
+			const int holdSidesC[2] = { FLANK_C, FLANK_B };
+			const int pushSidesAB[2] = { FLANK_A, FLANK_B };
+			int holdIdx = -1;
+			Check(ShouldHoldOwnLaneFlagWhenPushCleared(FLANK_C, pushSidesAB, 2, holdGoals, holdSidesC, 2, holdIdx) && holdIdx == 0,
+				"PT1012-11 Squad C holds own captured center flag when push[] has no FLANK_C target");
+			Check(!ShouldHoldOwnLaneFlagWhenPushCleared(FLANK_B, pushSidesAB, 2, holdGoals, holdSidesC, 2, holdIdx),
+				"PT1012-12 Squad B keeps pushing while push[] has a FLANK_B target");
+
+			// Sticky + locality goal fallback prevents Squad C ping-pong between Side B and Side A.
+			Goal pushGoalsAB[2];
+			pushGoalsAB[0].entity = 294; pushGoalsAB[0].pos[0] = 5500.0f; pushGoalsAB[0].pos[1] = 11000.0f; pushGoalsAB[0].kind = "enemy-refinery";
+			pushGoalsAB[1].entity = 190; pushGoalsAB[1].pos[0] = -3200.0f; pushGoalsAB[1].pos[1] = -1100.0f; pushGoalsAB[1].kind = "resource";
+			const int popZero[2] = { 0, 0 };
+			const float nearB[3] = { -1000.0f, 0.0f, 0.0f };
+			Check(SelectGoalForFlank(FLANK_C, pushSidesAB, 2, popZero, false, pushGoalsAB, -1, nearB) == 1,
+				"PT1012-13 locality tie-break picks closer real push goal");
+			Check(SelectGoalForFlank(FLANK_C, pushSidesAB, 2, popZero, false, pushGoalsAB, 294, nearB) == 0,
+				"PT1012-14 sticky squad push goal prevents ping-ponging across flanks");
+
+			// MapDisablesVehicleGrace: disables VF grace on rainbowroad and monochromeroad (all versions).
+			Check(MapDisablesVehicleGrace("emp_rainbowroad"), "PT1012-15 disables vf_grace on emp_rainbowroad");
+			Check(MapDisablesVehicleGrace("emp_rainbowroad_v2_rc1"), "PT1012-16 disables vf_grace on rainbowroad variants");
+			Check(MapDisablesVehicleGrace("emp_monochromeroad"), "PT1012-17 disables vf_grace on emp_monochromeroad");
+			Check(MapDisablesVehicleGrace("EMP_MONOCHROMEROAD_B4"), "PT1012-18 case-insensitive monochromeroad exemption");
+			Check(!MapDisablesVehicleGrace("emp_coast") && !MapDisablesVehicleGrace("emp_crossroads"),
+				"PT1012-19 normal maps keep vf_grace active");
+		}
 	}
 	if (g_failures == 0)
 		std::printf("team director tests PASS\n");

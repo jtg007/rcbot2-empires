@@ -9,6 +9,7 @@
 #include "bot_cvars.h"
 #include "bot_empires.h"
 #include "bot_empires_binary.h"
+#include "bot_empires_goal_roam.h"
 #include "bot_empires_native_placement.h"
 #include "bot_empires_team_director.h"
 #include "bot_getprop.h"
@@ -44,6 +45,9 @@ struct TeamOrders
 	float nextCheck = 0.0f;
 	bool ordered[RCBOT_MAXPLAYERS + 1] = {};
 	Vector spot[RCBOT_MAXPLAYERS + 1];
+	float orderedAt[RCBOT_MAXPLAYERS + 1] = {};
+	int goalEntity[RCBOT_MAXPLAYERS + 1] = {};
+	int role[RCBOT_MAXPLAYERS + 1] = {};
 };
 TeamOrders s_orders[4];
 
@@ -235,6 +239,50 @@ void CBotEmpires::tickCommanderOrders(int team, float now, const Vector& home)
 	std::vector<Group> groups;
 	std::string abortList = "emp_unit_order_list";
 	int aborts = 0;
+	auto prevSectorTargetStillValid = [this, team](int goalEntity) -> bool
+	{
+		if (goalEntity <= 0 || engine == nullptr || gpGlobals == nullptr || goalEntity >= gpGlobals->maxEntities)
+			return true; // synthetic spot (e.g. buildup-rally) stays valid for its brief hold window
+		edict_t* ent = engine->PEntityOfEntIndex(goalEntity);
+		if (ent == nullptr || ent->IsFree() || ent->GetClassName() == nullptr)
+			return false;
+		const char* cls = ent->GetClassName();
+		if (std::strcmp(cls, "emp_cap_point") == 0)
+		{
+			const CEmpiresMod* mod = static_cast<const CEmpiresMod*>(CBotGlobals::getCurrentMod());
+			if (mod != nullptr)
+			{
+				for (const CEmpiresMod::CapturePointObservation& pt : mod->getCapturePoints())
+				{
+					if (pt.entityIndex != goalEntity)
+						continue;
+					return !(pt.teamOwnerKnown && pt.teamOwner == team);
+				}
+			}
+			return true;
+		}
+		if (std::strcmp(cls, "emp_resource_point") == 0)
+		{
+			const Vector rp = CBotGlobals::entityOrigin(ent);
+			for (int idx = gpGlobals->maxClients + 1; idx < gpGlobals->maxEntities; ++idx)
+			{
+				edict_t* re = engine->PEntityOfEntIndex(idx);
+				const char* rcls = re != nullptr && !re->IsFree() ? re->GetClassName() : nullptr;
+				if (rcls == nullptr || std::strstr(rcls, "refinery") == nullptr ||
+					std::strstr(rcls, "physbox") != nullptr || std::strstr(rcls, "panel") != nullptr)
+					continue;
+				int rTeam = -1;
+				if (readEmpiresEntityIntProperty(re, "m_iTeamNum", rTeam) &&
+					rTeam == team && (CBotGlobals::entityOrigin(re) - rp).Length2D() < 300.0f)
+					return false;
+			}
+			return true;
+		}
+		int hp = 0;
+		if (readEmpiresEntityIntProperty(ent, "m_iHealth", hp) && hp <= 0)
+			return false;
+		return true;
+	};
 	for (int i = 1; i <= gpGlobals->maxClients && i <= RCBOT_MAXPLAYERS && i < EmpiresTeamDirector::kMaxClients; ++i)
 	{
 		edict_t* e = engine->PEntityOfEntIndex(i);
@@ -264,16 +312,41 @@ void CBotEmpires::tickCommanderOrders(int team, float now, const Vector& home)
 		if (info->IsDead() || (type != 0 && !orders.ordered[i]))
 			continue;
 		// Wave 2: never overwrite a bot holding a post-Move anchor or following a live human squadleader.
+		const CBotEmpires* empUnit = nullptr;
 		if (CBot* unitBot = CBots::getBotPointer(e))
 		{
-			const CBotEmpires* empUnit = static_cast<const CBotEmpires*>(unitBot);
+			empUnit = static_cast<const CBotEmpires*>(unitBot);
 			if (empUnit->hasActiveHumanCommanderOrder() || empUnit->hasActiveEmpiresMoveAnchor() ||
 				empUnit->isFollowingHumanSquadLeader())
 				continue;
 		}
 		const Vector spot(goal->pos[0], goal->pos[1], goal->pos[2]);
+		// TODO 71 (Wave 2): Do not pull a bot standing directly at/in an uncaptured enemy/neutral
+		// flag (< 500 HU) away to answer a distant refinery alert unless main base is under BASE_SIEGE.
+		if (empUnit != nullptr && !board->baseSiege && goal->kind != nullptr &&
+			(std::strcmp(goal->kind, "refinery") == 0 || std::strcmp(goal->kind, "own-refinery") == 0))
+		{
+			const float alertDist = (CBotGlobals::entityOrigin(e) - spot).Length2D();
+			if (EmpiresGoalRoam::ShouldProtectFlagCapturerFromAlert(
+				empUnit->isNearUncapturedEmpiresFlag(EmpiresGoalRoam::kFlagCaptureAlertProtectDist),
+				board->baseSiege, true, alertDist))
+				continue;
+		}
 		if (orders.ordered[i] && (orders.spot[i] - spot).Length2D() < kSameSpot)
 			continue; // already on its way
+		// TODO 72 (Wave 2): Hold window against rapid back-and-forth sector-order oscillation unless
+		// switching into BASE_SIEGE / spotted-apc focus / core-base defense or the previous target ended.
+		if (orders.ordered[i])
+		{
+			const bool emergencySwitch = i == assignee || board->baseSiege || board->allDefend ||
+				(board->role[i] == EmpiresTeamDirector::ROLE_DEFENSE &&
+					EmpiresTeamDirector::IsMainBaseCoreKind(goal->kind));
+			const bool prevValid = prevSectorTargetStillValid(orders.goalEntity[i]);
+			const float distToPrev = (CBotGlobals::entityOrigin(e) - orders.spot[i]).Length2D();
+			if (EmpiresTeamDirector::ShouldKeepSectorOrder(
+				true, prevValid, emergencySwitch, now - orders.orderedAt[i], distToPrev))
+				continue;
+		}
 		Group* group = nullptr;
 		for (Group& g : groups)
 			if ((g.spot - spot).Length2D() < 1.0f)
@@ -308,6 +381,9 @@ void CBotEmpires::tickCommanderOrders(int team, float now, const Vector& home)
 		{
 			orders.ordered[i] = true;
 			orders.spot[i] = group.spot;
+			orders.orderedAt[i] = now;
+			orders.goalEntity[i] = group.goal != nullptr ? group.goal->entity : -1;
+			orders.role[i] = group.role;
 			RCBOT_DIAG("[RCBOT2] commander-sector team=%d userid=%d role=%s goal=%s:%d spot=(%.0f %.0f %.0f) phase=%s\n",
 				team, engine->GetPlayerUserId(engine->PEntityOfEntIndex(i)), EmpiresTeamDirector::RoleName(group.role),
 				group.goal->kind, group.goal->entity, group.spot.x, group.spot.y, group.spot.z,

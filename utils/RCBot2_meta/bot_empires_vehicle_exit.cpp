@@ -399,20 +399,22 @@ bool CBotEmpires::tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& c
 				}
 			}
 		}
-		// TODO 48 (Stage 3): Throttle-vs-actual-speed slope-crawl watch catches sustained high throttle
-		// producing < ~30 HU/s net advance after 1.8 s instead of waiting 10 s for route-no-progress.
+		// TODO 48 / TODO 55: Hardened throttle-vs-actual-speed slope-crawl watch: only arms on an
+		// aligned route heading at genuine crawl speed (< 55 HU/s) outside combat so normal uphill
+		// climbs and turns in open terrain never false-trigger local-escape.
 		edict_t* crawlVf = nullptr;
 		Vector crawlVfOrigin;
 		int crawlVfTeam = -1;
 		const bool crawlInBay = v.exitUntil > 0.0f ||
 			(findEmpiresVehicleFactory(team, crawlVf, crawlVfOrigin, crawlVfTeam) &&
 			 IsNearFactoryBay(crawlVf, origin, 400.0f));
-		const bool highForwardThrottle = onRoute && !crawlInBay && !v.padInside && !v.billNye &&
-			!holdBrake && !lawlietHold && !facing && !retreatReversing && !ctx.gateQueueYielding &&
-			!ctx.friendlyAheadClose && !ctx.kTurnActive && !ctx.localEscapeActive &&
-			now >= v.reverseUntil && now >= v.pushUntil && v.cvBackUntil == 0.0f &&
-			forward >= 0.60f * kMaxMove && speed < 90.0f &&
-			!(ctx.arrive > 0.0f && ctx.goalDistance < ctx.arrive);
+		const bool recoveringTimer = now < v.reverseUntil || now < v.pushUntil || v.cvBackUntil != 0.0f;
+		const bool nearArrival = ctx.arrive > 0.0f && ctx.goalDistance < ctx.arrive;
+		const bool highForwardThrottle = EmpiresContextSteer::ShouldArmThrottleCrawlWatch(
+			onRoute, crawlInBay, v.padInside, v.billNye, holdBrake, lawlietHold, facing,
+			retreatReversing, ctx.gateQueueYielding, ctx.friendlyAheadClose, ctx.kTurnActive,
+			ctx.localEscapeActive, recoveringTimer, ctx.target != nullptr, forward, kMaxMove,
+			speed, std::fabs(err), nearArrival);
 		crawlStalled = v.throttleCrawlWatch.update(highForwardThrottle, 1.0f, origin.x, origin.y, heading, now);
 		if (crawlStalled)
 		{
@@ -564,6 +566,9 @@ bool CBotEmpires::tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& c
 				v.parkValid = false;
 				v.homeParkValid = false;
 				v.retreatReverseUntil = 0.0f;
+				v.apcArmorFleeStart = 0.0f;
+				v.apcArmorFleeUntil = 0.0f;
+				v.apcArmorFleeThreatEnt = -1;
 				v.retreatCorridor.active = false;
 				v.retreatCooldownUntil = now + 60.0f;
 				v.stuckReverses = 0;
@@ -770,7 +775,12 @@ bool CBotEmpires::tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& c
 							hasBacktrack, btX, btY, cands, kCandCount);
 					if (escPlan.valid)
 					{
-						if (onRoute)
+						// TODO 55: Only poison the navmesh edge on local-escape when a real physical
+						// obstacle/steep-wall was hit ahead (or after >= 3 stuck escalations), so an
+						// open road/hill never gets falsely blocked.
+						const bool confirmedObstacleAhead = (aheadHit && (aheadNormalZ < 0.7f ||
+							aheadIsSolidBuilding || aheadIsWorldOrPillar)) || v.stuckReverses >= 3;
+						if (onRoute && confirmedObstacleAhead)
 						{
 							const int edge = RCBotNavMesh::BlockVehicleEdgeAt(origin, v.routeAreas, 90.0f);
 							RCBOT_DIAG("[RCBOT2] vehicle route-block userid=%d pos=(%.0f %.0f %.0f) edge=%d areas=%zu reason=local-escape\n",

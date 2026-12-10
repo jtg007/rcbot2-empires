@@ -7,6 +7,7 @@
 // Each click goes through the kit's own GetBuildLocation (0x3cd800): ground within 150 of the eye, normal
 // z >= 0.7, no player or vehicle in a +-25 box. Success = a new own entity of the class near the spot.
 #include "bot_empires.h"
+#include "bot_empires_commander_economy.h"
 #include "bot_empires_internal.h"
 #include "bot_empires_turret_plan.h"
 #include "bot_empires_world_snapshot.h"
@@ -515,8 +516,12 @@ bool CBotEmpires::handleEmpiresEngineerDeployables()
 				if (Dist2D(w, at) < 650.0f && along > 0.0f && (wallAlong <= 0.0f || along > wallAlong))
 					wallAlong = along;
 			}
+			const bool holdWallsForForwardBarracks =
+				EmpiresCommanderEconomy::ShouldHoldRefineryWallForForwardBarracks(
+					EmpiresCommanderEconomy::TeamNeedsForwardBarracks(team, now),
+					EmpiresIsEngibot(m_pEdict), job.av);
 			const bool walled = wallAlong > 0.0f || Marked(s_walled, index, now);
-			if (!walled && wallsOn)
+			if (!walled && wallsOn && !holdWallsForForwardBarracks)
 			{
 				if (d > 2400.0f && closerFreeEngineer(at, d, false))
 					continue;

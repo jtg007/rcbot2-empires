@@ -6,6 +6,7 @@
 #include "bot_empires_combat_aim.h"
 #include "bot_empires_skirmish_logic.h"
 #include "bot_empires_team_intel.h"
+#include "bot_empires_threat_map.h"
 #include "bot_empires_capture_retry.h"
 #include "bot_empires_anti_vehicle.h"
 #include "bot_empires_build_request.h"
@@ -18,6 +19,7 @@
 #include "bot_empires_vehicle_push_contract.h"
 #include "bot_empires_vehicle_retreat.h"
 #include "bot_empires_vehicle_corridor.h"
+#include "bot_empires_vehicle_highway.h"
 #include "bot_empires_vehicle_kturn.h"
 #include "bot_empires_vehicle_escape.h"
 #include "bot_empires_vehicle_quarantine.h"
@@ -249,11 +251,16 @@ struct EmpiresVehicleBrain
 	int guardDriveAckVeh = -1;          // Wave 6: last vehicle entity index acknowledged with vocal Roger
 	float humanPassengerSince = 0.0f;   // Wave 6: when a human first entered passenger seat 1..7
 	bool hornRideAlong = false;         // TODO 11: riding/boarding human-driven vehicle after horn
-	bool squadRideAlong = false;        // TODO 3.11: riding/boarding friendly squad multi-seat vehicle
-	int hornDriverUserId = -1;          // TODO 11 / 3.11: userid of the driver we boarded for
-	float hornStationarySince = 0.0f;   // TODO 11 / 3.11: time vehicle has been stationary (< 45 HU/s) while riding
-	float squadRideCooldownUntil = 0.0f;// TODO 3.11: cooldown after disembarking/aborting a squad ride
-	Vector hornRouteGoal = Vector(0, 0, 0); // TODO 11 / 3.11: last navmesh destination while chasing moving vehicle
+	bool squadRideAlong = false;        // TODO 3.11 / TODO 75: riding/boarding friendly multi-seat vehicle
+	bool laneCarpool = false;           // TODO 75: team-wide lane carpooling (3 s pickup brake, near-goal/diverged exit)
+	int hornDriverUserId = -1;          // TODO 11 / 3.11 / 75: userid of the driver we boarded for
+	float hornStationarySince = 0.0f;   // TODO 11 / 3.11 / 75: time vehicle has been stationary (< 45 HU/s) while riding
+	float squadRideCooldownUntil = 0.0f;// TODO 3.11 / 75: cooldown after disembarking/aborting a ride
+	float nextRideScan = 0.0f;          // TODO 75: 0.5 s scan cadence for passing friendly lane vehicles
+	Vector hornRouteGoal = Vector(0, 0, 0); // TODO 11 / 3.11 / 75: last navmesh destination while chasing moving vehicle
+	Vector carpoolGoal = Vector(0, 0, 0);   // TODO 75: saved bot objective when boarding a lane-carpool vehicle
+	bool carpoolGoalValid = false;
+	float carpoolBestGoalDist = 1.0e9f;
 	int activeCannonWeaponId = 12;      // Wave 7: active cannon weapon ID for exact ballistics
 	int activeMissileWeaponId = 27;     // Wave 7: active missile weapon ID for exact ballistics
 	int purchaseStep = 0;
@@ -299,6 +306,7 @@ struct EmpiresVehicleBrain
 	EmpiresContextSteer::PivotWatch pivotWatch;
 	EmpiresContextSteer::ThrottleCrawlWatch throttleCrawlWatch; // TODO 48: throttle-vs-speed crawl stall watch
 	EmpiresContextSteer::BackTurnWatch backTurnWatch;
+	EmpiresVehicleHighway::LaneDriveState laneDrive;           // Wave 4 (TODO 77): steering slew damping & lane-pass log debounce
 	int stuckReverses = 0;
 	bool clearBeforeExit = false; // 3.26 (3b): backed clear once before giving up
 	int passengerSeat = -1;       // seated as passenger (APC spawn): sampled vehicle for the speed check
@@ -401,6 +409,10 @@ struct EmpiresVehicleBrain
 	float lastHealth = 0.0f;
 	float apcHitWinAt = 0.0f;      // TODO 30 APC flee: 5-s damage window start
 	float apcHitWinTotal = -1.0f;
+	float apcArmorFleeStart = 0.0f; // Playtest 10.12.: proactive APC flee when alone near enemy tank
+	float apcArmorFleeUntil = 0.0f;
+	float apcArmorScanNext = 0.0f;
+	int apcArmorFleeThreatEnt = -1;
 	bool retreating = false;
 	bool parkValid = false;
 	bool homeParkValid = false;
@@ -545,7 +557,8 @@ struct EmpiresVehicleBrain
 	int weaponMgMixed = 0;    // buttons with a loaded machine gun that also fire another weapon
 	int weaponHeavyInf = 0;   // buttons with a loaded cannon or grenade launcher
 	int weaponArmour = 0;     // buttons with a loaded weapon that hurts armour
-	bool weaponMgLeft = false; // a machine gun in the group still has magazine or reserve rounds
+	bool weaponMgLeft = false; // a machine gun in the active group still has magazine or reserve rounds
+	bool weaponAnyMgLeft = false; // TODO 58: any MG across all 6 fire groups still has ammo/clips
 	bool weaponAntiInfMgLeft = false; // TODO 43: any true anti-infantry Bullet MG has ammo/clips
 	bool weaponHeavyPresent = false; // any group has a cannon or missile launcher (3.10b; 3.10f: all groups)
 	bool weaponHeavyLeft = false;    // one of them still has magazine or reserve rounds
@@ -587,7 +600,9 @@ struct EmpiresVehicleBrain
 	float parkSince = 0.0f;
 	bool padInside = false;
 	bool padEntryValid = false;
+	bool padBayCenterValid = false;
 	Vector padEntry = Vector(0, 0, 0);
+	Vector padBayCenter = Vector(0, 0, 0);
 	Vector padProgressOrigin = Vector(0, 0, 0);
 	float padProgressSince = -1.0f;
 	// Route drive net progress (rcbot_empires_vehicle_route_stall): best straight distance to the route
@@ -601,6 +616,17 @@ struct EmpiresVehicleBrain
 	bool padGiveUp = false;   // end the retreat next tick (stage 3)
 	EmpiresPerf::VehiclePadCooldownTable padSkip; // P0-b: multi-slot pad skip with move/epoch invalidation
 	int padNoPathCount = 0;
+	// TODO 57 / TODO 62: Thematic VF-buy & Repair-Pad queue waiting state (no loose flags).
+	struct QueueWaitState
+	{
+		float vfWaitSince = 0.0f;
+		int vfBlockedRetries = 0;
+		bool padWaiting = false;
+		float padWaitSince = 0.0f;
+		Vector padWaitSpot = Vector(0, 0, 0);
+		bool padWaitSpotValid = false;
+		float padParkRetryAt = 0.0f;
+	} queueWait;
 	float nextHomeParkScan = 0.0f;
 	Vector lastReplanOrigin = Vector(0, 0, 0);
 	float lastReplanAt = -100.0f;
@@ -903,12 +929,15 @@ public:
 		Vector site;
 		float siteRetryAt = 0.0f;
 		float forwardBarracksRetryAt = 0.0f; // forward barracks beside a far factory spot (user 20.11.)
-		// TODO 25 lane build-out, indexed by EmpiresTeamDirector::FlankSide (1..3).
+		// TODO 25 / TODO 73 lane build-out, indexed by EmpiresTeamDirector::FlankSide (1..3).
 		float laneEscortUntil[4] = {};
 		int laneEscortRes[4] = { -1, -1, -1, -1 };
 		int laneEscortUserId[4] = { -1, -1, -1, -1 };
+		EmpiresCommanderEconomy::LaneEscortRotation laneEscortRotation;
 		float laneWalkUntil[4] = {};
-		float laneBarracksRetryAt = 0.0f;
+		int laneWalkUserId[4] = { -1, -1, -1, -1 };
+		float laneBarracksScanAt = 0.0f;
+		float laneBarracksRetryAt[4] = {};
 		float forwardPadRetryAt = 0.0f; // forward repair pad beside a far finished barracks/factory (TODO 5.5)
 		Vector siteScanOrigin = Vector(0, 0, 0); // CV position at the first factory search: the scan stays anchored at the base
 		bool siteScanOriginSet = false;
@@ -1026,6 +1055,11 @@ public:
 	bool isEmpiresUseBuildingActive(int buildingEnt, float now) const
 	{
 		return m_useBuild.target == buildingEnt && m_useBuild.inReach && (now - m_useBuild.progressAt) <= 5.0f;
+	}
+	void requestEmpiresForwardSprint(float durationSec)
+	{
+		if (gpGlobals != nullptr && durationSec > 0.0f)
+			m_sprint.forceUntil = (std::max)(m_sprint.forceUntil, gpGlobals->curtime + durationSec);
 	}
 	// Test-only input bridge for the same consumer used by the public
 	// Empires Commander MOVE SendProps.  It does not teleport or write game
@@ -1622,6 +1656,7 @@ private:
 		float hpBefore = 0.0f;
 	} m_grenadeVehicle;
 	void abortEmpiresBuildingAction(const char* reason);
+	void holsterEmpiresGrenadeIfHeld(const char* reason);
 	bool armEmpiresSeismicThrow(float now, int userId, int team);
 	void tickEmpiresSeismicTrack();
 	bool handleEmpiresDoorButton();
@@ -1671,6 +1706,7 @@ private:
 		RCBotNavigation::Result result, const char* reason) override;
 	bool isEmpiresCommanderMoveActive() const;
 	bool handleEmpiresCommanderMoveProviderNeutral();
+	bool isNearUncapturedEmpiresFlag(float maxDist2D) const;
 	bool ownsEmpiresSquadSpatialMovement() const;
 	void logEmpiresCommanderMoveDiagnostic(const char* phase,
 		const CBotCmd* outgoing = nullptr, bool force = false);
@@ -1740,6 +1776,7 @@ private:
 	bool isEmpiresEngineerResupplyActionActive() const;
 	bool isEmpiresEngineerResupplyNeeded() const;
 	bool findEmpiresEngineerNearbySupportTarget(int& buildingIndex) const;
+	edict_t* findEmpiresNearbyUnbuiltBuilding(float& outDist2D, int& outHp, int& outMaxHp);
 	bool findEmpiresEngineerSupportTarget(int& buildingIndex,
 		int& waypointId, Vector& waypointOrigin) const;
 	bool findEmpiresEngineerAmmoSource(int team, edict_t*& source,
@@ -1954,6 +1991,7 @@ private:
 		Vector waypointOrigin = Vector(0.0f, 0.0f, 0.0f);
 		Vector resupplyWaypointOrigin = Vector(0.0f, 0.0f, 0.0f);
 		float nextTime = 0.0f;
+		float unbuiltAssistNext = 0.0f;
 		float rejectedUntil = 0.0f;
 		float nextResupplyTime = 0.0f;
 	} m_engSupport;
@@ -2093,6 +2131,7 @@ private:
 		bool synthetic = false;
 		bool retrying = false;
 		bool stuck = false;
+		bool temporarilyPaused = false; // TODO 72: brief hurt-cover pause without failing/dropping order
 		int retries = 0;
 		float retryAt = 0.0f;
 		Vector target = vec3_origin;
@@ -2302,15 +2341,20 @@ private:
 		std::vector<EmpiresNavGoalAvoid> avoid;
 		int avoidNext = 0;
 		int alertSkipEntity = 0; // base alert skipped while avoided (logged once)
+		int resumeEntity = -1;   // TODO 72: interrupted objective resumed after hurt-cover/revive/heal
+		int resumeType = -1;
+		float resumeUntil = 0.0f;
 	} m_navGoal;
 	struct EmpiresTurretThreatState
 	{
-		int entity = 0;             // entity index of the turret that shot us
+		int entity = 0;             // entity index of the turret that shot or threatens us
 		Vector origin = Vector(0.0f, 0.0f, 0.0f);
 		float range = 0.0f;
+		int level = 1;              // TODO 74: 1 / 2 / 3 (MG turret level)
 		float until = 0.0f;
 		bool retreatPending = false;
 		bool retreating = false;
+		bool retreatIsLosCover = false; // TODO 74: true when ducking behind local LOS cover inside killzone
 		Vector retreatPoint = Vector(0.0f, 0.0f, 0.0f);
 		float retreatDeadline = 0.0f;
 		// Re-asks of a drained retreat route; a point without a path is skipped for 30 s (coast 20261128-164103:
@@ -2319,6 +2363,8 @@ private:
 		float retreatNextAsk = 0.0f;
 		Vector retreatFailed = Vector(0.0f, 0.0f, 0.0f);
 		float retreatFailedUntil = 0.0f;
+		float proactiveCheckAt = 0.0f;       // TODO 74: throttle proactive Lv2/3 sight check
+		float proactiveCooldownUntil = 0.0f; // TODO 74: brief cooldown after finishing proactive cover
 		MyEHandle hitBy;
 		MyEHandle fireTarget;
 	} m_turretThreat;
@@ -2431,6 +2477,10 @@ float EmpiresThreatAt(int team, const Vector& at, bool vehicleOnly = false);
 void EmpiresThreatMarkVehicleBlock(int team, int building, const Vector& at);
 // True while no engineer should be sent to `building` (own or nearby vehicle-block mark active).
 bool EmpiresThreatBuildingBlocked(int team, edict_t* building);
+// TODO 74 (Wave 3A): Fair-intel multi-slot enemy MG turret threat registry (bot_empires_objective.cpp).
+void EmpiresNoteFairIntelMgTurret(int team, int entityIndex, const Vector& origin, int level, float range, float now);
+int EmpiresGetTeamTurretThreats(int team, EmpiresThreatMap::TurretThreatEntry* outEntries, int maxEntries);
+bool EmpiresIsTeamTurretThreat(int team, int entityIndex);
 
 // Central match-live / pre-game countdown gate (bot_empires_match_flow.cpp).
 bool EmpiresIsMatchLive(int* outPhase = nullptr, float* outVoteRemaining = nullptr);

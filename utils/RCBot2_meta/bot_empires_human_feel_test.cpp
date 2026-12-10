@@ -326,6 +326,102 @@ int main()
 			"3.11a times out after 5 s and sets cooldown");
 		Check(sp.update(20.0f, true, true, true, 7, 200.0f) == BuddyWaitEvent::NONE && !sp.active,
 			"3.11a cooldown prevents immediate re-pause");
+
+		// TODO 75 (Wave 3B): Team-wide lane carpooling (dot >= 0.70, goal > 2000 HU, max 3 s pickup brake).
+		bool dotOk = false;
+		const float dotSame = ComputeDirectionDot2D(3000.0f, 0.0f, 400.0f, 0.0f, dotOk);
+		Check(dotOk && dotSame > 0.999f, "TODO75-1 identical direction yields dot ~1.0");
+		const float dotDiag = ComputeDirectionDot2D(3000.0f, 0.0f, 100.0f, 100.0f, dotOk);
+		Check(dotOk && dotDiag >= 0.70f && dotDiag < 0.72f, "TODO75-2 45-deg heading passes dot >= 0.70 threshold");
+		const float dotPerp = ComputeDirectionDot2D(3000.0f, 0.0f, 0.0f, 300.0f, dotOk);
+		Check(dotOk && std::fabs(dotPerp) < 0.01f, "TODO75-3 perpendicular heading yields dot ~0");
+		(void)ComputeDirectionDot2D(0.0f, 0.0f, 100.0f, 0.0f, dotOk);
+		Check(!dotOk, "TODO75-4 degenerate zero direction marked invalid");
+
+		LaneCarpoolInput lc;
+		lc.enabled = true;
+		lc.sameTeam = true;
+		lc.chassis = 9; // BE APC (8 seats)
+		lc.driverPresent = true;
+		lc.freeSeats = 4;
+		lc.dist2d = 520.0f;
+		lc.vehicleSpeed = 380.0f;
+		lc.hasGoal = true;
+		lc.goalDist = 3400.0f;
+		lc.hasVehicleDir = true;
+		lc.directionDot = 0.78f;
+		lc.vehicleGoalDist = 3000.0f;
+		Check(ShouldBoardFriendlyLaneVehicle(lc),
+			"TODO75-5 free teammate boards passing aligned friendly APC (dot=0.78, goal=3400)");
+
+		LaneCarpoolInput lcBadDot = lc;
+		lcBadDot.directionDot = 0.69f;
+		Check(!ShouldBoardFriendlyLaneVehicle(lcBadDot),
+			"TODO75-6 rejects passing vehicle with dot < 0.70");
+
+		LaneCarpoolInput lcCloseGoal = lc;
+		lcCloseGoal.goalDist = 2000.0f;
+		Check(!ShouldBoardFriendlyLaneVehicle(lcCloseGoal),
+			"TODO75-7 rejects boarding when own objective is <= 2000 HU");
+
+		LaneCarpoolInput lcTooFar = lc;
+		lcTooFar.dist2d = 750.0f;
+		Check(!ShouldBoardFriendlyLaneVehicle(lcTooFar),
+			"TODO75-8 rejects vehicle farther than 700 HU (unreachable in 3 s brake)");
+
+		LaneCarpoolInput lcTooFast = lc;
+		lcTooFast.vehicleSpeed = 720.0f;
+		Check(!ShouldBoardFriendlyLaneVehicle(lcTooFast),
+			"TODO75-9 rejects vehicle moving faster than 680 HU/s");
+
+		LaneCarpoolInput lcState = lc;
+		lcState.vehicleRetreating = true;
+		Check(!ShouldBoardFriendlyLaneVehicle(lcState), "TODO75-10a rejects retreating vehicle");
+		lcState = lc;
+		lcState.vehicleInCombat = true;
+		Check(!ShouldBoardFriendlyLaneVehicle(lcState), "TODO75-10b rejects vehicle actively in combat");
+		lcState = lc;
+		lcState.vehicleParkedFront = true;
+		Check(!ShouldBoardFriendlyLaneVehicle(lcState), "TODO75-10c rejects vehicle parked at front");
+		lcState = lc;
+		lcState.chassis = 12; // BE Artillery (1 seat)
+		Check(!ShouldBoardFriendlyLaneVehicle(lcState), "TODO75-10d rejects single-seat artillery");
+		lcState = lc;
+		lcState.botBusy = true;
+		Check(!ShouldBoardFriendlyLaneVehicle(lcState), "TODO75-10e rejects busy bot");
+		lcState = lc;
+		lcState.enemyVisible = true;
+		Check(!ShouldBoardFriendlyLaneVehicle(lcState), "TODO75-10f rejects bot with visible enemy");
+		lcState = lc;
+		lcState.vehicleGoalDist = 800.0f;
+		Check(!ShouldBoardFriendlyLaneVehicle(lcState), "TODO75-10g rejects vehicle with short local move < 1200 HU");
+
+		// Max 3 s pickup brake for lane-carpooler via SquadPickupWaitState.
+		SquadPickupWaitState cpWait;
+		Check(cpWait.update(50.0f, true, true, true, 14, 480.0f,
+			kLaneCarpoolPickupMaxWaitSeconds, kLaneCarpoolPickupCooldownSeconds) == BuddyWaitEvent::STARTED,
+			"TODO75-11 driver starts brief pickup brake for approaching lane-carpooler");
+		Check(cpWait.update(52.5f, true, true, true, 14, 180.0f,
+			kLaneCarpoolPickupMaxWaitSeconds, kLaneCarpoolPickupCooldownSeconds) == BuddyWaitEvent::NONE && cpWait.active,
+			"TODO75-12 driver stays braked at 2.5 s (< 3 s)");
+		Check(cpWait.update(53.1f, true, true, true, 14, 150.0f,
+			kLaneCarpoolPickupMaxWaitSeconds, kLaneCarpoolPickupCooldownSeconds) == BuddyWaitEvent::ENDED_TIMEOUT && !cpWait.active,
+			"TODO75-13 lane-carpool pickup brake strictly caps at 3.0 s and sets cooldown");
+		Check(cpWait.update(60.0f, true, true, true, 14, 150.0f,
+			kLaneCarpoolPickupMaxWaitSeconds, kLaneCarpoolPickupCooldownSeconds) == BuddyWaitEvent::NONE && !cpWait.active,
+			"TODO75-14 pickup cooldown blocks repeated immediate re-braking");
+
+		// Near-goal & diverged disembark checks.
+		Check(LaneCarpoolDisembarkReason(700.0f, 700.0f, 2.0f, 0.9f, 200.0f) == nullptr,
+			"TODO75-15a respects 3 s boarding grace before disembarking");
+		Check(std::strcmp(LaneCarpoolDisembarkReason(700.0f, 700.0f, 4.0f, 0.9f, 200.0f), "near-goal") == 0,
+			"TODO75-15b disembarks cleanly upon reaching <= 850 HU of own objective");
+		Check(std::strcmp(LaneCarpoolDisembarkReason(2100.0f, 1500.0f, 6.0f, 0.2f, 200.0f), "diverged") == 0,
+			"TODO75-15c disembarks if vehicle diverges > 450 HU past closest approach");
+		Check(std::strcmp(LaneCarpoolDisembarkReason(2500.0f, 2500.0f, 6.0f, -0.4f, 220.0f), "diverged") == 0,
+			"TODO75-15d disembarks if vehicle turns away from objective (dot < 0)");
+		Check(LaneCarpoolDisembarkReason(2200.0f, 2200.0f, 6.0f, 0.85f, 300.0f) == nullptr,
+			"TODO75-15e stays seated while making aligned progress toward objective");
 	}
 
 	// TODO 14: Commander RTS camera position stepper.

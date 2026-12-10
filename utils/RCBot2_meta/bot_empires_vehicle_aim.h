@@ -778,6 +778,57 @@ inline int SelectInfantryWeaponButton(bool weaponsKnown, int antiInfMgPure, int 
 	return 0;
 }
 
+// TODO 58: True when the vehicle should scan & acquire enemy infantry in combat targeting.
+// Cross-group check (`anyMgLeft || anyAntiInfMgLeft`) fixes the 2+2 fire-group deadlock where
+// missile-equipped tanks spawn in Group 1 (`activeMgLeft == false`) while their MG sits in
+// Group 2 (`anyAntiInfMgLeft == true`), previously skipping the infantry loop entirely.
+inline bool CanTargetInfantryFromVehicle(bool weaponsKnown, bool activeMgLeft, bool anyMgLeft,
+	bool anyAntiInfMgLeft, bool heavyLeft, bool armed, bool billNye, bool runOverEnabled,
+	bool isCommanderCv = false)
+{
+	if (billNye || !weaponsKnown)
+		return true;
+	if (activeMgLeft || anyMgLeft || anyAntiInfMgLeft)
+		return true;
+	if (armed && !anyAntiInfMgLeft && heavyLeft)
+		return true;
+	if (runOverEnabled && !isCommanderCv)
+		return true;
+	return false;
+}
+
+// TODO 58: Decide whether an armed vehicle should immediately switch to running over an infantry
+// target (e.g. at a flag) instead of sitting idle:
+// - Existing triggers: 2 s of ineffective fire (`noDamage`) or target below cannon pitch (`belowGun`).
+// - New trigger: tank has no anti-infantry MG left and target is either inside cannon self-splash
+//   dead-zone (< 260 HU) or tank has no cannon/HE splash weapon left at close range (< 700 HU).
+inline bool ShouldRunOverInfantryNow(bool noDamage, bool belowGun, bool weaponsKnown,
+	bool anyAntiInfMgLeft, bool heavyLeft, float distanceHU)
+{
+	if (noDamage || belowGun)
+		return true;
+	if (weaponsKnown && !anyAntiInfMgLeft)
+	{
+		if (distanceHU < 260.0f)
+			return true;
+		if (!heavyLeft && distanceHU < 700.0f)
+			return true;
+	}
+	return false;
+}
+
+// TODO 59 (user 10.12.): Unmanned enemy vehicles (0 living occupants across all seats, incl. APCs)
+// are ignored by default and ONLY targeted when they are explicitly ordered by a human commander
+// or physically blocking our vehicle / active route / base entrance.
+inline bool ShouldTargetUnmannedEnemyVehicle(bool isEnemyCv, bool hasLivingOccupant,
+	bool explicitHumanAttackOrder, bool blockingOwnProgress, bool blockingOwnEntrance,
+	bool blockingActiveRoute)
+{
+	if (isEnemyCv || hasLivingOccupant)
+		return true;
+	return explicitHumanAttackOrder || blockingOwnProgress || blockingOwnEntrance || blockingActiveRoute;
+}
+
 // Wave 3 (Task 5): Human-like vehicle aim error using the bell-curve / settle helpers from
 // bot_empires_combat_aim.h. Larger on target switch, own/target movement, and distance; settles
 // while tracking; completely disabled when errorScale <= 0 or against stationary buildings so
@@ -935,6 +986,107 @@ inline bool ShouldLogApcAnchorClamp(bool hasPrevClamp, float prevX, float prevY,
 	const float dx = curX - prevX;
 	const float dy = curY - prevY;
 	return (dx * dx + dy * dy) > 50.0f * 50.0f;
+}
+
+// TODO 68: Armed vehicle anti-infantry acquisition range & vertical slope tolerance so tanks
+// shelling a refinery/building on a hillside (1250..1650 HU or dz 160..450 HU) prioritize
+// visible enemy infantry standing beside it instead of ignoring them for the building.
+constexpr float kVehicleMgInfantryAcquireRange = 1650.0f;
+constexpr float kVehicleInfantryMaxDeltaZArmed = 450.0f;
+constexpr float kVehicleInfantryMaxDeltaZRunOver = 160.0f;
+
+inline void VehicleInfantryScanLimits(bool hasAnyMg, bool allowCannonInf,
+	float& outMaxRange, float& outMaxDz)
+{
+	if (hasAnyMg || allowCannonInf)
+	{
+		outMaxRange = kVehicleMgInfantryAcquireRange;
+		outMaxDz = kVehicleInfantryMaxDeltaZArmed;
+		return;
+	}
+	outMaxRange = 900.0f;
+	outMaxDz = kVehicleInfantryMaxDeltaZRunOver;
+}
+
+// TODO 69: Classify an active heavy-weapon reload (clip=0, reserve>0 -> heavyLeft=true) as
+// "reloading" instead of logging a false "no-armour-weapon" audit FAIL.
+inline int SelectArmourWeaponButton(int activeArmourMask, bool heavyLeft, float distance,
+	const char*& outWhy)
+{
+	if (distance >= 4200.0f)
+	{
+		outWhy = "too-far";
+		return 0;
+	}
+	if (activeArmourMask != 0)
+	{
+		outWhy = "armour";
+		return activeArmourMask;
+	}
+	outWhy = heavyLeft ? "reloading" : "no-armour-weapon";
+	return 0;
+}
+
+// TODO 74 (Wave 3A): Tank target-priority bonus for upgraded enemy MG turrets (which shred
+// friendly infantry at 3000-4000 HU while dealing 0 damage to tanks) and enemy ML turrets.
+// Lower score wins (added to 2D distance). Still runs after enemy armour and close infantry.
+inline float BuildingTargetScoreOffset(const char* cls, int turretLevel, bool isOrdered,
+	bool isCv, bool isTeamThreatTurret)
+{
+	if (isOrdered)
+		return -2000.0f;
+	if (isCv)
+		return 0.0f;
+	if (cls != nullptr && std::strncmp(cls, "emp_building_", 13) == 0)
+	{
+		if (std::strstr(cls, "mlturret") != nullptr)
+		{
+			if (turretLevel >= 3)
+				return -1000.0f;
+			if (turretLevel == 2)
+				return -600.0f;
+			return -250.0f;
+		}
+		if (std::strstr(cls, "mgturret") != nullptr)
+		{
+			if (turretLevel >= 3)
+				return isTeamThreatTurret ? -1100.0f : -850.0f;
+			if (turretLevel == 2)
+				return isTeamThreatTurret ? -650.0f : -450.0f;
+			return isTeamThreatTurret ? -200.0f : 350.0f;
+		}
+	}
+	return 500.0f;
+}
+
+// Strategic step-4 Push eligibility for armed combat tanks against known upgraded enemy MG turrets
+// suppressing friendly infantry (Spawn-APCs and vehicles without armour ammo are excluded).
+inline bool ShouldTankPushEnemyMgTurret(int turretLevel, float dist2d, bool isTeamThreatTurret,
+	bool isSpawnApc, bool canDamageArmour, float& outScoreBonus)
+{
+	outScoreBonus = 0.0f;
+	if (isSpawnApc || !canDamageArmour || dist2d < 0.0f)
+		return false;
+	if (turretLevel >= 3)
+	{
+		if (dist2d > 5500.0f)
+			return false;
+		outScoreBonus = isTeamThreatTurret ? 1400.0f : 1000.0f;
+		return true;
+	}
+	if (turretLevel == 2)
+	{
+		if (dist2d > 4500.0f)
+			return false;
+		outScoreBonus = isTeamThreatTurret ? 950.0f : 600.0f;
+		return true;
+	}
+	if (isTeamThreatTurret && dist2d <= 3200.0f)
+	{
+		outScoreBonus = 400.0f;
+		return true;
+	}
+	return false;
 }
 } // namespace EmpiresVehicleAim
 

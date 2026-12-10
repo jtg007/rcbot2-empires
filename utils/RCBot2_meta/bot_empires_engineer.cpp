@@ -4,6 +4,7 @@
 #include "bot_empires_telemetry.h"
 #include "bot_empires_world_snapshot.h"
 #include "bot_cvars.h"
+#include "bot_navmesh_api.h"
 #include "bot_navmesh_stuck_block.h"
 #include "bot_weapons.h"
 #include "in_buttons.h"
@@ -614,6 +615,114 @@ bool CBotEmpires::findEmpiresEngineerNearbySupportTarget(
 	}
 
 	return buildingIndex >= 0;
+}
+
+edict_t* CBotEmpires::findEmpiresNearbyUnbuiltBuilding(
+	float& outDist2D, int& outHp, int& outMaxHp)
+{
+	outDist2D = 1.0e9f;
+	outHp = 0;
+	outMaxHp = 0;
+	if (engine == nullptr || gpGlobals == nullptr || m_pEdict == nullptr || m_pEdict->IsFree() ||
+		m_pPlayerInfo == nullptr || m_pPlayerInfo->IsDead() || m_pPlayerInfo->GetHealth() <= 0)
+		return nullptr;
+
+	int classId = -1;
+	bool classDesired = false, classDesiredKnown = false;
+	const char* classProp = nullptr;
+	if (!readEmpiresClass(m_pEdict, classId, classDesired, classDesiredKnown, classProp) ||
+		classId != EMP_CLASS_ENGINEER)
+		return nullptr;
+
+	const int team = m_pPlayerInfo->GetTeamIndex();
+	if (team != EMP_TEAM_NF && team != EMP_TEAM_BE)
+		return nullptr;
+
+	const bool busyOrHigherDuty =
+		m_buildAssign.stage != 0 ||
+		m_commanderEntry.stage != 0 ||
+		m_commanderBuild.stage != 0 ||
+		commanderVehicleEntryActive() ||
+		m_vehicle.stage != EmpiresVehicleStage::NONE ||
+		m_engRepairAction.barracks.get() != nullptr ||
+		m_revive.target != 0 ||
+		m_heal.target != 0 ||
+		m_ammoCrate.stage != 0 ||
+		m_deploy.stage != 0 ||
+		m_turretBuild.armed ||
+		m_turretBuild.building != 0 ||
+		m_turretBuild.refinery != 0 ||
+		empiresVehicleRepairClaimed() ||
+		hasActiveHumanCommanderOrder() ||
+		hasActiveEmpiresMoveAnchor() ||
+		isFollowingHumanSquadLeader();
+	const bool inCombat = hasEnemy() || hasSomeConditions(CONDITION_SEE_CUR_ENEMY) ||
+		m_skirmish.active || m_skirmish.phase != 0;
+	if (busyOrHigherDuty || inCombat)
+		return nullptr;
+
+	const Vector myPos = getOrigin();
+	const float now = engine->Time();
+	const EmpiresWorldSnapshot& snap = GetEmpiresWorldSnapshot();
+
+	edict_t* bestBuilding = nullptr;
+	float bestScore = 1.0e9f;
+	for (const EmpiresSnapshotBuilding& b : snap.buildings)
+	{
+		if (b.edict == nullptr || b.edict->IsFree() ||
+			!isEmpiresRepairableBuildingClass(b.className, team))
+			continue;
+		if (b.team > 0 && b.team != team)
+			continue;
+		if (b.fullyBuilt || b.health <= 0 || b.maxHealth <= 0 || b.health >= b.maxHealth)
+			continue;
+		if (b.entIndex == m_engSupport.rejectedBuildingIndex && now < m_engSupport.rejectedUntil)
+			continue;
+		if (EmpiresThreatBuildingBlocked(team, b.edict))
+			continue;
+
+		const float dx = b.origin.x - myPos.x;
+		const float dy = b.origin.y - myPos.y;
+		const float dist2D = std::sqrt(dx * dx + dy * dy);
+		const float absDz = std::fabs(b.origin.z - myPos.z);
+		if (dist2D > EmpiresEngineerSurface::kNearbyUnbuiltAssistRadius ||
+			absDz > EmpiresEngineerSurface::kNearbyUnbuiltAssistMaxDz)
+			continue;
+
+		int currentBuilders = 0;
+		for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
+		{
+			CBot* other = CBots::getBot(slot);
+			if (other == nullptr || other == this || !other->inUse())
+				continue;
+			CBotEmpires* otherEmp = static_cast<CBotEmpires*>(other);
+			if ((otherEmp->m_buildAssign.stage != 0 && otherEmp->m_buildAssign.building.get() == b.edict) ||
+				(otherEmp->m_engRepairAction.buildingIndex == b.entIndex))
+				++currentBuilders;
+		}
+
+		const bool isMinor = b.isTurret;
+		if (!EmpiresEngineerSurface::ShouldAssistNearbyUnbuiltBuilding(
+			true, false, false, b.fullyBuilt, b.health, b.maxHealth,
+			dist2D, absDz, currentBuilders, isMinor))
+			continue;
+
+		if (RCBotNavMesh::IsLoaded() && !RCBotNavMesh::CanReachComponent(myPos, b.origin))
+			continue;
+
+		// Prefer major core buildings (Barracks/VF/Refinery) slightly over turrets at similar distance.
+		const float priorityBonus = (b.isBarracks || b.isVehicleFactory || b.isRefinery) ? -250.0f : 0.0f;
+		const float score = dist2D + priorityBonus;
+		if (score < bestScore)
+		{
+			bestScore = score;
+			bestBuilding = b.edict;
+			outDist2D = dist2D;
+			outHp = b.health;
+			outMaxHp = b.maxHealth;
+		}
+	}
+	return bestBuilding;
 }
 
 bool CBotEmpires::findEmpiresEngineerSupportTarget(

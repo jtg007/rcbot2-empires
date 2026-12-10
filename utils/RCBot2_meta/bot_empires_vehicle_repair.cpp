@@ -638,30 +638,151 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 		}
 		else
 			v.parkArriveAt = 0.0f;
-		// TODO 30 (user 29.11.): a spawn APC under fire with no own soldier or vehicle within 1500 does not sit it
-		// out: 10 % of its hull+armor lost within 5 s starts the normal retreat (pad / home).
+		// TODO 30 + Playtest 10.12.: a spawn APC without anti-armor support flees both
+		// (a) proactively when an enemy combat tank (LT/AFV/MT/HT/Arty) is close and no friendly
+		//     combat tank (or AT grenadier pair) is covering it, and
+		// (b) reactively when taking >= 10 % total HP+armor damage in 5 s without nearby cover.
 		bool apcFlee = false;
+		bool apcArmorFlee = false;
+		int apcArmorThreatEnt = -1;
+		Vector apcArmorThreatPos = vec3_origin;
+		auto scanApcArmorContext = [&](int& outEnemyEnt, Vector& outEnemyPos, float& outEnemyDist,
+			bool& outEnemyVis, int& outFriendlyTanks, int& outFriendlyAtInf)
+		{
+			outEnemyEnt = -1;
+			outEnemyPos = vec3_origin;
+			outEnemyDist = 1.0e9f;
+			outEnemyVis = false;
+			outFriendlyTanks = 0;
+			outFriendlyAtInf = 0;
+			const int enemyTeamId = team == EMP_TEAM_NF ? EMP_TEAM_BE : EMP_TEAM_NF;
+			const bool fair = EmpiresFairIntelEnabled(team);
+			const Vector myEye = origin + Vector(0.0f, 0.0f, 88.0f);
+			for (int vi = gpGlobals->maxClients + 1; vi < gpGlobals->maxEntities; ++vi)
+			{
+				if (vi == v.vehicleIndex)
+					continue;
+				edict_t* ve = engine->PEntityOfEntIndex(vi);
+				if (ve == nullptr || ve->IsFree() || ve->GetClassName() == nullptr ||
+					std::strcmp(ve->GetClassName(), "emp_vehicle") != 0 ||
+					!EmpiresVehicleAlive(this, ve))
+					continue;
+				const int vChassis = EmpiresVehicleReadInt(this, ve, "m_iChassis", -1);
+				if (!EmpiresVehicleRetreat::IsCombatArmorChassis(vChassis))
+					continue;
+				const int vTeam = EmpiresVehicleReadInt(this, ve, "m_iTeamNum", -1);
+				if (vTeam == team)
+				{
+					// Count only occupied/active friendly combat armor (driver seated or engine alive).
+					const float d = Dist2D(origin, CBotGlobals::entityOrigin(ve));
+					if (d <= EmpiresVehicleRetreat::kApcArmorFleeFriendlyTankCoverDistHU)
+						++outFriendlyTanks;
+					continue;
+				}
+				if (vTeam != enemyTeamId)
+					continue;
+				Vector ePos = CBotGlobals::entityOrigin(ve);
+				const float rawDist = Dist2D(origin, ePos);
+				if (rawDist > EmpiresVehicleRetreat::kApcArmorFleeSafeDistHU + 400.0f)
+					continue;
+				const bool vis = CBotGlobals::isVisible(myEye, ePos + Vector(0.0f, 0.0f, 72.0f));
+				bool known = vis;
+				if (!known)
+				{
+					if (fair)
+						known = EmpiresTeamIntelKnownPos(team, ve, ePos);
+					else
+						known = rawDist <= EmpiresVehicleRetreat::kApcArmorFleeKnownDistHU;
+				}
+				if (!known)
+					continue;
+				const float d = Dist2D(origin, ePos);
+				if (d < outEnemyDist)
+				{
+					outEnemyDist = d;
+					outEnemyEnt = vi;
+					outEnemyPos = ePos;
+					outEnemyVis = vis;
+				}
+			}
+			for (int pi = 1; pi <= gpGlobals->maxClients; ++pi)
+			{
+				edict_t* p = engine->PEntityOfEntIndex(pi);
+				if (p == nullptr || p->IsFree() || p == m_pEdict || !CBotGlobals::entityIsAlive(p) ||
+					CClassInterface::getTeam(p) != team)
+					continue;
+				if (EmpiresVehiclePlayerVehicle(this, p) == v.vehicleIndex)
+					continue;
+				const float d = Dist2D(CBotGlobals::entityOrigin(p), origin);
+				if (d > EmpiresVehicleRetreat::kApcArmorFleeFriendlyAtInfantryDistHU)
+					continue;
+				int cls = -1;
+				bool desired = false, knownCls = false;
+				const char* clsProp = nullptr;
+				if (readEmpiresClass(p, cls, desired, knownCls, clsProp) && cls == EMP_CLASS_GRENADIER)
+					++outFriendlyAtInf;
+			}
+		};
 		if (spawnApcHull && rcbot_empires_apc_flee_alone.GetBool() && !lawlietDrive && !v.retreating && !v.commanderCV &&
 			now >= v.retreatCooldownUntil)
 		{
-			if (v.apcHitWinTotal < 0.0f || now - v.apcHitWinAt > 5.0f || total > v.apcHitWinTotal)
+			int friendlyTanksNear = 0;
+			if (now >= v.apcArmorScanNext)
+			{
+				v.apcArmorScanNext = now + 0.35f;
+				int enemyArmorEnt = -1;
+				Vector enemyArmorPos = vec3_origin;
+				float enemyArmorDist = 1.0e9f;
+				bool enemyArmorVis = false;
+				int friendlyAtNear = 0;
+				scanApcArmorContext(enemyArmorEnt, enemyArmorPos, enemyArmorDist, enemyArmorVis,
+					friendlyTanksNear, friendlyAtNear);
+				EmpiresVehicleRetreat::ApcArmorFleeInput fleeIn;
+				fleeIn.isSpawnApc = spawnApcHull;
+				fleeIn.canDamageArmour = v.weaponsKnown && v.weaponHeavyPresent && v.weaponHeavyLeft;
+				fleeIn.nearestEnemyArmorKnown = enemyArmorEnt > 0;
+				fleeIn.nearestEnemyArmorVisible = enemyArmorVis;
+				fleeIn.nearestEnemyArmorDist = enemyArmorDist;
+				fleeIn.friendlyCombatTanksNear = friendlyTanksNear;
+				fleeIn.friendlyAtInfantryNear = friendlyAtNear;
+				if (EmpiresVehicleRetreat::ShouldApcFleeEnemyArmor(fleeIn))
+				{
+					apcFlee = true;
+					apcArmorFlee = true;
+					apcArmorThreatEnt = enemyArmorEnt;
+					apcArmorThreatPos = enemyArmorPos;
+					RCBOT_DIAG("[RCBOT2] vehicle apc-flee-armor userid=%d veh=%d enemy_veh=%d dist=%.0f vis=%d ftanks=%d fat=%d pos=(%.0f %.0f %.0f)\n",
+						userId, v.vehicleIndex, enemyArmorEnt, enemyArmorDist, enemyArmorVis ? 1 : 0,
+						friendlyTanksNear, friendlyAtNear, origin.x, origin.y, origin.z);
+				}
+			}
+			if (!apcArmorFlee && (v.apcHitWinTotal < 0.0f || now - v.apcHitWinAt > 5.0f || total > v.apcHitWinTotal))
 			{
 				v.apcHitWinAt = now;
 				v.apcHitWinTotal = total;
 			}
-			else if (total < v.apcHitWinTotal * 0.90f)
+			else if (!apcArmorFlee && total < v.apcHitWinTotal * 0.90f)
 			{
-				bool friendNear = false;
-				for (int i = 1; i <= gpGlobals->maxClients && !friendNear; ++i)
+				int enemyArmorEnt = -1;
+				Vector enemyArmorPos = vec3_origin;
+				float enemyArmorDist = 1.0e9f;
+				bool enemyArmorVis = false;
+				int friendlyAtNear = 0;
+				scanApcArmorContext(enemyArmorEnt, enemyArmorPos, enemyArmorDist, enemyArmorVis,
+					friendlyTanksNear, friendlyAtNear);
+				int nearInfantry = 0;
+				for (int i = 1; i <= gpGlobals->maxClients; ++i)
 				{
 					edict_t* p = engine->PEntityOfEntIndex(i);
 					if (p == nullptr || p->IsFree() || p == m_pEdict || !CBotGlobals::entityIsAlive(p) ||
 						CClassInterface::getTeam(p) != team)
 						continue;
-					friendNear = Dist2D(CBotGlobals::entityOrigin(p), origin) < 1500.0f &&
-						EmpiresVehiclePlayerVehicle(this, p) != v.vehicleIndex;
+					if (Dist2D(CBotGlobals::entityOrigin(p), origin) < 1500.0f &&
+						EmpiresVehiclePlayerVehicle(this, p) != v.vehicleIndex)
+						++nearInfantry;
 				}
-				if (!friendNear)
+				const bool covered = friendlyTanksNear > 0 || nearInfantry >= 2;
+				if (!covered)
 				{
 					apcFlee = true;
 					RCBOT_DIAG("[RCBOT2] vehicle apc-flee userid=%d veh=%d lost=%.0f/%.0f in=%.1fs pos=(%.0f %.0f %.0f)\n",
@@ -694,19 +815,37 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 			v.padExitUntil = 0.0f;
 			v.retreatReverseUntil = 0.0f;
 			v.retreatThreatValid = false;
+			if (apcArmorFlee)
+			{
+				v.apcArmorFleeStart = now;
+				v.apcArmorFleeUntil = now + EmpiresVehicleRetreat::kApcArmorFleeHoldSec;
+				v.apcArmorFleeThreatEnt = apcArmorThreatEnt;
+				v.rejectedPark = origin;
+				v.rejectedParkUntil = now + 35.0f;
+				v.supportKnown = false;
+				v.nextParkSearch = now + 10.0f;
+			}
+			else
+			{
+				v.apcArmorFleeStart = 0.0f;
+				v.apcArmorFleeUntil = 0.0f;
+				v.apcArmorFleeThreatEnt = -1;
+			}
 			// Wave 3 (Task 3): Reverse for the first meters when disengaging from a forward threat
 			// so the stronger front armor stays pointed toward the enemy.
-			if (target != nullptr && now - v.fightSight < 4.0f)
+			const bool haveThreatSpot = apcArmorFlee || (target != nullptr && now - v.fightSight < 4.0f);
+			const Vector threatPosForReverse = apcArmorFlee ? apcArmorThreatPos : targetAt;
+			if (haveThreatSpot)
 			{
-				const float threatBearing = std::fabs(NormalizeYaw(YawTo(origin, targetAt) - heading));
+				const float threatBearing = std::fabs(NormalizeYaw(YawTo(origin, threatPosForReverse) - heading));
 				if (threatBearing < 95.0f && SafeHeading(origin, heading + 180.0f, 240.0f))
 				{
 					v.retreatReverseUntil = now + 2.6f;
 					v.retreatReverseStart = origin;
-					v.retreatThreatPos = targetAt;
+					v.retreatThreatPos = threatPosForReverse;
 					v.retreatThreatValid = true;
 					RCBOT_DIAG("[RCBOT2] vehicle retreat-reverse start userid=%d veh=%d threat=(%.0f %.0f) bearing=%.0f\n",
-						userId, v.vehicleIndex, targetAt.x, targetAt.y, threatBearing);
+						userId, v.vehicleIndex, threatPosForReverse.x, threatPosForReverse.y, threatBearing);
 				}
 			}
 			RCBOT_DIAG("[RCBOT2] vehicle retreat userid=%d veh=%d hp=%.0f/%.0f total=%.2f armor=%d/%d/%d/%d max=%d worst=%d "
@@ -756,12 +895,64 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 			// pad approach (or mid-refit) so refit & ammo refill finish reliably; bounded so a
 			// blocked pad never stalls forever.
 			const bool activeRefit = v.refitStep > 0 && now <= v.refitNext + 2.0f;
-			const bool onPadFinal = v.padStation > 0 && v.padInside && !v.parkValid && !v.padGiveUp;
+			const bool onPadFinal = v.padStation > 0 && (v.padInside || nearestPadDist < 260.0f) &&
+				!v.parkValid && !v.padGiveUp;
 			const bool refitPending = EmpiresVehicleLoadout::ShouldHoldRepairForPadRefit(
 				v.refitDone, v.preserveCustomLoadout, v.loadoutRefit, activeRefit,
 				onPadFinal, v.padStalls, now - v.lastHealthRise);
-			const char* end = v.crateDone ? "resupplied" : refitPending ? (now - v.lastHealthRise > 180.0f ? "retreat-timeout" : nullptr) : (hullFrac >= 0.95f && worstArmor >= 0.9f) || plateau ? "repaired" :
-				now - v.lastHealthRise > EmpiresVehicleRetreat::kRetreatTotalNoActiveRepairTimeout ? "retreat-timeout" : nullptr;
+			bool holdApcArmorFlee = false;
+			if (spawnApcHull && v.apcArmorFleeUntil > 0.0f)
+			{
+				const EmpiresTeamDirector::Board* fleeBoard = EmpiresTeamDirectorBoard(team);
+				const bool hasHomeBase = fleeBoard != nullptr && fleeBoard->base.valid();
+				const Vector homeBasePos = hasHomeBase
+					? Vector(fleeBoard->base.pos[0], fleeBoard->base.pos[1], fleeBoard->base.pos[2])
+					: vec3_origin;
+				bool atSafePadOrBase = v.padInside || (hasHomeBase && Dist2D(origin, homeBasePos) < 2200.0f);
+				if (!atSafePadOrBase && v.padStation > 0 && v.padStation < gpGlobals->maxEntities)
+				{
+					edict_t* ps = engine->PEntityOfEntIndex(v.padStation);
+					if (ps != nullptr && !ps->IsFree() && Dist2D(origin, CBotGlobals::entityOrigin(ps)) < 650.0f)
+						atSafePadOrBase = true;
+				}
+				if (now >= v.apcArmorFleeUntil || atSafePadOrBase)
+				{
+					v.apcArmorFleeUntil = 0.0f;
+					v.apcArmorFleeThreatEnt = -1;
+				}
+				else if (now >= v.apcArmorScanNext)
+				{
+					v.apcArmorScanNext = now + 0.5f;
+					int curEnemyEnt = -1;
+					Vector curEnemyPos = vec3_origin;
+					float curEnemyDist = 1.0e9f;
+					bool curEnemyVis = false;
+					int curFriendlyTanks = 0;
+					int curFriendlyAt = 0;
+					scanApcArmorContext(curEnemyEnt, curEnemyPos, curEnemyDist, curEnemyVis,
+						curFriendlyTanks, curFriendlyAt);
+					const bool enemyStillClose = curEnemyEnt > 0 &&
+						curEnemyDist < EmpiresVehicleRetreat::kApcArmorFleeSafeDistHU;
+					holdApcArmorFlee = EmpiresVehicleRetreat::ShouldHoldApcArmorFlee(
+						now, v.apcArmorFleeStart, v.apcArmorFleeUntil,
+						enemyStillClose, curFriendlyTanks, atSafePadOrBase);
+					if (!holdApcArmorFlee)
+					{
+						v.apcArmorFleeUntil = 0.0f;
+						v.apcArmorFleeThreatEnt = -1;
+					}
+				}
+				else
+				{
+					holdApcArmorFlee = true;
+				}
+			}
+			const char* end = v.crateDone ? "resupplied"
+				: holdApcArmorFlee ? nullptr
+				: refitPending ? (now - v.lastHealthRise > 180.0f ? "retreat-timeout" : nullptr)
+				: (hullFrac >= 0.95f && worstArmor >= 0.9f) || plateau ? "repaired"
+				: now - v.lastHealthRise > EmpiresVehicleRetreat::kRetreatTotalNoActiveRepairTimeout ? "retreat-timeout"
+				: nullptr;
 			// Never park for good: enforce both the no-active-repair window (20 s / 30 s claimed)
 			// and the hard wall-clock cap (45 s outside a pad aura) via EvaluateRetreatParkHold.
 			if (end == nullptr && v.padGiveUp)
@@ -855,6 +1046,9 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 				v.retreating = false;
 				v.retreatReverseUntil = 0.0f;
 				v.retreatThreatValid = false;
+				v.apcArmorFleeStart = 0.0f;
+				v.apcArmorFleeUntil = 0.0f;
+				v.apcArmorFleeThreatEnt = -1;
 				v.retreatCorridor.active = false;
 				v.retreatCorridor.until = 0.0f;
 				v.retreatCorridor.corridorPivotBlocks = 0;
@@ -880,6 +1074,9 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 				v.padStation = -1;
 				v.padInside = false;
 				v.padNoPathCount = 0;
+				v.queueWait.padWaiting = false;
+				v.queueWait.padWaitSpotValid = false;
+				v.queueWait.padWaitSince = 0.0f;
 				v.nextHomeParkScan = 0.0f;
 				v.nextReplan = 0.0f;
 				// A failed loadout trip is held off by loadoutRetryAt; damage retreats stay allowed.
@@ -1039,12 +1236,14 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 			}
 		}
 
-		// TODO 3.11a: Brief pickup pause when a squadmate is actively approaching to board a free seat.
+		// TODO 3.11a / 75: Brief pickup pause when a squadmate (max 5 s) or team lane-carpooler
+		// (max 3 s) is actively approaching to board a free seat; never brake while exiting the VF bay.
 		bool squadBoarderNear = false;
+		bool squadBoarderIsCarpool = false;
 		int squadBoarderUid = -1;
 		float squadBoarderDist = 1.0e9f;
 		const bool canSquadPickup = canBuddyWait && hasFreeSeat && !v.humanRepairHold.active && !v.humanPickupWait.active &&
-			rcbot_empires_squad_ride_along.GetBool() && !v.retreating;
+			rcbot_empires_squad_ride_along.GetBool() && !v.retreating && v.exitChecked && now >= v.exitUntil;
 		if (canSquadPickup)
 		{
 			for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
@@ -1059,26 +1258,37 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 					 emp->m_vehicle.stage != EmpiresVehicleStage::ENTERING))
 					continue;
 				const float d = Dist2D(origin, emp->getOrigin());
-				if (d < squadBoarderDist && d <= EmpiresHumanFeel::kSquadPickupMaxDist)
+				const float maxPickupDist = emp->m_vehicle.laneCarpool ?
+					(EmpiresHumanFeel::kLaneCarpoolMaxDist + 80.0f) : EmpiresHumanFeel::kSquadPickupMaxDist;
+				if (d < squadBoarderDist && d <= maxPickupDist)
 				{
 					squadBoarderDist = d;
 					squadBoarderUid = engine->GetPlayerUserId(emp->getEdict());
+					squadBoarderIsCarpool = emp->m_vehicle.laneCarpool;
 					squadBoarderNear = true;
 				}
 			}
 		}
+		const float pickupWaitCap = squadBoarderIsCarpool ?
+			EmpiresHumanFeel::kLaneCarpoolPickupMaxWaitSeconds :
+			EmpiresHumanFeel::kSquadPickupMaxWaitSeconds;
+		const float pickupCooldown = squadBoarderIsCarpool ?
+			EmpiresHumanFeel::kLaneCarpoolPickupCooldownSeconds :
+			EmpiresHumanFeel::kSquadPickupCooldownSeconds;
 		const int prevSquadWaitUid = v.squadPickupWait.passengerUserId;
 		const EmpiresHumanFeel::BuddyWaitEvent spev = v.squadPickupWait.update(
 			now, rcbot_empires_squad_ride_along.GetBool(), canSquadPickup,
-			squadBoarderNear, squadBoarderUid, squadBoarderDist);
+			squadBoarderNear, squadBoarderUid, squadBoarderDist, pickupWaitCap, pickupCooldown);
 		if (spev == EmpiresHumanFeel::BuddyWaitEvent::STARTED)
 		{
-			RCBOT_DIAG("[RCBOT2] vehicle squad-pickup-wait userid=%d veh=%d chassis=%d passenger=%d dist=%.0f\n",
-				userId, v.vehicleIndex, chassis, v.squadPickupWait.passengerUserId, squadBoarderDist);
+			RCBOT_DIAG("[RCBOT2] vehicle %s userid=%d veh=%d chassis=%d passenger=%d dist=%.0f max_wait=%.1f\n",
+				squadBoarderIsCarpool ? "lane-carpool-pickup-wait" : "squad-pickup-wait",
+				userId, v.vehicleIndex, chassis, v.squadPickupWait.passengerUserId, squadBoarderDist, pickupWaitCap);
 		}
 		else if (spev == EmpiresHumanFeel::BuddyWaitEvent::ENDED_TIMEOUT)
 		{
-			RCBOT_DIAG("[RCBOT2] stall-escalate who=squad-pickup stage=1 reason=timeout userid=%d veh=%d passenger=%d\n",
+			RCBOT_DIAG("[RCBOT2] stall-escalate who=%s stage=1 reason=timeout userid=%d veh=%d passenger=%d\n",
+				squadBoarderIsCarpool ? "lane-carpool-pickup" : "squad-pickup",
 				userId, v.vehicleIndex, prevSquadWaitUid);
 		}
 
@@ -1130,6 +1340,7 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 			}
 		}
 		float best = 1.0e9f;
+		bool hasAnyOwnFinishedPad = false;
 		const std::uint64_t navEpoch = RCBotNavMesh::VehicleNavWorldEpoch();
 		for (edict_t* e : stations)
 		{
@@ -1142,6 +1353,7 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 			const int hpMax = EmpiresVehicleReadInt(this, e, "m_iMaxHealth", 0);
 			if (!ours || hp <= 0 || (hpMax > 0 && hp < hpMax))
 				continue;
+			hasAnyOwnFinishedPad = true;
 			const float d = Dist2D(origin, at);
 			const int eIdx = engine->IndexOfEdict(e);
 			// P0-b: Hard-filter skipped repair pads BEFORE pad selection / A* ranking (never re-select
@@ -1152,6 +1364,47 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 			{
 				best = d;
 				station = e;
+			}
+		}
+		// TODO 62: If a damaged tank fell back to homePark/parkValid because a pad was previously
+		// skipped, and no engineer has claimed or healed it for >= 12 s, clear the skip and retry.
+		if (station == nullptr && hasAnyOwnFinishedPad && (v.parkValid || v.homeParkValid))
+		{
+			const RepairRequest& rrCheck = s_repairRequest[team];
+			const bool engClaimed = rrCheck.vehicle == v.vehicleIndex &&
+				rrCheck.engineerUserId >= 0 && now <= rrCheck.claimUntil;
+			const float parkRef = v.parkValid ? v.parkSince : v.retreatCorridor.lastActiveRepairAt;
+			if (EmpiresVehicleRetreat::ShouldRetrySkippedPadFromPark(
+				hasAnyOwnFinishedPad, engClaimed, now, parkRef,
+				v.retreatCorridor.lastActiveRepairAt, v.queueWait.padParkRetryAt))
+			{
+				v.queueWait.padParkRetryAt = now;
+				v.padSkip.Clear();
+				v.parkValid = false;
+				v.homeParkValid = false;
+				v.padStation = -1;
+				v.padInside = false;
+				v.nextReplan = 0.0f;
+				RCBOT_DIAG("[RCBOT2] vehicle pad-park-retry userid=%d veh=%d no-engineer-for=%.0fs\n",
+					userId, v.vehicleIndex, now - v.retreatCorridor.lastActiveRepairAt);
+				for (edict_t* e : stations)
+				{
+					const Vector at = CBotGlobals::entityOrigin(e);
+					const int stationTeam = EmpiresVehicleReadInt(this, e, "m_iTeamNum", -1);
+					const bool ours = stationTeam == team ||
+						(stationTeam != 2 && stationTeam != 3 && haveHome &&
+							(!haveEnemyHome || Dist2D(at, home) < Dist2D(at, enemyHome)));
+					const int hp = EmpiresVehicleReadInt(this, e, "m_iHealth", 0);
+					const int hpMax = EmpiresVehicleReadInt(this, e, "m_iMaxHealth", 0);
+					if (!ours || hp <= 0 || (hpMax > 0 && hp < hpMax))
+						continue;
+					const float d = Dist2D(origin, at);
+					if (d < best)
+					{
+						best = d;
+						station = e;
+					}
+				}
 			}
 		}
 		// Ammo only: a crate nearer than the pad (or no pad) is enough; not once the refit has begun.
@@ -1293,8 +1546,10 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 				v.padStation = stationIndex;
 				v.padProgressSince = -1.0f;
 				v.padInside = false;
+				v.padBayCenter = pad;
+				v.padBayCenterValid = true;
 				char why[512];
-				const std::vector<Vector> entries = RepairPadEntrances(station, origin.z, why, sizeof(why));
+				const std::vector<Vector> entries = RepairPadEntrances(station, origin.z, why, sizeof(why), &v.padBayCenter);
 				// Shortest reachable vehicle route first (station next to the factory: the
 				// nearer entrance by air sat behind the gap between both, run 20261112-120808);
 				// P0-b: when the navmesh is loaded and NO open entrance has a vehicle path, skip
@@ -1326,6 +1581,7 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 						origin.x, origin.y, RCBotNavMesh::VehicleNavWorldEpoch());
 					v.padStation = -1;
 					v.padEntryValid = false;
+					v.padBayCenterValid = false;
 					v.padNoPathCount = 0;
 					v.nextReplan = now + 0.5f;
 					drivingToPad = false;
@@ -1356,10 +1612,162 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 			}
 			else
 			{
-			drivingToPad = Dist2D(origin, pad) >= 145.0f;
-			if (v.padEntryValid && !v.padInside &&
-				EmpiresContextSteer::PadEntryAligned(origin.x, origin.y, pad.x, pad.y, v.padEntry.x, v.padEntry.y,
-					heading, speed, true))
+			// TODO 62 / TODO 64: Separate pad-occupancy check from static geometry with enter/release
+			// hysteresis (1850/2350 HU self range, 340/520 HU occupant clearance, 3.5 s hold) so a
+			// second tank pulls off cleanly beyond the 900 HU pad footprint without wait<->enter ping-pong.
+			const float selfPadDist = Dist2D(origin, pad);
+			const bool selfOnOrInsidePad = v.padInside || selfPadDist < 220.0f;
+			const float selfQueueDistLimit = v.queueWait.padWaiting ?
+				EmpiresVehicleRetreat::kPadQueueStaySelfDistHU : EmpiresVehicleRetreat::kPadQueueEnterSelfDistHU;
+			const float waitElapsed = (v.queueWait.padWaiting && v.queueWait.padWaitSince > 0.0f) ?
+				(now - v.queueWait.padWaitSince) : 0.0f;
+			int padOccupantVeh = -1;
+			bool yieldToPadOccupant = false;
+			if (!selfOnOrInsidePad && selfPadDist < selfQueueDistLimit &&
+				waitElapsed < EmpiresVehicleRetreat::kPadQueueMaxWaitSec)
+			{
+				const float occCheckRadius = v.queueWait.padWaiting ?
+					(EmpiresVehicleRetreat::kPadOccupancyReleaseRadiusHU + 180.0f) :
+					EmpiresVehicleRetreat::kPadOccupancyRadiusHU;
+				for (int oi = gpGlobals->maxClients + 1; oi < gpGlobals->maxEntities && !yieldToPadOccupant; ++oi)
+				{
+					if (oi == v.vehicleIndex)
+						continue;
+					edict_t* oe = engine->PEntityOfEntIndex(oi);
+					if (!IsClass(oe, "emp_vehicle") || !EmpiresVehicleAlive(this, oe))
+						continue;
+					const Vector oPos = CBotGlobals::entityOrigin(oe);
+					const float oDist = Dist2D(oPos, pad);
+					if (oDist < occCheckRadius && std::fabs(oPos.z - pad.z) < 120.0f)
+					{
+						const bool occOnPad = oDist < EmpiresVehicleRetreat::kPadOccupancyRadiusHU;
+						yieldToPadOccupant = v.queueWait.padWaiting ?
+							EmpiresVehicleRetreat::ShouldKeepRepairPadQueueWait(true, true, occOnPad, oDist, waitElapsed) :
+							EmpiresVehicleRetreat::ShouldYieldRepairPadToOther(
+								false, selfPadDist, v.vehicleIndex, true, oDist, oi);
+						if (yieldToPadOccupant)
+							padOccupantVeh = oi;
+					}
+				}
+				for (int slot = 0; slot < RCBOT_MAXPLAYERS && !yieldToPadOccupant; ++slot)
+				{
+					CBot* ob = CBots::getBot(slot);
+					if (ob == nullptr || ob == this || !ob->inUse() || ob->getEdict() == nullptr ||
+						CClassInterface::getTeam(ob->getEdict()) != team)
+						continue;
+					const EmpiresVehicleBrain& ov = static_cast<const CBotEmpires*>(ob)->m_vehicle;
+					if (ov.vehicleIndex <= 0 || ov.vehicleIndex == v.vehicleIndex)
+						continue;
+					const bool otherExitingThisPad = ov.padExitStation == stationIndex && now < ov.padExitUntil;
+					const bool otherUsingThisPad = (ov.retreating && ov.padStation == stationIndex && !ov.queueWait.padWaiting);
+					if (!otherExitingThisPad && !otherUsingThisPad)
+						continue;
+					edict_t* oe = engine->PEntityOfEntIndex(ov.vehicleIndex);
+					if (oe == nullptr || oe->IsFree())
+						continue;
+					const float oDist = Dist2D(CBotGlobals::entityOrigin(oe), pad);
+					const bool otherCommitted = otherExitingThisPad || ov.padInside ||
+						oDist < (v.queueWait.padWaiting ? EmpiresVehicleRetreat::kPadOccupancyReleaseRadiusHU :
+							EmpiresVehicleRetreat::kPadOccupancyRadiusHU);
+					const bool shouldWait = v.queueWait.padWaiting ?
+						(EmpiresVehicleRetreat::ShouldKeepRepairPadQueueWait(true, true, otherCommitted, oDist, waitElapsed) ||
+							EmpiresVehicleRetreat::ShouldYieldRepairPadToOther(
+								false, selfPadDist, v.vehicleIndex, otherCommitted, oDist, ov.vehicleIndex)) :
+						EmpiresVehicleRetreat::ShouldYieldRepairPadToOther(
+							false, selfPadDist, v.vehicleIndex, otherCommitted, oDist, ov.vehicleIndex);
+					if (shouldWait)
+					{
+						yieldToPadOccupant = true;
+						padOccupantVeh = ov.vehicleIndex;
+					}
+				}
+			}
+			if (yieldToPadOccupant)
+			{
+				if (!v.queueWait.padWaiting)
+				{
+					v.queueWait.padWaiting = true;
+					v.queueWait.padWaitSince = now;
+					v.queueWait.padWaitSpotValid = false;
+				}
+				if (!v.queueWait.padWaitSpotValid)
+				{
+					const Vector entryRef = v.padEntryValid ? v.padEntry : (pad + Vector(1150.0f, 0.0f, 0.0f));
+					Vector axis = entryRef - pad;
+					axis.z = 0.0f;
+					const float entryDist = (std::max)(1020.0f, axis.Length2D());
+					if (axis.Length2D() > 1.0f)
+						axis /= axis.Length2D();
+					else
+						axis = Vector(1.0f, 0.0f, 0.0f);
+					const float relSide = -(origin.x - pad.x) * axis.y + (origin.y - pad.y) * axis.x;
+					const float firstSign = relSide >= 0.0f ? 1.0f : -1.0f;
+					const float signs[2] = { firstSign, -firstSign };
+					// TODO 64: Stage beyond the 850-900 HU pad OBB (along entryDist + 80..260 HU) so
+					// PointNearBuilding(180) does not reject every lateral staging candidate.
+					const float backOffs[2] = { entryDist + 80.0f, entryDist + 260.0f };
+					const float latOffs[2] = { 380.0f, 520.0f };
+					for (int di = 0; di < 2 && !v.queueWait.padWaitSpotValid; ++di)
+					{
+						for (int si = 0; si < 2 && !v.queueWait.padWaitSpotValid; ++si)
+						{
+							float wx = pad.x, wy = pad.y;
+							EmpiresVehicleRetreat::ComputePadLateralWaitPoint(
+								pad.x, pad.y, entryRef.x, entryRef.y, signs[si], backOffs[di], latOffs[di], wx, wy);
+							Vector cand(wx, wy, pad.z);
+							if (RCBotNavMesh::IsLoaded())
+							{
+								if (!RCBotNavMesh::ClosestPointOnMesh(cand, 260.0f, cand))
+									continue;
+								if (RCBotNavMesh::PointNearBuilding(cand, 180.0f))
+									continue;
+								RCBotNavMesh::Path p;
+								if (RCBotNavMesh::BuildVehiclePath(origin, cand, p, v.width > 0.0f ? v.width : 150.0f,
+									false, v.waterDepth, vehicle, 0.0f, v.clearanceHeight) != RCBotNavMesh::PathResult::SUCCESS)
+									continue;
+							}
+							v.queueWait.padWaitSpot = cand;
+							v.queueWait.padWaitSpotValid = true;
+						}
+					}
+					if (!v.queueWait.padWaitSpotValid)
+					{
+						v.queueWait.padWaitSpot = origin;
+						v.queueWait.padWaitSpotValid = true;
+					}
+					v.nextReplan = 0.0f;
+					RCBOT_DIAG("[RCBOT2] vehicle pad-queue-wait userid=%d veh=%d station=%d occupant=%d spot=(%.0f %.0f)\n",
+						userId, v.vehicleIndex, stationIndex, padOccupantVeh,
+						v.queueWait.padWaitSpot.x, v.queueWait.padWaitSpot.y);
+				}
+				drivingToPad = false;
+				driveTo = v.queueWait.padWaitSpot;
+				arrive = 180.0f;
+				// Waiting cleanly off-axis counts as progress (capped at kPadQueueMaxWaitSec so a deadlocked pad still escalates).
+				if (now - v.queueWait.padWaitSince < EmpiresVehicleRetreat::kPadQueueMaxWaitSec)
+				{
+					v.retreatCorridor.lastActiveRepairAt = (std::max)(v.retreatCorridor.lastActiveRepairAt, now - 15.0f);
+					v.lastHealthRise = (std::max)(v.lastHealthRise, now - 15.0f);
+				}
+			}
+			else
+			{
+			if (v.queueWait.padWaiting)
+			{
+				v.queueWait.padWaiting = false;
+				v.queueWait.padWaitSpotValid = false;
+				v.queueWait.padWaitSince = 0.0f;
+				v.nextReplan = 0.0f;
+				RCBOT_DIAG("[RCBOT2] vehicle pad-queue-enter userid=%d veh=%d station=%d\n", userId, v.vehicleIndex, stationIndex);
+			}
+			const Vector& padTarget = v.padBayCenterValid ? v.padBayCenter : pad;
+			const float selfBayDist = Dist2D(origin, padTarget);
+			drivingToPad = selfBayDist >= 145.0f;
+			if (!v.padInside &&
+				((selfBayDist < 210.0f && std::fabs(origin.z - pad.z) < 95.0f) ||
+				 (v.padEntryValid && EmpiresContextSteer::PadEntryAligned(
+					origin.x, origin.y, padTarget.x, padTarget.y, v.padEntry.x, v.padEntry.y,
+					heading, speed, true))))
 			{
 				v.padInside = true;
 				v.nextReplan = 0.0f;
@@ -1367,14 +1775,14 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 			}
 			if (v.padEntryValid && v.padInside)
 			{
-				Vector axis = v.padEntry - pad;
+				Vector axis = v.padEntry - padTarget;
 				axis.z = 0.0f;
 				const float len = axis.Length2D();
 				if (len > 1.0f)
 				{
 					axis /= len;
-					const float along = (origin.x - pad.x) * axis.x + (origin.y - pad.y) * axis.y;
-					const float absLat = std::fabs(-(origin.x - pad.x) * axis.y + (origin.y - pad.y) * axis.x);
+					const float along = (origin.x - padTarget.x) * axis.x + (origin.y - padTarget.y) * axis.y;
+					const float absLat = std::fabs(-(origin.x - padTarget.x) * axis.y + (origin.y - padTarget.y) * axis.x);
 					if (!EmpiresContextSteer::PadInsideStillAligned(along, absLat))
 					{
 						v.padInside = false;
@@ -1387,36 +1795,37 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 			if (v.padEntryValid && !v.padInside)
 			{
 				driveTo = v.padEntry;
-				arrive = 140.0f;
+				arrive = EmpiresContextSteer::kPadEntryArriveRadiusHU;
 			}
 			else
 			{
-				driveTo = pad;
+				driveTo = padTarget;
 				arrive = 90.0f;
-				// On the pad follow its axis (entry -> centre) with lateral-adaptive pure-pursuit
-				// lookahead so wide tanks pull squarely onto the centerline before the ramp lip.
+				// On the pad follow its unobstructed bay axis (entry -> bayCenter) with lateral-adaptive
+				// pure-pursuit lookahead so wide Heavy tanks pull squarely onto the ramp centerline.
 				if (v.padEntryValid)
 				{
-					Vector axis = v.padEntry - pad;
+					Vector axis = v.padEntry - padTarget;
 					axis.z = 0.0f;
 					const float len = axis.Length2D();
 					if (len > 1.0f)
 					{
 						axis /= len;
-						const float along = (origin.x - pad.x) * axis.x + (origin.y - pad.y) * axis.y;
-						const float absLat = std::fabs(-(origin.x - pad.x) * axis.y + (origin.y - pad.y) * axis.x);
+						const float along = (origin.x - padTarget.x) * axis.x + (origin.y - padTarget.y) * axis.y;
+						const float absLat = std::fabs(-(origin.x - padTarget.x) * axis.y + (origin.y - padTarget.y) * axis.x);
 						if (along > 140.0f)
 						{
 							const float look = EmpiresContextSteer::PadCenterlineLookahead(absLat);
-							driveTo = pad + axis * (std::max)(0.0f, along - look);
-							driveTo.z = pad.z;
+							driveTo = padTarget + axis * (std::max)(0.0f, along - look);
+							driveTo.z = padTarget.z;
 						}
 					}
 				}
 			}
 			if (v.preserveCustomLoadout)
 				v.refitDone = true;
-			if (!v.refitDone && Dist2D(origin, pad) < 165.0f && std::fabs(forwardSpeed) < 65.0f &&
+			if (!v.refitDone && (Dist2D(origin, pad) < 175.0f || selfBayDist < 145.0f) &&
+				std::fabs(forwardSpeed) < 65.0f &&
 				now >= v.refitNext && helpers != nullptr)
 			{
 				const bool nf = team == 2;
@@ -1505,6 +1914,7 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 					RCBOT_DIAG("[RCBOT2] vehicle refit-sent userid=%d veh=%d hp=%.0f armor=%d/%d/%d/%d pad=%.0f\n", userId,
 						v.vehicleIndex, health, armor[0], armor[1], armor[2], armor[3], Dist2D(origin, pad));
 				}
+			}
 			}
 			}
 		}
@@ -1608,6 +2018,9 @@ void CBotEmpires::tickEmpiresVehicleRepairRetreat(EmpiresVehicleTickContext& ctx
 						v.parkValid = false;
 						v.homeParkValid = false;
 						v.retreatReverseUntil = 0.0f;
+						v.apcArmorFleeStart = 0.0f;
+						v.apcArmorFleeUntil = 0.0f;
+						v.apcArmorFleeThreatEnt = -1;
 						v.retreatCorridor.active = false;
 						v.retreatCooldownUntil = now + 60.0f;
 						v.nextReplan = 0.0f;

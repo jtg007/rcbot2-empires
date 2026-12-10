@@ -678,6 +678,7 @@ struct PreemptionPlan
 	bool clearHealRevive = false;
 	bool clearWreckDeconstruct = false;
 	bool clearBuildAssignment = false;
+	bool clearBuildCoverSprint = false;
 	bool clearEngineerRepairAction = false;
 	bool clearObjectiveAttack = false;
 	bool clearSquadSpatialMove = false;
@@ -708,6 +709,9 @@ inline PreemptionPlan ComputePreemptionPlan(EmpiresActionOwner newOwner,
 		newOwner == EmpiresActionOwner::COMMANDER_CV_ENTRY ||
 		newOwner == EmpiresActionOwner::LAWLIET_RUSH ||
 		newOwner == EmpiresActionOwner::BARRACKS_REPAIR;
+	// TODO 69: When low-HP COVER (< 20 HP) takes over during a paused stage-1 build walk,
+	// clear buildAssignCoverSprint so BUILD_ASSIGNMENT yields cleanly to COVER without conflict.
+	p.clearBuildCoverSprint = p.clearBuildAssignment || newOwner == EmpiresActionOwner::COVER;
 	const bool keepsRepairPulse =
 		newOwner == EmpiresActionOwner::ENGINEER_REPAIR ||
 		newOwner == EmpiresActionOwner::BUILD_ASSIGNMENT ||
@@ -719,7 +723,8 @@ inline PreemptionPlan ComputePreemptionPlan(EmpiresActionOwner newOwner,
 	p.clearObjectiveAttack = (newOwner != EmpiresActionOwner::OBJECTIVE_ATTACK);
 	p.clearSquadSpatialMove = (newOwner != EmpiresActionOwner::SQUAD_SPATIAL_MOVE);
 	p.clearCommanderMove = (newOwner == EmpiresActionOwner::SQUAD_SPATIAL_MOVE ||
-		newOwner == EmpiresActionOwner::AMMO_CRATE_PLACE);
+		newOwner == EmpiresActionOwner::AMMO_CRATE_PLACE ||
+		newOwner == EmpiresActionOwner::HEAL_REVIVE);
 	p.clearMedicSeekWait = (newOwner != EmpiresActionOwner::MEDIC_SEEK_WAIT);
 	// Separate 66-Hz foot-combat overlays (guided RPG flight, Rifleman HE lob) from
 	// stationary special-weapon state machines (mortar, mine, turret/vehicle RPG, binoculars):
@@ -799,6 +804,10 @@ inline void ClearCompetingEngineerModes(StateSnapshot& snap, EmpiresActionOwner 
 	if (p.clearBuildAssignment)
 	{
 		snap.buildAssignStage = 0;
+		snap.buildAssignCoverSprint = false;
+	}
+	else if (p.clearBuildCoverSprint)
+	{
 		snap.buildAssignCoverSprint = false;
 	}
 	if (p.clearEngineerRepairAction)

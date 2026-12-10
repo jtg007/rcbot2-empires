@@ -274,6 +274,49 @@ def main():
         expect(ref_res["refinery_far_assigns"] == 0 and ref_res["refinery_reassign_far_assigns"] == 2,
                "tracks initial_far separately from reassign_far")
 
+        # 4e. Short-scenario unmanned target-CV combat kill (water=0, no commander, kind=cv goal) passes,
+        #     while drowned CVs (water=1), active-commander CVs, or full-match cv-lost strictly FAIL.
+        tgt_cv_dir = os.path.join(tmp, "short-target-cv-kill")
+        os.makedirs(tgt_cv_dir)
+        with open(os.path.join(tgt_cv_dir, "server.log"), "w") as f:
+            f.write(
+                "[RCBOT2] vehicle goal userid=3 kind=cv at=(-608 -12990 -146) dist=19611 fair=1\n"
+                "[RCBOT2] match-flow event=cv-lost t=171 team=2 at=(-619 -12987 -146) water=0\n"
+            )
+        tgt_short = qa.audit_run(tgt_cv_dir, short_scenario=True)
+        expect({c["name"]: c["level"] for c in tgt_short["checks"]}["give_ups_and_cv_lost"] == "PASS" and
+               tgt_short["cv_lost"] == 0 and tgt_short["target_cv_kills"] == 1,
+               "short attack drill destroying unmanned enemy target CV (water=0) passes as target_cv_kills=1")
+        tgt_full = qa.audit_run(tgt_cv_dir, short_scenario=False)
+        expect({c["name"]: c["level"] for c in tgt_full["checks"]}["give_ups_and_cv_lost"] == "FAIL" and
+               tgt_full["cv_lost"] == 1,
+               "full match cv-lost still strictly FAILs")
+
+        drown_cv_dir = os.path.join(tmp, "short-drowned-cv")
+        os.makedirs(drown_cv_dir)
+        with open(os.path.join(drown_cv_dir, "server.log"), "w") as f:
+            f.write(
+                "[RCBOT2] vehicle goal userid=3 kind=cv at=(-608 -12990 -146) dist=19611 fair=1\n"
+                "[RCBOT2] match-flow event=cv-lost t=90 team=2 at=(-619 -12987 -146) water=1\n"
+            )
+        drown_short = qa.audit_run(drown_cv_dir, short_scenario=True)
+        expect({c["name"]: c["level"] for c in drown_short["checks"]}["give_ups_and_cv_lost"] == "FAIL" and
+               drown_short["cv_lost"] == 1,
+               "drowned CV (water=1) strictly FAILs even in short scenarios")
+
+        cmd_cv_dir = os.path.join(tmp, "short-active-commander-cv-lost")
+        os.makedirs(cmd_cv_dir)
+        with open(os.path.join(cmd_cv_dir, "server.log"), "w") as f:
+            f.write(
+                "[RCBOT2] commander-econ seat attempt=1 team=2 userid=3\n"
+                "[RCBOT2] vehicle goal userid=4 kind=cv at=(-608 -12990 -146) dist=19611 fair=1\n"
+                "[RCBOT2] match-flow event=cv-lost t=150 team=2 at=(-619 -12987 -146) water=0\n"
+            )
+        cmd_short = qa.audit_run(cmd_cv_dir, short_scenario=True)
+        expect({c["name"]: c["level"] for c in cmd_short["checks"]}["give_ups_and_cv_lost"] == "FAIL" and
+               cmd_short["cv_lost"] == 1,
+               "active-commander CV lost strictly FAILs even in short scenarios")
+
     print("quality audit tests PASS")
 
 

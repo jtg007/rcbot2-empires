@@ -1188,6 +1188,269 @@ inline bool CanCommanderSelfBuildRefineryTurret(bool selfBuildEnabled, bool turr
 		return false;
 	return true;
 }
+
+// TODO 53: Faster Forward-Barracks buildout — pure coordination helpers.
+// 1. Auto-commander publishes a short per-team heartbeat while any active refined lane still
+//    needs its coupled Forward Barracks, so field Engineers hold 84 s 3-part refinery walls until
+//    the Forward Barracks is placed (dev_deploy.sh without auto-commander is unaffected).
+struct ForwardBarracksPrioritySignal
+{
+	float untilTime[4] = {};
+};
+
+inline ForwardBarracksPrioritySignal& ForwardBarracksSignalState()
+{
+	static ForwardBarracksPrioritySignal s;
+	return s;
+}
+
+inline void SetTeamNeedsForwardBarracks(int team, float untilTime)
+{
+	if (team >= 0 && team < 4)
+		ForwardBarracksSignalState().untilTime[team] = untilTime;
+}
+
+inline bool TeamNeedsForwardBarracks(int team, float now)
+{
+	if (team < 0 || team >= 4)
+		return false;
+	const float until = ForwardBarracksSignalState().untilTime[team];
+	if (until <= 0.0f || now < 0.0f || until - now > 30.0f)
+		return false;
+	return now < until;
+}
+
+inline bool ShouldHoldRefineryWallForForwardBarracks(bool teamNeedsForwardBarracks,
+	bool isEngibot, bool isAntiVehicleWall)
+{
+	return teamNeedsForwardBarracks && !isEngibot && !isAntiVehicleWall;
+}
+
+// 2. Allow a second nearby free Engineer (<= 2200 HU) to co-build an unfinished Barracks below 80% HP.
+constexpr float kBarracksCoBuilderMaxDist = 2200.0f;
+inline bool ShouldAllowCoBuilderForBarracks(bool isBarracksUnderConstruction,
+	int health, int maxHealth, float distToBuilding)
+{
+	if (!isBarracksUnderConstruction || maxHealth <= 0 || health * 5 >= maxHealth * 4)
+		return false;
+	return distToBuilding >= 0.0f && distToBuilding <= kBarracksCoBuilderMaxDist;
+}
+
+// 3. Squad infantry within 900 HU (no visible enemy) help +use-build an unfinished Barracks or VF
+//    even when an Engineer is already welding it, cutting Forward-Barracks build time roughly in half.
+constexpr float kUseBuildPriorityAssistRange = 900.0f;
+inline bool ShouldUseBuildAssistDespiteEngineer(bool isBarracksOrFactory,
+	int activeHelpers, int maxHelpers, float distToBuilding)
+{
+	if (!isBarracksOrFactory || activeHelpers >= maxHelpers)
+		return false;
+	return distToBuilding >= 0.0f && distToBuilding <= kUseBuildPriorityAssistRange;
+}
+
+// TODO 64: When rings 0-4 around the CV only found a severely squeezed repair-pad fallback
+// (gapMargin < -100 HU, e.g. BE pad #291 on emp_coast wedged between cliff & radar at gap=-400),
+// keep extending the search to rings 5+ around finished VF/Barracks before settling for a cramped spot.
+constexpr float kRepairPadTightGapExtendThreshold = -100.0f;
+inline bool ShouldExtendPadSearchPastTightGap(bool isRepairPad, bool haveLaneFree,
+	bool haveFallback, bool haveGapFallback, float gapFallbackGap)
+{
+	if (!isRepairPad || haveLaneFree || haveFallback)
+		return false;
+	return haveGapFallback && gapFallbackGap < kRepairPadTightGapExtendThreshold;
+}
+
+// TODO 73 (Wave 2): Reliable lane-escort engineer rotation & target coalescing.
+// Prevents repeatedly interrupting the same busy/reviving/fighting engineer (31x in emp_coast)
+// and coalesces escort dispatches when an engineer is already near or heading to the same site.
+constexpr float kLaneEscortInterruptCooldownBase = 25.0f;
+constexpr float kLaneEscortInterruptCooldownMax = 90.0f;
+constexpr float kLaneEscortSiteInterruptWindow = 120.0f;
+constexpr int kLaneEscortSiteInterruptThreshold = 3;
+constexpr float kLaneEscortSiteCooldownSeconds = 45.0f;
+constexpr float kLaneEscortCoalesceEngineerDist = 2200.0f;
+constexpr float kLaneEscortCoalesceGoalDist = 900.0f;
+
+inline bool IsEngineerAvailableForEscort(bool deployBusy, bool reviveActive, bool healActive,
+	bool ammoCrateActive, bool hurtCoverActive, bool skirmishActive, bool vehicleOwnsBot)
+{
+	return !deployBusy && !reviveActive && !healActive && !ammoCrateActive &&
+		!hurtCoverActive && !skirmishActive && !vehicleOwnsBot;
+}
+
+inline bool ShouldCoalesceLaneEscort(float existingEngDistToSite, bool existingEngWalkingNearSite)
+{
+	if (existingEngWalkingNearSite)
+		return true;
+	return existingEngDistToSite >= 0.0f && existingEngDistToSite <= kLaneEscortCoalesceEngineerDist;
+}
+
+struct LaneEscortRotation
+{
+	struct EngineerSlot
+	{
+		int userId = -1;
+		int resIndex = -1;
+		int interrupts = 0;
+		float cooldownUntil = 0.0f;
+	};
+	struct SiteSlot
+	{
+		int resIndex = -1;
+		int interrupts = 0;
+		float windowStart = 0.0f;
+		float cooldownUntil = 0.0f;
+	};
+
+	static constexpr int kMaxEngineerSlots = 12;
+	static constexpr int kMaxSiteSlots = 8;
+	EngineerSlot engSlots[kMaxEngineerSlots];
+	SiteSlot siteSlots[kMaxSiteSlots];
+
+	void Reset()
+	{
+		for (EngineerSlot& s : engSlots)
+			s = EngineerSlot();
+		for (SiteSlot& s : siteSlots)
+			s = SiteSlot();
+	}
+
+	static float ComputeEngineerCooldown(int consecutiveInterrupts)
+	{
+		float sec = kLaneEscortInterruptCooldownBase;
+		if (consecutiveInterrupts == 2)
+			sec = 45.0f;
+		else if (consecutiveInterrupts == 3)
+			sec = 75.0f;
+		else if (consecutiveInterrupts >= 4)
+			sec = kLaneEscortInterruptCooldownMax;
+		return sec < kLaneEscortInterruptCooldownMax ? sec : kLaneEscortInterruptCooldownMax;
+	}
+
+	// Records that `engineerUserId` stopped walking toward `resIndex` before the site became Ready.
+	// Returns true when `resIndex` hits the site-wide cooldown threshold so the commander rotates
+	// to another reachable resource point on that lane instead of hammering a contested site.
+	bool RecordInterrupt(int engineerUserId, int resIndex, float now)
+	{
+		if (engineerUserId <= 0 || resIndex < 0)
+			return false;
+		EngineerSlot* es = nullptr;
+		for (EngineerSlot& s : engSlots)
+			if (s.userId == engineerUserId && s.resIndex == resIndex)
+			{
+				es = &s;
+				break;
+			}
+		if (es == nullptr)
+		{
+			for (EngineerSlot& s : engSlots)
+				if (s.userId <= 0 || s.cooldownUntil <= now)
+				{
+					es = &s;
+					break;
+				}
+		}
+		if (es == nullptr)
+		{
+			es = &engSlots[0];
+			for (EngineerSlot& s : engSlots)
+				if (s.cooldownUntil < es->cooldownUntil)
+					es = &s;
+		}
+		if (es->userId == engineerUserId && es->resIndex == resIndex &&
+			now - es->cooldownUntil <= kLaneEscortSiteInterruptWindow)
+		{
+			if (es->interrupts < 16)
+				++es->interrupts;
+		}
+		else
+		{
+			es->userId = engineerUserId;
+			es->resIndex = resIndex;
+			es->interrupts = 1;
+		}
+		es->cooldownUntil = now + ComputeEngineerCooldown(es->interrupts);
+
+		SiteSlot* ss = nullptr;
+		for (SiteSlot& s : siteSlots)
+			if (s.resIndex == resIndex)
+			{
+				ss = &s;
+				break;
+			}
+		if (ss == nullptr)
+		{
+			for (SiteSlot& s : siteSlots)
+				if (s.resIndex < 0 || (s.cooldownUntil <= now && now - s.windowStart > kLaneEscortSiteInterruptWindow))
+				{
+					ss = &s;
+					break;
+				}
+		}
+		if (ss == nullptr)
+		{
+			ss = &siteSlots[0];
+			for (SiteSlot& s : siteSlots)
+				if (s.windowStart < ss->windowStart)
+					ss = &s;
+		}
+		if (ss->resIndex != resIndex || now - ss->windowStart > kLaneEscortSiteInterruptWindow)
+		{
+			ss->resIndex = resIndex;
+			ss->windowStart = now;
+			ss->interrupts = 1;
+			ss->cooldownUntil = 0.0f;
+		}
+		else
+		{
+			if (ss->interrupts < 16)
+				++ss->interrupts;
+		}
+		if (ss->interrupts >= kLaneEscortSiteInterruptThreshold)
+		{
+			ss->cooldownUntil = now + kLaneEscortSiteCooldownSeconds;
+			ss->interrupts = 0;
+			ss->windowStart = now;
+			return true;
+		}
+		return false;
+	}
+
+	bool IsEngineerOnCooldown(int engineerUserId, int resIndex, float now) const
+	{
+		if (engineerUserId <= 0 || resIndex < 0)
+			return false;
+		for (const EngineerSlot& s : engSlots)
+		{
+			if (s.userId == engineerUserId && s.resIndex == resIndex && s.cooldownUntil > now)
+				return true;
+		}
+		return false;
+	}
+
+	bool IsSiteOnCooldown(int resIndex, float now) const
+	{
+		if (resIndex < 0)
+			return false;
+		for (const SiteSlot& s : siteSlots)
+		{
+			if (s.resIndex == resIndex && s.cooldownUntil > now)
+				return true;
+		}
+		return false;
+	}
+
+	void ClearSite(int resIndex)
+	{
+		if (resIndex < 0)
+			return;
+		for (EngineerSlot& s : engSlots)
+			if (s.resIndex == resIndex)
+				s = EngineerSlot();
+		for (SiteSlot& s : siteSlots)
+			if (s.resIndex == resIndex)
+				s = SiteSlot();
+	}
+};
 }
 
 #endif

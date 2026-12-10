@@ -981,6 +981,83 @@ int main()
 			"TODO52-8 unfinished own building pending -> no turret detour");
 	}
 
+	// TODO 53: Faster Forward-Barracks buildout (refinery wall hold, 2nd Engineer co-builder,
+	// and nearby squad +use-build assist alongside active Engineer).
+	{
+		SetTeamNeedsForwardBarracks(2, 106.0f);
+		Require(TeamNeedsForwardBarracks(2, 102.0f) && !TeamNeedsForwardBarracks(2, 107.0f) &&
+			!TeamNeedsForwardBarracks(3, 102.0f),
+			"TODO53-1 per-team forward barracks priority heartbeat active only within TTL");
+		Require(ShouldHoldRefineryWallForForwardBarracks(true, false, false) &&
+			!ShouldHoldRefineryWallForForwardBarracks(true, true, false) &&
+			!ShouldHoldRefineryWallForForwardBarracks(true, false, true) &&
+			!ShouldHoldRefineryWallForForwardBarracks(false, false, false),
+			"TODO53-2 holds field-engineer refinery walls while preserving EngiBots and AV walls");
+		Require(ShouldAllowCoBuilderForBarracks(true, 100, 250, 1800.0f) &&
+			!ShouldAllowCoBuilderForBarracks(true, 210, 250, 1200.0f) &&
+			!ShouldAllowCoBuilderForBarracks(true, 100, 250, 2600.0f) &&
+			!ShouldAllowCoBuilderForBarracks(false, 100, 250, 500.0f),
+			"TODO53-3 allows 2nd free Engineer within 2200 HU while Barracks is < 80% HP");
+		Require(ShouldUseBuildAssistDespiteEngineer(true, 1, 3, 600.0f) &&
+			!ShouldUseBuildAssistDespiteEngineer(true, 3, 3, 600.0f) &&
+			!ShouldUseBuildAssistDespiteEngineer(true, 0, 3, 1200.0f) &&
+			!ShouldUseBuildAssistDespiteEngineer(false, 0, 3, 300.0f),
+			"TODO53-4 nearby squad infantry (<=900 HU) +use-assist unfinished Barracks/VF alongside Engineer");
+		SetTeamNeedsForwardBarracks(2, 0.0f);
+	}
+
+	// TODO 64: Extend Repair Pad search to rings 5+ (around VF/Barracks) when rings 0-4 only found a
+	// tightly wedged gap fallback (gapFallbackGap < -100 HU).
+	{
+		Require(ShouldExtendPadSearchPastTightGap(true, false, false, true, -400.0f),
+			"TODO64-1 tight pad gap fallback (-400 HU) extends search past rings 0-4");
+		Require(!ShouldExtendPadSearchPastTightGap(true, false, false, true, -60.0f),
+			"TODO64-2 mild pad gap fallback (-60 HU) does not force unnecessary extension");
+		Require(!ShouldExtendPadSearchPastTightGap(true, false, true, true, -400.0f),
+			"TODO64-3 roomy pad fallback already found -> no extension");
+		Require(!ShouldExtendPadSearchPastTightGap(true, true, false, true, -400.0f),
+			"TODO64-4 ideal laneFree pad already found -> no extension");
+		Require(!ShouldExtendPadSearchPastTightGap(false, false, false, true, -400.0f),
+			"TODO64-5 non-pad building unaffected");
+	}
+
+	// TODO 73 (Wave 2): Lane-escort engineer availability, target coalescing, and interrupt rotation.
+	{
+		Require(IsEngineerAvailableForEscort(false, false, false, false, false, false, false),
+			"TODO73-1 idle on-foot field engineer is available for lane-escort");
+		Require(!IsEngineerAvailableForEscort(false, true, false, false, false, false, false) &&
+			!IsEngineerAvailableForEscort(false, false, true, false, false, false, false) &&
+			!IsEngineerAvailableForEscort(false, false, false, true, false, false, false) &&
+			!IsEngineerAvailableForEscort(false, false, false, false, true, false, false) &&
+			!IsEngineerAvailableForEscort(false, false, false, false, false, true, false) &&
+			!IsEngineerAvailableForEscort(false, false, false, false, false, false, true),
+			"TODO73-2 reviving/healing/ammo-crate/hurt-cover/skirmish/vehicle engineers are skipped by lane-escort");
+		Require(ShouldCoalesceLaneEscort(-1.0f, true) &&
+			ShouldCoalesceLaneEscort(1800.0f, false) &&
+			!ShouldCoalesceLaneEscort(3200.0f, false),
+			"TODO73-3 coalesces when an engineer is already walking to site or within 2200 HU");
+
+		LaneEscortRotation rot;
+		Require(!rot.RecordInterrupt(10, 3, 100.0f),
+			"TODO73-4 first interrupt cools down engineer #10 on res 3 without blocking the whole site");
+		Require(rot.IsEngineerOnCooldown(10, 3, 110.0f) && !rot.IsEngineerOnCooldown(10, 3, 126.0f),
+			"TODO73-5 engineer #10 rotation cooldown lasts 25 s on 1st interrupt");
+		Require(!rot.IsEngineerOnCooldown(6, 3, 110.0f) && !rot.IsSiteOnCooldown(3, 110.0f),
+			"TODO73-6 other free engineer #6 rotates onto res 3 immediately while #10 cools down");
+		Require(!rot.RecordInterrupt(6, 3, 115.0f),
+			"TODO73-7 second interrupt on res 3 cools down #6 (still < 3 threshold)");
+		Require(rot.RecordInterrupt(8, 3, 120.0f),
+			"TODO73-8 third interrupt on contested res 3 within 120 s triggers 45 s site-wide cooldown");
+		Require(rot.IsSiteOnCooldown(3, 140.0f) && !rot.IsSiteOnCooldown(3, 166.0f),
+			"TODO73-9 site cooldown holds contested res 3 for 45 s so lane tries next resource point");
+		rot.RecordInterrupt(10, 3, 130.0f); // 2nd interrupt for #10 escalates to 45 s
+		Require(rot.IsEngineerOnCooldown(10, 3, 170.0f) && !rot.IsEngineerOnCooldown(10, 3, 176.0f),
+			"TODO73-10 repeated interrupt on same engineer escalates cooldown to 45 s");
+		rot.ClearSite(3);
+		Require(!rot.IsSiteOnCooldown(3, 140.0f) && !rot.IsEngineerOnCooldown(10, 3, 140.0f),
+			"TODO73-11 ClearSite resets both site and engineer cooldowns once refinery is placed");
+	}
+
 	std::cout << "PASS commander economy policy\n";
 	return 0;
 }

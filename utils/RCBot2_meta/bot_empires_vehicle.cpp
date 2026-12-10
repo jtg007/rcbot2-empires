@@ -73,6 +73,8 @@ ConVar rcbot_empires_vehicle_context_steer("rcbot_empires_vehicle_context_steer"
 	"in front of a tight passage follow its axis and slow down until lined up; only at tight passages. 0 = off");
 ConVar rcbot_empires_vehicle_maneuver_budget("rcbot_empires_vehicle_maneuver_budget", "2", 0,
 	"Local maneuver evaluations per server tick for all vehicles together (others wait a tick)");
+ConVar rcbot_empires_vehicle_arena_mode("rcbot_empires_vehicle_arena_mode", "-1", 0,
+	"TODO 56: All-bot vehicle buying mode on commanderless Vehicle Factory maps (e.g. emp_vehicletraining_2013): -1 = auto (excludes escort/as_ maps), 0 = off, 1 = force on");
 
 // Float send prop of the entity's own server class (readEmpiresFloatProperty
 // looks only in CEmpPlayer, so vehicle health and heat never read).
@@ -619,8 +621,9 @@ Vector YawDir(float yaw)
 // Ford depth of the vehicle being steered (set in tickEmpiresVehicle), 0 = no water check.
 float g_driveWaterDepth = 0.0f;
 
-bool GroundAt(const Vector& p, float refZ, float maxRise, bool steepIsDrop)
+bool SampleVehicleTerrainZ(const Vector& p, float refZ, float maxRise, bool steepIsDrop, float& outGroundZ)
 {
+	outGroundZ = refZ;
 	if (enginetrace == nullptr)
 		return true;
 	Ray_t ray;
@@ -637,7 +640,13 @@ bool GroundAt(const Vector& p, float refZ, float maxRise, bool steepIsDrop)
 		high.Init(Vector(p.x, p.y, refZ + maxRise), Vector(p.x, p.y, refZ + kRoadProbeUp - 1.0f));
 		trace_t top;
 		enginetrace->TraceRay(high, MASK_PLAYERSOLID_BRUSHONLY, &filter, &top);
-		return !top.startsolid && top.fraction < 1.0f && top.plane.normal.z >= 0.7f;
+		if (top.startsolid || top.fraction >= 1.0f || top.plane.normal.z < 0.7f)
+			return false;
+		if (g_driveWaterDepth > 0.0f &&
+			(enginetrace->GetPointContents(top.endpos + Vector(0, 0, g_driveWaterDepth)) & MASK_WATER) != 0)
+			return false;
+		outGroundZ = top.endpos.z;
+		return true;
 	}
 	if (hit.fraction >= 1.0f || hit.allsolid)
 		return false;
@@ -652,7 +661,14 @@ bool GroundAt(const Vector& p, float refZ, float maxRise, bool steepIsDrop)
 	if (g_driveWaterDepth > 0.0f &&
 		(enginetrace->GetPointContents(hit.endpos + Vector(0, 0, g_driveWaterDepth)) & MASK_WATER) != 0)
 		return false;
+	outGroundZ = hit.startsolid ? refZ : hit.endpos.z;
 	return true;
+}
+
+bool GroundAt(const Vector& p, float refZ, float maxRise, bool steepIsDrop)
+{
+	float groundZ = refZ;
+	return SampleVehicleTerrainZ(p, refZ, maxRise, steepIsDrop, groundZ);
 }
 
 // trigger_push volumes (rainbowroad boost pads push with 700000). Against the
@@ -1078,25 +1094,44 @@ float MeasureVehicleCurvedArcClearance(const edict_t* vehicle, const Vector& ori
 	// when reversing turning nose left (+1), tail swings right (-1) so outer rear corner is right (-1).
 	const float outerLatSign = (turnRateSign > 0.1f) ? -1.0f : ((turnRateSign < -0.1f) ? 1.0f : 0.0f);
 
+	// TODO 55: Project each curved arc step onto real terrain ground Z so uphill slopes never
+	// bury `prevPos` underground (which triggered hitC.startsolid -> bestFrac=0 phantom walls).
+	float startGroundZ = origin.z + lift - 42.0f;
+	(void)SampleVehicleTerrainZ(origin, origin.z, kRoadProbeUp, false, startGroundZ);
+	const float originAboveGround = origin.z - startGroundZ;
+	const float hullAboveGround = 42.0f;
+	const float roofAboveGround = (roofLift > lift) ? ((roofLift - lift) + hullAboveGround) : -1.0f;
+	float curGroundZ = startGroundZ;
+
 	Vector prevPos = origin;
 	float prevHeading = headingDeg;
 	float clearDist = 0.0f;
 	for (int i = 0; i < nPts; ++i)
 	{
-		const Vector nextPos(pts[i].x, pts[i].y, origin.z);
 		const Vector curFwd = YawDir(pts[i].headingDeg);
 		const Vector prevFwd = YawDir(prevHeading);
 		const Vector prevLeft(-prevFwd.y, prevFwd.x, 0.0f);
 		const Vector curLeft(-curFwd.y, curFwd.x, 0.0f);
 
+		const float stepMaxRise = (std::max)(kRoadProbeUp, stepDist * 0.75f + 40.0f);
+		float nextGroundZ = curGroundZ;
+		const Vector nextProbe(pts[i].x, pts[i].y, curGroundZ + originAboveGround);
+		if (!SampleVehicleTerrainZ(nextProbe, prevPos.z, stepMaxRise, true, nextGroundZ))
+			break;
+		const Vector nextPos(pts[i].x, pts[i].y, nextGroundZ + originAboveGround);
+
 		// Leading bumper point at the end of this chord (checks cliff drops & solid hits at real bumper extent).
 		const Vector bumperEnd = nextPos + curFwd * (dirSign * halfLen * 0.70f);
-		if (!GroundAt(nextPos, origin.z, 0.0f, true) || !GroundAt(bumperEnd, origin.z, 0.0f, true))
+		float bumperGroundZ = nextGroundZ;
+		if (!SampleVehicleTerrainZ(bumperEnd, nextPos.z, (std::max)(kRoadProbeUp, halfLen * 0.75f + 40.0f), true, bumperGroundZ))
 			break;
 
-		// Centerline + outer sweeping corner trace along this arc chord.
-		const Vector segStartC = prevPos + Vector(0, 0, lift);
-		const Vector segEndC = nextPos + curFwd * (dirSign * halfLen * 0.55f) + Vector(0, 0, lift);
+		// Centerline + outer sweeping corner trace along this terrain-projected arc chord.
+		const float segStartZ = curGroundZ + hullAboveGround;
+		const float segEndZ = bumperGroundZ + hullAboveGround;
+		const Vector segStartC(prevPos.x, prevPos.y, segStartZ);
+		const Vector segEndC(nextPos.x + curFwd.x * (dirSign * halfLen * 0.55f),
+			nextPos.y + curFwd.y * (dirSign * halfLen * 0.55f), segEndZ);
 		Ray_t rayC;
 		rayC.Init(segStartC, segEndC);
 		trace_t hitC;
@@ -1105,9 +1140,10 @@ float MeasureVehicleCurvedArcClearance(const edict_t* vehicle, const Vector& ori
 
 		if (bestFrac > 0.0f && outerLatSign != 0.0f)
 		{
-			const Vector cornerStart = prevPos + prevLeft * (outerLatSign * sideProbe) + Vector(0, 0, lift);
-			const Vector cornerEnd = nextPos + curFwd * (dirSign * halfLen * 0.65f) +
-				curLeft * (outerLatSign * sideProbe) + Vector(0, 0, lift);
+			const Vector cornerStart(prevPos.x + prevLeft.x * (outerLatSign * sideProbe),
+				prevPos.y + prevLeft.y * (outerLatSign * sideProbe), segStartZ);
+			const Vector cornerEnd(nextPos.x + curFwd.x * (dirSign * halfLen * 0.65f) + curLeft.x * (outerLatSign * sideProbe),
+				nextPos.y + curFwd.y * (dirSign * halfLen * 0.65f) + curLeft.y * (outerLatSign * sideProbe), segEndZ);
 			Ray_t rayS;
 			rayS.Init(cornerStart, cornerEnd);
 			trace_t hitS;
@@ -1117,11 +1153,12 @@ float MeasureVehicleCurvedArcClearance(const edict_t* vehicle, const Vector& ori
 				bestFrac = (std::min)(bestFrac, CtxWallFraction(hitS));
 		}
 
-		if (bestFrac > 0.0f && roofLift > lift)
+		if (bestFrac > 0.0f && roofAboveGround > hullAboveGround)
 		{
 			Ray_t rayR;
-			rayR.Init(prevPos + Vector(0, 0, roofLift),
-				nextPos + curFwd * (dirSign * halfLen * 0.55f) + Vector(0, 0, roofLift));
+			rayR.Init(Vector(prevPos.x, prevPos.y, curGroundZ + roofAboveGround),
+				Vector(nextPos.x + curFwd.x * (dirSign * halfLen * 0.55f),
+					nextPos.y + curFwd.y * (dirSign * halfLen * 0.55f), bumperGroundZ + roofAboveGround));
 			trace_t hitR;
 			enginetrace->TraceRay(rayR, MASK_PLAYERSOLID, &filter, &hitR);
 			const float roofFrac = hitR.startsolid ? 0.0f : CtxWallFraction(hitR);
@@ -1139,6 +1176,7 @@ float MeasureVehicleCurvedArcClearance(const edict_t* vehicle, const Vector& ori
 			break;
 
 		clearDist = pts[i].arcDist;
+		curGroundZ = nextGroundZ;
 		prevPos = nextPos;
 		prevHeading = pts[i].headingDeg;
 		if (outEndPos != nullptr)
@@ -1402,6 +1440,7 @@ void ReadVehicleWeapons(const CBotEmpires* bot, edict_t* turret, EmpiresVehicleB
 	v.weaponHeavyInf = sum.heavyInf;
 	v.weaponArmour = sum.armour;
 	v.weaponMgLeft = sum.activeMgLeft;
+	v.weaponAnyMgLeft = sum.anyMgLeft;
 	v.weaponAntiInfMgLeft = sum.anyAntiInfMgLeft;
 	v.weaponHeavyPresent = sum.heavyPresent;
 	v.weaponHeavyLeft = sum.heavyLeft;
@@ -2970,20 +3009,46 @@ public:
 	}
 };
 
+// TODO 62: RepairPadEntrances measures static map/building clearance ONLY; ignore emp_vehicle so
+// a friendly tank currently repairing on the pad never causes 0 open entrances -> 60 s padSkip.
+class CTraceFilterPadGeometry : public CTraceFilterGameNone
+{
+public:
+	bool ShouldHitEntity(IHandleEntity* handle, int mask) override
+	{
+		if (!CTraceFilterGameNone::ShouldHitEntity(handle, mask))
+			return false;
+		IServerUnknown* unknown = static_cast<IServerUnknown*>(handle);
+		IServerNetworkable* networkable = unknown != nullptr ? unknown->GetNetworkable() : nullptr;
+		edict_t* e = networkable != nullptr ? networkable->GetEdict() : nullptr;
+		if (e != nullptr && !e->IsFree() && e->GetClassName() != nullptr &&
+			std::strcmp(e->GetClassName(), "emp_vehicle") == 0)
+		{
+			return false;
+		}
+		return true;
+	}
+};
+
 // Repair pads are drive-through with two open ends (user). Trace a
 // vehicle-wide hull from outside each side of the station's box toward its
 // centre; sides that get through are entrances. Returns the open entry
 // points (300 outside the box) and logs every side.
-std::vector<Vector> RepairPadEntrances(edict_t* station, float z, char* why, size_t whySize)
+std::vector<Vector> RepairPadEntrances(edict_t* station, float z, char* why, size_t whySize,
+	Vector* outBayCenter)
 {
 	std::vector<Vector> open;
 	ICollideable* c = station->GetCollideable();
 	if (c == nullptr || enginetrace == nullptr)
 		return open;
 	const Vector centre = CBotGlobals::entityOrigin(station);
+	if (outBayCenter != nullptr)
+		*outBayCenter = centre;
 	const float yaw = c->GetCollisionAngles().y;
 	const Vector mins = c->OBBMins(), maxs = c->OBBMaxs();
 	const float extent[4] = {maxs.x, maxs.y, -mins.x, -mins.y};
+	bool sideOpen[4] = {false, false, false, false};
+	int firstOpenK = -1;
 	size_t used = 0;
 	if (why != nullptr && whySize > 0)
 		why[0] = '\0';
@@ -2997,25 +3062,14 @@ std::vector<Vector> RepairPadEntrances(edict_t* station, float z, char* why, siz
 		start.z = end.z = centre.z + 44.0f;
 		Ray_t ray;
 		ray.Init(start, end, Vector(-72, -72, 0), Vector(72, 72, 68));
-		CTraceFilterGameNone filter;
+		CTraceFilterPadGeometry filter;
 		trace_t hit;
 		enginetrace->TraceRay(ray, MASK_SOLID, &filter, &hit);
 		const float reached = Dist2D(hit.endpos, centre);
 		const bool isOpen = !hit.startsolid && reached < extent[k] * 0.5f;
-		if (isOpen)
-		{
-			Vector entry = centre + dir * (extent[k] + 340.0f);
-			entry.z = centre.z;
-			Vector onMesh;
-			if (RCBotNavMesh::IsLoaded() && RCBotNavMesh::ClosestPointOnMesh(entry, 160.0f, onMesh))
-			{
-				const Vector rel = onMesh - centre;
-				const float lateral = std::fabs(-rel.x * dir.y + rel.y * dir.x);
-				if (lateral < 90.0f)
-					entry = onMesh;
-			}
-			open.push_back(entry);
-		}
+		sideOpen[k] = isOpen;
+		if (isOpen && firstOpenK < 0)
+			firstOpenK = k;
 		if (why != nullptr && used < whySize)
 		{
 			const char* cls = "none";
@@ -3031,6 +3085,77 @@ std::vector<Vector> RepairPadEntrances(edict_t* station, float z, char* why, siz
 			if (n > 0)
 				used += static_cast<size_t>(n);
 		}
+	}
+	Vector bayCenter = centre;
+	if (firstOpenK >= 0)
+	{
+		const Vector axisDir = YawDir(yaw + 90.0f * firstOpenK);
+		const Vector axisPerp(-axisDir.y, axisDir.x, 0.0f);
+		static constexpr float kLats[9] = {-96.0f, -72.0f, -48.0f, -24.0f, 0.0f, 24.0f, 48.0f, 72.0f, 96.0f};
+		float hullFracs[9] = {};
+		float roofFracs[9] = {};
+		int openSides = 0;
+		for (int k = 0; k < 4; ++k)
+		{
+			if (!sideOpen[k])
+				continue;
+			++openSides;
+			const Vector sDir = YawDir(yaw + 90.0f * k);
+			CTraceFilterPadGeometry filter;
+			for (int li = 0; li < 9; ++li)
+			{
+				const Vector laneBase = centre + axisPerp * kLats[li];
+				Vector hStart = laneBase + sDir * (extent[k] + 180.0f);
+				Vector hEnd = laneBase - sDir * 60.0f;
+				hStart.z = hEnd.z = centre.z + 48.0f;
+				Ray_t hRay;
+				hRay.Init(hStart, hEnd, Vector(-88, -88, 0), Vector(88, 88, 92));
+				trace_t hHit;
+				enginetrace->TraceRay(hRay, MASK_SOLID, &filter, &hHit);
+				hullFracs[li] += hHit.startsolid ? 0.0f : hHit.fraction;
+
+				Vector rStart = hStart;
+				Vector rEnd = hEnd;
+				rStart.z = rEnd.z = centre.z + 140.0f;
+				Ray_t rRay;
+				rRay.Init(rStart, rEnd, Vector(-88, -88, 0), Vector(88, 88, 80));
+				trace_t rHit;
+				enginetrace->TraceRay(rRay, MASK_SOLID, &filter, &rHit);
+				roofFracs[li] += rHit.startsolid ? 0.0f : rHit.fraction;
+			}
+		}
+		if (openSides > 0)
+		{
+			const float inv = 1.0f / static_cast<float>(openSides);
+			for (int li = 0; li < 9; ++li)
+			{
+				hullFracs[li] *= inv;
+				roofFracs[li] *= inv;
+			}
+			const float bayLat = EmpiresVehicleHighway::SelectBestPadBayLateralOffset(
+				kLats, hullFracs, roofFracs, 9);
+			bayCenter = centre + axisPerp * bayLat;
+			bayCenter.z = centre.z;
+		}
+	}
+	if (outBayCenter != nullptr)
+		*outBayCenter = bayCenter;
+	for (int k = 0; k < 4; ++k)
+	{
+		if (!sideOpen[k])
+			continue;
+		const Vector dir = YawDir(yaw + 90.0f * k);
+		Vector entry = bayCenter + dir * (extent[k] + 340.0f);
+		entry.z = centre.z;
+		Vector onMesh;
+		if (RCBotNavMesh::IsLoaded() && RCBotNavMesh::ClosestPointOnMesh(entry, 160.0f, onMesh))
+		{
+			const Vector rel = onMesh - bayCenter;
+			const float lateral = std::fabs(-rel.x * dir.y + rel.y * dir.x);
+			if (lateral < 90.0f)
+				entry = onMesh;
+		}
+		open.push_back(entry);
 	}
 	return open;
 }
@@ -3209,6 +3334,8 @@ bool VehicleSpotFree(const Vector& spot)
 // buildings/walls/ridges with the 440x440x320 debug-drop skybox used by VehicleSpotFree).
 bool ApcParkSpotFree(const Vector& spot, float vehicleWidth)
 {
+	if (RCBotNavMesh::IsVehicleParkSpotClutteredByTrees(spot, vehicleWidth))
+		return false;
 	const float half = EmpiresVehicleAim::ApcParkClearanceHalf(vehicleWidth);
 	const float corners[][2] = {{0.0f, 0.0f}, {half, half}, {half, -half}, {-half, half}, {-half, -half}};
 	for (const auto& c : corners)
@@ -3278,6 +3405,96 @@ Vector EntityCenter(edict_t* e)
 	}
 	return origin + Vector(0, 0, 40);
 }
+
+// TODO 59: Check ALL seats of an emp_vehicle (0..ChassisTotalSeats-1) for any living occupant.
+bool EmpiresVehicleHasLivingOccupant(const CBotEmpires* bot, const edict_t* vehicle)
+{
+	if (vehicle == nullptr || vehicle->IsFree() || engine == nullptr || gpGlobals == nullptr)
+		return false;
+	const int chassis = EmpiresVehicleReadInt(bot, vehicle, "m_iChassis", -1);
+	const int seats = IsCommanderChassis(chassis) ? 1 : EmpiresHumanFeel::ChassisTotalSeats(chassis);
+	const int scan = seats > 0 ? seats : 8;
+	for (int s = 0; s < scan && s < 8; ++s)
+	{
+		int occ = -1;
+		if (!EmpiresPropCache::ReadEntityHandle(vehicle, "m_hPassengers", s, occ) ||
+			occ <= 0 || occ > gpGlobals->maxClients)
+			continue;
+		edict_t* pe = engine->PEntityOfEntIndex(occ);
+		if (pe != nullptr && !pe->IsFree() && CBotGlobals::entityIsAlive(pe) &&
+			!EmpiresPlayerLifeStateDead(pe))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+// TODO 57: True when any living emp_vehicle (friendly/enemy, human/bot) currently occupies
+// the VF spawn bay so another buyer waits cleanly in queue instead of hitting #emp_vehicle_blocked.
+bool IsFactoryBayBlockedByVehicle(const CBotEmpires* bot, edict_t* factory, int* outBlockerIndex)
+{
+	if (outBlockerIndex != nullptr)
+		*outBlockerIndex = -1;
+	if (factory == nullptr || factory->IsFree() || engine == nullptr || gpGlobals == nullptr)
+		return false;
+	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+	{
+		edict_t* e = engine->PEntityOfEntIndex(i);
+		if (!IsClass(e, "emp_vehicle") || !EmpiresVehicleAlive(bot, e))
+			continue;
+		if (IsNearFactoryBay(factory, CBotGlobals::entityOrigin(e), 280.0f))
+		{
+			if (outBlockerIndex != nullptr)
+				*outBlockerIndex = i;
+			return true;
+		}
+	}
+	return false;
+}
+
+// TODO 56: Detect whether this map is a commanderless Vehicle Factory arena (e.g. emp_vehicletraining_2013),
+// an escort/assault objective map (as_escort / emp_escort), or a standard CV match.
+EmpiresTeamEconomy::VehicleMapMode DetectEmpiresVehicleMapMode(const CBotEmpires* bot, int team)
+{
+	const int cvarMode = rcbot_empires_vehicle_arena_mode.GetInt();
+	const char* mapName = gpGlobals != nullptr ? STRING(gpGlobals->mapname) : nullptr;
+	if (cvarMode == 0 || cvarMode == 1)
+		return EmpiresTeamEconomy::ClassifyVehicleMapMode(mapName, false, true, true, cvarMode);
+	bool hasAnyCv = false;
+	bool ownHasVf = false;
+	bool enemyHasVf = false;
+	const int enemyTeam = (team == EMP_TEAM_NF) ? EMP_TEAM_BE : EMP_TEAM_NF;
+	if (engine != nullptr && gpGlobals != nullptr)
+	{
+		for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+		{
+			edict_t* e = engine->PEntityOfEntIndex(i);
+			if (e == nullptr || e->IsFree() || e->GetClassName() == nullptr)
+				continue;
+			const char* cls = e->GetClassName();
+			if (std::strcmp(cls, "emp_nf_commander") == 0 || std::strcmp(cls, "emp_imp_commander") == 0 ||
+				(std::strcmp(cls, "emp_vehicle") == 0 && IsCommanderChassis(EmpiresVehicleReadInt(bot, e, "m_iChassis", -1))))
+			{
+				hasAnyCv = true;
+			}
+			else if (std::strncmp(cls, "emp_building_", 13) == 0 &&
+				std::strstr(cls, "vehiclefactory") != nullptr &&
+				EmpiresVehicleReadInt(bot, e, "m_iHealth", 1) > 0)
+			{
+				int bTeam = EmpiresVehicleReadInt(bot, e, "m_iTeamNum", -1);
+				if (bTeam != EMP_TEAM_NF && bTeam != EMP_TEAM_BE)
+					bTeam = std::strncmp(cls, "emp_building_nf_", 16) == 0 ? EMP_TEAM_NF :
+						(std::strncmp(cls, "emp_building_imp_", 17) == 0 ? EMP_TEAM_BE : -1);
+				if (bTeam == team)
+					ownHasVf = true;
+				else if (bTeam == enemyTeam)
+					enemyHasVf = true;
+			}
+		}
+	}
+	return EmpiresTeamEconomy::ClassifyVehicleMapMode(mapName, hasAnyCv, ownHasVf, enemyHasVf, cvarMode);
+}
 } // namespace EmpiresVehicleInternal
 
 // Run-over decision for an armed vehicle against a soldier on foot (TODO from human test 26.11.).
@@ -3311,12 +3528,14 @@ bool CBotEmpires::wantEmpiresRunOver(EmpiresVehicleBrain& v, edict_t* target, co
 	}
 	const bool noHit = v.mgEngTarget == idx && v.mgEngHp0 > 0 && v.mgEngHpLast >= v.mgEngHp0 && v.mgEngFired >= 2.0f;
 	const bool belowGun = now < v.pitchLimitUntil && v.pitchLimitDown;
-	if (!(noHit || belowGun) || !reachable)
+	if (!EmpiresVehicleAim::ShouldRunOverInfantryNow(noHit, belowGun, v.weaponsKnown,
+		v.weaponAntiInfMgLeft, v.weaponHeavyLeft, distance) || !reachable)
 		return false;
 	v.runOverTarget = idx;
 	v.runOverUntil = now + 6.0f;
+	const char* runOverWhy = noHit ? "no-damage" : (belowGun ? "below-gun" : "no-anti-inf-mg");
 	RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle-mg userid=%d stage=2 reason=run-over target=%d dist=%.0f "
-		"why=%s fired=%.1f\n", userId, idx, distance, noHit ? "no-damage" : "below-gun", v.mgEngFired);
+		"why=%s fired=%.1f\n", userId, idx, distance, runOverWhy, v.mgEngFired);
 	return true;
 }
 
@@ -3371,9 +3590,13 @@ void CBotEmpires::resetEmpiresVehicle(const char* reason, float cooldown)
 	if (m_pEdict != nullptr && !m_pEdict->IsFree() && engine != nullptr)
 	{
 		const int resetTeam = getTeam();
+		const int resetUid = engine->GetPlayerUserId(m_pEdict);
 		if (resetTeam >= 0 && resetTeam < EmpiresTeamEconomy::kTeams)
-			EmpiresTeamEconomy::ReleaseOpeningJeepReservation(
-				EmpiresTeamEconomy::Team(resetTeam), engine->GetPlayerUserId(m_pEdict));
+		{
+			EmpiresTeamEconomy::TeamState& ts = EmpiresTeamEconomy::Team(resetTeam);
+			EmpiresTeamEconomy::ReleaseOpeningJeepReservation(ts, resetUid);
+			EmpiresTeamEconomy::ReleaseFactoryBay(ts.factoryBay, resetUid, gpGlobals->curtime, false);
+		}
 	}
 	if (m_vehicle.vehicleIndex > 0)
 		ReleaseWaitSpot(m_vehicle.vehicleIndex);

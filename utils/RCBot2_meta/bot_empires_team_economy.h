@@ -24,6 +24,21 @@ struct OpeningJeepReservation
 	bool fulfilled = false;
 };
 
+// TODO 57: Per-team Vehicle Factory bay build slot so multiple concurrent buyers queue
+// outside the ramp and purchase sequentially instead of colliding in BUYING/WAIT_SPAWN
+// and falsely triggering chassis-restricted bans.
+constexpr float kFactoryBayHeartbeatTtl = 4.0f;
+constexpr float kFactoryBayPostSpawnClearSec = 1.5f;
+
+struct FactoryBaySlot
+{
+	int ownerUserId = -1;
+	int factoryIndex = -1;
+	float claimedAt = 0.0f;
+	float heartbeatAt = 0.0f;
+	float postSpawnClearUntil = 0.0f;
+};
+
 struct TeamState
 {
 	float reserve = 0.0f;
@@ -34,7 +49,149 @@ struct TeamState
 	float poolBefore = 0.0f;
 	float wagesBefore = 0.0f;
 	OpeningJeepReservation openingJeep;
+	FactoryBaySlot factoryBay;
 };
+
+inline bool IsFactoryBaySlotActive(const FactoryBaySlot& slot, int factoryIndex, float now)
+{
+	if (slot.ownerUserId < 0 || slot.factoryIndex != factoryIndex)
+		return false;
+	if (now < slot.heartbeatAt)
+		return false; // map change / clock rewind
+	return (now - slot.heartbeatAt) <= kFactoryBayHeartbeatTtl;
+}
+
+inline bool IsFactoryBayHeldByOther(const FactoryBaySlot& slot, int factoryIndex, int userId, float now)
+{
+	return IsFactoryBaySlotActive(slot, factoryIndex, now) && slot.ownerUserId != userId;
+}
+
+inline bool IsFactoryBayInPostSpawnClear(const FactoryBaySlot& slot, int factoryIndex, float now)
+{
+	return slot.factoryIndex == factoryIndex && now >= 0.0f && now < slot.postSpawnClearUntil &&
+		(slot.postSpawnClearUntil - now) <= 15.0f;
+}
+
+inline bool TryClaimFactoryBay(FactoryBaySlot& slot, int factoryIndex, int userId, float now)
+{
+	if (userId < 0 || factoryIndex <= 0)
+		return false;
+	if (IsFactoryBayHeldByOther(slot, factoryIndex, userId, now))
+		return false;
+	if (slot.ownerUserId != userId && IsFactoryBayInPostSpawnClear(slot, factoryIndex, now))
+		return false;
+	if (slot.ownerUserId != userId || slot.factoryIndex != factoryIndex)
+		slot.claimedAt = now;
+	slot.ownerUserId = userId;
+	slot.factoryIndex = factoryIndex;
+	slot.heartbeatAt = now;
+	return true;
+}
+
+inline void RefreshFactoryBay(FactoryBaySlot& slot, int factoryIndex, int userId, float now)
+{
+	if (userId >= 0 && slot.ownerUserId == userId && slot.factoryIndex == factoryIndex)
+		slot.heartbeatAt = now;
+}
+
+inline void ReleaseFactoryBay(FactoryBaySlot& slot, int userId, float now, bool vehicleSpawned)
+{
+	if (userId >= 0 && slot.ownerUserId == userId)
+	{
+		slot.ownerUserId = -1;
+		slot.heartbeatAt = 0.0f;
+		if (vehicleSpawned)
+			slot.postSpawnClearUntil = now + kFactoryBayPostSpawnClearSec;
+	}
+}
+
+// Compute a lateral staging offset (in HU) for queued VF buyers so they wait beside the
+// ramp/entrance without blocking newly built vehicles driving straight out of the bay.
+inline void ComputeFactoryQueueWaitOffset(int queueIndex, float& outBackHU, float& outSideHU)
+{
+	const int idx = queueIndex > 0 ? queueIndex : 0;
+	const int row = idx / 2;
+	const float sideSign = (idx % 2 == 0) ? 1.0f : -1.0f;
+	outBackHU = 160.0f + static_cast<float>(row) * 110.0f;
+	outSideHU = sideSign * (150.0f + static_cast<float>(row) * 45.0f);
+}
+
+// TODO 56: Distinguish standard CV matches, escort/assault maps (keep infantry balance),
+// and commanderless Vehicle Factory arenas (e.g. emp_vehicletraining_2013: all bots buy).
+enum class VehicleMapMode
+{
+	STANDARD_COMMANDER = 0,
+	ESCORT_OR_INFANTRY_OBJECTIVE = 1,
+	COMMANDERLESS_VEHICLE_ARENA = 2
+};
+
+inline bool StrContainsCaseInsensitive(const char* haystack, const char* needle)
+{
+	if (haystack == nullptr || needle == nullptr || needle[0] == '\0')
+		return false;
+	for (const char* h = haystack; *h != '\0'; ++h)
+	{
+		const char* a = h;
+		const char* b = needle;
+		while (*a != '\0' && *b != '\0')
+		{
+			char ca = *a;
+			char cb = *b;
+			if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+			if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+			if (ca != cb)
+				break;
+			++a;
+			++b;
+		}
+		if (*b == '\0')
+			return true;
+	}
+	return false;
+}
+
+inline bool StrStartsWithCaseInsensitive(const char* s, const char* prefix)
+{
+	if (s == nullptr || prefix == nullptr)
+		return false;
+	while (*prefix != '\0')
+	{
+		if (*s == '\0')
+			return false;
+		char ca = *s;
+		char cb = *prefix;
+		if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+		if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+		if (ca != cb)
+			return false;
+		++s;
+		++prefix;
+	}
+	return true;
+}
+
+inline VehicleMapMode ClassifyVehicleMapMode(const char* mapName, bool hasAnyCv,
+	bool ownHasVf, bool enemyHasVf, int cvarOverride = -1)
+{
+	if (cvarOverride == 1)
+		return VehicleMapMode::COMMANDERLESS_VEHICLE_ARENA;
+	if (cvarOverride == 0)
+		return VehicleMapMode::STANDARD_COMMANDER;
+	const bool isEscort = StrStartsWithCaseInsensitive(mapName, "as_") ||
+		StrContainsCaseInsensitive(mapName, "escort");
+	if (isEscort)
+		return VehicleMapMode::ESCORT_OR_INFANTRY_OBJECTIVE;
+	if (hasAnyCv)
+		return VehicleMapMode::STANDARD_COMMANDER;
+	if (ownHasVf && (enemyHasVf ||
+		StrContainsCaseInsensitive(mapName, "vehicletraining") ||
+		StrContainsCaseInsensitive(mapName, "veh_train") ||
+		StrContainsCaseInsensitive(mapName, "tankwar")))
+	{
+		return VehicleMapMode::COMMANDERLESS_VEHICLE_ARENA;
+	}
+	return VehicleMapMode::STANDARD_COMMANDER;
+}
 
 inline TeamState& Team(int team)
 {
@@ -261,12 +418,15 @@ inline void LearnVehicleCost(TeamState& state, float poolAfter, float wagesAfter
 // - Auto mode (configuredLimit < 0): ~30% of total team players (bots + humans), keeping at least
 //   50% of the entire team on foot (maxDrivers <= totalTeamPlayers / 2 for teams >= 2).
 // - Wealth bonus (+1 at >= 1800, +2 at >= 2800) only applies while the >= 50% infantry floor holds.
-inline int VehicleDriverLimit(int totalTeamPlayers, int configuredLimit, float teamPool)
+inline int VehicleDriverLimit(int totalTeamPlayers, int configuredLimit, float teamPool,
+	bool arenaAllVehicles = false)
 {
 	if (configuredLimit >= 0)
 		return configuredLimit;
 	if (totalTeamPlayers <= 0)
 		return 0;
+	if (arenaAllVehicles)
+		return totalTeamPlayers;
 	if (totalTeamPlayers == 1)
 		return 1;
 	const int maxByInfantry = totalTeamPlayers / 2; // >= 50% of the entire team stays infantry
@@ -289,9 +449,9 @@ inline int VehicleDriverLimit(int totalTeamPlayers, int configuredLimit, float t
 // In auto mode (configuredLimit < 0), 1 Spawn-APC stays additionally/priority allowed when the team
 // has 0 active APCs (needFirstApc == true), as long as the >= 50% infantry floor is preserved.
 inline bool CanAddVehicleDriver(int totalTeamPlayers, int botDrivers, int humanDrivers,
-	int configuredLimit, float teamPool, bool needFirstApc = false)
+	int configuredLimit, float teamPool, bool needFirstApc = false, bool arenaAllVehicles = false)
 {
-	const int limit = VehicleDriverLimit(totalTeamPlayers, configuredLimit, teamPool);
+	const int limit = VehicleDriverLimit(totalTeamPlayers, configuredLimit, teamPool, arenaAllVehicles);
 	const int totalDrivers = (botDrivers > 0 ? botDrivers : 0) + (humanDrivers > 0 ? humanDrivers : 0);
 	if (totalDrivers < limit)
 		return true;

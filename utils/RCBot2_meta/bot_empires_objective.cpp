@@ -1220,6 +1220,20 @@ void CBotEmpires::endEmpiresNavmeshGoal(const char* event, const char* reason,
 		elapsed, effectiveAvoid,
 		m_pEdict != nullptr ? getOrigin().x : 0.0f, m_pEdict != nullptr ? getOrigin().y : 0.0f,
 		m_pEdict != nullptr ? getOrigin().z : 0.0f);
+	if (event != nullptr && std::strcmp(event, "drop") == 0 &&
+		EmpiresGoalRoam::IsTransientGoalDropReason(reason) && m_navGoal.entity > 0 && m_navGoal.type >= 0)
+	{
+		m_navGoal.resumeEntity = m_navGoal.entity;
+		m_navGoal.resumeType = m_navGoal.type;
+		m_navGoal.resumeUntil = now + EmpiresGoalRoam::kGoalResumeMemorySeconds;
+	}
+	else if (event != nullptr && (std::strcmp(event, "arrive") == 0 || std::strcmp(event, "fail") == 0 ||
+		(reason != nullptr && std::strcmp(reason, "died") == 0)))
+	{
+		m_navGoal.resumeEntity = -1;
+		m_navGoal.resumeType = -1;
+		m_navGoal.resumeUntil = 0.0f;
+	}
 	m_navGoal.active = false;
 	m_navGoal.retries = 0;
 	m_navGoal.attempts = 0;
@@ -1239,16 +1253,9 @@ namespace
 	constexpr float kTurretRetreatMargin = 250.0f;  // retreat this far beyond the range
 	constexpr float kTurretRetreatTimeout = 20.0f;
 
-	// One known turret per team, shared by all its bots: whoever is hit first
-	// warns the rest (as_escort: the second BE bot walked in after the first knew).
-	struct TeamTurretThreat
-	{
-		int entity = 0;
-		Vector origin;
-		float range = 0.0f;
-		float until = 0.0f;
-	};
-	TeamTurretThreat s_teamTurretThreat[4];
+	// Up to kMaxTeamTurretThreats (4) known enemy MG turrets per team, shared by all bots
+	// (fair intel: reported when shot by the turret or when a Lv2/Lv3 turret is spotted).
+	EmpiresThreatMap::TurretThreatEntry s_teamTurretThreats[4][EmpiresThreatMap::kMaxTeamTurretThreats];
 
 	// Shortest 2D distance from p to the segment a-b.
 	float empiresSegmentDistance2D(const Vector& a, const Vector& b, const Vector& p)
@@ -1261,15 +1268,90 @@ namespace
 		return std::sqrt(ex * ex + ey * ey);
 	}
 
-	float empiresMgTurretRange(edict_t* pEdict)
+	int empiresMgTurretLevel(edict_t* pEdict)
 	{
 		IServerEntity* entity = pEdict != nullptr ? pEdict->GetIServerEntity() : nullptr;
 		const char* model = entity != nullptr ? STRING(entity->GetModelName()) : nullptr;
-		if (model != nullptr && std::strstr(model, "lvl3") != nullptr)
-			return 4000.0f;
-		if (model != nullptr && std::strstr(model, "lvl2") != nullptr)
-			return 3000.0f;
-		return 2000.0f;
+		return EmpiresThreatMap::TurretLevelFromModel(model);
+	}
+
+	float empiresMgTurretRange(edict_t* pEdict)
+	{
+		return EmpiresThreatMap::MgTurretRangeForLevel(empiresMgTurretLevel(pEdict));
+	}
+
+	bool empiresTurretHasWorldLos(const Vector& turretOrigin, const Vector& targetEye)
+	{
+		if (enginetrace == nullptr)
+			return true;
+		Ray_t ray;
+		ray.Init(turretOrigin + Vector(0.0f, 0.0f, 48.0f), targetEye);
+		CTraceFilterWorldOnly worldOnly;
+		trace_t hit;
+		enginetrace->TraceRay(ray, static_cast<int>(EmpiresFireLine::kMaskEmpiresBullet), &worldOnly, &hit);
+		return hit.fraction >= 0.95f;
+	}
+
+	void syncTeamTurretDangerCircles(int team)
+	{
+		if (team < 0 || team >= 4)
+			return;
+		Vector centers[RCBotNavMesh::kMaxTeamDangerCircles];
+		float radii[RCBotNavMesh::kMaxTeamDangerCircles] = {};
+		int count = 0;
+		for (int i = 0; i < EmpiresThreatMap::kMaxTeamTurretThreats && count < RCBotNavMesh::kMaxTeamDangerCircles; ++i)
+		{
+			const EmpiresThreatMap::TurretThreatEntry& e = s_teamTurretThreats[team][i];
+			if (e.entity <= 0 || e.range <= 0.0f)
+				continue;
+			centers[count] = Vector(e.pos[0], e.pos[1], e.pos[2]);
+			radii[count] = e.range;
+			++count;
+		}
+		RCBotNavMesh::SetTeamDangerCircles(team, centers, radii, count);
+	}
+
+	// Prunes dead/destroyed turrets and refreshes live level/range (in case an engineer upgraded a
+	// known Lv1 turret to Lv2/Lv3). Keeps navmesh danger circles synced.
+	template <typename ReadHealthFn>
+	void pruneTeamTurretThreats(int team, ReadHealthFn readHealth)
+	{
+		if (gpGlobals == nullptr || engine == nullptr || team < 0 || team >= 4)
+			return;
+		bool changed = false;
+		for (EmpiresThreatMap::TurretThreatEntry& slot : s_teamTurretThreats[team])
+		{
+			if (slot.entity <= 0)
+				continue;
+			edict_t* turret = slot.entity < gpGlobals->maxEntities ? INDEXENT(slot.entity) : nullptr;
+			const char* cls = turret != nullptr && !turret->IsFree() ? turret->GetClassName() : nullptr;
+			int health = 1;
+			const bool alive = cls != nullptr && EmpiresThreatMap::IsEmpiresMgTurretClass(cls) &&
+				readHealth(turret, health) && health > 0;
+			if (!alive)
+			{
+				RCBOT_DIAG("[RCBOT2] turret-destroyed team=%d turret=%d lvl=%d\n", team, slot.entity, slot.level);
+				slot = EmpiresThreatMap::TurretThreatEntry();
+				changed = true;
+				continue;
+			}
+			const int liveLvl = empiresMgTurretLevel(turret);
+			const float liveRange = EmpiresThreatMap::MgTurretRangeForLevel(liveLvl);
+			if (liveLvl > slot.level || liveRange > slot.range)
+			{
+				slot.level = liveLvl;
+				slot.range = liveRange;
+				changed = true;
+			}
+		}
+		if (changed)
+			syncTeamTurretDangerCircles(team);
+	}
+
+	inline bool noopTurretHealth(const edict_t*, int& health)
+	{
+		health = 1;
+		return true;
 	}
 }
 
@@ -1410,7 +1492,7 @@ bool CBotEmpires::handleEmpiresTurretRocketFallback(edict_t* turret, const float
 	const float distance = empiresNavGoalDistance2D(origin, target);
 	const int userId = engine->GetPlayerUserId(m_pEdict);
 	const int turretIndex = engine->IndexOfEdict(turret);
-	constexpr float kRocketMargin = 1200.0f;
+	const float kRocketMargin = range >= 2500.0f ? 1400.0f : 1200.0f;
 	if (distance >= range + 5.0f && distance <= range + kRocketMargin &&
 		empiresTurretRocketAim(getEyePosition(), m_pEdict, turret, m_turretAttack.rocketAim))
 	{
@@ -1517,8 +1599,10 @@ void CBotEmpires::tickEmpiresTurretRocket()
 		(!vehicleFocus || (enemyOnFoot &&
 			(CBotGlobals::entityOrigin(m_pEnemy.get()) - getOrigin()).Length2D() <
 				EmpiresTankSpot::kCloseThreatSelfDefenseDist));
+	const bool threatStillTracked = threatMode && target != nullptr && !target->IsFree() &&
+		(m_turretThreat.hitBy.get() == target || EmpiresIsTeamTurretThreat(getTeam(), engine->IndexOfEdict(target)));
 	if (hit || !targetAlive || weapon == nullptr || enemyInterrupt ||
-		(threatMode && m_turretThreat.hitBy.get() != target) ||
+		(threatMode && !threatStillTracked) ||
 		now >= m_turretAttack.rocketUntil)
 	{
 		RCBOT_DIAG("[RCBOT2] %s result=%s userid=%d target=%d class=%s health_before=%d health=%d fired=%d\n",
@@ -1527,6 +1611,12 @@ void CBotEmpires::tickEmpiresTurretRocket()
 			engine->GetPlayerUserId(m_pEdict), target != nullptr ? engine->IndexOfEdict(target) : -1,
 			targetClass, m_turretAttack.rocketHealth, health, m_turretAttack.rocketFired);
 		m_turretAttack.rocketUntil = 0.0f;
+		if ((hit || !targetAlive || enemyInterrupt) &&
+			(m_rpg.guideTarget.get() == target || enemyInterrupt))
+		{
+			m_rpg.guideUntil = 0.0f;
+			m_rpg.guideTarget = nullptr;
+		}
 		if (threatMode)
 			m_turretAttack.mortarNext = now + (hit ? 0.5f : 10.0f);
 		else
@@ -1568,13 +1658,26 @@ void CBotEmpires::tickEmpiresTurretRocket()
 		getAmmo(m_turretAttack.rocketAmmoType) < m_turretAttack.rocketAmmo)
 	{
 		m_turretAttack.rocketFired = true;
-		m_pButtons->letGo(IN_ATTACK);
+		// TODO 65: Hand fired building/turret/vehicle RPG shots directly into active beam-rider
+		// guidance (keeping IN_ATTACK held until impact) instead of releasing primary fire early.
+		const float guideDist = target != nullptr && !target->IsFree() ?
+			(CBotGlobals::entityOrigin(target) - getOrigin()).Length() : 1500.0f;
+		const float guideDur = EmpiresSkirmishLogic::ComputeRpgGuideDurationSec(guideDist, vehicleFocus);
+		if (rcbot_empires_rpg_guide.GetBool() && target != nullptr && !target->IsFree())
+		{
+			m_rpg.guideTarget = target;
+			m_rpg.guideUntil = (std::max)(m_rpg.guideUntil, now + guideDur);
+		}
+		else
+		{
+			m_pButtons->letGo(IN_ATTACK);
+		}
 		if (!threatMode)
-			m_turretAttack.rocketUntil = (std::min)(m_turretAttack.rocketUntil, now + 2.5f);
-		RCBOT_DIAG("[RCBOT2] %s fired userid=%d target=%d class=%s ammo=%d\n",
+			m_turretAttack.rocketUntil = (std::min)(m_turretAttack.rocketUntil, now + guideDur);
+		RCBOT_DIAG("[RCBOT2] %s fired userid=%d target=%d class=%s ammo=%d guide=%.1f\n",
 			threatMode ? "turret-rpg" : "building-rpg",
 			engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(target), targetClass,
-			getAmmo(m_turretAttack.rocketAmmoType));
+			getAmmo(m_turretAttack.rocketAmmoType), guideDur);
 	}
 	if (m_turretAttack.rocketFired)
 		return;
@@ -1628,8 +1731,7 @@ void CBotEmpires::noteEmpiresTurretThreat(edict_t* pAttacker, const Vector* dama
 		if (pEdict == nullptr || pEdict->IsFree())
 			continue;
 		const char* className = pEdict->GetClassName();
-		if (className == nullptr || std::strncmp(className, "emp_building_", 13) != 0 ||
-			std::strstr(className, "mgturret") == nullptr)
+		if (!EmpiresThreatMap::IsEmpiresMgTurretClass(className))
 			continue;
 		int turretTeam = -1, health = 0;
 		// Map-placed turrets report no team (registry: team=-1); the class name tells it.
@@ -1677,32 +1779,80 @@ void CBotEmpires::noteEmpiresTurretThreat(edict_t* pAttacker, const Vector* dama
 	}
 	if (turret == nullptr)
 	{
-		if (pAttacker == nullptr)
+		if (pAttacker != nullptr && pAttacker->GetClassName() != nullptr &&
+			EmpiresThreatMap::IsEmpiresMgTurretClass(pAttacker->GetClassName()))
 			RCBOT_DIAG("[RCBOT2] turret-threat none userid=%d bot=(%.0f %.0f %.0f)\n", engine->GetPlayerUserId(m_pEdict),
 				getOrigin().x, getOrigin().y, getOrigin().z);
 		return;
 	}
 	const float now = gpGlobals->curtime;
 	const int index = engine->IndexOfEdict(turret);
-	const bool known = index == m_turretThreat.entity && m_turretThreat.until > now;
+	const int level = empiresMgTurretLevel(turret);
+	const float range = EmpiresThreatMap::MgTurretRangeForLevel(level);
+	const bool known = index == m_turretThreat.entity && m_turretThreat.until > now && m_turretThreat.level >= level;
 	m_turretThreat.entity = index;
 	m_turretThreat.origin = CBotGlobals::entityOrigin(turret);
-	m_turretThreat.range = empiresMgTurretRange(turret);
+	m_turretThreat.range = range;
+	m_turretThreat.level = level;
 	m_turretThreat.until = now + kTurretThreatSeconds;
 	const int myTeam = getTeam();
 	if (myTeam >= 0 && myTeam < 4)
 	{
-		s_teamTurretThreat[myTeam] = { index, m_turretThreat.origin, m_turretThreat.range,
-			m_turretThreat.until };
-		RCBotNavMesh::SetTeamDangerCircle(myTeam, m_turretThreat.origin, m_turretThreat.range);
+		pruneTeamTurretThreats(myTeam, [this](const edict_t* e, int& hp) {
+			return readEmpiresEntityIntProperty(e, "m_iHealth", hp);
+		});
+		EmpiresThreatMap::UpsertTurretThreat(s_teamTurretThreats[myTeam],
+			EmpiresThreatMap::kMaxTeamTurretThreats, index,
+			m_turretThreat.origin.x, m_turretThreat.origin.y, m_turretThreat.origin.z,
+			range, level, m_turretThreat.until, m_turretThreat.hitBy.get() == turret);
+		syncTeamTurretDangerCircles(myTeam);
+		// Fair intel: a turret that shot us is now known to the team's threat map and tanks.
+		EmpiresTeamIntelReportSight(this, turret);
 	}
 	if (!m_turretThreat.retreating)
 		m_turretThreat.retreatPending = true;
 	if (!known)
-		RCBOT_DIAG("[RCBOT2] turret-threat userid=%d turret=%d class=%s pos=(%.0f %.0f %.0f) range=%.0f dist=%.0f bot=(%.0f %.0f %.0f)\n",
-			engine->GetPlayerUserId(m_pEdict), index, turret->GetClassName(),
+		RCBOT_DIAG("[RCBOT2] turret-threat userid=%d turret=%d class=%s lvl=%d pos=(%.0f %.0f %.0f) range=%.0f dist=%.0f bot=(%.0f %.0f %.0f)\n",
+			engine->GetPlayerUserId(m_pEdict), index, turret->GetClassName(), level,
 			m_turretThreat.origin.x, m_turretThreat.origin.y, m_turretThreat.origin.z,
 			m_turretThreat.range, best, getOrigin().x, getOrigin().y, getOrigin().z);
+}
+
+void EmpiresNoteFairIntelMgTurret(int team, int entityIndex, const Vector& origin, int level, float range, float now)
+{
+	if (team < 0 || team >= 4 || entityIndex <= 0)
+		return;
+	pruneTeamTurretThreats(team, noopTurretHealth);
+	const int slot = EmpiresThreatMap::UpsertTurretThreat(s_teamTurretThreats[team],
+		EmpiresThreatMap::kMaxTeamTurretThreats, entityIndex,
+		origin.x, origin.y, origin.z, range, level, now + kTurretThreatSeconds, false);
+	if (slot >= 0)
+		syncTeamTurretDangerCircles(team);
+}
+
+int EmpiresGetTeamTurretThreats(int team, EmpiresThreatMap::TurretThreatEntry* outEntries, int maxEntries)
+{
+	if (team < 0 || team >= 4 || outEntries == nullptr || maxEntries <= 0)
+		return 0;
+	pruneTeamTurretThreats(team, noopTurretHealth);
+	int n = 0;
+	for (int i = 0; i < EmpiresThreatMap::kMaxTeamTurretThreats && n < maxEntries; ++i)
+	{
+		if (s_teamTurretThreats[team][i].entity > 0)
+			outEntries[n++] = s_teamTurretThreats[team][i];
+	}
+	return n;
+}
+
+bool EmpiresIsTeamTurretThreat(int team, int entityIndex)
+{
+	if (team < 0 || team >= 4 || entityIndex <= 0)
+		return false;
+	pruneTeamTurretThreats(team, noopTurretHealth);
+	for (int i = 0; i < EmpiresThreatMap::kMaxTeamTurretThreats; ++i)
+		if (s_teamTurretThreats[team][i].entity == entityIndex)
+			return true;
+	return false;
 }
 
 bool CBotEmpires::isInsideEmpiresTurretThreat(const Vector& point)
@@ -1710,49 +1860,80 @@ bool CBotEmpires::isInsideEmpiresTurretThreat(const Vector& point)
 	return isEmpiresTurretThreatOnLine(point, point);
 }
 
-// The team's known turret covers some part of the straight line a-b.
+// Any known enemy MG turret covers some part of the straight line a-b.
 bool CBotEmpires::isEmpiresTurretThreatOnLine(const Vector& a, const Vector& b)
 {
 	const int team = getTeam();
 	if (gpGlobals == nullptr || team < 0 || team >= 4)
 		return false;
-	TeamTurretThreat& threat = s_teamTurretThreat[team];
-	// Riflemen cannot fight a turret: keep out of its circle as long as it stands,
-	// not only for kTurretThreatSeconds (as_escort: bots walked back in after 60 s).
-	if (threat.entity <= 0)
-		return false;
-	edict_t* turret = INDEXENT(threat.entity);
-	const char* className = turret != nullptr && !turret->IsFree() ? turret->GetClassName() : nullptr;
-	int health = 0;
-	if (className == nullptr || std::strstr(className, "mgturret") == nullptr ||
-		!readEmpiresEntityIntProperty(turret, "m_iHealth", health) || health <= 0)
+	pruneTeamTurretThreats(team, [this](const edict_t* e, int& hp) {
+		return readEmpiresEntityIntProperty(e, "m_iHealth", hp);
+	});
+	for (const EmpiresThreatMap::TurretThreatEntry& threat : s_teamTurretThreats[team])
 	{
-		RCBOT_DIAG("[RCBOT2] turret-destroyed team=%d turret=%d\n", team, threat.entity);
-		threat.entity = 0;
-		RCBotNavMesh::SetTeamDangerCircle(team, threat.origin, 0.0f);
-		return false;
+		if (threat.entity <= 0 || threat.range <= 0.0f)
+			continue;
+		const Vector tPos(threat.pos[0], threat.pos[1], threat.pos[2]);
+		if (empiresSegmentDistance2D(a, b, tPos) < threat.range)
+			return true;
 	}
-	return empiresSegmentDistance2D(a, b, threat.origin) < threat.range;
+	return false;
 }
 
 bool CBotEmpires::handleEmpiresTurretThreat()
 {
-	if (gpGlobals == nullptr || engine == nullptr || m_pSchedules == nullptr)
+	if (gpGlobals == nullptr || engine == nullptr || m_pSchedules == nullptr || m_pEdict == nullptr || !isAlive())
 		return false;
 	const float now = gpGlobals->curtime;
+	const int team = getTeam();
 	const int userId = engine->GetPlayerUserId(m_pEdict);
+	const bool inVeh = EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0;
+	const EmpiresActionArbitration::EvaluationResult ownerEval = evaluateEmpiresActionOwner();
+	const bool ownOrSyntheticOrder = m_commanderMove.synthetic ||
+		EmpiresCommanderOrderIsOurs(team, engine->IndexOfEdict(m_pEdict));
+	const bool blockedByOwner = m_hurtCover.coverScheduleActive || inVeh || hasActiveHumanCommanderOrder() ||
+		(ownerEval.owner != EmpiresActionOwner::NONE &&
+		 ownerEval.owner != EmpiresActionOwner::COVER &&
+		 ownerEval.owner != EmpiresActionOwner::SKIRMISH_COMBAT &&
+		 ownerEval.owner != EmpiresActionOwner::SQUAD_SPATIAL_MOVE &&
+		 !(ownerEval.owner == EmpiresActionOwner::COMMANDER_MOVE && ownOrSyntheticOrder));
+	if (blockedByOwner)
+	{
+		if (m_turretThreat.retreating)
+		{
+			m_turretThreat.retreating = false;
+			m_turretThreat.retreatIsLosCover = false;
+		}
+		return false;
+	}
+
 	if (m_turretThreat.retreating)
 	{
 		const float dist = empiresNavGoalDistance2D(getOrigin(), m_turretThreat.retreatPoint);
-		const bool outside = !isInsideEmpiresTurretThreat(getOrigin());
-		if (dist < 120.0f || (outside && m_pSchedules->isEmpty()) || now > m_turretThreat.retreatDeadline)
+		const float turretDist = empiresNavGoalDistance2D(getOrigin(), m_turretThreat.origin);
+		const bool hasLosNow = m_turretThreat.retreatIsLosCover &&
+			empiresTurretHasWorldLos(m_turretThreat.origin, getEyePosition());
+		const char* endReason = EmpiresThreatMap::TurretRetreatEndReason(
+			dist, turretDist, m_turretThreat.range, m_turretThreat.retreatIsLosCover,
+			hasLosNow, m_pSchedules->isEmpty(), now, m_turretThreat.retreatDeadline);
+		if (endReason != nullptr)
 		{
 			m_turretThreat.retreating = false;
-			RCBOT_DIAG("[RCBOT2] turret-retreat end userid=%d reason=%s dist=%.0f turret_dist=%.0f\n", userId,
-				dist < 120.0f ? "arrived" : (now > m_turretThreat.retreatDeadline ? "timeout" : "outside"),
-				dist, empiresNavGoalDistance2D(getOrigin(), m_turretThreat.origin));
+			const bool wasCover = m_turretThreat.retreatIsLosCover;
+			m_turretThreat.retreatIsLosCover = false;
+			m_turretThreat.proactiveCooldownUntil = now + (wasCover ? 4.0f : 2.5f);
+			if (!m_pSchedules->isEmpty() || m_navigationIntent.active)
+			{
+				cancelNavigationAttempt("turret-retreat-end");
+				m_pSchedules->freeMemory();
+			}
+			if (m_commanderMove.failed && m_commanderMove.stuck && ownOrSyntheticOrder)
+				m_commanderMove.retryAt = (std::min)(m_commanderMove.retryAt, static_cast<float>(engine->Time()) + 1.0f);
+			RCBOT_DIAG("[RCBOT2] turret-retreat end userid=%d reason=%s mode=%s lvl=%d dist=%.0f turret_dist=%.0f\n",
+				userId, endReason, wasCover ? "los-cover" : "exit-range", m_turretThreat.level, dist, turretDist);
 			return false;
 		}
+		requestEmpiresForwardSprint(0.6f);
 		// The route drained early: ask again, at most once a second; after three drained routes the point has
 		// no path: skip it for 30 s and pick another one (stall-escalate).
 		if (m_pSchedules->isEmpty() && now >= m_turretThreat.retreatNextAsk)
@@ -1768,6 +1949,7 @@ bool CBotEmpires::handleEmpiresTurretThreat()
 				m_turretThreat.retreatFailed = m_turretThreat.retreatPoint;
 				m_turretThreat.retreatFailedUntil = now + 30.0f;
 				m_turretThreat.retreating = false;
+				m_turretThreat.retreatIsLosCover = false;
 				m_turretThreat.retreatPending = again;
 				return false;
 			}
@@ -1775,79 +1957,195 @@ bool CBotEmpires::handleEmpiresTurretThreat()
 		}
 		return true;
 	}
+
+	// TODO 74: Proactive LOS cover against team-known Lv2/Lv3 MG turrets (fair intel) before
+	// walking across open ground and eating 37.5-75 DPS.
+	if (!m_turretThreat.retreatPending && team >= 0 && team < 4 &&
+		now >= m_turretThreat.proactiveCheckAt && now >= m_turretThreat.proactiveCooldownUntil)
+	{
+		m_turretThreat.proactiveCheckAt = now + 0.4f;
+		pruneTeamTurretThreats(team, [this](const edict_t* e, int& hp) {
+			return readEmpiresEntityIntProperty(e, "m_iHealth", hp);
+		});
+		const Vector myPos = getOrigin();
+		const Vector myEye = getEyePosition();
+		int bestSlot = -1;
+		float bestRatio = 2.0f;
+		for (int i = 0; i < EmpiresThreatMap::kMaxTeamTurretThreats; ++i)
+		{
+			const EmpiresThreatMap::TurretThreatEntry& e = s_teamTurretThreats[team][i];
+			if (e.entity <= 0 || e.level < 2 || e.range <= 0.0f)
+				continue;
+			const Vector tPos(e.pos[0], e.pos[1], e.pos[2]);
+			const float d2 = empiresNavGoalDistance2D(myPos, tPos);
+			if (d2 > e.range + 100.0f)
+				continue;
+			const bool los = empiresTurretHasWorldLos(tPos, myEye);
+			if (!EmpiresThreatMap::ShouldTriggerProactiveTurretCover(e.level, e.range, d2, los, false, false))
+				continue;
+			const float ratio = d2 / e.range;
+			if (ratio < bestRatio)
+			{
+				bestRatio = ratio;
+				bestSlot = i;
+			}
+		}
+		if (bestSlot >= 0)
+		{
+			const EmpiresThreatMap::TurretThreatEntry& e = s_teamTurretThreats[team][bestSlot];
+			m_turretThreat.entity = e.entity;
+			m_turretThreat.origin = Vector(e.pos[0], e.pos[1], e.pos[2]);
+			m_turretThreat.range = e.range;
+			m_turretThreat.level = e.level;
+			m_turretThreat.until = (std::max)(m_turretThreat.until, now + kTurretThreatSeconds);
+			m_turretThreat.retreatPending = true;
+		}
+	}
+
 	if (!m_turretThreat.retreatPending)
 		return false;
 	m_turretThreat.retreatPending = false;
-	if (!isInsideEmpiresTurretThreat(getOrigin()))
+	const float distToTurret = empiresNavGoalDistance2D(getOrigin(), m_turretThreat.origin);
+	if (m_turretThreat.range <= 0.0f || distToTurret > m_turretThreat.range + 100.0f)
 		return false;
 
-	// Straight away from the turret, or up to 60 degrees off it; nearest mesh point
-	// that lies outside the range, closest to the bot.
 	Vector away = getOrigin() - m_turretThreat.origin;
 	away.z = 0.0f;
 	if (away.Length2D() < 1.0f)
 		away = Vector(1, 0, 0);
 	away.NormalizeInPlace();
 	const float baseYaw = std::atan2(away.y, away.x);
+
 	bool found = false;
+	bool useLosCover = false;
 	Vector best;
 	float bestDistance = 0.0f;
-	for (const float offset : { 0.0f, 30.0f, -30.0f, 60.0f, -60.0f })
+
+	// TODO 74: When deep inside a Lv2/Lv3 MG turret's 3000-4000 HU killzone, first search for
+	// immediate local LOS cover (180..620 HU behind terrain/wall/building) ranked with the threat map.
+	if (EmpiresThreatMap::ShouldPreferLosCoverOverExit(distToTurret, m_turretThreat.range, m_turretThreat.level))
 	{
-		const float yaw = baseYaw + offset * static_cast<float>(M_PI) / 180.0f;
-		const Vector wanted = m_turretThreat.origin +
-			Vector(std::cos(yaw), std::sin(yaw), 0.0f) * (m_turretThreat.range + kTurretRetreatMargin);
-		Vector onMesh;
-		if (!RCBotNavMesh::ClosestPointOnMesh(Vector(wanted.x, wanted.y, getOrigin().z), 600.0f, onMesh) ||
-			empiresNavGoalDistance2D(onMesh, m_turretThreat.origin) < m_turretThreat.range + 50.0f ||
-			std::fabs(onMesh.z - getOrigin().z) > 400.0f ||
-			(now < m_turretThreat.retreatFailedUntil && empiresNavGoalDistance2D(onMesh, m_turretThreat.retreatFailed) < 400.0f))
-			continue;
-		const float distance = (onMesh - getOrigin()).Length();
-		if (!found || distance < bestDistance)
+		float bestCoverCost = 1.0e9f;
+		static constexpr float kCoverRadii[] = { 180.0f, 300.0f, 450.0f, 620.0f };
+		static constexpr float kCoverAngles[] = { 0.0f, 45.0f, -45.0f, 90.0f, -90.0f, 135.0f, -135.0f, 180.0f };
+		const Vector myPos = getOrigin();
+		for (const float r : kCoverRadii)
 		{
-			found = true;
-			best = onMesh;
-			bestDistance = distance;
+			for (const float deg : kCoverAngles)
+			{
+				const float yaw = baseYaw + deg * static_cast<float>(M_PI) / 180.0f;
+				const Vector probe = myPos + Vector(std::cos(yaw), std::sin(yaw), 0.0f) * r;
+				Vector onMesh;
+				if (!RCBotNavMesh::ClosestPointOnMesh(Vector(probe.x, probe.y, myPos.z), 160.0f, onMesh) ||
+					std::fabs(onMesh.z - myPos.z) > 220.0f ||
+					(onMesh - myPos).Length2D() < 90.0f ||
+					(now < m_turretThreat.retreatFailedUntil &&
+						empiresNavGoalDistance2D(onMesh, m_turretThreat.retreatFailed) < 250.0f))
+					continue;
+				if (empiresTurretHasWorldLos(m_turretThreat.origin, onMesh + Vector(0.0f, 0.0f, 64.0f)))
+					continue;
+				RCBotNavMesh::Path path;
+				if (RCBotNavMesh::BuildPath(myPos, onMesh, path, this) != RCBotNavMesh::PathResult::SUCCESS ||
+					path.length > 1050.0f)
+					continue;
+				const float mapThreat = EmpiresThreatAt(team, onMesh);
+				const float cost = path.length + EmpiresThreatMap::CoverThreatCost(mapThreat);
+				if (cost < bestCoverCost)
+				{
+					bestCoverCost = cost;
+					best = onMesh;
+					bestDistance = path.length;
+					found = true;
+					useLosCover = true;
+				}
+			}
+			if (found)
+				break;
+		}
+	}
+
+	// Fallback (or already near the outer rim): straight away from the turret, or up to 60 degrees off it;
+	// nearest mesh point that lies outside the range.
+	if (!found)
+	{
+		for (const float offset : { 0.0f, 30.0f, -30.0f, 60.0f, -60.0f })
+		{
+			const float yaw = baseYaw + offset * static_cast<float>(M_PI) / 180.0f;
+			const Vector wanted = m_turretThreat.origin +
+				Vector(std::cos(yaw), std::sin(yaw), 0.0f) * (m_turretThreat.range + kTurretRetreatMargin);
+			Vector onMesh;
+			if (!RCBotNavMesh::ClosestPointOnMesh(Vector(wanted.x, wanted.y, getOrigin().z), 600.0f, onMesh) ||
+				empiresNavGoalDistance2D(onMesh, m_turretThreat.origin) < m_turretThreat.range + 50.0f ||
+				std::fabs(onMesh.z - getOrigin().z) > 400.0f ||
+				(now < m_turretThreat.retreatFailedUntil && empiresNavGoalDistance2D(onMesh, m_turretThreat.retreatFailed) < 400.0f))
+				continue;
+			const float distance = (onMesh - getOrigin()).Length();
+			if (!found || distance < bestDistance)
+			{
+				found = true;
+				best = onMesh;
+				bestDistance = distance;
+			}
 		}
 	}
 	if (!found)
 	{
-		RCBOT_DIAG("[RCBOT2] turret-retreat none userid=%d turret=%d\n", userId, m_turretThreat.entity);
+		m_turretThreat.proactiveCooldownUntil = now + 4.0f;
+		RCBOT_DIAG("[RCBOT2] turret-retreat none userid=%d turret=%d lvl=%d\n",
+			userId, m_turretThreat.entity, m_turretThreat.level);
 		return false;
+	}
+	releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::COVER, "turret-retreat");
+	if (isEmpiresCommanderMoveActive() && ownOrSyntheticOrder)
+	{
+		m_commanderMove.temporarilyPaused = true;
+		cancelNavigationAttempt("turret-retreat");
+		m_commanderMove.temporarilyPaused = false;
+		m_commanderMove.failed = true;
+		m_commanderMove.stuck = true;
+		m_commanderMove.retries = (std::max)(0, m_commanderMove.retries - 1);
+		m_commanderMove.retryAt = static_cast<float>(engine->Time()) + (useLosCover ? 6.0f : 12.0f);
+	}
+	else
+	{
+		cancelNavigationAttempt("turret-retreat");
 	}
 	if (m_navGoal.active)
 		endEmpiresNavmeshGoal("drop", "turret-threat", 0.0f);
-	cancelNavigationAttempt("turret-retreat");
 	m_pSchedules->freeMemory();
 	if (!requestNavigation(best, RCBotNavigation::NavigationPolicy::NAVMESH_ONLY, 0))
 	{
+		m_turretThreat.proactiveCooldownUntil = now + 3.0f;
 		RCBOT_DIAG("[RCBOT2] turret-retreat rejected userid=%d\n", userId);
 		return false;
 	}
 	m_turretThreat.retreating = true;
+	m_turretThreat.retreatIsLosCover = useLosCover;
 	m_turretThreat.retreatPoint = best;
-	m_turretThreat.retreatDeadline = now + kTurretRetreatTimeout;
+	m_turretThreat.retreatDeadline = now + (useLosCover ? 8.0f : kTurretRetreatTimeout);
 	m_turretThreat.retreatReasks = 0;
 	m_turretThreat.retreatNextAsk = now + 1.0f;
-	RCBOT_DIAG("[RCBOT2] turret-retreat start userid=%d turret=%d to=(%.0f %.0f %.0f) dist=%.0f\n",
-		userId, m_turretThreat.entity, best.x, best.y, best.z, bestDistance);
+	requestEmpiresForwardSprint(useLosCover ? 4.0f : 5.0f);
+	RCBOT_DIAG("[RCBOT2] turret-retreat start userid=%d turret=%d lvl=%d mode=%s to=(%.0f %.0f %.0f) dist=%.0f turret_dist=%.0f\n",
+		userId, m_turretThreat.entity, m_turretThreat.level, useLosCover ? "los-cover" : "exit-range",
+		best.x, best.y, best.z, bestDistance, distToTurret);
 	return true;
 }
 
-// Grenadier against the team's known turret: shell it with the mortar from just
-// outside its range (the shell arcs, no sight line needed). Mortar shell 1800 u/s,
-// so on flat ground it reaches about 4000.
+// Grenadier against a team-known MG turret (TODO 74):
+// - Lv3 (4000 HU, flat mortar reach ~4050 HU): beam-guided RPG from outside range FIRST, mortar uphill fallback.
+// - Lv2 (3000 HU): mortar from outside range OR RPG fallback (no personal hitBy requirement).
+// - Lv1 (2000 HU): mortar from outside range, RPG fallback after mortar failures / direct hit.
 bool CBotEmpires::handleEmpiresGrenadierTurretAttack()
 {
 	if (gpGlobals == nullptr || engine == nullptr || m_pSchedules == nullptr)
 		return false;
 	const int team = getTeam();
-	if (team < 0 || team >= 4 || s_teamTurretThreat[team].entity <= 0)
+	if (team < 0 || team >= 4)
 		return false;
-	// Validates the turret and forgets it once destroyed.
-	if (!isEmpiresTurretThreatOnLine(s_teamTurretThreat[team].origin, s_teamTurretThreat[team].origin))
-		return false;
+	pruneTeamTurretThreats(team, [this](const edict_t* e, int& hp) {
+		return readEmpiresEntityIntProperty(e, "m_iHealth", hp);
+	});
 	int classId = -1;
 	bool classDesired = false;
 	bool classDesiredKnown = false;
@@ -1856,8 +2154,34 @@ bool CBotEmpires::handleEmpiresGrenadierTurretAttack()
 		classId != EMP_CLASS_GRENADIER)
 		return false;
 
-	const TeamTurretThreat& threat = s_teamTurretThreat[team];
+	const Vector origin = getOrigin();
+	const EmpiresThreatMap::TurretThreatEntry* bestThreat = nullptr;
+	float bestThreatScore = 1.0e9f;
+	for (const EmpiresThreatMap::TurretThreatEntry& cand : s_teamTurretThreats[team])
+	{
+		if (cand.entity <= 0 || cand.range <= 0.0f)
+			continue;
+		const Vector tPos(cand.pos[0], cand.pos[1], cand.pos[2]);
+		const float d = empiresNavGoalDistance2D(origin, tPos);
+		const float maxDist = cand.level >= 2 ? EmpiresThreatMap::kGrenadierTurretMaxDistLv23 :
+			EmpiresThreatMap::kGrenadierTurretMaxDistLv1;
+		if (d > maxDist)
+			continue;
+		const float score = d - (cand.level >= 3 ? 1600.0f : (cand.level == 2 ? 800.0f : 0.0f));
+		if (score < bestThreatScore)
+		{
+			bestThreatScore = score;
+			bestThreat = &cand;
+		}
+	}
+	if (bestThreat == nullptr)
+		return false;
+
+	const EmpiresThreatMap::TurretThreatEntry& threat = *bestThreat;
+	const Vector threatOrigin(threat.pos[0], threat.pos[1], threat.pos[2]);
 	edict_t* turret = INDEXENT(threat.entity);
+	if (turret == nullptr || turret->IsFree())
+		return false;
 	if (m_turretThreat.fireTarget.get() != turret)
 	{
 		m_turretThreat.fireTarget = turret;
@@ -1872,11 +2196,47 @@ bool CBotEmpires::handleEmpiresGrenadierTurretAttack()
 		m_turretAttack.fireMoveNext = 0.0f;
 		m_turretAttack.fireMoveUntil = 0.0f;
 	}
-	const bool canUseRocket = threat.range == 4000.0f && m_turretThreat.hitBy.get() == turret;
+	const bool confirmedHitBySelf = m_turretThreat.hitBy.get() == turret;
 	const float now = gpGlobals->curtime;
 	const int userId = engine->GetPlayerUserId(m_pEdict);
 	int health = 0;
 	readEmpiresEntityIntProperty(turret, "m_iHealth", health);
+
+	// Check RPG ammo availability for DecideGrenadierTurretWeapon.
+	bool hasRpgAmmo = false;
+	if (const CBaseHandle* weapons = CClassInterface::getWeaponList(m_pEdict))
+	{
+		const char* rpgName = team == EMP_TEAM_BE ? "weapon_emp_imp_rpg" : "weapon_emp_nf_rpg";
+		for (int slot = 0; slot < MAX_WEAPONS; ++slot)
+		{
+			edict_t* w = EmpiresCarriedWeapon(weapons[slot]);
+			if (w != nullptr && w->GetClassName() != nullptr && std::strcmp(w->GetClassName(), rpgName) == 0)
+			{
+				int pri = -1, sec = -1;
+				CClassInterface::getAmmoTypes(w, &pri, &sec);
+				hasRpgAmmo = pri >= 0 && getAmmo(pri) > 0;
+				break;
+			}
+		}
+	}
+
+	// Farthest 2D distance a shell from height 'fromZ' reaches the turret base:
+	// d^2 = v^4/g^2 - 2 h v^2/g (low and high arc meet at 45 degrees).
+	const float target_z = threatOrigin.z + 16.0f;
+	auto maxReach = [&](const float fromZ) {
+		const double v2 = 1800.0 * 1800.0, g = 800.0;
+		const double h = target_z - (fromZ + 48.0);
+		const double d2 = v2 * v2 / (g * g) - 2.0 * h * v2 / g;
+		return d2 > 0.0 ? static_cast<float>(std::sqrt(d2)) : 0.0f;
+	};
+	const float distance = empiresNavGoalDistance2D(origin, threatOrigin);
+	const bool mortarUsable = !empiresMortarUnusable() &&
+		!(gpGlobals != nullptr && gpGlobals->curtime - gpGlobals->realtime > 25.0f);
+	const EmpiresThreatMap::GrenadierTurretWeapon weaponChoice =
+		EmpiresThreatMap::DecideGrenadierTurretWeapon(
+			threat.level, threat.range, distance, mortarUsable, hasRpgAmmo,
+			maxReach(origin.z), m_turretAttack.mortarFails, confirmedHitBySelf);
+	const bool canUseRocket = hasRpgAmmo && (threat.level >= 2 || confirmedHitBySelf || m_turretAttack.mortarFails >= 2);
 
 	// A shot is under way: let the mortar action finish.
 	if (isEmpiresMortarActionActive())
@@ -1895,8 +2255,8 @@ bool CBotEmpires::handleEmpiresGrenadierTurretAttack()
 			m_turretAttack.failedMortarSpot = m_turretAttack.settleOrigin;
 		m_turretAttack.mortarNext = now + (ok ? 0.5f : 0.0f);
 		m_turretAttack.fireMoveUntil = 0.0f;
-		RCBOT_DIAG("[RCBOT2] turret-mortar shot userid=%d turret=%d result=%s health=%d fails=%d shots=%d\n",
-			userId, threat.entity, ok ? "fired" : "fail", health, m_turretAttack.mortarFails,
+		RCBOT_DIAG("[RCBOT2] turret-mortar shot userid=%d turret=%d lvl=%d result=%s health=%d fails=%d shots=%d\n",
+			userId, threat.entity, threat.level, ok ? "fired" : "fail", health, m_turretAttack.mortarFails,
 			m_turretAttack.mortarShots);
 		if (canUseRocket && m_turretAttack.mortarFails >= 2 &&
 			handleEmpiresTurretRocketFallback(turret, threat.range, health, false))
@@ -1918,26 +2278,29 @@ bool CBotEmpires::handleEmpiresGrenadierTurretAttack()
 		if (canUseRocket && handleEmpiresTurretRocketFallback(turret, threat.range, health, false))
 			return true;
 	}
+	// TODO 74: On Lv3 MG turrets (or when mortar lacks safe out-of-range reach), fire guided RPG
+	// directly from outside range before spending a 1000-sample mortar arc search.
+	if (weaponChoice == EmpiresThreatMap::GrenadierTurretWeapon::RPG)
+	{
+		if (handleEmpiresTurretRocketFallback(turret, threat.range, health, !m_turretAttack.outOfReachLogged))
+			return true;
+		if (!mortarUsable || maxReach(origin.z) < threat.range + 80.0f)
+		{
+			m_turretAttack.outOfReachLogged = true;
+			m_turretAttack.mortarNext = now + 10.0f;
+			return false;
+		}
+	}
+	if (weaponChoice == EmpiresThreatMap::GrenadierTurretWeapon::NONE)
+		return false;
 
-	// Farthest 2D distance a shell from height 'fromZ' reaches the turret base:
-	// d^2 = v^4/g^2 - 2 h v^2/g (low and high arc meet at 45 degrees).
-	const float target_z = threat.origin.z + 16.0f;
-	auto maxReach = [&](const float fromZ) {
-		const double v2 = 1800.0 * 1800.0, g = 800.0;
-		const double h = target_z - (fromZ + 48.0);
-		const double d2 = v2 * v2 / (g * g) - 2.0 * h * v2 / g;
-		return d2 > 0.0 ? static_cast<float>(std::sqrt(d2)) : 0.0f;
-	};
-
-	const Vector target(threat.origin.x, threat.origin.y, target_z);
+	const Vector target(threatOrigin.x, threatOrigin.y, target_z);
 	auto clearArc = [&](const Vector& eye, Vector& hitPoint) {
 		QAngle angles;
 		Vector launchOrigin;
 		return findEmpiresMortarAim(eye, target, true, angles, launchOrigin, hitPoint);
 	};
 
-	const Vector origin = getOrigin();
-	const float distance = empiresNavGoalDistance2D(origin, threat.origin);
 	// The walk ends up to ~64 short of the spot, so fire anywhere past the range itself.
 	const float inner = threat.range + 30.0f;
 	const float outer = (std::min)(threat.range + 450.0f, maxReach(origin.z) - 20.0f);
@@ -1984,8 +2347,8 @@ bool CBotEmpires::handleEmpiresGrenadierTurretAttack()
 				return false;
 			}
 			m_turretAttack.mortarWasActive = true;
-			RCBOT_DIAG("[RCBOT2] turret-mortar fire userid=%d turret=%d dist=%.0f range=%.0f health=%d bot=(%.0f %.0f %.0f)\n",
-				userId, threat.entity, distance, threat.range, health, origin.x, origin.y, origin.z);
+			RCBOT_DIAG("[RCBOT2] turret-mortar fire userid=%d turret=%d lvl=%d dist=%.0f range=%.0f health=%d bot=(%.0f %.0f %.0f)\n",
+				userId, threat.entity, threat.level, distance, threat.range, health, origin.x, origin.y, origin.z);
 			return true;
 		}
 	}
@@ -1996,15 +2359,15 @@ bool CBotEmpires::handleEmpiresGrenadierTurretAttack()
 	if (now < m_turretAttack.fireMoveNext)
 		return true;
 	m_turretAttack.fireMoveNext = now + 3.0f;
-	const auto ground = RCBotNavMesh::CollectLocalGroundSamples(threat.origin,
+	const auto ground = RCBotNavMesh::CollectLocalGroundSamples(threatOrigin,
 		threat.range + 650.0f, 0, 0, 100000);
 	std::vector<Vector> candidates;
 	for (const auto& sample : ground.samples)
 	{
 		const Vector& spot = sample.origin;
-		const float distance = empiresNavGoalDistance2D(spot, threat.origin);
-		if (distance >= inner &&
-			distance <= (std::min)(threat.range + 450.0f, maxReach(spot.z) - 20.0f) &&
+		const float spotDist = empiresNavGoalDistance2D(spot, threatOrigin);
+		if (spotDist >= inner &&
+			spotDist <= (std::min)(threat.range + 450.0f, maxReach(spot.z) - 20.0f) &&
 			spot.DistToSqr(origin) > 64.0f * 64.0f &&
 			spot.DistToSqr(m_turretAttack.lastFireSpot) > 64.0f * 64.0f &&
 			(m_turretAttack.mortarFails == 0 ||
@@ -2038,14 +2401,14 @@ bool CBotEmpires::handleEmpiresGrenadierTurretAttack()
 		m_turretAttack.lastFireSpot = spot;
 		m_turretAttack.fireMoveUntil = now + 30.0f;
 		m_turretAttack.outOfReachLogged = false;
-		RCBOT_DIAG("[RCBOT2] turret-mortar move userid=%d turret=%d to=(%.0f %.0f %.0f) spot_dist=%.0f\n",
-			userId, threat.entity, spot.x, spot.y, spot.z, empiresNavGoalDistance2D(spot, threat.origin));
+		RCBOT_DIAG("[RCBOT2] turret-mortar move userid=%d turret=%d lvl=%d to=(%.0f %.0f %.0f) spot_dist=%.0f\n",
+			userId, threat.entity, threat.level, spot.x, spot.y, spot.z, empiresNavGoalDistance2D(spot, threatOrigin));
 		return true;
 	}
 	const bool firstNoSpot = !m_turretAttack.outOfReachLogged;
 	if (firstNoSpot)
-		RCBOT_DIAG("[RCBOT2] turret-mortar no-spot userid=%d turret=%d range=%.0f reach=%.0f dist=%.0f bot=(%.0f %.0f %.0f) candidates=%zu arc_fail=%d route_fail=%d first_hit=(%.0f %.0f %.0f)\n",
-			userId, threat.entity, threat.range, maxReach(origin.z), distance, origin.x, origin.y, origin.z,
+		RCBOT_DIAG("[RCBOT2] turret-mortar no-spot userid=%d turret=%d lvl=%d range=%.0f reach=%.0f dist=%.0f bot=(%.0f %.0f %.0f) candidates=%zu arc_fail=%d route_fail=%d first_hit=(%.0f %.0f %.0f)\n",
+			userId, threat.entity, threat.level, threat.range, maxReach(origin.z), distance, origin.x, origin.y, origin.z,
 			candidates.size(), arcFails, routeFails, firstHit.x, firstHit.y, firstHit.z);
 	m_turretAttack.outOfReachLogged = true;
 	if (canUseRocket)
@@ -2091,11 +2454,13 @@ void CBotEmpires::abortEmpiresBuildingAction(const char* reason)
 	m_buildingAttack.mode = 0;
 	m_seismic.active = false;
 	m_seismic.running = false;
+	m_grenadeVehicle.active = false;
 	m_buildingAttack.until = 0.0f;
 	m_buildingAttack.pressUntil = 0.0f;
 	m_seismic.holdUntil = 0.0f;
 	m_buildingAttack.thrown = false;
 	m_buildingAttack.next = now + 1.5f;
+	holsterEmpiresGrenadeIfHeld(reason != nullptr ? reason : "abort");
 }
 
 void CBotEmpires::armEmpiresRocket(edict_t* target, edict_t* launcher, int ammoType, const QAngle& aim, int health,
@@ -2750,7 +3115,8 @@ bool CBotEmpires::handleEmpiresGrenadeVehicle()
 	takeEmpiresMovement("vehicle-grenade");
 	if (m_navGoal.active)
 		endEmpiresNavmeshGoal("drop", "vehicle-grenade", 0.0f);
-	// Walk up with the grenade out (mode 3), throw inside the class distance (mode 1).
+	// TODO 67: Approach with primary weapon (mode 3) and only draw sticky/stun within
+	// kVehicleGrenadeDrawDist (340 HU), throwing inside class distance (mode 1).
 	m_buildingAttack.target = best;
 	m_buildingAttack.mode = 3;
 	m_buildingAttack.until = now + 8.0f;
@@ -2759,7 +3125,8 @@ bool CBotEmpires::handleEmpiresGrenadeVehicle()
 	m_grenadeVehicle.active = true;
 	m_grenadeVehicle.progressAt = now;
 	m_grenadeVehicle.progressDist = bestDist;
-	selectWeaponName(grenade);
+	if (EmpiresSkirmishLogic::ShouldDrawVehicleGrenadeAtDistance(bestDist))
+		selectWeaponName(grenade);
 	RCBOT_DIAG("[RCBOT2] vehicle-grenade start userid=%d scout=%d target=%d dist=%.0f ammo=%d order=%d\n",
 		engine->GetPlayerUserId(m_pEdict), scout ? 1 : 0, engine->IndexOfEdict(best), bestDist, getAmmo(ammoType),
 		m_commanderMove.stuck ? 1 : 0);
@@ -2832,15 +3199,13 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 		const float dist = empiresNavGoalDistance2D(getOrigin(), targetCenter);
 		if (m_buildingAttack.mode == 3)
 		{
-			// Scout closing in on an enemy vehicle with the stun grenade out; a sticky arc from 420
-			// rarely touched a moving vehicle (user 21.11.).
+			// Scout/rifleman closing in on an enemy vehicle; draw the sticky/stun grenade only once
+			// within kVehicleGrenadeDrawDist (340 HU) so the approach stays combat-ready (TODO 67).
 			if (dist > kScoutStunGiveUp || ScoutStunTargetTooFast(target, dist))
 			{
 				RCBOT_DIAG("[RCBOT2] scout-stun lost userid=%d target=%d dist=%.0f\n", userId,
 					engine->IndexOfEdict(target), dist);
-				m_buildingAttack.target = nullptr;
-				m_buildingAttack.mode = 0;
-				m_buildingAttack.until = 0.0f;
+				abortEmpiresBuildingAction("lost");
 				m_buildingAttack.next = now + 3.0f;
 				return false;
 			}
@@ -2849,8 +3214,35 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 			int closingClass = -1;
 			bool closingDesired = false, closingKnown = false;
 			const char* closingProp = nullptr;
-			const float throwDist = readEmpiresClass(m_pEdict, closingClass, closingDesired, closingKnown, closingProp) &&
-				closingClass == EMP_CLASS_RIFLEMAN ? EmpiresSkirmishLogic::kRiflemanStickyThrowDist : kScoutStunThrow;
+			const bool closingIsRifleman = readEmpiresClass(m_pEdict, closingClass, closingDesired, closingKnown, closingProp) &&
+				closingClass == EMP_CLASS_RIFLEMAN;
+			const float throwDist = closingIsRifleman ? EmpiresSkirmishLogic::kRiflemanStickyThrowDist : kScoutStunThrow;
+			const auto selectStickyForApproach = [&]() {
+				const bool be = getTeam() == EMP_TEAM_BE;
+				const bool wantStun = !closingIsRifleman;
+				const char* wanted = wantStun ?
+					(be ? "weapon_emp_imp_sticky_stun_grenade" : "weapon_emp_nf_sticky_Stun_grenade") :
+					(be ? "weapon_emp_imp_sticky_grenade" : "weapon_emp_nf_sticky_grenade");
+				if (const CBaseHandle* weapons = CClassInterface::getWeaponList(m_pEdict))
+				{
+					for (int slot = 0; slot < MAX_WEAPONS; ++slot)
+					{
+						edict_t* w = EmpiresCarriedWeapon(weapons[slot]);
+						const char* wc = w != nullptr ? w->GetClassName() : nullptr;
+						if (wc == nullptr || std::strstr(wc, "sticky") == nullptr)
+							continue;
+						const bool isStun = std::strstr(wc, "stun") != nullptr || std::strstr(wc, "Stun") != nullptr;
+						if (isStun == wantStun)
+						{
+							wanted = wc;
+							break;
+						}
+					}
+				}
+				selectWeaponName(wanted);
+			};
+			if (EmpiresSkirmishLogic::ShouldDrawVehicleGrenadeAtDistance(dist))
+				selectStickyForApproach();
 			if (m_grenadeVehicle.active && dist > throwDist)
 			{
 				// The walk is a straight line: no progress for 1.5 s (wall, ledge, vehicle drives off) ends it.
@@ -2880,9 +3272,10 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 				return true;
 			}
 			stopMoving();
+			selectStickyForApproach();
 			m_buildingAttack.mode = 1;
 			m_buildingAttack.until = now + 3.0f;
-			m_buildingAttack.readyAt = now + 0.2f;
+			m_buildingAttack.readyAt = now + 0.25f;
 			m_buildingAttack.pressUntil = 0.0f;
 			m_buildingAttack.thrown = false;
 			RCBOT_DIAG("[RCBOT2] scout-stun armed userid=%d target=%d dist=%.0f\n", userId,
@@ -3085,7 +3478,10 @@ bool CBotEmpires::handleEmpiresBuildingAttack()
 			m_buildingAttack.next = now + (seismic ? 1.0f : 0.8f);
 			m_seismic.holdUntil = seismic ? now + 1.2f : 0.0f;
 			m_seismic.active = false;
-	m_seismic.running = false;
+			m_seismic.running = false;
+			m_grenadeVehicle.active = false;
+			if (!seismic)
+				holsterEmpiresGrenadeIfHeld("thrown");
 			return false;
 		}
 		if (m_buildingAttack.mode == 2)
@@ -4425,10 +4821,58 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 
 	EmpiresNavGoalCandidate defendFallback{ 0, Vector(0, 0, 0), 1.0e9f, "emp_cap_point" };
 
+	const int selfClientForBoard = engine->IndexOfEdict(m_pEdict);
+	const EmpiresTeamDirector::Board* roamBoard = EmpiresTeamDirectorBoard(team);
+	const int myBoardFlank = (roamBoard != nullptr && roamBoard->flanks &&
+		selfClientForBoard > 0 && selfClientForBoard < EmpiresTeamDirector::kMaxClients)
+		? roamBoard->flank[selfClientForBoard] : EmpiresTeamDirector::FLANK_NONE;
+	const EmpiresTeamDirector::Goal* myDirectorGoal = roamBoard != nullptr
+		? EmpiresTeamDirector::GoalForRoam(*roamBoard, selfClientForBoard) : nullptr;
+	int roamOwnClassId = -1;
+	bool roamOwnClassDesired = false, roamOwnClassDesiredKnown = false;
+	const char* roamOwnClassProp = nullptr;
+	const bool roamIsEngineer = readEmpiresClass(m_pEdict, roamOwnClassId, roamOwnClassDesired,
+		roamOwnClassDesiredKnown, roamOwnClassProp) && roamOwnClassId == EMP_CLASS_ENGINEER;
+	Vector roamHomePos = vec3_origin;
+	Vector roamEnemyPos = vec3_origin;
+	bool roamFlankGeomKnown = false;
+	if (roamBoard != nullptr && roamBoard->base.valid())
+	{
+		roamHomePos = Vector(roamBoard->base.pos[0], roamBoard->base.pos[1], roamBoard->base.pos[2]);
+		bool enemyLive = false;
+		if (EmpiresTeamIntelEnemyBase(team, roamEnemyPos, enemyLive))
+		{
+			roamFlankGeomKnown = true;
+		}
+		else
+		{
+			const char* enemyCvCls = team == EMP_TEAM_NF ? "emp_imp_commander" : "emp_nf_commander";
+			for (int ci = gpGlobals->maxClients + 1; ci < gpGlobals->maxEntities; ++ci)
+			{
+				edict_t* ce = INDEXENT(ci);
+				if (ce != nullptr && !ce->IsFree() && ce->GetClassName() != nullptr &&
+					std::strcmp(ce->GetClassName(), enemyCvCls) == 0)
+				{
+					roamEnemyPos = CBotGlobals::entityOrigin(ce);
+					roamFlankGeomKnown = true;
+					break;
+				}
+			}
+		}
+	}
+	auto roamFlankOf = [&](const Vector& pt) -> int {
+		if (!roamFlankGeomKnown || roamBoard == nullptr)
+			return EmpiresTeamDirector::FLANK_NONE;
+		const float h[3] = { roamHomePos.x, roamHomePos.y, roamHomePos.z };
+		const float en[3] = { roamEnemyPos.x, roamEnemyPos.y, roamEnemyPos.z };
+		const float q[3] = { pt.x, pt.y, pt.z };
+		return EmpiresTeamDirector::FlankSideOfWithBounds(h, en, q, roamBoard->laneBounds);
+	};
+
 	// 0. Defend: own points the enemy may take right now (linear maps open only the
-	// front point; as_escort NF holds 1-5 and must keep BE off 5). The share of
-	// defenders follows the share of points the team owns, by bot rank, so an
-	// attacker team (owns little) keeps attacking.
+	// front point; as_escort NF holds 1-5 and must keep BE off 5). Playtest 10.12.:
+	// cap passive defend share and respect active Team Director squad assignments so a
+	// 1-flag map (owned/total == 1.0) never pulls every squad & engineer across the map.
 	{
 		int owned = 0;
 		int total = 0;
@@ -4472,38 +4916,61 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 				++teamRank;
 			++teamSize;
 		}
-		// Alarm: the enemy is taking one of our points, everybody goes to the flag.
-		if (!attacked.empty())
+		std::vector<EmpiresNavGoalCandidate> eligibleAttacked;
+		for (const EmpiresNavGoalCandidate& a : attacked)
 		{
-			tiers[NAVGOAL_DEFEND] = attacked;
-			RCBOT_DIAG("[RCBOT2] goal-roam defend-alarm userid=%d team=%d entity=%d\n", userId, team,
-				attacked.front().entity);
+			const bool hasOtherDirGoal = myDirectorGoal != nullptr && myDirectorGoal->valid() &&
+				myDirectorGoal->entity != a.entity;
+			const bool sameFlank = myBoardFlank == EmpiresTeamDirector::FLANK_NONE ||
+				roamFlankOf(a.origin) == myBoardFlank;
+			if (EmpiresGoalRoam::ShouldBotDefendOwnedFlag(
+				true, roamIsEngineer, hasOtherDirGoal, sameFlank, a.distance,
+				owned, total, teamRank, teamSize))
+			{
+				eligibleAttacked.push_back(a);
+			}
 		}
-		else if (!threatened.empty() && total > 0 && teamSize > 0 &&
-			(teamRank + 0.5f) / teamSize < static_cast<float>(owned) / total)
+		if (!eligibleAttacked.empty())
+		{
+			tiers[NAVGOAL_DEFEND] = eligibleAttacked;
+			RCBOT_DIAG("[RCBOT2] goal-roam defend-alarm userid=%d team=%d entity=%d\n", userId, team,
+				eligibleAttacked.front().entity);
+		}
+		else if (!threatened.empty() && total > 0 && teamSize > 0)
 		{
 			std::sort(threatened.begin(), threatened.end(),
 				[](const EmpiresNavGoalCandidate& a, const EmpiresNavGoalCandidate& b)
 				{ return a.distance < b.distance; });
-			EmpiresNavGoalCandidate guard = threatened.front();
-			// A Grenadier with mines left first goes to the flag itself to lay them.
-			int classId = -1;
-			bool classDesired = false;
-			bool classDesiredKnown = false;
-			const char* classProperty = nullptr;
-			const bool grenadier = readEmpiresClass(m_pEdict, classId, classDesired, classDesiredKnown,
-				classProperty) && classId == EMP_CLASS_GRENADIER;
-			const bool layMines = grenadier && countOwnEmpiresMines() < 8 && now >= m_navGoal.defendMineNext;
-			Vector spot;
-			if (!layMines && pickEmpiresDefendSpot(guard.origin, (m_navGoal.picks + teamRank) % 2 == 0, spot))
+			const EmpiresNavGoalCandidate& nearestThreat = threatened.front();
+			const bool hasOtherDirGoal = myDirectorGoal != nullptr && myDirectorGoal->valid() &&
+				myDirectorGoal->entity != nearestThreat.entity;
+			const bool sameFlank = myBoardFlank == EmpiresTeamDirector::FLANK_NONE ||
+				roamFlankOf(nearestThreat.origin) == myBoardFlank;
+			if (EmpiresGoalRoam::ShouldBotDefendOwnedFlag(
+				false, roamIsEngineer, hasOtherDirGoal, sameFlank, nearestThreat.distance,
+				owned, total, teamRank, teamSize))
 			{
-				RCBOT_DIAG("[RCBOT2] goal-roam defend-spot userid=%d entity=%d flag=(%.0f %.0f %.0f) spot=(%.0f %.0f %.0f) dist=%.0f dz=%.0f\n",
-					userId, guard.entity, guard.origin.x, guard.origin.y, guard.origin.z, spot.x, spot.y, spot.z,
-					(spot - guard.origin).Length2D(), spot.z - guard.origin.z);
-				guard.origin = spot;
-				guard.distance = empiresNavGoalDistance2D(origin, spot);
+				EmpiresNavGoalCandidate guard = nearestThreat;
+				// A Grenadier with mines left first goes to the flag itself to lay them.
+				const bool grenadier = roamOwnClassId == EMP_CLASS_GRENADIER;
+				const bool layMines = grenadier && countOwnEmpiresMines() < 8 && now >= m_navGoal.defendMineNext;
+				Vector spot;
+				if (!layMines && pickEmpiresDefendSpot(guard.origin, (m_navGoal.picks + teamRank) % 2 == 0, spot))
+				{
+					RCBOT_DIAG("[RCBOT2] goal-roam defend-spot userid=%d entity=%d flag=(%.0f %.0f %.0f) spot=(%.0f %.0f %.0f) dist=%.0f dz=%.0f\n",
+						userId, guard.entity, guard.origin.x, guard.origin.y, guard.origin.z, spot.x, spot.y, spot.z,
+						(spot - guard.origin).Length2D(), spot.z - guard.origin.z);
+					guard.origin = spot;
+					guard.distance = empiresNavGoalDistance2D(origin, spot);
+				}
+				tiers[NAVGOAL_DEFEND].push_back(guard);
 			}
-			tiers[NAVGOAL_DEFEND].push_back(guard);
+			else
+			{
+				for (const EmpiresNavGoalCandidate& candidate : threatened)
+					if (candidate.distance < defendFallback.distance)
+						defendFallback = candidate;
+			}
 		}
 		else
 		{
@@ -4513,8 +4980,18 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 		}
 	}
 
-	// Team director (TODO 5.8): a defender walks to the threatened own building on a base alert, also
-	// without a bot commander's order.
+	// Team director (TODO 5.8 / TODO 71): a defender walks to the threatened own building on a base alert,
+	// also without a bot commander's order — unless the bot is already standing directly at/in an uncaptured
+	// enemy/neutral flag (< 500 HU) and the alert is only a distant refinery (not BASE_SIEGE).
+	bool nearUncapturedCaptureFlag = false;
+	for (const EmpiresNavGoalCandidate& cap : tiers[NAVGOAL_CAPTURE])
+	{
+		if (cap.distance < EmpiresGoalRoam::kFlagCaptureAlertProtectDist)
+		{
+			nearUncapturedCaptureFlag = true;
+			break;
+		}
+	}
 	if (const EmpiresTeamDirector::Board* board = EmpiresTeamDirectorBoard(team))
 	{
 		const int client = engine->IndexOfEdict(m_pEdict);
@@ -4522,30 +4999,58 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 			client < EmpiresTeamDirector::kMaxClients && board->role[client] == EmpiresTeamDirector::ROLE_DEFENSE)
 		{
 			const Vector spot(board->alert.pos[0], board->alert.pos[1], board->alert.pos[2]);
+			const float alertDist = empiresNavGoalDistance2D(origin, spot);
+			const bool alertIsRefinery = board->alert.kind != nullptr &&
+				std::strcmp(board->alert.kind, "refinery") == 0;
+			const bool protectFlag = EmpiresGoalRoam::ShouldProtectFlagCapturerFromAlert(
+				nearUncapturedCaptureFlag, board->baseSiege, alertIsRefinery, alertDist);
 			// The goal tick drops a goal whose entity class differs from the stored one: real class name.
 			edict_t* alertEdict = board->alert.entity > 0 ? INDEXENT(board->alert.entity) : nullptr;
 			const char* alertClass = alertEdict != nullptr && !alertEdict->IsFree() ? alertEdict->GetClassName() : nullptr;
 			// A base alert the bot just failed to reach (no-path / route-ended / timeout set an avoid
 			// window) is not re-picked every 0.1 s: the bot takes another goal until the window ends.
-			if (alertClass != nullptr && rcbot_empires_goal_alert_respect_avoid.GetBool() &&
+			if (protectFlag)
+			{
+				// Keep capturing the adjacent enemy/neutral flag instead of abandoning it for a distant refinery.
+			}
+			else if (alertClass != nullptr && rcbot_empires_goal_alert_respect_avoid.GetBool() &&
 				avoided(board->alert.entity))
 			{
 				if (m_navGoal.alertSkipEntity != board->alert.entity)
 				{
 					m_navGoal.alertSkipEntity = board->alert.entity;
 					RCBOT_DIAG("[RCBOT2] stall-escalate who=goal-roam stage=2 reason=base-alert-unreachable userid=%d entity=%d kind=%s dist=%.0f\n",
-						userId, board->alert.entity, board->alert.kind, empiresNavGoalDistance2D(origin, spot));
+						userId, board->alert.entity, board->alert.kind, alertDist);
 				}
 			}
-			else if (alertClass != nullptr && empiresNavGoalDistance2D(origin, spot) > 600.0f)
+			else if (alertClass != nullptr && alertDist > 600.0f)
 			{
 				m_navGoal.alertSkipEntity = 0;
 				tiers[NAVGOAL_DEFEND].clear();
-				tiers[NAVGOAL_DEFEND].push_back({ board->alert.entity, spot, empiresNavGoalDistance2D(origin, spot),
+				tiers[NAVGOAL_DEFEND].push_back({ board->alert.entity, spot, alertDist,
 					alertClass });
 				RCBOT_DIAG("[RCBOT2] goal-roam base-alert userid=%d team=%d entity=%d kind=%s reason=%s dist=%.0f\n",
 					userId, team, board->alert.entity, board->alert.kind, board->alertReason,
-					empiresNavGoalDistance2D(origin, spot));
+					alertDist);
+			}
+		}
+		// TODO 63: Squad members and lane engineers run to defend/repair their lane's damaged (< 50% HP) finished building.
+		else if (const EmpiresTeamDirector::Goal* ld = EmpiresTeamDirector::LaneBuildingDefendGoal(*board, client))
+		{
+			const Vector spot(ld->pos[0], ld->pos[1], ld->pos[2]);
+			const float ldDist = empiresNavGoalDistance2D(origin, spot);
+			const bool ldIsRefinery = ld->kind != nullptr && std::strcmp(ld->kind, "refinery") == 0;
+			const bool protectFlag = EmpiresGoalRoam::ShouldProtectFlagCapturerFromAlert(
+				nearUncapturedCaptureFlag, board->baseSiege, ldIsRefinery, ldDist);
+			edict_t* ldEdict = ld->entity > 0 ? INDEXENT(ld->entity) : nullptr;
+			const char* ldClass = ldEdict != nullptr && !ldEdict->IsFree() ? ldEdict->GetClassName() : nullptr;
+			if (!protectFlag && ldClass != nullptr && !avoided(ld->entity) && ldDist > 450.0f)
+			{
+				tiers[NAVGOAL_DEFEND].clear();
+				tiers[NAVGOAL_DEFEND].push_back({ ld->entity, spot, ldDist, ldClass });
+				RCBOT_DIAG("[RCBOT2] goal-roam lane-defend-building userid=%d team=%d lane=%s entity=%d kind=%s dist=%.0f\n",
+					userId, team, EmpiresTeamDirector::FlankName(board->flank[client]), ld->entity, ld->kind,
+					ldDist);
 			}
 		}
 	}
@@ -4612,6 +5117,21 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 		Vector goal = CBotGlobals::entityOrigin(pEdict);
 		if (type == NAVGOAL_REPAIR)
 		{
+			// Playtest 10.12.: Keep lane-assigned squad engineers near their own sector/flank
+			// instead of hiking 14,000 HU across the map to repair a distant opposite-flank turret.
+			if (myBoardFlank != EmpiresTeamDirector::FLANK_NONE)
+			{
+				const bool isMainCore = std::strstr(className, "barracks") != nullptr ||
+					std::strstr(className, "vehiclefactory") != nullptr ||
+					std::strstr(className, "radar") != nullptr;
+				const float bDistFromBot = empiresNavGoalDistance2D(origin, goal);
+				const float bDistFromCv = roamFlankGeomKnown ? empiresNavGoalDistance2D(roamHomePos, goal) : 1.0e9f;
+				const float eDistFromCv = roamFlankGeomKnown ? empiresNavGoalDistance2D(roamHomePos, origin) : 1.0e9f;
+				if (!EmpiresGoalRoam::ShouldEngineerRoamRepairBuilding(
+					true, myBoardFlank, roamFlankOf(goal), bDistFromBot,
+					isMainCore, bDistFromCv, eDistFromCv))
+					continue;
+			}
 			// The kit reaches 100: stand right at the building, on its floor, on the
 			// side facing us (as_escort turret 292: routes to its origin ended one
 			// storey up, 300-430 away).
@@ -4749,14 +5269,49 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 
 	const int selfIndex = engine->IndexOfEdict(m_pEdict);
 
+	// TODO 72 (Wave 2): Resume the objective that was briefly interrupted by hurt-cover/revive/heal
+	// instead of rotating picks to another target on every tactical interruption.
+	bool resumePicked = false;
+	int resumeTier = -1;
+	EmpiresNavGoalCandidate resumeChoice{};
+	if (m_navGoal.resumeEntity > 0 && m_navGoal.resumeType >= 0 && m_navGoal.resumeType < NAVGOAL_TYPES)
+	{
+		const EmpiresTeamDirector::Board* rBoard = EmpiresTeamDirectorBoard(team);
+		const bool urgentOverride = (rBoard != nullptr && (rBoard->baseSiege || rBoard->allDefend)) ||
+			(!tiers[NAVGOAL_DEFEND].empty() && m_navGoal.resumeType != NAVGOAL_DEFEND) ||
+			(!tiers[NAVGOAL_REPAIR].empty() && m_navGoal.resumeType != NAVGOAL_REPAIR);
+		const EmpiresNavGoalCandidate* foundResume = nullptr;
+		for (const EmpiresNavGoalCandidate& cand : tiers[m_navGoal.resumeType])
+		{
+			if (cand.entity == m_navGoal.resumeEntity)
+			{
+				foundResume = &cand;
+				break;
+			}
+		}
+		if (EmpiresGoalRoam::ShouldResumeInterruptedGoal(
+			m_navGoal.resumeEntity, m_navGoal.resumeType, now, m_navGoal.resumeUntil,
+			foundResume != nullptr, urgentOverride))
+		{
+			resumePicked = true;
+			resumeTier = m_navGoal.resumeType;
+			resumeChoice = *foundResume;
+			RCBOT_DIAG("[RCBOT2] goal-roam resume userid=%d team=%d type=%s entity=%d dist=%.0f\n",
+				userId, team, empiresNavGoalTypeName(resumeTier), resumeChoice.entity, resumeChoice.distance);
+		}
+		m_navGoal.resumeEntity = -1;
+		m_navGoal.resumeType = -1;
+		m_navGoal.resumeUntil = 0.0f;
+	}
+
 	// Team director flank/objective priority: when no commander order is active and no urgent
 	// repair or defend target exists, follow the Team Director's assigned flank goal directly
 	// so squads split onto separate nearest resource/flag targets from second 1 instead of
 	// piling onto a single capture point while waiting for commander orders.
-	bool directorPicked = false;
-	int directorTier = -1;
-	EmpiresNavGoalCandidate directorChoice{};
-	if (m_commanderMove.orderType == 0 && !hasActiveHumanCommanderOrder() &&
+	bool directorPicked = resumePicked;
+	int directorTier = resumePicked ? resumeTier : -1;
+	EmpiresNavGoalCandidate directorChoice = resumeChoice;
+	if (!resumePicked && m_commanderMove.orderType == 0 && !hasActiveHumanCommanderOrder() &&
 		tiers[NAVGOAL_REPAIR].empty() && tiers[NAVGOAL_DEFEND].empty())
 	{
 		if (const EmpiresTeamDirector::Board* board = EmpiresTeamDirectorBoard(team))
@@ -4791,6 +5346,42 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 						empiresNavGoalTypeName(directorTier), directorChoice.entity, directorChoice.distance);
 				}
 			}
+		}
+	}
+
+	// Playtest 10.12.: When a lane-assigned bot's exact director goal is temporarily unavailable
+	// (e.g. blocked by turret-threat or avoid cooldown), keep the fallback on its OWN flank (or
+	// near its director goal) instead of jumping 11,800 HU across the map to another lane's flag.
+	if (!directorPicked && myBoardFlank != EmpiresTeamDirector::FLANK_NONE &&
+		tiers[NAVGOAL_REPAIR].empty() && tiers[NAVGOAL_DEFEND].empty() &&
+		m_commanderMove.orderType == 0 && !hasActiveHumanCommanderOrder())
+	{
+		static const int kFlankFallbackTiers[] = {
+			NAVGOAL_CAPTURE, NAVGOAL_BUILDING, NAVGOAL_RESOURCE, NAVGOAL_COMMANDER
+		};
+		const bool hasDirSpot = myDirectorGoal != nullptr && myDirectorGoal->valid();
+		const Vector dirSpot = hasDirSpot
+			? Vector(myDirectorGoal->pos[0], myDirectorGoal->pos[1], myDirectorGoal->pos[2])
+			: vec3_origin;
+		float bestFlankDist = 1.0e9f;
+		for (const int t : kFlankFallbackTiers)
+		{
+			for (const EmpiresNavGoalCandidate& cand : tiers[t])
+			{
+				const bool sameFlank = roamFlankOf(cand.origin) == myBoardFlank;
+				const bool nearDir = hasDirSpot && empiresNavGoalDistance2D(cand.origin, dirSpot) <= 3500.0f;
+				if (!sameFlank && !nearDir)
+					continue;
+				if (!directorPicked || cand.distance < bestFlankDist)
+				{
+					directorPicked = true;
+					directorTier = t;
+					directorChoice = cand;
+					bestFlankDist = cand.distance;
+				}
+			}
+			if (directorPicked)
+				break;
 		}
 	}
 
@@ -5320,8 +5911,12 @@ void EmpiresReleaseDoorButtonClaim(int userId)
 
 void EmpiresObjectiveLevelReset()
 {
-	for (TeamTurretThreat& t : s_teamTurretThreat)
-		t = TeamTurretThreat();
+	for (int t = 0; t < 4; ++t)
+	{
+		for (int i = 0; i < EmpiresThreatMap::kMaxTeamTurretThreats; ++i)
+			s_teamTurretThreats[t][i] = EmpiresThreatMap::TurretThreatEntry();
+		RCBotNavMesh::SetTeamDangerCircles(t, nullptr, nullptr, 0);
+	}
 	for (EmpiresTankSpot::HumanSpottedVehicleTable& st : s_humanSpottedVehicles)
 		st.Clear();
 	s_doorButtonClaims.clear();

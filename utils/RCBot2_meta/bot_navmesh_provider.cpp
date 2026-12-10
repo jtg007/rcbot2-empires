@@ -80,6 +80,9 @@ struct LipEscape
 	RCBotNavStuckBlock::NoPathTrap noPath;
 	bool trapRespawn = false; // set while planning (inside botThink), carried out in Frame()
 	Vector trapOrigin = vec3_origin;
+	Vector steepOrigin = vec3_origin; // TODO 54: ramp/curb steep-block repeat tracker
+	int steepCount = 0;
+	float steepLastAt = -1000.0f;
 };
 LipEscape s_lipEscape[RCBOT_MAXPLAYERS];
 
@@ -1120,6 +1123,8 @@ void Frame()
 				Vector wallNormal = vec3_origin;
 				bool steepLow = false;
 				Vector steepAt(0, 0, 0);
+				Vector steepNormal(0, 0, 0);
+				bool rampFloorHit = false;
 				// Feet blocked by a building, hip height free (crossroads NF repair pad (892 -12150):
 				// both engineers stood on its south lip at y -12597 with on_ground=0 until the ammo
 				// call timed out, runs 20261127-134610/-134849).
@@ -1162,16 +1167,26 @@ void Frame()
 							Vector(-16, -16, 0), Vector(16, 16, 72));
 						trace_t hit;
 						enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &skip, &hit);
-						const bool worldHit = !hit.startsolid && hit.fraction < 1.0f && hit.m_pEnt != nullptr &&
+						const bool rawWorldHit = !hit.startsolid && hit.fraction < 1.0f && hit.m_pEnt != nullptr &&
 							servergameents != nullptr &&
 							engine->IndexOfEdict(servergameents->BaseEntityToEdict(hit.m_pEnt)) == 0;
+						// TODO 54: Horizontal stuck-trace sweeping into an ascending walkable ramp
+						// (normal.z >= 0.70, Source sv_walkable_normal) is walkable ground, not a wall.
+						const bool walkableRampHit = rawWorldHit &&
+							RCBotNavStuckBlock::IsWalkableRampSurface(hit.plane.normal.z);
+						if (walkableRampHit)
+							rampFloorHit = true;
+						const bool worldHit = rawWorldHit && !walkableRampHit;
 						if (worldHit)
 							worldBlocked = true;
 						// Low face too steep to stand on (TODO 8.1a): blocked at the feet, free 20 higher.
 						if (lift == 2.0f)
 						{
-							steepLow = worldHit && hit.plane.normal.z > 0.05f && hit.plane.normal.z < 0.7f;
+							steepLow = worldHit && hit.plane.normal.z > 0.05f &&
+								hit.plane.normal.z < RCBotNavStuckBlock::kWalkableSlopeNormalZ;
 							steepAt = hit.endpos;
+							if (steepLow)
+								steepNormal = Vector(hit.plane.normal.x, hit.plane.normal.y, 0.0f);
 						}
 						else if (steepLow && (hit.startsolid || hit.fraction < 1.0f))
 							steepLow = false;
@@ -1340,9 +1355,42 @@ void Frame()
 						hardPhysicalBlock = true;
 					}
 				}
+				// TODO 54: Check whether a living teammate is jostling right beside us (< 72 HU)
+				// or whether this segment climbs/descends a walkable ramp incline, so temporary
+				// ally crowding or a ramp curb scrape never permanently seals the ramp for the match.
+				bool allyConflictNear = false;
+				if (engine != nullptr && gpGlobals != nullptr && bot->getEdict() != nullptr)
+				{
+					const int selfIdx = engine->IndexOfEdict(bot->getEdict());
+					const int selfTeam = CClassInterface::getTeam(bot->getEdict());
+					const float r2 = RCBotNavStuckBlock::kRampAllyConflictRadius *
+						RCBotNavStuckBlock::kRampAllyConflictRadius;
+					for (int pi = 1; pi <= gpGlobals->maxClients; ++pi)
+					{
+						if (pi == selfIdx)
+							continue;
+						edict_t* pe = engine->PEntityOfEntIndex(pi);
+						if (pe == nullptr || pe->IsFree() || !CBotGlobals::entityIsAlive(pe) ||
+							CClassInterface::getTeam(pe) != selfTeam)
+							continue;
+						const Vector po = CBotGlobals::entityOrigin(pe);
+						const float dx = po.x - here.x;
+						const float dy = po.y - here.y;
+						if (dx * dx + dy * dy <= r2 && std::fabs(po.z - here.z) <= 64.0f)
+						{
+							allyConflictNear = true;
+							break;
+						}
+					}
+				}
+				const bool onRampIncline = rampFloorHit ||
+					RCBotNavStuckBlock::IsWalkableRampIncline(here.z, target.z, targetDist2D);
 				// The mesh links this step through geometry: forbid the link so the
 				// retry plans around it (crossroads (3054 -6393), (-217 -9552)).
-				const float blockSeconds = worldBlocked ? 0.0f : 60.0f;
+				// On ramps or during ally crowding use a bounded 30 s cooldown instead of permanent.
+				const float blockSeconds = worldBlocked
+					? ((onRampIncline || allyConflictNear) ? RCBotNavStuckBlock::kRampSteepBlockSeconds : 0.0f)
+					: 60.0f;
 				if (doorBlocked && !worldBlocked)
 				{
 					worldBlocked = true;
@@ -1445,19 +1493,55 @@ void Frame()
 				// (29 stucks in 4 runs). Forbid every link through the spot at once.
 				if (steepLow)
 				{
-					// 32 around the hit; 96 along the face blocked too much (crossroads: 7 bridge stucks
-					// and 17/30 plan failures in 6 runs against 5 and 0 with 32).
-					// Keep infantry-only so a <20 HU pedestrian curb never permanently seals a wide vehicle gate
-					// (Crossroads stress24 20261206-192826: infantry steep-block at (3734 -4953) shut NF East Gate),
-					// and preserve the bot's exact standing area + last open exits so steep-block never creates
-					// a permanent 0-exit island that forces immediate count=1 last-exit-respawn (145403).
-					const Vector pad(32.0f, 32.0f, 0.0f);
-					const int exactSteepArea = RCBotNavMesh::GetAreaIdAtPosition(here);
-					const int keepSteepArea = exactSteepArea > 0 ? exactSteepArea : RCBotNavMesh::GetNearestAreaId(here);
-					const int links = RCBotNavMesh::BlockEdgesThroughBox(steepAt - pad - Vector(0, 0, 24),
-						steepAt + pad + Vector(0, 0, 48), 0.0f, true, &here, keepSteepArea, true,
-						rcbot_empires_nav_keep_last_exit.GetBool());
-					RCBOT_DIAG("[RCBOT2] navmesh-steep-block at=(%.0f %.0f %.0f) links=%d\n", steepAt.x, steepAt.y, steepAt.z, links);
+					LipEscape& esc = s_lipEscape[slot];
+					const float nowSteep = engine != nullptr ? engine->Time() : 0.0f;
+					if (nowSteep >= esc.steepLastAt && nowSteep - esc.steepLastAt < 30.0f &&
+						(steepAt - esc.steepOrigin).Length2D() < RCBotNavStuckBlock::kLastExitSpotRadius)
+						++esc.steepCount;
+					else
+					{
+						esc.steepOrigin = steepAt;
+						esc.steepCount = 1;
+					}
+					esc.steepLastAt = nowSteep;
+
+					if (RCBotNavStuckBlock::ShouldSuppressSteepBlockForRampOrAlly(
+						allyConflictNear, onRampIncline, esc.steepCount))
+					{
+						if (!hardPhysicalBlock && !doorBlocked && !buildingBlocked)
+							worldBlocked = false;
+						if (rcbot_empires_nav_lip_escape.GetBool() && steepNormal.Length2D() > 0.25f)
+						{
+							Vector nudgeDir = steepNormal;
+							nudgeDir.NormalizeInPlace();
+							esc.to = here + nudgeDir * 48.0f;
+							esc.duck = false;
+							esc.until = nowSteep + 0.8f;
+						}
+						RCBOT_DIAG("[RCBOT2] navmesh-steep-skip reason=%s ramp=%d ally=%d hits=%d at=(%.0f %.0f %.0f)\n",
+							allyConflictNear ? "ally-conflict" : "ramp-first-hit",
+							onRampIncline ? 1 : 0, allyConflictNear ? 1 : 0, esc.steepCount,
+							steepAt.x, steepAt.y, steepAt.z);
+					}
+					else
+					{
+						// 32 around the hit; 96 along the face blocked too much (crossroads: 7 bridge stucks
+						// and 17/30 plan failures in 6 runs against 5 and 0 with 32).
+						// Keep infantry-only so a <20 HU pedestrian curb never permanently seals a wide vehicle gate
+						// (Crossroads stress24 20261206-192826: infantry steep-block at (3734 -4953) shut NF East Gate),
+						// and preserve the bot's exact standing area + last open exits so steep-block never creates
+						// a permanent 0-exit island that forces immediate count=1 last-exit-respawn (145403).
+						// TODO 54: Use bounded TTL on walkable ramp inclines so a ramp is never permanently sealed.
+						const float steepSec = RCBotNavStuckBlock::SteepBlockDurationSeconds(onRampIncline);
+						const Vector pad(32.0f, 32.0f, 0.0f);
+						const int exactSteepArea = RCBotNavMesh::GetAreaIdAtPosition(here);
+						const int keepSteepArea = exactSteepArea > 0 ? exactSteepArea : RCBotNavMesh::GetNearestAreaId(here);
+						const int links = RCBotNavMesh::BlockEdgesThroughBox(steepAt - pad - Vector(0, 0, 24),
+							steepAt + pad + Vector(0, 0, 48), steepSec, true, &here, keepSteepArea, true,
+							rcbot_empires_nav_keep_last_exit.GetBool());
+						RCBOT_DIAG("[RCBOT2] navmesh-steep-block at=(%.0f %.0f %.0f) links=%d ttl=%.0f ramp=%d\n",
+							steepAt.x, steepAt.y, steepAt.z, links, steepSec, onRampIncline ? 1 : 0);
+					}
 				}
 				if (worldBlocked)
 				{

@@ -130,10 +130,12 @@ void SetMapBrushUnbuiltBlocked(int entIndex, bool blocked);
 bool IsMapBrushUnbuiltBlocked(int entIndex);
 int ClearTimedBlocksInBox(const Vector &mins, const Vector &maxs);
 void NotifyMapBrushBuilt(edict_t *brush);
-// Team-only no-go circle (2D), e.g. a hostile turret's range: routes of that team's
-// bots never enter an area whose centre lies inside it (leaving it stays allowed).
-// radius <= 0 clears it. Cleared with the map.
+// Team-only no-go circles (2D), e.g. hostile MG turret ranges: routes of that team's
+// bots strongly avoid entering an area whose centre lies inside any active circle
+// (leaving stays allowed). radius <= 0 / count == 0 clears them. Cleared with the map.
+constexpr int kMaxTeamDangerCircles = 4;
 void SetTeamDangerCircle(int team, const Vector &center, float radius);
+void SetTeamDangerCircles(int team, const Vector *centers, const float *radii, int count);
 // Team hot zones (TODO 8.1, team director): soft cost, entering costs kHotZoneEnter and every unit inside
 // kHotZoneFactor more, so routes detour or cross on the shortest way. count 0 clears. Cleared with the map.
 constexpr int kMaxTeamHotZones = 4;
@@ -177,6 +179,10 @@ int BlockVehicleEdgeAt(const Vector &position, const std::vector<unsigned int> &
 bool HasBlockedVehicleEdgeOnAreas(const std::vector<unsigned int> &areaIds, float requiredHeight = 0.0f);
 // Composite 64-bit world obstacle/gate/clip/block epoch for vehicle pad-skip & replan invalidation.
 std::uint64_t VehicleNavWorldEpoch();
+// Wave 4A (TODO 76): true when spot sits inside tree/foliage clutter or too close to a solid tree trunk.
+bool IsVehicleParkSpotClutteredByTrees(const Vector& spot, float vehicleWidth);
+// Wave 4B: static precomputed vehicle clearance (0..450 HU) at the nav area nearest point (450 if unknown).
+float VehicleClearanceAt(const Vector& point, float maxZDiff = 140.0f);
 
 struct GroundSample
 {

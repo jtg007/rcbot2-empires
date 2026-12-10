@@ -456,10 +456,15 @@ constexpr float kTacticalReloadQuietSec = 2.5f;
 constexpr float kTacticalReloadThreshold = 0.60f; // user 27.11.: 40 % fired almost never
 constexpr int kTacticalReloadMaxStalls = 2;
 constexpr float kTacticalReloadStallCooldown = 30.0f;
-constexpr float kCombatFireFallbackSec = 0.35f;
+constexpr float kCombatFireFallbackSec = 0.28f;
+constexpr float kMidRangeBurstDist = 350.0f;
 constexpr float kLongRangeBurstDist = 750.0f;
 constexpr float kBurstFireSec = 0.55f;
 constexpr float kBurstPauseSec = 0.18f;
+constexpr float kMidBurstFireSec = 0.42f;
+constexpr float kMidBurstPauseSec = 0.18f;
+constexpr float kLongBurstFireSec = 0.30f;
+constexpr float kLongBurstPauseSec = 0.22f;
 
 // Guards against repeating tactical-reload forever when a weapon ignores IN_RELOAD (canyon 20261128-222418:
 // nf_smg3 clip=4/14 repeated 13x in 39 s). Two attempts leaving clip1 unchanged pause this (weapon, clip1)
@@ -538,7 +543,7 @@ inline bool ShouldAllowCombatFire(float dist2D, float viewDotToEnemy, float enem
 		return viewDotToEnemy >= 0.80f;
 
 	const bool enemyFacingMe = enemyDotToMe >= 0.90f;
-	const float requiredDot = scoped ? 0.99f : (enemyFacingMe ? 0.92f : 0.985f);
+	const float requiredDot = scoped ? 0.99f : (enemyFacingMe ? 0.90f : 0.960f);
 	if (viewDotToEnemy >= requiredDot)
 		return true;
 	if (!scoped && offTargetElapsed >= kCombatFireFallbackSec && viewDotToEnemy >= 0.85f)
@@ -555,6 +560,29 @@ inline bool ShouldPauseForLongRangeBurst(float dist2D, bool automaticWeapon, boo
 	const float period = kBurstFireSec + kBurstPauseSec;
 	const float pos = std::fmod((std::max)(0.0f, cycleElapsedSec), period);
 	return pos >= kBurstFireSec;
+}
+
+// TODO 61: 3-zone spread-matched burst control aligned with Empires CEmpWeaponBase::GetWeaponSpread
+// (StandingSpreadIncrement vs StandingSpreadDecrement = 0.07..0.10/s):
+// - Close (< 350 HU): continuous full-auto spray (no stutter).
+// - Mid (350..750 HU): 0.42 s burst (~4-5 rifle rounds) + 0.18 s bloom-reset pause.
+// - Long (> 750 HU): 0.30 s burst (~2-3 rifle rounds; 0.38 s for lower-bloom HMGs) + 0.22 s reset.
+inline bool ShouldPauseForCombatBurst(float dist2D, bool automaticWeapon, bool scoped,
+	bool highBloomPerShot, float cycleElapsedSec)
+{
+	if (!automaticWeapon || scoped || dist2D <= kMidRangeBurstDist)
+		return false;
+	if (dist2D <= kLongRangeBurstDist)
+	{
+		const float fireSec = highBloomPerShot ? 0.36f : kMidBurstFireSec;
+		const float period = fireSec + kMidBurstPauseSec;
+		const float pos = std::fmod((std::max)(0.0f, cycleElapsedSec), period);
+		return pos >= fireSec;
+	}
+	const float fireSec = highBloomPerShot ? kLongBurstFireSec : 0.38f;
+	const float period = fireSec + kLongBurstPauseSec;
+	const float pos = std::fmod((std::max)(0.0f, cycleElapsedSec), period);
+	return pos >= fireSec;
 }
 
 } // namespace EmpiresLookLogic

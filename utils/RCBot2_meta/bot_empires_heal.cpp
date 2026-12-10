@@ -225,6 +225,7 @@ bool CBotEmpires::handleEmpiresHeal()
 		int mySquad = 0;
 		if (!readEmpiresEntityIntProperty(m_pEdict, "m_iSquad", mySquad) || mySquad < 0)
 			mySquad = 0;
+		const bool strictHumanOrder = hasActiveHumanCommanderOrder();
 		float bestScore = 1.0e9f;
 		for (int i = 1; i <= gpGlobals->maxClients && i <= MAX_PLAYERS; ++i)
 		{
@@ -241,6 +242,8 @@ bool CBotEmpires::handleEmpiresHeal()
 				(team == EMP_TEAM_NF || team == EMP_TEAM_BE) &&
 				s_humanMedicCall[team].callerUserId == targetUserId &&
 				now < s_humanMedicCall[team].until && EmpiresIsHuman(player);
+			if (strictHumanOrder && !medicCaller)
+				continue;
 			if (maxHealth <= 0 || (!medicCaller && (health >= maxHealth - 15 || health * 100 >= maxHealth * 85)) ||
 				(medicCaller && health >= maxHealth - 5))
 				continue;

@@ -4,6 +4,7 @@
 // reverse-engineering/notes/buildings.md. Coast 11v11 20261128-164103: BE squad A held its own refinery 475
 // unbuilt while the only builder walked 10,988 units from the base.
 #include "bot_empires.h"
+#include "bot_empires_commander_economy.h"
 #include "bot_empires_internal.h"
 #include "bot_empires_binary.h"
 #include "bot_empires_lawliet.h"
@@ -188,7 +189,11 @@ bool CBotEmpires::handleEmpiresUseBuild()
 			bool engineerNear = false;
 			for (const Vector& eng : engineers)
 				engineerNear = engineerNear || Dist2D(eng, at) < kUseBuildEngineerNear;
-			if (engineerNear)
+			const char* bCls = e->GetClassName();
+			const bool isBarracksOrVf = bCls != nullptr &&
+				(std::strstr(bCls, "barracks") != nullptr || std::strstr(bCls, "vehiclefactory") != nullptr);
+			if (engineerNear && !EmpiresCommanderEconomy::ShouldUseBuildAssistDespiteEngineer(
+				isBarracksOrVf, helpers[index], kUseBuildMaxHelpers, dist))
 				continue;
 			bestDist = dist;
 			building = e;

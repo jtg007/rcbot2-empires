@@ -316,6 +316,7 @@ def audit_run(run_dir, session_override=None, short_scenario=False, flow_path=No
         "retreat_timeouts": 0,
         "crate_skips": 0,
         "cv_lost": 0,
+        "target_cv_kills": 0,
         "navmesh_stuck": 0,
         "nav_detour_fail": 0,
         "skirmish_pause_order": 0,
@@ -408,7 +409,19 @@ def audit_run(run_dir, session_override=None, short_scenario=False, flow_path=No
         log_lines = fh.readlines()
 
     prev_was_sm_exc = False
+    teams_with_commander = set()
+    has_cv_attack_goal = False
+    cv_lost_events = []
     for line in log_lines:
+        if "[RCBOT2] commander-econ " in line:
+            tm_cmd = re.search(r"\bteam=(\d+)\b", line)
+            if tm_cmd:
+                teams_with_commander.add(tm_cmd.group(1))
+        elif "[RCBOT2] commander-cv " in line:
+            teams_with_commander.update(("2", "3"))
+        if ("[RCBOT2] vehicle goal " in line and " kind=cv " in line) or (
+                "lawliet end " in line and "reason=cv-destroyed" in line):
+            has_cv_attack_goal = True
         # Direct server.log safety & engine checks (also active when DEV_NO_RECORDER=1).
         if RE_CRASH.search(line):
             metrics["log_crashes"] += 1
@@ -455,7 +468,12 @@ def audit_run(run_dir, session_override=None, short_scenario=False, flow_path=No
         elif "vehicle crate-skip" in line:
             metrics["crate_skips"] += 1
         elif "event=cv-lost" in line:
-            metrics["cv_lost"] += 1
+            cv_tm = re.search(r"\bteam=(\d+)\b", line)
+            cv_wt = re.search(r"\bwater=(\d+)\b", line)
+            cv_lost_events.append((
+                cv_tm.group(1) if cv_tm else "?",
+                cv_wt.group(1) if cv_wt else "1",
+            ))
         elif "[RCBOT2] navmesh-stuck " in line:
             metrics["navmesh_stuck"] += 1
         elif "nav-detour-fail" in line:
@@ -649,6 +667,13 @@ def audit_run(run_dir, session_override=None, short_scenario=False, flow_path=No
                 if us >= 15000:
                     metrics["cpu_spikes_15ms"] += 1
 
+    for cv_team, cv_water in cv_lost_events:
+        if (short_scenario and cv_water == "0" and has_cv_attack_goal and
+                cv_team not in teams_with_commander):
+            metrics["target_cv_kills"] += 1
+        else:
+            metrics["cv_lost"] += 1
+
     secs = sorted(metrics["skirmish_secs"])
     metrics["skirmish_median_secs"] = round(secs[len(secs) // 2], 1) if secs else 0.0
     metrics.pop("skirmish_secs", None)
@@ -782,9 +807,14 @@ def audit_run(run_dir, session_override=None, short_scenario=False, flow_path=No
     check("vehicles", "no_armour_weapon",
           "FAIL" if metrics["no_armour_weapon"] > 0 else "PASS",
           f"{metrics['no_armour_weapon']} ticks aiming at armour without armour-damaging ammo")
+    cv_detail = (
+        f"give_ups={metrics['vehicle_give_ups']} cv_lost={metrics['cv_lost']}"
+        + (f" target_cv_kills={metrics['target_cv_kills']}" if metrics["target_cv_kills"] > 0 else "")
+        + f" stuck_reverses={metrics['vehicle_stuck_reverses']} bail_outs={metrics['vehicle_bail_outs']}"
+    )
     check("vehicles", "give_ups_and_cv_lost",
           "FAIL" if (metrics["cv_lost"] > 0 or metrics["vehicle_give_ups"] > 2) else ("WARN" if metrics["vehicle_give_ups"] > 0 else "PASS"),
-          f"give_ups={metrics['vehicle_give_ups']} cv_lost={metrics['cv_lost']} stuck_reverses={metrics['vehicle_stuck_reverses']} bail_outs={metrics['vehicle_bail_outs']}")
+          cv_detail)
     if snap_info.get("available") and snap_info["vehicle_active_ticks"] > 0:
         cpct = 100.0 * snap_info["vehicle_clump_ticks"] / snap_info["vehicle_active_ticks"]
         check("vehicles", "vehicle_clumping_<320HU",

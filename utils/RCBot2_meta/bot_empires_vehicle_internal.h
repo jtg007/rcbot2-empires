@@ -221,6 +221,7 @@ extern ConVar rcbot_empires_vehicle_path_precision;
 extern ConVar rcbot_empires_vehicle_maneuvers;
 extern ConVar rcbot_empires_vehicle_context_steer;
 extern ConVar rcbot_empires_vehicle_maneuver_budget;
+extern ConVar rcbot_empires_vehicle_arena_mode;
 
 constexpr float kPi = 3.14159265f;
 constexpr float kMaxMove = 368.0f;          // forwardmove/sidemove full scale (UpdateDriverControls)
@@ -498,6 +499,7 @@ const char* StageName(EmpiresVehicleStage stage);
 float NormalizeYaw(float yaw);
 float YawTo(const Vector& from, const Vector& to);
 Vector YawDir(float yaw);
+bool SampleVehicleTerrainZ(const Vector& p, float refZ, float maxRise, bool steepIsDrop, float& outGroundZ);
 bool GroundAt(const Vector& p, float refZ, float maxRise = 0.0f, bool steepIsDrop = false);
 void RefreshPushZones();
 bool SafeHeading(const Vector& origin, float yaw, float lookAhead);
@@ -558,7 +560,8 @@ void ClearBotVehicleAbandonIfMoved(edict_t* e, int idx, const Vector& pos);
 bool IsVehicleQuarantinedForAdoption(edict_t* e, int idx, int candidateUserId,
 	bool clearingOwnFactoryBay, float now);
 std::vector<Vector> FactoryRoute(edict_t* factory, const Vector& from);
-std::vector<Vector> RepairPadEntrances(edict_t* station, float z, char* why, size_t whySize);
+std::vector<Vector> RepairPadEntrances(edict_t* station, float z, char* why, size_t whySize,
+	Vector* outBayCenter = nullptr);
 edict_t* GameFactoryTraceHit(const Vector& at, bool* startSolid = nullptr, float* fraction = nullptr);
 edict_t* GameFactoryRoofHit(const Vector& at);
 bool StandingInFactory(edict_t* player, edict_t* factory);
@@ -576,6 +579,9 @@ bool EnemyCommanderOrigin(int enemyTeam, Vector& out);
 bool DebugBuildVehicles();
 Vector EntityCenter(edict_t* e);
 bool IsCommandVehicleEntity(const CBotEmpires* bot, const edict_t* e);
+bool EmpiresVehicleHasLivingOccupant(const CBotEmpires* bot, const edict_t* vehicle);
+bool IsFactoryBayBlockedByVehicle(const CBotEmpires* bot, edict_t* factory, int* outBlockerIndex = nullptr);
+EmpiresTeamEconomy::VehicleMapMode DetectEmpiresVehicleMapMode(const CBotEmpires* bot, int team);
 bool FindVehicleKitAimPoint(edict_t* self, edict_t* vehicle, const Vector& eye,
 	const Vector& preferredFace, const Vector& hullCenter, Vector& outAim, float* outHitDist = nullptr);
 bool FindVehicleRealSurfaceOnSide(edict_t* self, edict_t* vehicle, const Vector& fromOutside,

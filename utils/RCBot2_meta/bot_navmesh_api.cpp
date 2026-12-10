@@ -10,6 +10,8 @@
 #include "bot_empires_vehicle_clearance.h"
 #include "bot_empires_vehicle_context_steer.h"
 #include "bot_empires_vehicle_corridor.h"
+#include "bot_navmesh_spread.h"
+#include "bot_empires_vehicle_highway.h"
 #include "bot_empires_vehicle_quarantine.h"
 
 extern const EmpiresVehicleQuarantine::QuarantinedVehicleRegistry& EmpiresGetVehicleQuarantineRegistry();
@@ -114,7 +116,11 @@ RCBotNavPerf::DirectedMainReachability s_directedReach;
 RCBotNavPerf::DirectedMainReachability s_vehicleDirectedReach;
 bool s_vehicleClearanceValid = false;
 unsigned s_vehicleClearanceAreaCount = 0;
+std::size_t s_vehicleClearancePropCount = 0;
 std::vector<float> s_areaVehicleClearanceVec;
+std::vector<float> s_areaTerrainHighwayBaseVec;
+std::vector<std::uint8_t> s_areaOnRoadOverlayVec;
+bool s_mapHasRoadOverlayNetwork = false;
 std::set<std::pair<unsigned, unsigned>> s_loggedIslandSnaps;
 std::set<std::pair<unsigned, unsigned>> s_crouchJumpRescueEdges;
 
@@ -128,7 +134,11 @@ void ResetNavComponents()
 	s_vehicleDirectedReach = RCBotNavPerf::DirectedMainReachability{};
 	s_vehicleClearanceValid = false;
 	s_vehicleClearanceAreaCount = 0;
+	s_vehicleClearancePropCount = 0;
 	s_areaVehicleClearanceVec.clear();
+	s_areaTerrainHighwayBaseVec.clear();
+	s_areaOnRoadOverlayVec.clear();
+	s_mapHasRoadOverlayNetwork = false;
 	s_loggedIslandSnaps.clear();
 	s_crouchJumpRescueEdges.clear();
 }
@@ -1022,21 +1032,49 @@ int ObserverUserId(const CBot* bot);
 bool ObserverIsOnFoot(const CBot* bot);
 IHandleEntity* ObserverHandle(const CBot* bot);
 
-struct DangerCircle
+struct DangerCircles
 {
-	Vector center;
-	float radius = 0.0f;
+	Vector center[kMaxTeamDangerCircles];
+	float radius[kMaxTeamDangerCircles] = {};
+	int count = 0;
 };
-DangerCircle s_teamDanger[4];
+DangerCircles s_teamDanger[4];
 
-void SetTeamDangerCircle(const int team, const Vector &center, const float radius)
+void SetTeamDangerCircles(const int team, const Vector *centers, const float *radii, int count)
 {
 	if (team < 0 || team >= 4)
 		return;
-	const bool changed = s_teamDanger[team].radius != radius || s_teamDanger[team].center != center;
-	s_teamDanger[team] = { center, radius > 0.0f ? radius : 0.0f };
+	if (count < 0 || centers == nullptr || radii == nullptr)
+		count = 0;
+	if (count > kMaxTeamDangerCircles)
+		count = kMaxTeamDangerCircles;
+	DangerCircles next;
+	for (int i = 0; i < count; ++i)
+	{
+		if (radii[i] <= 0.0f)
+			continue;
+		next.center[next.count] = centers[i];
+		next.radius[next.count] = radii[i];
+		++next.count;
+	}
+	bool changed = next.count != s_teamDanger[team].count;
+	for (int i = 0; !changed && i < next.count; ++i)
+	{
+		if (next.radius[i] != s_teamDanger[team].radius[i] ||
+			next.center[i] != s_teamDanger[team].center[i])
+			changed = true;
+	}
+	s_teamDanger[team] = next;
 	if (changed)
 		++s_blockGeneration;
+}
+
+void SetTeamDangerCircle(const int team, const Vector &center, const float radius)
+{
+	if (radius > 0.0f)
+		SetTeamDangerCircles(team, &center, &radius, 1);
+	else
+		SetTeamDangerCircles(team, nullptr, nullptr, 0);
 }
 
 struct HotZones
@@ -1158,8 +1196,8 @@ void ClearBlockedEdges()
 	++s_blockGeneration;
 	++s_vehicleBlockGen;
 	ClearStaticAreaCaches();
-	for (DangerCircle &circle : s_teamDanger)
-		circle.radius = 0.0f;
+	for (DangerCircles &circles : s_teamDanger)
+		circles = DangerCircles();
 }
 
 const char *PathResultName(const PathResult result)
@@ -1627,7 +1665,8 @@ class LearnedNavMeshCost
 {
 public:
 	LearnedNavMeshCost(CBot* observer,
-		RCBotNavStuckBlock::ObservedEdgePolicy observedPolicy = RCBotNavStuckBlock::ObservedEdgePolicy::STRICT_BLOCK)
+		RCBotNavStuckBlock::ObservedEdgePolicy observedPolicy = RCBotNavStuckBlock::ObservedEdgePolicy::STRICT_BLOCK,
+		const RCBotNavSpread::InfantrySpreadContext* spread = nullptr)
 		: m_observer(observer),
 		  m_now(gpGlobals != nullptr ? gpGlobals->curtime : 0.0f),
 		  m_learningEnabled(eta_nav_learning.GetBool()),
@@ -1636,16 +1675,15 @@ public:
 		  m_hasTimed(!s_timedBlockedEdges.empty()),
 		  m_hasInfBlocked(!s_infantryBlockedEdges.empty()),
 		  m_hasObservedInfantry(!s_observedInfantryEdges.Empty()),
-		  m_observedPolicy(observedPolicy)
+		  m_observedPolicy(observedPolicy),
+		  m_spread(spread != nullptr ? *spread : RCBotNavSpread::InfantrySpreadContext{})
 	{
 		const int team = observer != nullptr ? ObserverTeam(observer) : -1;
-		if (team >= 0 && team < 4 && s_teamDanger[team].radius > 0.0f)
-		{
-			m_dangerCenter = s_teamDanger[team].center;
-			m_dangerRadius = s_teamDanger[team].radius;
-		}
 		if (team >= 0 && team < 4)
+		{
+			m_danger = s_teamDanger[team];
 			m_hot = s_teamHot[team];
+		}
 	}
 
 	bool HitTimedBlock() const { return m_hitTimedBlock; }
@@ -1702,10 +1740,15 @@ public:
 		// through a lvl3 turret's 4000 circle) the route goes through instead of no-path everywhere
 		// (638 plan failures in run 161624, reverse-engineering/notes/maps.md).
 		float dangerPenalty = 0.0f;
-		if (m_dangerRadius > 0.0f &&
-			(area->GetCenter() - m_dangerCenter).Length2D() < m_dangerRadius &&
-			(fromArea->GetCenter() - m_dangerCenter).Length2D() >= m_dangerRadius)
-			dangerPenalty = 30000.0f;
+		for (int i = 0; i < m_danger.count; ++i)
+		{
+			if (m_danger.radius[i] > 0.0f &&
+				(area->GetCenter() - m_danger.center[i]).Length2D() < m_danger.radius[i] &&
+				(fromArea->GetCenter() - m_danger.center[i]).Length2D() >= m_danger.radius[i])
+			{
+				dangerPenalty += 30000.0f;
+			}
+		}
 		// Hot zone (team director, TODO 8.1): entering costs, every unit inside costs more.
 		float hotPenalty = 0.0f;
 		for (int i = 0; i < m_hot.count; ++i)
@@ -1761,7 +1804,14 @@ public:
 					baseCost + waterPenalty + dangerPenalty + hotPenalty + vehiclePenalty + observedPenalty + learnedPenalty,
 					learned);
 		}
-		return baseCost + crouchJumpPenalty + waterPenalty + dangerPenalty + hotPenalty + vehiclePenalty + observedPenalty + learnedPenalty;
+		float spreadPenalty = 0.0f;
+		if (m_spread.active && ladder == nullptr && elevator == nullptr)
+		{
+			const float segDist = length > 0.0f ? length : (area->GetCenter() - fromArea->GetCenter()).Length2D();
+			const Vector c = area->GetCenter();
+			spreadPenalty = RCBotNavSpread::ComputeInfantryCorridorSpreadPenalty(m_spread, c.x, c.y, segDist);
+		}
+		return baseCost + crouchJumpPenalty + waterPenalty + dangerPenalty + hotPenalty + vehiclePenalty + observedPenalty + learnedPenalty + spreadPenalty;
 	}
 
 private:
@@ -1775,10 +1825,10 @@ private:
 	bool m_hasInfBlocked = false;
 	bool m_hasObservedInfantry = false;
 	RCBotNavStuckBlock::ObservedEdgePolicy m_observedPolicy = RCBotNavStuckBlock::ObservedEdgePolicy::STRICT_BLOCK;
+	RCBotNavSpread::InfantrySpreadContext m_spread;
 	mutable bool m_hitTimedBlock = false;
 	mutable bool m_hitObservedInfantryBlock = false;
-	Vector m_dangerCenter;
-	float m_dangerRadius = 0.0f;
+	DangerCircles m_danger;
 	HotZones m_hot;
 };
 }
@@ -4165,7 +4215,10 @@ PathResult BuildPath(const Vector &from, const Vector &to, Path &path,
 		return PathResult::NO_PATH;
 	CNavArea *closestArea = nullptr;
 	s_learnedCostCalls = 0;
-	LearnedNavMeshCost learnedCost(observer, RCBotNavStuckBlock::ObservedEdgePolicy::STRICT_BLOCK);
+	const int spreadBotId = observer != nullptr ? ObserverUserId(observer) : 0;
+	const RCBotNavSpread::InfantrySpreadContext spreadCtx =
+		RCBotNavSpread::BuildInfantrySpreadContext(planFrom.x, planFrom.y, to.x, to.y, spreadBotId);
+	LearnedNavMeshCost learnedCost(observer, RCBotNavStuckBlock::ObservedEdgePolicy::STRICT_BLOCK, &spreadCtx);
 	bool astarFound = NavAreaBuildPathHeap(startArea, goalArea, &to,
 		learnedCost, &closestArea);
 	bool hitTimed = learnedCost.HitTimedBlock();
@@ -4173,7 +4226,7 @@ PathResult BuildPath(const Vector &from, const Vector &to, Path &path,
 		astarFound && closestArea == goalArea, learnedCost.HitObservedInfantryBlock()))
 	{
 		CNavArea *fallbackClosest = nullptr;
-		LearnedNavMeshCost fallbackCost(observer, RCBotNavStuckBlock::ObservedEdgePolicy::EMERGENCY_PENALTY);
+		LearnedNavMeshCost fallbackCost(observer, RCBotNavStuckBlock::ObservedEdgePolicy::EMERGENCY_PENALTY, &spreadCtx);
 		const bool fallbackFound = NavAreaBuildPathHeap(startArea, goalArea, &to,
 			fallbackCost, &fallbackClosest);
 		hitTimed = hitTimed || fallbackCost.HitTimedBlock();
@@ -4289,6 +4342,36 @@ PathResult BuildPath(const Vector &from, const Vector &to, Path &path,
 		// After a drop the point must clear the ledge the bot walks off;
 		// otherwise it sits under the bot and can never be reached.
 		const bool drop = transition.z - next->GetZ(transition) > 24.0f;
+		// Playtest 10.12.: Spread infantry across wide portals (halfWidth >= 72 HU, >= 48 HU
+		// safety margin from edges, never on drops/doorways/ladders) so squads fan out naturally
+		// instead of clamping every bot to the exact same 18-HU corner rail.
+		if (spreadCtx.active && !drop && i > 0 && i + 2 < areaPath.size())
+		{
+			Vector portalCenter = vec3_origin;
+			float portalHalfWidth = 0.0f;
+			current->ComputePortal(next, direction, &portalCenter, &portalHalfWidth);
+			const float spreadOff = RCBotNavSpread::ComputeWidePortalSpreadOffset(
+				spreadCtx.lanePref, portalHalfWidth);
+			if (std::fabs(spreadOff) > 4.0f)
+			{
+				Vector lanePt = portalCenter;
+				if (direction == NORTH || direction == SOUTH)
+					lanePt.x += spreadOff;
+				else
+					lanePt.y += spreadOff;
+				Vector blended(
+					transition.x * 0.30f + lanePt.x * 0.70f,
+					transition.y * 0.30f + lanePt.y * 0.70f,
+					transition.z);
+				const float zCur = current->GetZ(blended);
+				const float zNext = next->GetZ(blended);
+				if (std::fabs(zCur - zNext) <= 24.0f && std::fabs(zCur - transition.z) <= 24.0f)
+				{
+					blended.z = zCur;
+					transition = blended;
+				}
+			}
+		}
 		transition = InsetPortalPoint(next, transition, drop ? 56.0f : 18.0f);
 		AppendPoint(path, transition);
 		previous = transition;
@@ -4365,8 +4448,8 @@ bool FindDirectionTo(const CNavArea* from, const CNavArea* to, NavDirType& dir)
 	return false;
 }
 
-// Forward declaration for AreaVehicleNarrow static-prop choking check (TODO 45).
-struct StaticObstacle { Vector pos; float radius; };
+// Forward declaration for AreaVehicleNarrow static-prop choking check (TODO 45 / Wave 4).
+struct StaticObstacle { Vector pos; float radius; bool isTree = false; };
 const std::vector<StaticObstacle>& StaticPropObstacles();
 
 static bool PropChokesVehicleArea(const CNavArea* area, float width)
@@ -4556,19 +4639,137 @@ float AreaInclineTan(const CNavArea* area)
 	return tanVal;
 }
 
-// TODO 48 (Stage 1): Precompute static per-area NavMesh vehicle clearance distance-field once
-// per map load (< 4 ms, zero traces). Seeds boundary cliffs/walls, steep >30 deg slopes,
-// deep water, crouch/jump areas, and solid static props, then propagates bounded multi-source
-// Dijkstra up to kMaxVehicleClearanceHU so VehicleNavMeshCost prefers wide road centerlines.
+// Wave 4B-1: Read exact horizontal road/track overlay world quads from BSP LUMP_OVERLAYS (45)
+// once per map load (< 0.5 ms, zero traces). Returns empty on maps without road overlays or
+// compressed/unreadable lumps.
+const std::vector<EmpiresVehicleHighway::RoadOverlayQuad>& ReadBspRoadOverlayQuads()
+{
+	static std::vector<EmpiresVehicleHighway::RoadOverlayQuad> s_quads;
+	static std::string s_loadedMap;
+	if (gpGlobals == nullptr || engine == nullptr)
+		return s_quads;
+	const char* map = STRING(gpGlobals->mapname);
+	if (map == nullptr || map[0] == '\0')
+		return s_quads;
+	if (s_loadedMap == map)
+		return s_quads;
+	s_loadedMap = map;
+	s_quads.clear();
+
+	char gameDir[512] = {};
+	engine->GetGameDir(gameDir, sizeof(gameDir));
+	const std::string pathName = std::string(gameDir) + "/maps/" + map + ".bsp";
+	FILE* file = std::fopen(pathName.c_str(), "rb");
+	if (file == nullptr)
+		return s_quads;
+
+	const auto readAt = [&](long offset, void* out, std::size_t size) -> bool
+	{
+		return offset >= 0 && std::fseek(file, offset, SEEK_SET) == 0 &&
+			std::fread(out, 1, size, file) == size;
+	};
+	struct LumpHdr { int32_t offset, length, version, fourcc; };
+	char ident[4] = {};
+	int32_t bspVer = 0;
+	if (!readAt(0, ident, 4) || std::memcmp(ident, "VBSP", 4) != 0 ||
+		!readAt(4, &bspVer, 4) || (bspVer != 19 && bspVer != 20))
+	{
+		std::fclose(file);
+		return s_quads;
+	}
+	auto readLumpBytes = [&](int lumpIdx, std::vector<char>& buf) -> bool
+	{
+		LumpHdr lh{};
+		if (!readAt(8 + 16 * lumpIdx, &lh, sizeof(lh)) || lh.fourcc != 0 || lh.offset < 0 || lh.length < 0)
+			return false;
+		if (lh.length == 0)
+		{
+			buf.clear();
+			return true;
+		}
+		if (lh.length > 32 * 1024 * 1024)
+			return false;
+		buf.resize(static_cast<std::size_t>(lh.length));
+		return readAt(lh.offset, buf.data(), buf.size());
+	};
+
+	std::vector<char> overlaysBuf, texInfoBuf, texDataBuf, strTableBuf, strDataBuf;
+	const bool ok = readLumpBytes(45, overlaysBuf) && overlaysBuf.size() >= 352u &&
+		readLumpBytes(6, texInfoBuf) &&
+		readLumpBytes(2, texDataBuf) &&
+		readLumpBytes(44, strTableBuf) &&
+		readLumpBytes(43, strDataBuf);
+	std::fclose(file);
+	if (!ok || strDataBuf.empty())
+		return s_quads;
+
+	const std::size_t texInfoCount = texInfoBuf.size() / 72u;
+	const std::size_t texDataCount = texDataBuf.size() / 32u;
+	const std::size_t strTableCount = strTableBuf.size() / 4u;
+	const std::size_t overlayCount = overlaysBuf.size() / 352u;
+	for (std::size_t i = 0; i < overlayCount; ++i)
+	{
+		const char* base = &overlaysBuf[i * 352u];
+		int16_t texInfoIdx = -1;
+		std::memcpy(&texInfoIdx, base + 4, 2);
+		if (texInfoIdx < 0 || static_cast<std::size_t>(texInfoIdx) >= texInfoCount)
+			continue;
+		int32_t texDataIdx = -1;
+		std::memcpy(&texDataIdx, &texInfoBuf[static_cast<std::size_t>(texInfoIdx) * 72u + 68u], 4);
+		if (texDataIdx < 0 || static_cast<std::size_t>(texDataIdx) >= texDataCount)
+			continue;
+		int32_t strTableIdx = -1;
+		std::memcpy(&strTableIdx, &texDataBuf[static_cast<std::size_t>(texDataIdx) * 32u + 12u], 4);
+		if (strTableIdx < 0 || static_cast<std::size_t>(strTableIdx) >= strTableCount)
+			continue;
+		int32_t strOff = -1;
+		std::memcpy(&strOff, &strTableBuf[static_cast<std::size_t>(strTableIdx) * 4u], 4);
+		if (strOff < 0 || static_cast<std::size_t>(strOff) >= strDataBuf.size())
+			continue;
+		const char* rawStr = &strDataBuf[static_cast<std::size_t>(strOff)];
+		const std::size_t maxRem = strDataBuf.size() - static_cast<std::size_t>(strOff);
+		const std::size_t sLen = strnlen(rawStr, (std::min)(maxRem, static_cast<std::size_t>(255)));
+		char matBuf[256];
+		std::memcpy(matBuf, rawStr, sLen);
+		matBuf[sLen] = '\0';
+		if (!EmpiresVehicleHighway::IsRoadOverlayMaterialName(matBuf))
+			continue;
+
+		float uv[12];
+		float origin[3];
+		float basisNormal[3];
+		std::memcpy(uv, base + 280, sizeof(uv));
+		std::memcpy(origin, base + 328, sizeof(origin));
+		std::memcpy(basisNormal, base + 340, sizeof(basisNormal));
+		EmpiresVehicleHighway::RoadOverlayQuad quad;
+		if (EmpiresVehicleHighway::DecodeSourceOverlayWorldQuad(uv, origin, basisNormal, quad))
+			s_quads.push_back(quad);
+	}
+	return s_quads;
+}
+
+// TODO 48 (Stage 1) + Wave 4 (TODO 76 & 77): Precompute static per-area NavMesh vehicle clearance
+// distance-field + geometric terrain-highway cost + BSP road-overlay membership once per map load
+// (< 5 ms, zero traces). Seeds boundary cliffs/walls, steep >30 deg slopes, >21 deg embankment
+// shoulders, deep water, crouch/jump areas, and solid static props (with tree halo), then
+// propagates bounded multi-source Dijkstra up to kMaxVehicleClearanceHU.
 void EnsureVehicleClearanceField()
 {
 	SyncNavCachesToMeshRevision();
 	const unsigned count = static_cast<unsigned>(TheNavAreas.Count());
-	if (s_vehicleClearanceValid && s_vehicleClearanceAreaCount == count)
+	const std::vector<StaticObstacle>& props = StaticPropObstacles();
+	if (s_vehicleClearanceValid && s_vehicleClearanceAreaCount == count &&
+		s_vehicleClearancePropCount == props.size())
+	{
 		return;
+	}
 	s_areaVehicleClearanceVec.clear();
+	s_areaTerrainHighwayBaseVec.clear();
+	s_areaOnRoadOverlayVec.clear();
+	s_mapHasRoadOverlayNetwork = false;
 	s_vehicleClearanceValid = true;
 	s_vehicleClearanceAreaCount = count;
+	s_vehicleClearancePropCount = props.size();
 	if (count == 0)
 		return;
 
@@ -4590,6 +4791,9 @@ void EnsureVehicleClearanceField()
 
 	std::vector<RCBotNavPerf::VehicleClearanceNode> nodes(n);
 	std::vector<std::vector<int>> adj(n);
+	std::vector<float> gradX(n, 0.0f);
+	std::vector<float> gradY(n, 0.0f);
+	std::vector<float> incVec(n, 0.0f);
 	for (std::size_t idx = 0; idx < n; ++idx)
 		adj[idx].reserve(6);
 	auto addUndirectedEdge = [&](std::size_t u, int v)
@@ -4606,10 +4810,25 @@ void EnsureVehicleClearanceField()
 		node.centerX = c.x;
 		node.centerY = c.y;
 		node.minExtent = (std::min)(area->GetSizeX(), area->GetSizeY());
+		const float sx = area->GetSizeX();
+		const float sy = area->GetSizeY();
+		if (sx >= 1.0f && sy >= 1.0f)
+		{
+			const float nw = area->GetCorner(NORTH_WEST).z;
+			const float ne = area->GetCorner(NORTH_EAST).z;
+			const float se = area->GetCorner(SOUTH_EAST).z;
+			const float sw = area->GetCorner(SOUTH_WEST).z;
+			gradX[idx] = 0.5f * ((ne - nw) + (se - sw)) / sx;
+			gradY[idx] = 0.5f * ((sw - nw) + (se - ne)) / sy;
+		}
+		const float incTan = AreaInclineTan(area);
+		incVec[idx] = incTan;
 		const bool badAttr = (area->GetAttributes() & (NAV_MESH_CROUCH | NAV_MESH_JUMP)) != 0;
-		const bool steep = AreaInclineTan(area) > 0.577f;
+		const bool steep = incTan > 0.577f;
 		const bool deepWater = area->IsUnderwater() && AreaWaterDepth(area) > 32.0f;
 		node.hardHazard = badAttr || steep || deepWater;
+		if (!node.hardHazard && incTan > EmpiresVehicleHighway::kEmbankmentShoulderTan)
+			node.seedOverrideHU = EmpiresVehicleHighway::kEmbankmentShoulderSeedHU;
 
 		int openSides = 0;
 		for (int d = 0; d < NUM_DIRECTIONS; ++d)
@@ -4640,16 +4859,19 @@ void EnsureVehicleClearanceField()
 		node.openEdgeBorder = (openSides < NUM_DIRECTIONS);
 	}
 
-	// Mark nav areas directly under/grazing BSP static props (trees, boulders, pillars).
-	const std::vector<StaticObstacle>& props = StaticPropObstacles();
+	// Mark nav areas directly under/grazing BSP static props (trees, boulders, pillars) and seed
+	// Wave 4A soft tree-clearance halos so routes give roadside tree trunks ~180-240 HU berth.
 	if (TheNavMesh != nullptr && !props.empty())
 	{
 		for (const StaticObstacle& prop : props)
 		{
-			const float pad = prop.radius + 48.0f;
+			const float hardPad = prop.radius + EmpiresVehicleHighway::kTreeHardPadHU;
+			const float queryPad = prop.isTree
+				? (prop.radius + EmpiresVehicleHighway::kTreeHaloPadHU)
+				: hardPad;
 			Extent query;
-			query.lo = Vector(prop.pos.x - pad, prop.pos.y - pad, prop.pos.z - 180.0f);
-			query.hi = Vector(prop.pos.x + pad, prop.pos.y + pad, prop.pos.z + 180.0f);
+			query.lo = Vector(prop.pos.x - queryPad, prop.pos.y - queryPad, prop.pos.z - 180.0f);
+			query.hi = Vector(prop.pos.x + queryPad, prop.pos.y + queryPad, prop.pos.z + 180.0f);
 			CUtlVector<CNavArea*> nearAreas;
 			TheNavMesh->CollectAreasOverlappingExtent(query, &nearAreas);
 			FOR_EACH_VEC(nearAreas, k)
@@ -4658,11 +4880,24 @@ void EnsureVehicleClearanceField()
 				if (a == nullptr)
 					continue;
 				const Vector ac = a->GetCenter();
-				if (std::fabs(prop.pos.z - ac.z) < 180.0f && (prop.pos - ac).Length2D() < pad)
+				if (std::fabs(prop.pos.z - ac.z) >= 180.0f)
+					continue;
+				const float d2D = (prop.pos - ac).Length2D();
+				if (d2D >= queryPad)
+					continue;
+				const int di = DenseIndexOf(a);
+				if (di < 0 || static_cast<std::size_t>(di) >= n)
+					continue;
+				RCBotNavPerf::VehicleClearanceNode& nd = nodes[static_cast<std::size_t>(di)];
+				if (d2D < hardPad)
 				{
-					const int di = DenseIndexOf(a);
-					if (di >= 0 && static_cast<std::size_t>(di) < n)
-						nodes[static_cast<std::size_t>(di)].hardHazard = true;
+					nd.hardHazard = true;
+				}
+				else if (prop.isTree)
+				{
+					const float haloSeed = EmpiresVehicleHighway::ComputeTreeHaloClearanceSeed(d2D, prop.radius);
+					if (haloSeed >= 0.0f)
+						nd.seedOverrideHU = (nd.seedOverrideHU < 0.0f) ? haloSeed : (std::min)(nd.seedOverrideHU, haloSeed);
 				}
 			}
 		}
@@ -4670,21 +4905,73 @@ void EnsureVehicleClearanceField()
 
 	const std::vector<float> field = RCBotNavPerf::ComputeVehicleClearanceField(
 		nodes, adj, RCBotNavPerf::kMaxVehicleClearanceHU);
-	s_areaVehicleClearanceVec.assign(static_cast<std::size_t>(maxAreaId) + 1u, RCBotNavPerf::kMaxVehicleClearanceHU);
+
+	// Wave 4B-1: Mark areas covered by verified horizontal BSP LUMP_OVERLAYS road quads.
+	const std::vector<EmpiresVehicleHighway::RoadOverlayQuad>& roadQuads = ReadBspRoadOverlayQuads();
+	std::vector<std::uint8_t> denseOnRoad(n, 0u);
+	int roadAreaCount = 0;
+	if (TheNavMesh != nullptr && !roadQuads.empty())
+	{
+		constexpr float kOverlayPadXY = 135.0f;
+		for (const EmpiresVehicleHighway::RoadOverlayQuad& q : roadQuads)
+		{
+			Extent query;
+			query.lo = Vector(q.minX - kOverlayPadXY, q.minY - kOverlayPadXY, q.z - 260.0f);
+			query.hi = Vector(q.maxX + kOverlayPadXY, q.maxY + kOverlayPadXY, q.z + 260.0f);
+			CUtlVector<CNavArea*> nearAreas;
+			TheNavMesh->CollectAreasOverlappingExtent(query, &nearAreas);
+			FOR_EACH_VEC(nearAreas, k)
+			{
+				CNavArea* a = nearAreas[k];
+				if (a == nullptr)
+					continue;
+				const int di = DenseIndexOf(a);
+				if (di < 0 || static_cast<std::size_t>(di) >= n || denseOnRoad[static_cast<std::size_t>(di)] != 0u)
+					continue;
+				const Vector ac = a->GetCenter();
+				if (EmpiresVehicleHighway::PointInPaddedOverlayQuad(ac.x, ac.y, ac.z, q, kOverlayPadXY, 260.0f))
+				{
+					denseOnRoad[static_cast<std::size_t>(di)] = 1u;
+					++roadAreaCount;
+				}
+			}
+		}
+	}
+	s_mapHasRoadOverlayNetwork = (roadAreaCount >= 12);
+
+	const std::size_t tableCap = static_cast<std::size_t>(maxAreaId) + 1u;
+	s_areaVehicleClearanceVec.assign(tableCap, RCBotNavPerf::kMaxVehicleClearanceHU);
+	s_areaTerrainHighwayBaseVec.assign(tableCap, 0.0f);
+	s_areaOnRoadOverlayVec.assign(tableCap, 0u);
 	int hazardCount = 0;
 	int borderCount = 0;
 	for (std::size_t idx = 0; idx < n; ++idx)
 	{
 		const unsigned id = denseAreas[idx]->GetID();
-		if (static_cast<std::size_t>(id) < s_areaVehicleClearanceVec.size())
+		if (static_cast<std::size_t>(id) < tableCap)
+		{
 			s_areaVehicleClearanceVec[id] = field[idx];
+			float roughness = 0.0f;
+			const auto& nbs = adj[idx];
+			if (!nbs.empty())
+			{
+				float acc = 0.0f;
+				for (const int nb : nbs)
+					acc += std::hypot(gradX[idx] - gradX[static_cast<std::size_t>(nb)],
+						gradY[idx] - gradY[static_cast<std::size_t>(nb)]);
+				roughness = acc / static_cast<float>(nbs.size());
+			}
+			s_areaTerrainHighwayBaseVec[id] = EmpiresVehicleHighway::ComputeStaticAreaHighwayPenalty(
+				incVec[idx], roughness, field[idx], false, false, 0.0f);
+			s_areaOnRoadOverlayVec[id] = denseOnRoad[idx];
+		}
 		if (nodes[idx].hardHazard)
 			++hazardCount;
 		else if (nodes[idx].openEdgeBorder)
 			++borderCount;
 	}
-	RCBOT_DIAG("[RCBOT2] navmesh-vehicle-clearance areas=%zu hazards=%d borders=%d props=%zu\n",
-		n, hazardCount, borderCount, props.size());
+	RCBOT_DIAG("[RCBOT2] navmesh-vehicle-clearance areas=%zu hazards=%d borders=%d props=%zu road_quads=%zu road_areas=%d\n",
+		n, hazardCount, borderCount, props.size(), roadQuads.size(), roadAreaCount);
 }
 
 // P0-b: Exact epoch-keyed func_vehicleclip edge cache + per-area clip proximity bitset
@@ -4825,6 +5112,8 @@ public:
 		  m_now(gpGlobals != nullptr ? gpGlobals->curtime : 0.0f),
 		  m_slopeCost(rcbot_empires_vehicle_slope_cost.GetFloat()),
 		  m_narrowCost(rcbot_empires_vehicle_narrow_cost.GetFloat()),
+		  m_highwayCostEnabled(rcbot_empires_vehicle_highway_cost.GetBool()),
+		  m_roadOverlayBonus(rcbot_empires_vehicle_road_overlay_bonus.GetFloat()),
 		  m_hasBlocked(!s_blockedEdges.empty()),
 		  m_hasTimed(!s_timedBlockedEdges.empty()),
 		  m_hasVehBlocked(!s_vehicleBlockedEdges.empty()),
@@ -5039,15 +5328,37 @@ public:
 		// No room for the vehicle: strongly prefer the way around (kept open, it may be the only one).
 		if (areaNarrow)
 			cost += dist * 8.0f + m_narrowCost;
-		// TODO 48 (Stage 1): Static clearance distance-field prefers wide road centerlines over
-		// cliff lips and roadside rocks without blocking genuine narrow gates.
+		// TODO 48 (Stage 1) + Wave 4 (TODO 77): Static clearance distance-field + geometric
+		// terrain-highway cost (all-direction camber, roughness, wide corridor centering) +
+		// admissible BSP road-overlay tie-breaker.
 		if (static_cast<std::size_t>(areaId) < s_areaVehicleClearanceVec.size())
 		{
 			const float clearance = s_areaVehicleClearanceVec[areaId];
+			const float dStart2D = (area->GetCenter() - m_from).Length2D();
+			const float dGoal2D = (area->GetCenter() - m_to).Length2D();
 			const float clearPen = RCBotNavPerf::VehicleClearancePenaltyFactor(
-				clearance, m_width, (area->GetCenter() - m_from).Length2D(), (area->GetCenter() - m_to).Length2D());
+				clearance, m_width, dStart2D, dGoal2D);
 			if (clearPen > 0.0f)
 				cost += dist * clearPen;
+			if (m_highwayCostEnabled || (s_mapHasRoadOverlayNetwork && m_roadOverlayBonus > 0.0f))
+			{
+				const float taper = EmpiresVehicleHighway::ComputeHighwayEndpointTaper(dStart2D, dGoal2D);
+				if (taper > 0.0f)
+				{
+					float hwPen = 0.0f;
+					if (m_highwayCostEnabled && static_cast<std::size_t>(areaId) < s_areaTerrainHighwayBaseVec.size())
+						hwPen += s_areaTerrainHighwayBaseVec[areaId];
+					if (s_mapHasRoadOverlayNetwork && m_roadOverlayBonus > 0.0f)
+					{
+						const bool onRoad = static_cast<std::size_t>(areaId) < s_areaOnRoadOverlayVec.size() &&
+							s_areaOnRoadOverlayVec[areaId] != 0u;
+						if (!(onRoad && clearance >= 110.0f && AreaInclineTan(area) <= 0.30f))
+							hwPen += (std::min)(0.40f, m_roadOverlayBonus);
+					}
+					if (hwPen > 0.0f)
+						cost += dist * (hwPen * taper);
+				}
+			}
 		}
 		if (waterDepth > 0.0f)
 			cost += dist * (waterDepth > m_maxWaterDepth ? 4.0f : 0.5f);
@@ -5084,6 +5395,8 @@ private:
 	float m_now = 0.0f;
 	float m_slopeCost = 0.0f;
 	float m_narrowCost = 0.0f;
+	bool m_highwayCostEnabled = true;
+	float m_roadOverlayBonus = 0.0f;
 	bool m_hasBlocked = false;
 	bool m_hasTimed = false;
 	bool m_hasVehBlocked = false;
@@ -5623,8 +5936,7 @@ const std::vector<StaticObstacle>& StaticPropObstacles()
 					for (int32_t k = 0; k < dictCount; ++k)
 					{
 						const std::string model(&data[p + 128u * k], strnlen(&data[p + 128u * k], 128));
-						thin[k] = model.find("palm") != std::string::npos || model.find("trees/") != std::string::npos ||
-							model.find("polecluster") != std::string::npos;
+						thin[k] = EmpiresVehicleHighway::IsTreeOrFoliagePropModel(model.c_str());
 					}
 					p += 128u * dictCount;
 					if (!readInt(leafCount) || leafCount < 0)
@@ -5679,7 +5991,7 @@ const std::vector<StaticObstacle>& StaticPropObstacles()
 				if (enginetrace == nullptr)
 				{
 					if (raw.isThinTree)
-						props.push_back({raw.pos, 48.0f});
+						props.push_back({raw.pos, 48.0f, true});
 					continue;
 				}
 				Vector sum(0, 0, 0);
@@ -5712,12 +6024,12 @@ const std::vector<StaticObstacle>& StaticPropObstacles()
 						radius = (std::max)(radius, (h - centre).Length2D());
 					maxShift = (std::max)(maxShift, (centre - raw.pos).Length2D());
 					const float minR = raw.isThinTree ? 48.0f : 36.0f;
-					props.push_back({centre, (std::max)(minR, (std::min)(radius + 16.0f, 220.0f))});
+					props.push_back({centre, (std::max)(minR, (std::min)(radius + 16.0f, 220.0f)), raw.isThinTree});
 					++probed;
 				}
 				else if (raw.isThinTree)
 				{
-					props.push_back({raw.pos, 48.0f});
+					props.push_back({raw.pos, 48.0f, true});
 				}
 			}
 			RCBOT_DIAG("[RCBOT2] vehicle-nav static-props map=%s candidates=%zu solid-obstacles=%zu probed=%d max_shift=%.0f\n",
@@ -5754,10 +6066,10 @@ const std::vector<StaticObstacle>& StaticPropObstacles()
 			const float spanX = maxs.x - mins.x;
 			const float spanY = maxs.y - mins.y;
 			const char* model = STRING(se->GetModelName());
-			const bool isFoliageOrPole = model != nullptr &&
-				(std::strstr(model, "trees/") != nullptr || std::strstr(model, "palm") != nullptr ||
-				 std::strstr(model, "foliage") != nullptr || std::strstr(model, "pole") != nullptr ||
-				 std::strstr(model, "rock") != nullptr || std::strstr(model, "pillar") != nullptr);
+			const bool isTreeProp = EmpiresVehicleHighway::IsTreeOrFoliagePropModel(model);
+			const bool isFoliageOrPole = isTreeProp || (model != nullptr &&
+				(std::strstr(model, "pole") != nullptr ||
+				 std::strstr(model, "rock") != nullptr || std::strstr(model, "pillar") != nullptr));
 			if (!isFoliageOrPole && (spanX > 360.0f || spanY > 360.0f))
 				continue;
 			const Vector origin = col->GetCollisionOrigin();
@@ -5813,7 +6125,7 @@ const std::vector<StaticObstacle>& StaticPropObstacles()
 				}
 			if (!dup)
 			{
-				props.push_back({centre, radius});
+				props.push_back({centre, radius, isTreeProp});
 				++dynamicAdded;
 			}
 		}
@@ -5826,6 +6138,45 @@ const std::vector<StaticObstacle>& StaticPropObstacles()
 		}
 	}
 	return props;
+}
+
+static bool IsSpotClearOfStaticProps2D(const float x, const float y, const float z, const float extraClearHU)
+{
+	const std::vector<StaticObstacle>& props = StaticPropObstacles();
+	if (props.empty())
+		return true;
+	static std::unordered_map<long long, std::vector<const StaticObstacle*>> s_propGrid;
+	static const StaticObstacle* s_propData = nullptr;
+	static std::size_t s_propSize = 0;
+	constexpr float kCell = 512.0f;
+	auto cellKey = [](int cx, int cy) { return (static_cast<long long>(cx) << 32) ^ static_cast<unsigned>(cy); };
+	if (s_propData != props.data() || s_propSize != props.size())
+	{
+		s_propGrid.clear();
+		s_propData = props.data();
+		s_propSize = props.size();
+		for (const StaticObstacle& p : props)
+			s_propGrid[cellKey(static_cast<int>(std::floor(p.pos.x / kCell)),
+				static_cast<int>(std::floor(p.pos.y / kCell)))].push_back(&p);
+	}
+	const int cx = static_cast<int>(std::floor(x / kCell));
+	const int cy = static_cast<int>(std::floor(y / kCell));
+	for (int dx = -1; dx <= 1; ++dx)
+		for (int dy = -1; dy <= 1; ++dy)
+		{
+			const auto it = s_propGrid.find(cellKey(cx + dx, cy + dy));
+			if (it == s_propGrid.end())
+				continue;
+			for (const StaticObstacle* p : it->second)
+			{
+				if (std::fabs(p->pos.z - z) < 200.0f &&
+					std::hypot(p->pos.x - x, p->pos.y - y) < p->radius + extraClearHU)
+				{
+					return false;
+				}
+			}
+		}
+	return true;
 }
 
 // TODO 28 hot zones: static props (trees, rocks) around each nav area centre within the vehicle half width +
@@ -6735,6 +7086,109 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 		RCBOT_DIAG("[RCBOT2] vehicle-nav wall-shifts=%d approach-points=%d rej_angle=%d rej_lead=%d rej_area=%d rej_trace=%d loose=%d\n",
 			wallShifts, approachPoints, rejAngle, rejLead, rejArea, rejTrace, rejTight);
 	AppendPoint(path, path.walkGoal);
+	// Wave 4B-2 (TODO 77): Clearance-centered Elastic Corridor Spine smoothing on open path spans
+	// between pinned anchors (start, goal, tight-gate precisePoints, narrow chokes, and <= 320 HU from ends).
+	// Only run for actual driven vehicles (commander site-probe loops with drivenVehicle==nullptr only check reachability/length).
+	if (drivenVehicle != nullptr && rcbot_empires_vehicle_corridor_smooth.GetBool() &&
+		path.points.size() >= 4 && TheNavMesh != nullptr)
+	{
+		const std::vector<Vector> rawPoints = path.points;
+		const float propClearHalf = width * 0.52f;
+		CNavArea* hintArea = nullptr;
+		auto probeCorridorPt = [&](const float px, const float py, const float refZ)
+			-> EmpiresVehicleHighway::CorridorProbeResult
+		{
+			EmpiresVehicleHighway::CorridorProbeResult res;
+			CNavArea* a = nullptr;
+			if (hintArea != nullptr)
+			{
+				const Vector nw = hintArea->GetCorner(NORTH_WEST);
+				const Vector se = hintArea->GetCorner(SOUTH_EAST);
+				if (px >= nw.x && px <= se.x && py >= nw.y && py <= se.y &&
+					std::fabs(hintArea->GetZ(px, py) - refZ) <= 48.0f)
+				{
+					a = hintArea;
+				}
+			}
+			if (a == nullptr)
+			{
+				const Vector queryPt(px, py, refZ + 42.0f);
+				a = TheNavMesh->GetNavArea(queryPt, 120.0f);
+			}
+			if (a == nullptr)
+				return res;
+			hintArea = a;
+			if ((a->GetAttributes() & (NAV_MESH_CROUCH | NAV_MESH_JUMP)) != 0)
+				return res;
+			const float gz = a->GetZ(px, py);
+			if (std::fabs(gz - refZ) > 48.0f)
+				return res;
+			if (a->IsUnderwater() && AreaWaterDepth(a) > maxWaterDepth)
+				return res;
+			const unsigned aid = a->GetID();
+			if (useFlatOccupied && IsFlatOccupiedArea(aid))
+				return res;
+			if (requiredHeight > 0.0f && AreaCeilingClearanceCached(a) < requiredHeight)
+				return res;
+			if (!IsSpotClearOfStaticProps2D(px, py, gz, propClearHalf))
+				return res;
+			res.valid = true;
+			res.z = gz;
+			res.clearanceHU = static_cast<std::size_t>(aid) < s_areaVehicleClearanceVec.size()
+				? s_areaVehicleClearanceVec[aid] : RCBotNavPerf::kMaxVehicleClearanceHU;
+			return res;
+		};
+
+		std::vector<EmpiresVehicleHighway::CorridorPoint3D> spine(path.points.size());
+		std::vector<float> pointClearance(path.points.size(), RCBotNavPerf::kMaxVehicleClearanceHU);
+		for (std::size_t i = 0; i < path.points.size(); ++i)
+		{
+			const Vector& p = path.points[i];
+			bool pinned = (i == 0 || i + 1 == path.points.size() ||
+				(p - from).Length2D() <= 320.0f ||
+				(p - path.walkGoal).Length2D() <= 320.0f);
+			if (!pinned)
+			{
+				for (const Vector& pr : path.precisePoints)
+				{
+					if ((pr - p).Length2D() < 4.0f)
+					{
+						pinned = true;
+						break;
+					}
+				}
+			}
+			const EmpiresVehicleHighway::CorridorProbeResult pRes = probeCorridorPt(p.x, p.y, p.z);
+			pointClearance[i] = pRes.valid ? pRes.clearanceHU : 0.0f;
+			spine[i] = {p.x, p.y, p.z, pinned};
+		}
+		EmpiresVehicleHighway::PinNarrowChokeNeighbors(spine, pointClearance.data(), width);
+
+		const int moved = EmpiresVehicleHighway::SmoothCorridorSpineElastic(spine, probeCorridorPt, 7, 460.0f);
+		if (moved > 0 && spine.size() >= 2)
+		{
+			std::vector<Vector> smoothed;
+			smoothed.reserve(spine.size());
+			for (const auto& sp : spine)
+				smoothed.emplace_back(sp.x, sp.y, sp.z);
+			bool clipIntroduced = false;
+			if (haveClipsUnion)
+			{
+				for (std::size_t i = 1; i < smoothed.size(); ++i)
+				{
+					if (ClipsBlockSegment(clips, smoothed[i - 1], smoothed[i], width))
+					{
+						clipIntroduced = true;
+						break;
+					}
+				}
+			}
+			if (!clipIntroduced)
+				path.points.swap(smoothed);
+			else
+				path.points = rawPoints;
+		}
+	}
 	g_detourHalf = (std::max)(16.0f, width * 0.5f);
 	ApplyBuildingDetours(path, true, drivenVehicle);
 	g_detourHalf = 16.0f;
@@ -7127,6 +7581,61 @@ std::uint64_t VehicleNavWorldEpoch()
 		mixBox(c.entIndex, c.serial, c.solidFlags, c.worldMins, c.worldMaxs);
 	s_cachedVehicleNavWorldEpoch = (h == 0 ? 1ULL : h);
 	return s_cachedVehicleNavWorldEpoch;
+}
+
+bool IsVehicleParkSpotClutteredByTrees(const Vector& spot, float vehicleWidth)
+{
+	const std::vector<StaticObstacle>& props = StaticPropObstacles();
+	if (props.empty())
+		return false;
+	static std::unordered_map<long long, std::vector<const StaticObstacle*>> s_parkGrid;
+	static const StaticObstacle* s_parkData = nullptr;
+	static std::size_t s_parkSize = 0;
+	constexpr float kCell = 512.0f;
+	auto cellKey = [](int cx, int cy) { return (static_cast<long long>(cx) << 32) ^ static_cast<unsigned>(cy); };
+	if (s_parkData != props.data() || s_parkSize != props.size())
+	{
+		s_parkGrid.clear();
+		s_parkData = props.data();
+		s_parkSize = props.size();
+		for (const StaticObstacle& p : props)
+			s_parkGrid[cellKey(static_cast<int>(std::floor(p.pos.x / kCell)),
+				static_cast<int>(std::floor(p.pos.y / kCell)))].push_back(&p);
+	}
+	EmpiresVehicleHighway::PropCircle localProps[48];
+	std::size_t localCount = 0;
+	const int cx = static_cast<int>(std::floor(spot.x / kCell));
+	const int cy = static_cast<int>(std::floor(spot.y / kCell));
+	for (int dx = -1; dx <= 1 && localCount < 48; ++dx)
+		for (int dy = -1; dy <= 1 && localCount < 48; ++dy)
+		{
+			const auto it = s_parkGrid.find(cellKey(cx + dx, cy + dy));
+			if (it == s_parkGrid.end())
+				continue;
+			for (const StaticObstacle* p : it->second)
+			{
+				if (localCount >= 48)
+					break;
+				localProps[localCount++] = {p->pos.x, p->pos.y, p->pos.z, p->radius, p->isTree};
+			}
+		}
+	return EmpiresVehicleHighway::IsParkSpotClutteredByTrees(
+		spot.x, spot.y, spot.z, vehicleWidth, localProps, localCount);
+}
+
+float VehicleClearanceAt(const Vector& point, float maxZDiff)
+{
+	if (!IsLoaded() || TheNavMesh == nullptr)
+		return RCBotNavPerf::kMaxVehicleClearanceHU;
+	EnsureVehicleClearanceField();
+	const CNavArea* area = TheNavMesh->GetNavArea(point + Vector(0.0f, 0.0f, 42.0f), maxZDiff);
+	if (area == nullptr)
+		area = TheNavMesh->GetNearestNavArea(point, 260.0f, false, false);
+	if (area == nullptr || std::fabs(area->GetZ(point) - point.z) > maxZDiff)
+		return 0.0f;
+	const unsigned id = area->GetID();
+	return static_cast<std::size_t>(id) < s_areaVehicleClearanceVec.size()
+		? s_areaVehicleClearanceVec[id] : RCBotNavPerf::kMaxVehicleClearanceHU;
 }
 
 namespace { class ScanFilter : public CTraceFilter {

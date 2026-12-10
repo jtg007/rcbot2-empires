@@ -215,7 +215,7 @@ bool CBotEmpires::handleEmpiresRevive()
 	}
 	if (m_revive.target == 0)
 	{
-		if (now < m_revive.nextSearch)
+		if (now < m_revive.nextSearch || hasActiveHumanCommanderOrder())
 			return false;
 		m_revive.nextSearch = now + 0.5f;
 		m_revive.retries.erase(std::remove_if(m_revive.retries.begin(), m_revive.retries.end(),
@@ -266,7 +266,11 @@ bool CBotEmpires::handleEmpiresRevive()
 			int targetSquad = 0;
 			const bool sameSquad = mySquad > 0 && readEmpiresEntityIntProperty(player, "m_iSquad", targetSquad) &&
 				targetSquad == mySquad;
-			const float searchRange = kReviveSearchRange + (sameSquad ? engDoc.reviveRangeBonusHu : 0.0f);
+			float searchRange = kReviveSearchRange + (sameSquad ? engDoc.reviveRangeBonusHu : 0.0f);
+			// TODO 73 (Wave 2): While walking a commander refinery/barracks escort, only detour for
+			// nearby ragdolls along the path instead of running 2000+ HU sideways and breaking escort.
+			if (m_commanderMove.testActive)
+				searchRange = (std::min)(searchRange, 650.0f);
 			if (d >= searchRange)
 				continue;
 			float score = d + (sameSquad ? engDoc.reviveSquadScoreBonusHu : 0.0f);

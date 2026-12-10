@@ -582,6 +582,105 @@ void TestReverseRetreatExtraEndConditions()
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Test 5 (TODO 62): Repair-Pad occupancy queue, lateral wait point & park-to-pad retry
+// ---------------------------------------------------------------------------
+void TestRepairPadQueueAndParkRetry()
+{
+	// Vehicle already on/inside pad never yields; approaching vehicle yields to vehicle on pad.
+	CHECK(!ShouldYieldRepairPadToOther(true, 100.0f, 50, false, 80.0f, 10));
+	CHECK(ShouldYieldRepairPadToOther(false, 400.0f, 10, true, 120.0f, 50));
+	// Two approaching vehicles: farther yields; tie within 40 HU broken by lower entity index.
+	CHECK(ShouldYieldRepairPadToOther(false, 900.0f, 10, false, 600.0f, 50));
+	CHECK(!ShouldYieldRepairPadToOther(false, 600.0f, 50, false, 900.0f, 10));
+	CHECK(ShouldYieldRepairPadToOther(false, 700.0f, 50, false, 690.0f, 10));
+	CHECK(!ShouldYieldRepairPadToOther(false, 690.0f, 10, false, 700.0f, 50));
+
+	// Lateral wait spot sits off the pad entry/exit corridor (+X entry axis -> shifted along +/-Y).
+	float wx = 0.0f, wy = 0.0f;
+	ComputePadLateralWaitPoint(1000.0f, 2000.0f, 1400.0f, 2000.0f, 1.0f, 650.0f, 450.0f, wx, wy);
+	CHECK(Near(wx, 1650.0f, 1.0f) && Near(wy, 2450.0f, 1.0f));
+	ComputePadLateralWaitPoint(1000.0f, 2000.0f, 1400.0f, 2000.0f, -1.0f, 650.0f, 450.0f, wx, wy);
+	CHECK(Near(wx, 1650.0f, 1.0f) && Near(wy, 1550.0f, 1.0f));
+
+	// Park-to-pad retry: waits 12 s without engineer claim/repair, respects 15 s retry cooldown.
+	CHECK(!ShouldRetrySkippedPadFromPark(false, false, 120.0f, 100.0f, 100.0f, 0.0f));
+	CHECK(!ShouldRetrySkippedPadFromPark(true, true, 120.0f, 100.0f, 100.0f, 0.0f));
+	CHECK(!ShouldRetrySkippedPadFromPark(true, false, 111.0f, 100.0f, 100.0f, 0.0f));
+	CHECK(ShouldRetrySkippedPadFromPark(true, false, 112.5f, 100.0f, 100.0f, 0.0f));
+	CHECK(!ShouldRetrySkippedPadFromPark(true, false, 120.0f, 100.0f, 115.0f, 0.0f));
+	CHECK(!ShouldRetrySkippedPadFromPark(true, false, 122.0f, 100.0f, 100.0f, 112.5f));
+	CHECK(ShouldRetrySkippedPadFromPark(true, false, 128.0f, 100.0f, 100.0f, 112.5f));
+
+	// TODO 64: Repair-pad queue hysteresis prevents wait<->enter ping-pong.
+	CHECK(!ShouldKeepRepairPadQueueWait(false, true, true, 200.0f, 1.0f));
+	CHECK(!ShouldKeepRepairPadQueueWait(true, false, false, 200.0f, 1.0f)); // occupant gone -> enter immediately
+	CHECK(ShouldKeepRepairPadQueueWait(true, true, false, 450.0f, 10.0f));  // inside 520 HU release radius -> keep waiting
+	CHECK(ShouldKeepRepairPadQueueWait(true, true, false, 620.0f, 2.0f));   // within 3.5 s hold & 700 HU -> keep waiting
+	CHECK(!ShouldKeepRepairPadQueueWait(true, true, false, 620.0f, 4.0f));  // past 3.5 s hold & > 520 HU -> enter
+	CHECK(!ShouldKeepRepairPadQueueWait(true, true, true, 120.0f, kPadQueueMaxWaitSec + 1.0f)); // cap exceeded -> release
+	CHECK(kPadQueueStaySelfDistHU > kPadQueueEnterSelfDistHU + 400.0f);
+}
+
+void TestApcProactiveArmorFlee()
+{
+	// Combat armor chassis classification: LT/AFV/MT/HT/Arty = true, Jeep/APC/CV = false.
+	CHECK(IsCombatArmorChassis(2) && IsCombatArmorChassis(3) && IsCombatArmorChassis(4) && IsCombatArmorChassis(5));
+	CHECK(IsCombatArmorChassis(10) && IsCombatArmorChassis(11) && IsCombatArmorChassis(12) && IsCombatArmorChassis(13));
+	CHECK(!IsCombatArmorChassis(0) && !IsCombatArmorChassis(1) && !IsCombatArmorChassis(8) && !IsCombatArmorChassis(9) && !IsCombatArmorChassis(14));
+
+	// Alone spawn APC with visible enemy Light Tank within 2400 HU -> flee immediately.
+	ApcArmorFleeInput in;
+	in.isSpawnApc = true;
+	in.canDamageArmour = false;
+	in.nearestEnemyArmorKnown = true;
+	in.nearestEnemyArmorVisible = true;
+	in.nearestEnemyArmorDist = 1800.0f;
+	in.friendlyCombatTanksNear = 0;
+	in.friendlyAtInfantryNear = 0;
+	CHECK(ShouldApcFleeEnemyArmor(in));
+
+	// Friendly tank covering -> stay and support instead of fleeing.
+	ApcArmorFleeInput covered = in;
+	covered.friendlyCombatTanksNear = 1;
+	CHECK(!ShouldApcFleeEnemyArmor(covered));
+
+	// 2+ friendly grenadiers covering right next to APC -> stay.
+	ApcArmorFleeInput atCovered = in;
+	atCovered.friendlyAtInfantryNear = 2;
+	CHECK(!ShouldApcFleeEnemyArmor(atCovered));
+
+	// Lone grenadier (1) is NOT enough against a tank -> still flee.
+	ApcArmorFleeInput oneAt = in;
+	oneAt.friendlyAtInfantryNear = 1;
+	CHECK(ShouldApcFleeEnemyArmor(oneAt));
+
+	// Non-visible enemy tank only triggers at closer range (<= 1700 HU).
+	ApcArmorFleeInput hiddenFar = in;
+	hiddenFar.nearestEnemyArmorVisible = false;
+	hiddenFar.nearestEnemyArmorDist = 2100.0f;
+	CHECK(!ShouldApcFleeEnemyArmor(hiddenFar));
+	hiddenFar.nearestEnemyArmorDist = 1500.0f;
+	CHECK(ShouldApcFleeEnemyArmor(hiddenFar));
+
+	// APC armed with active heavy anti-armor weapon does not flee blindly.
+	ApcArmorFleeInput armed = in;
+	armed.canDamageArmour = true;
+	CHECK(!ShouldApcFleeEnemyArmor(armed));
+
+	// Hold-flee contract: undamaged APC does NOT cancel retreat on next tick at 100% HP.
+	CHECK(ShouldHoldApcArmorFlee(/*now=*/101.0f, /*start=*/100.0f, /*until=*/118.0f,
+	                             /*enemyStillClose=*/true, /*ftanks=*/0, /*atSafe=*/false));
+	// Arriving at safe pad/base ends flee immediately.
+	CHECK(!ShouldHoldApcArmorFlee(103.0f, 100.0f, 118.0f, true, 0, true));
+	// After min run (6 s), friendly tank taking over or escaping past 3200 HU ends flee.
+	CHECK(!ShouldHoldApcArmorFlee(107.0f, 100.0f, 118.0f, true, 1, false));
+	CHECK(!ShouldHoldApcArmorFlee(107.0f, 100.0f, 118.0f, false, 0, false));
+	// Still chased within 3200 HU with no friendly tank -> keep fleeing until until deadline.
+	CHECK(ShouldHoldApcArmorFlee(110.0f, 100.0f, 118.0f, true, 0, false));
+	CHECK(!ShouldHoldApcArmorFlee(119.0f, 100.0f, 118.0f, true, 0, false));
+}
+
 } // namespace
 
 int main()
@@ -591,6 +690,8 @@ int main()
 	TestAntiPingpong();
 	TestRetreatHandbrakeRules();
 	TestReverseRetreatExtraEndConditions();
+	TestRepairPadQueueAndParkRetry();
+	TestApcProactiveArmorFlee();
 
 	if (g_failures != 0)
 	{

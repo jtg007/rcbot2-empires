@@ -522,6 +522,11 @@ inline float RegulateCurveThrottle(float desiredThrottle, float forwardSpeed, fl
 	return (std::min)(desiredThrottle, (std::min)(1.0f, ramp));
 }
 
+// Arrival radius at v.padEntry must sit strictly inside PadEntryAligned's 95 HU close-lateral box
+// (Cauchy-Schwarz: dEntry < 65 => lateral <= 65 < 95) so perpendicular approaches never freeze in a
+// 95..140 HU deadzone with forward=0, side=0 (Crossroads pad run 20261210-182822).
+constexpr float kPadEntryArriveRadiusHU = 65.0f;
+
 // Wave 3 (Task 3) + Etappe 4: Repair-pad approach alignment check for Medium/Heavy tanks.
 // Prevents flipping padInside=true while still off the ramp centerline or flying perpendicular
 // across the entry point at high speed (driving diagonally into side walls/crane).
@@ -897,12 +902,31 @@ inline bool ComputePurePursuitTarget(const Point2D origin, const Point2D* route,
 	return true;
 }
 
-// Catches slope/curb crawl traps where a vehicle holds >= 60% throttle yet moves < ~30 HU/s
-// (just above the old speed < 40 standstill timer, so it previously waited 10 s for route-no-progress).
-constexpr float kThrottleCrawlWindowSec = 1.8f;
-constexpr float kThrottleCrawlMinNetHU  = 55.0f;
-constexpr float kThrottleCrawlMinDistHU = 75.0f;
+// Catches slope/curb crawl traps where a vehicle holds >= 60% throttle yet moves < ~16 HU/s
+// for 2.6 s on an aligned heading (TODO 55: raised from 1.8 s / 90 HU/s so normal uphill climbs
+// and heavy-chassis acceleration in open terrain never false-trigger local-escape).
+constexpr float kThrottleCrawlWindowSec = 2.6f;
+constexpr float kThrottleCrawlMinNetHU  = 42.0f;
+constexpr float kThrottleCrawlMinDistHU = 58.0f;
 constexpr float kThrottleCrawlMinTurnDeg = 18.0f;
+constexpr float kThrottleCrawlMaxSpeedHU = 55.0f;
+constexpr float kThrottleCrawlMaxYawErrDeg = 45.0f;
+
+inline bool ShouldArmThrottleCrawlWatch(bool onRoute, bool inBay, bool padInside, bool billNye,
+	bool holdBrake, bool lawlietHold, bool facing, bool retreatReversing, bool gateQueueYielding,
+	bool friendlyAheadClose, bool kTurnActive, bool localEscapeActive, bool recoveringTimerActive,
+	bool hasCombatTarget, float forward, float maxMove, float speed, float absYawErrDeg,
+	bool nearArrival)
+{
+	if (!onRoute || inBay || padInside || billNye || holdBrake || lawlietHold || facing ||
+		retreatReversing || gateQueueYielding || friendlyAheadClose || kTurnActive ||
+		localEscapeActive || recoveringTimerActive || hasCombatTarget || nearArrival)
+	{
+		return false;
+	}
+	return forward >= 0.60f * maxMove && speed < kThrottleCrawlMaxSpeedHU &&
+		absYawErrDeg < kThrottleCrawlMaxYawErrDeg;
+}
 
 struct ThrottleCrawlWatch
 {

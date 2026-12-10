@@ -1256,6 +1256,29 @@ inline ShelterResolutionResult ResolveBuildingCoverShelter(
 	}
 	return SelectBestLeewardSurfaceSpot(req, probeLeewardFn);
 }
+// Playtest 10.12.: Opportunistic build-assist when a free engineer is near an unfinished
+// friendly building (including human-placed structures). Hands off to requestEmpiresBuildAssignment
+// so the engineer routes cleanly onto an open stand spot and helps weld until m_bFullyBuilt.
+constexpr float kNearbyUnbuiltAssistRadius = 1000.0f;
+constexpr float kNearbyUnbuiltAssistMaxDz = 260.0f;
+constexpr int kNearbyUnbuiltMaxBuildersMajor = 3;
+constexpr int kNearbyUnbuiltMaxBuildersMinor = 2;
+
+inline bool ShouldAssistNearbyUnbuiltBuilding(
+	bool isEngineer, bool busyOrHigherDuty, bool inCombatOrEnemySeen,
+	bool fullyBuilt, int health, int maxHealth,
+	float dist2D, float absDz, int currentBuilders, bool isMinorStructure)
+{
+	if (!isEngineer || busyOrHigherDuty || inCombatOrEnemySeen)
+		return false;
+	if (fullyBuilt || health <= 0 || maxHealth <= 0 || health >= maxHealth)
+		return false;
+	if (dist2D > kNearbyUnbuiltAssistRadius || absDz > kNearbyUnbuiltAssistMaxDz)
+		return false;
+	const int cap = isMinorStructure ? kNearbyUnbuiltMaxBuildersMinor : kNearbyUnbuiltMaxBuildersMajor;
+	return currentBuilders < cap;
+}
+
 } // namespace EmpiresEngineerSurface
 
 #endif

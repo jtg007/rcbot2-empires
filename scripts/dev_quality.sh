@@ -47,7 +47,7 @@ audit_short_run() {
 
 run_fast() {
   local fail=0
-  echo "=== [1/4] Regression suite (dev_check.sh: 77 unit tests + 5 core scenarios + spcomp) ==="
+  echo "=== [1/4] Regression suite (dev_check.sh: 78 unit tests + 5 core scenarios + spcomp) ==="
   if ! scripts/check_sourcemod.sh; then
     echo "FAIL check_sourcemod"
     fail=1

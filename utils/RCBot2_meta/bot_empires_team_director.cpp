@@ -78,7 +78,11 @@ struct TeamState
 	float armorSeenAt = -1.0e9f;
 	std::string lastSignature;
 	float alertUntil = -1.0f;
-	float allDefendUntil = -1.0f; // TODO 32 all-in base defense
+	float allDefendUntil = -1.0f; // TODO 32 CV-critical all-in base defense
+	float baseSiegeUntil = -1.0f; // TODO 70 main-base BASE_SIEGE hysteresis (18 s)
+	int siegeKillSpawns = 0;
+	int siegeGrenadierKillSpawns = 0;
+	int siegeEngineerKillSpawns = 0;
 	bool buildupLogged = false;
 	int alertScore = 0;       // threat score of board.alert's own building, last time it triggered
 	float alertSeen = -1.0f;  // last time board.alert's building triggered itself
@@ -91,6 +95,7 @@ struct TeamState
 	int lastRole[kMaxClients] = {};
 	int squadLane[kMaxClients] = {};            // P1-b: persistent pure-bot squad -> FLANK_A/B/C binding
 	float squadLaneSince[kMaxClients] = {};     // game time squad bound to current lane (hysteresis)
+	int squadStickyGoal[kMaxClients] = {};      // Playtest 10.12.: sticky push goal entity per squad
 	int engLane[kMaxClients] = {};              // P1-b: persistent lane for squadless field engineers
 	VehicleGrace vfGrace;      // rcbot_empires_vehicle_vf_grace, once per map
 	int lastGoalEntity[kMaxClients] = {};      // flank diagnostic: last logged goal entity (-2 = none)
@@ -108,6 +113,8 @@ struct TeamState
 	float nextThreatLog = 0.0f;
 	EmpiresThreatMap::VehicleDangerMemory vehicleDanger;
 	EmpiresGoalRoam::TeamGatedFlagMemory gatedFlags;
+	std::unordered_map<int, bool> defendingBuildings; // TODO 63: < 50% hysteresis until >= 75%
+	int lastLaneDefendEntity[4] = { -1, -1, -1, -1 };
 };
 TeamState s_team[4];
 
@@ -322,11 +329,18 @@ float EmpiresTeamDirectorVehicleBuyWait(int team, bool ready, bool reset)
 	return now - s_vehicleBuyReadySince[team];
 }
 
+static float EffectiveVehicleGraceSeconds()
+{
+	if (gpGlobals != nullptr && MapDisablesVehicleGrace(gpGlobals->mapname.ToCStr()))
+		return 0.0f;
+	return rcbot_empires_vehicle_vf_grace.GetFloat();
+}
+
 float EmpiresTeamDirectorVehicleGraceLeft(int team)
 {
 	if (team < 0 || team >= 4 || gpGlobals == nullptr)
 		return 0.0f;
-	return s_team[team].vfGrace.remaining(gpGlobals->curtime, rcbot_empires_vehicle_vf_grace.GetFloat());
+	return s_team[team].vfGrace.remaining(gpGlobals->curtime, EffectiveVehicleGraceSeconds());
 }
 
 void EmpiresTeamDirectorNotifyFactoryReady(int team)
@@ -337,14 +351,15 @@ void EmpiresTeamDirectorNotifyFactoryReady(int team)
 	if (state.vfGrace.factoryAt >= 0.0f)
 		return;
 	const float now = gpGlobals->curtime;
-	const float grace = rcbot_empires_vehicle_vf_grace.GetFloat();
+	const bool mapExempt = MapDisablesVehicleGrace(gpGlobals->mapname.ToCStr());
+	const float grace = EffectiveVehicleGraceSeconds();
 	state.vfGrace.update(now, true, false);
 	RCBOT_DIAG("[RCBOT2] vf-grace team=%d start t=%.0f seconds=%.0f\n", team, now, grace);
 	if (!state.vfGrace.loggedEnd && !state.vfGrace.blocks(now, grace))
 	{
 		state.vfGrace.loggedEnd = true;
 		RCBOT_DIAG("[RCBOT2] vf-grace team=%d end reason=%s t=%.0f after=0\n", team,
-			grace <= 0.0f ? "off" : "elapsed", now);
+			mapExempt ? "map-exempt" : (grace <= 0.0f ? "off" : "elapsed"), now);
 	}
 }
 
@@ -570,16 +585,17 @@ bool EmpiresTeamDirectorIsFlagNoPath(int team, int entity, unsigned blockGen)
 
 namespace
 {
-// MG turret reach by upgrade level (same model test as empiresMgTurretRange, bot_empires_objective.cpp).
-float ThreatTurretRange(edict_t* e)
+// Turret upgrade level and reach from model name (verified against Empires 2.39 scripts_000.vpk).
+int ThreatTurretLevel(edict_t* e)
 {
 	IServerEntity* entity = e != nullptr ? e->GetIServerEntity() : nullptr;
 	const char* model = entity != nullptr ? STRING(entity->GetModelName()) : nullptr;
-	if (model != nullptr && std::strstr(model, "lvl3") != nullptr)
-		return 4000.0f;
-	if (model != nullptr && std::strstr(model, "lvl2") != nullptr)
-		return 3000.0f;
-	return 2000.0f;
+	return EmpiresThreatMap::TurretLevelFromModel(model);
+}
+
+float ThreatTurretRange(edict_t* e)
+{
+	return EmpiresThreatMap::MgTurretRangeForLevel(ThreatTurretLevel(e));
 }
 
 // rcbot_empires_threat_map: rebuilds the team's grid from fair knowledge only (intel contacts,
@@ -596,6 +612,8 @@ void UpdateThreatMap(int team, TeamState& state, float now, BuiltFn isBuilt)
 	}
 	const auto start = std::chrono::steady_clock::now();
 	map.Clear();
+	int stampedTurrets[16] = {};
+	int stampedTurretCount = 0;
 	for (const EmpiresTeamIntel::Contact& c : state.intel.contacts)
 	{
 		if (!c.active(now))
@@ -615,19 +633,47 @@ void UpdateThreatMap(int team, TeamState& state, float now, BuiltFn isBuilt)
 			break;
 		case EmpiresTeamIntel::CONTACT_BUILDING:
 		{
-			// Only a finished enemy MG turret shoots; the class and model of a known building are visible.
+			// TODO 74: Match all built enemy MG turret classes (incl. map-placed emp_building_nf_mgturret /
+			// emp_building_imp_mgturret) and feed fair-intel Lv2/Lv3 turrets into the team turret threat registry.
 			edict_t* e = engine->PEntityOfEntIndex(c.entity);
 			const char* cls = e != nullptr && !e->IsFree() ? e->GetClassName() : nullptr;
-			if (cls == nullptr || e->m_NetworkSerialNumber != c.serial || std::strcmp(cls, "emp_building_mgturret") != 0)
+			if (cls == nullptr || e->m_NetworkSerialNumber != c.serial ||
+				!EmpiresThreatMap::IsEmpiresMgTurretClass(cls))
 				break;
 			if (!isBuilt(e))
 				break;
-			EmpiresThreatMap::AddSource(map, EmpiresThreatMap::SRC_TURRET, c.pos[0], c.pos[1], 0.0f, 0.0f,
-				ThreatTurretRange(e));
+			const int level = ThreatTurretLevel(e);
+			const float range = EmpiresThreatMap::MgTurretRangeForLevel(level);
+			EmpiresThreatMap::AddSource(map, EmpiresThreatMap::SRC_TURRET, c.pos[0], c.pos[1], 0.0f, 0.0f, range);
+			if (stampedTurretCount < 16)
+				stampedTurrets[stampedTurretCount++] = c.entity;
+			if (level >= 2)
+				EmpiresNoteFairIntelMgTurret(team, c.entity, Vector(c.pos[0], c.pos[1], c.pos[2]), level, range, now);
 			break;
 		}
 		default:
 			break; // enemy CV carries no weapon
+		}
+	}
+	// Also stamp any team-confirmed shooting MG turrets not currently in intel contacts (fair intel:
+	// a teammate was shot by them), deduplicated by entity index so Lv2/Lv3 killzones stay hot.
+	EmpiresThreatMap::TurretThreatEntry activeThreats[EmpiresThreatMap::kMaxTeamTurretThreats];
+	const int threatCount = EmpiresGetTeamTurretThreats(team, activeThreats, EmpiresThreatMap::kMaxTeamTurretThreats);
+	for (int i = 0; i < threatCount; ++i)
+	{
+		bool alreadyStamped = false;
+		for (int s = 0; s < stampedTurretCount; ++s)
+		{
+			if (stampedTurrets[s] == activeThreats[i].entity)
+			{
+				alreadyStamped = true;
+				break;
+			}
+		}
+		if (!alreadyStamped && activeThreats[i].range > 0.0f)
+		{
+			EmpiresThreatMap::AddSource(map, EmpiresThreatMap::SRC_TURRET,
+				activeThreats[i].pos[0], activeThreats[i].pos[1], 0.0f, 0.0f, activeThreats[i].range);
 		}
 	}
 	for (const HotZone& zone : state.deaths.zone)
@@ -690,13 +736,14 @@ void PushVehicleDangerZones(int team, const TeamState& state, float now, BuiltFn
 			const char* cls = e != nullptr && !e->IsFree() ? e->GetClassName() : nullptr;
 			if (cls == nullptr || e->m_NetworkSerialNumber != c.serial || !isBuilt(e))
 				continue;
-			const bool isMl = std::strcmp(cls, "emp_building_mlturret") == 0;
-			const bool isMg = !isMl && std::strcmp(cls, "emp_building_mgturret") == 0;
+			const bool isMl = EmpiresThreatMap::IsEmpiresMlTurretClass(cls);
+			const bool isMg = !isMl && EmpiresThreatMap::IsEmpiresMgTurretClass(cls);
 			if (!isMl && !isMg)
 				continue;
+			const int turretLvl = ThreatTurretLevel(e);
 			centers[count] = Vector(c.pos[0], c.pos[1], c.pos[2]);
-			radii[count] = isMl ? (std::min)(1400.0f, ThreatTurretRange(e) * 0.55f) : 750.0f;
-			weights[count] = isMl ? EmpiresThreatMap::kEnemyMlTurretDangerWeight
+			radii[count] = isMl ? EmpiresThreatMap::MlTurretVehicleDangerRadiusForLevel(turretLvl) : 750.0f;
+			weights[count] = isMl ? EmpiresThreatMap::MlTurretVehicleDangerWeightForLevel(turretLvl)
 				: EmpiresThreatMap::kEnemyMgTurretDangerWeight;
 			++count;
 		}
@@ -1107,6 +1154,9 @@ void CBotEmpires::tickTeamDirector()
 		const char* kind;
 		int weight;
 		bool damaged;
+		bool fullyBuilt;
+		int health;
+		int maxHealth;
 	};
 	std::vector<Watched> watched;
 	std::vector<Vector> enemyVehicles;
@@ -1137,7 +1187,7 @@ void CBotEmpires::tickTeamDirector()
 				ownCvEntity = v.entIndex;
 				if (v.health > 0 && v.maxHealth > 0)
 					cvHealthShare = static_cast<float>(v.health) / v.maxHealth;
-				watched.push_back({ v.entIndex, v.origin, "cv", 5, false });
+				watched.push_back({ v.entIndex, v.origin, "cv", 5, false, true, v.health, v.maxHealth });
 			}
 			else if (v.isCV && v.team == enemyTeam && !enemyCvKnown)
 			{
@@ -1154,6 +1204,9 @@ void CBotEmpires::tickTeamDirector()
 			}
 			else if (!v.isCV && v.team == enemyTeam)
 			{
+				// TODO 59: Ignore unmanned enemy vehicles in team threat/intel scans.
+				if (!v.hasLivingOccupant)
+					continue;
 				if (fair)
 					intelPending.push_back({ v.edict, v.entIndex, v.origin, v.chassis == 1 || v.chassis == 9 ? EmpiresTeamIntel::CONTACT_APC :
 						EmpiresTeamIntel::CONTACT_VEHICLE, DISPATCH_VEHICLE, true, "", false });
@@ -1181,7 +1234,7 @@ void CBotEmpires::tickTeamDirector()
 					const bool damaged = sample.serial == b.serial && b.health + 3 <= sample.health;
 					sample.serial = b.serial;
 					sample.health = b.health;
-					watched.push_back({ b.entIndex, b.origin, kind, weight, damaged });
+					watched.push_back({ b.entIndex, b.origin, kind, weight, damaged, b.fullyBuilt, b.health, b.maxHealth });
 					const int core = CoreSlot(kind);
 					if (core >= 0 && b.fullyBuilt)
 						++coreCounts[core];
@@ -1235,7 +1288,7 @@ void CBotEmpires::tickTeamDirector()
 				if (readEmpiresEntityIntProperty(e, "m_iHealth", hp) && readEmpiresEntityIntProperty(e, "m_iMaxHealth", maxHp) &&
 					hp > 0 && maxHp > 0)
 					cvHealthShare = static_cast<float>(hp) / maxHp;
-				watched.push_back({ i, at, "cv", 5, false });
+				watched.push_back({ i, at, "cv", 5, false, true, hp, maxHp });
 			}
 			else if (cv && vTeam == enemyTeam && !enemyCvKnown)
 			{
@@ -1253,6 +1306,27 @@ void CBotEmpires::tickTeamDirector()
 			}
 			else if (!cv && vTeam == enemyTeam)
 			{
+				// TODO 59: Ignore unmanned enemy vehicles in non-snapshot team scans too.
+				bool hasOcc = false;
+				const int totalSeats = EmpiresHumanFeel::ChassisTotalSeats(chassis);
+				const int scanSeats = totalSeats > 0 ? totalSeats : 8;
+				for (int s = 0; s < scanSeats && s < 8; ++s)
+				{
+					int occ = -1;
+					if (readEmpiresEntityHandleProperty(e, "m_hPassengers", s, occ) &&
+						occ > 0 && occ <= gpGlobals->maxClients)
+					{
+						edict_t* pe = engine->PEntityOfEntIndex(occ);
+						if (pe != nullptr && !pe->IsFree() && CBotGlobals::entityIsAlive(pe) &&
+							!EmpiresPlayerLifeStateDead(pe))
+						{
+							hasOcc = true;
+							break;
+						}
+					}
+				}
+				if (!hasOcc)
+					continue;
 				if (fair)
 					intelPending.push_back({ e, i, at, chassis == 1 || chassis == 9 ? EmpiresTeamIntel::CONTACT_APC :
 						EmpiresTeamIntel::CONTACT_VEHICLE, DISPATCH_VEHICLE, true, "", false });
@@ -1300,7 +1374,7 @@ void CBotEmpires::tickTeamDirector()
 				const bool damaged = sample.serial == serial && hp + 3 <= sample.health;
 				sample.serial = serial;
 				sample.health = hp;
-				watched.push_back({ i, at, kind, weight, damaged });
+				watched.push_back({ i, at, kind, weight, damaged, built, hp, maxHp });
 				const int core = CoreSlot(kind);
 				if (core >= 0 && built)
 					++coreCounts[core];
@@ -1558,18 +1632,72 @@ void CBotEmpires::tickTeamDirector()
 			threatReason = reason;
 		}
 	}
-	// TODO 32 all-in base defense (user 29.11.): more than one enemy vehicle at the own CV while the CV is hit
-	// sends every free infantry bot home (kill-spawn with emergency rules); the CV becomes the alert target.
-	if (rcbot_empires_base_defense_all.GetBool() && ownCvKnown)
+	// TODO 32 / TODO 70 (BASE_SIEGE): detect main-base siege across CV, main VF, base barracks,
+	// and radar (<= 3000 HU) with 18 s hysteresis, alongside legacy CV-critical all-defend.
+	bool siegeTriggeredThisTick = false;
+	if (rcbot_empires_base_defense_all.GetBool())
 	{
-		int nearCv = 0;
-		for (const Vector& v : enemyVehicles)
-			if (Dist2D(v, ownCv) < kAllDefendRadius)
-				++nearCv;
+		std::vector<Vector> mainBaseAnchors;
+		if (ownCvKnown)
+			mainBaseAnchors.push_back(ownCv);
 		const Watched* cvWatched = nullptr;
+		const Watched* bestSiegeTarget = nullptr;
+		int bestSiegePriority = -1;
+		bool coreBuildingHurt = ownCvKnown && cvHealthShare < rcbot_empires_base_defense_all_hull.GetFloat();
 		for (const Watched& w : watched)
+		{
 			if (std::strcmp(w.kind, "cv") == 0)
 				cvWatched = &w;
+			if (!IsMainBaseCoreKind(w.kind))
+				continue;
+			if (ownCvKnown && std::strcmp(w.kind, "cv") != 0 && Dist2D(w.at, ownCv) > kBaseSiegeRadius)
+				continue;
+			if (std::strcmp(w.kind, "cv") != 0)
+				mainBaseAnchors.push_back(w.at);
+			const bool belowCoreHp = w.fullyBuilt && w.maxHealth > 0 &&
+				static_cast<float>(w.health) < static_cast<float>(w.maxHealth) * kBaseSiegeCoreHpShare;
+			if (belowCoreHp)
+				coreBuildingHurt = true;
+			int prio = w.weight * 2;
+			if (w.damaged)
+				prio += 20;
+			if (belowCoreHp)
+				prio += 15;
+			if (now <= state.baseSiegeUntil && board.alert.valid() && board.alert.entity == w.entity)
+				prio += 8; // avoid factory <-> barracks alert ping-pong during an active siege
+			if (prio > bestSiegePriority)
+			{
+				bestSiegePriority = prio;
+				bestSiegeTarget = &w;
+			}
+		}
+		int nearBaseVehicles = 0;
+		for (const Vector& v : enemyVehicles)
+		{
+			for (const Vector& anchor : mainBaseAnchors)
+				if (Dist2D(v, anchor) <= kBaseSiegeRadius)
+				{
+					++nearBaseVehicles;
+					break;
+				}
+		}
+		int nearBaseInfantry = 0;
+		for (const Vector& p : enemyInfantry)
+		{
+			for (const Vector& anchor : mainBaseAnchors)
+				if (Dist2D(p, anchor) <= kBaseSiegeRadius && std::fabs(p.z - anchor.z) < 700.0f)
+				{
+					++nearBaseInfantry;
+					break;
+				}
+		}
+		int nearCv = 0;
+		if (ownCvKnown)
+		{
+			for (const Vector& v : enemyVehicles)
+				if (Dist2D(v, ownCv) < kAllDefendRadius)
+					++nearCv;
+		}
 		bool armorSideGone = false;
 		edict_t* cvEdict = ownCvEntity > 0 ? engine->PEntityOfEntIndex(ownCvEntity) : nullptr;
 		for (int side = 0; side < 4 && cvEdict != nullptr; ++side)
@@ -1577,23 +1705,48 @@ void CBotEmpires::tickTeamDirector()
 			const int armor = EmpiresVehicleArmorSide(cvEdict, side);
 			armorSideGone = armorSideGone || (armor >= 0 && armor <= 0);
 		}
-		if (cvWatched != nullptr && AllDefendTriggered(nearCv, cvWatched->damaged, armorSideGone, cvHealthShare,
-			rcbot_empires_base_defense_all_hull.GetFloat()))
+		const bool cvCritical = cvWatched != nullptr && AllDefendTriggered(nearCv, cvWatched->damaged, armorSideGone,
+			cvHealthShare, rcbot_empires_base_defense_all_hull.GetFloat());
+		BaseSiegeInput siegeIn;
+		siegeIn.enemyVehiclesNearBase = nearBaseVehicles;
+		siegeIn.enemyTotalNearBase = nearBaseVehicles + nearBaseInfantry;
+		siegeIn.coreBuildingDamagedBelowThreshold = coreBuildingHurt;
+		siegeIn.cvUnderSiege = cvCritical;
+		if (BaseSiegeTriggered(siegeIn) && bestSiegeTarget != nullptr)
 		{
-			if (now > state.allDefendUntil)
-				RCBOT_DIAG("[RCBOT2] team-director team=%d all-defend start vehicles=%d hull=%.2f t=%.0f\n", team, nearCv,
-					cvHealthShare, now);
-			state.allDefendUntil = now + kAllDefendHold;
-			threat = cvWatched;
-			threatReason = "all-defend";
+			siegeTriggeredThisTick = true;
+			const Watched* siegeTarget = (cvCritical && cvWatched != nullptr) ? cvWatched : bestSiegeTarget;
+			if (now > state.baseSiegeUntil)
+			{
+				state.siegeKillSpawns = 0;
+				state.siegeGrenadierKillSpawns = 0;
+				state.siegeEngineerKillSpawns = 0;
+				RCBOT_DIAG("[RCBOT2] team-director team=%d all-defend start mode=%s vehicles=%d enemies=%d core_hurt=%d target=%s:%d hull=%.2f t=%.0f\n",
+					team, cvCritical ? "cv-critical" : "base-siege", nearBaseVehicles,
+					siegeIn.enemyTotalNearBase, coreBuildingHurt ? 1 : 0, siegeTarget->kind,
+					siegeTarget->entity, cvHealthShare, now);
+			}
+			state.baseSiegeUntil = (std::max)(state.baseSiegeUntil, now + kBaseSiegeHold);
+			if (cvCritical)
+				state.allDefendUntil = (std::max)(state.allDefendUntil, now + kAllDefendHold);
+			threat = siegeTarget;
+			threatReason = cvCritical ? "all-defend" : "base-siege";
 			threatScore = 100000;
 		}
 	}
 	if (threat != nullptr)
 	{
 		Vector spot;
+		// During active BASE_SIEGE hysteresis, keep the alert pinned to the main-base core instead of
+		// letting a distant field refinery hit hijack defenders away from the besieged base.
+		const bool activeSiegeHysteresis = now <= state.baseSiegeUntil && board.alert.valid() &&
+			IsMainBaseCoreKind(board.alert.kind) &&
+			(!ownCvKnown || Dist2D(GoalVector(board.alert), ownCv) <= kBaseSiegeRadius);
+		const bool threatIsMainBaseCore = IsMainBaseCoreKind(threat->kind) &&
+			(!ownCvKnown || std::strcmp(threat->kind, "cv") == 0 || Dist2D(threat->at, ownCv) <= kBaseSiegeRadius);
+		const bool suppressNonBaseOverride = activeSiegeHysteresis && !siegeTriggeredThisTick && !threatIsMainBaseCore;
 		// A new alert or a stronger one replaces the target; a weaker one only keeps the alert alive.
-		const bool replace = AlertTakesOver(now <= state.alertUntil && board.alert.valid(),
+		const bool replace = !suppressNonBaseOverride && AlertTakesOver(now <= state.alertUntil && board.alert.valid(),
 			board.alert.entity == threat->entity, std::strcmp(threatReason, "damage") == 0, threatScore,
 			state.alertScore, now - state.alertSeen);
 		if (replace && ApproachSpot(threat->at, homeKnown, home, 300.0f, spot))
@@ -1628,7 +1781,8 @@ void CBotEmpires::tickTeamDirector()
 	}
 	// Infantry opening before the first vehicle purchase (rcbot_empires_vehicle_vf_grace).
 	{
-		const float grace = rcbot_empires_vehicle_vf_grace.GetFloat();
+		const bool mapExempt = gpGlobals != nullptr && MapDisablesVehicleGrace(gpGlobals->mapname.ToCStr());
+		const float grace = EffectiveVehicleGraceSeconds();
 		const bool hadFactory = state.vfGrace.factoryAt >= 0.0f;
 		const bool early = state.vfGrace.update(now, coreCounts[1] > 0, !enemyVehicles.empty());
 		if (!hadFactory && state.vfGrace.factoryAt >= 0.0f)
@@ -1637,7 +1791,7 @@ void CBotEmpires::tickTeamDirector()
 		{
 			state.vfGrace.loggedEnd = true;
 			RCBOT_DIAG("[RCBOT2] vf-grace team=%d end reason=%s t=%.0f after=%.0f\n", team,
-				early ? "enemy-vehicle" : (grace <= 0.0f ? "off" : (state.vfGrace.released ? "enemy-vehicle" : "elapsed")), now,
+				mapExempt ? "map-exempt" : (early ? "enemy-vehicle" : (grace <= 0.0f ? "off" : (state.vfGrace.released ? "enemy-vehicle" : "elapsed"))), now,
 				now - state.vfGrace.factoryAt);
 		}
 	}
@@ -1660,7 +1814,9 @@ void CBotEmpires::tickTeamDirector()
 		}
 	}
 	board.phase = alert ? PHASE_BASE_ALERT : (now <= state.stabilization.until ? PHASE_STABILIZE : PHASE_PUSH);
-	board.allDefend = alert && now <= state.allDefendUntil;
+	board.baseSiege = alert && now <= state.baseSiegeUntil;
+	board.cvCriticalAllDefend = alert && now <= state.allDefendUntil;
+	board.allDefend = board.baseSiege || board.cvCriticalAllDefend;
 
 	// --- Roles of the free infantry bots (stable by client index).
 	int clients[kMaxClients];
@@ -1672,6 +1828,7 @@ void CBotEmpires::tickTeamDirector()
 	int engSquads[kMaxClients];
 	int engCount = 0;
 	bool activeBotSquad[kMaxClients] = {};
+	int botSquadMembers[kMaxClients] = {};
 	for (int i = 1; i <= gpGlobals->maxClients && i < kMaxClients; ++i)
 	{
 		board.role[i] = ROLE_NONE;
@@ -1691,7 +1848,10 @@ void CBotEmpires::tickTeamDirector()
 		const bool isCommanderOrLawliet = emp->m_commanderEntry.stage != 0 || emp->m_commanderBuild.stage != 0 ||
 			EmpiresLawlietIsCrew(team, i);
 		if (!isCommanderOrLawliet && botSquad > 0 && botSquad < kMaxClients)
+		{
 			activeBotSquad[botSquad] = true;
+			++botSquadMembers[botSquad];
+		}
 		if (isCommanderOrLawliet || emp->m_vehicle.stage != EmpiresVehicleStage::NONE)
 			continue;
 		int classId = -1;
@@ -1746,13 +1906,44 @@ void CBotEmpires::tickTeamDirector()
 		if (activeBotSquad[sq])
 			++distinctBotSquads;
 	}
+	// TODO 60: Compute map-adaptive lateral bounds from all resource + on-mesh capture points
+	// so asymmetric CV maps (e.g. emp_dmz_b1, emp_slaughtered) split North/Mid/South cleanly
+	// into 3 lanes instead of collapsing Mid+South onto one side of the base axis.
+	board.laneBounds = LateralLaneBounds();
+	if (homeKnown && enemyCvKnown)
+	{
+		float mapPts[128][3];
+		int mapPtCount = 0;
+		auto pushPt = [&](const Vector& v) {
+			if (mapPtCount >= 128)
+				return;
+			mapPts[mapPtCount][0] = v.x;
+			mapPts[mapPtCount][1] = v.y;
+			mapPts[mapPtCount][2] = v.z;
+			++mapPtCount;
+		};
+		for (const Candidate& r : resources)
+			pushPt(r.spot);
+		for (const CEmpiresMod::CapturePointObservation& cp : mod->getCapturePoints())
+		{
+			if (!cp.originKnown || cp.entityIndex <= 0 || !EmpiresCapturePointOnMesh(cp))
+				continue;
+			pushPt(cp.groundApproachKnown ? cp.groundApproachOrigin : cp.origin);
+		}
+		if (mapPtCount > 0)
+		{
+			const float h[3] = { home.x, home.y, home.z };
+			const float en[3] = { enemyCv.x, enemyCv.y, enemyCv.z };
+			board.laneBounds = ComputeMapLateralBounds(h, en, mapPts, mapPtCount);
+		}
+	}
 	auto flankOf = [&](const Vector& spot)
 	{
 		if (!homeKnown || !enemyCvKnown)
 			return static_cast<int>(FLANK_NONE);
 		const float h[3] = { home.x, home.y, home.z }, en[3] = { enemyCv.x, enemyCv.y, enemyCv.z };
 		const float p[3] = { spot.x, spot.y, spot.z };
-		return FlankSideOf(h, en, p);
+		return FlankSideOfWithBounds(h, en, p, board.laneBounds);
 	};
 	auto axisFraction = [&](const Vector& spot)
 	{
@@ -1807,8 +1998,17 @@ void CBotEmpires::tickTeamDirector()
 			if (threeLanes)
 				activeLanes[2] = FLANK_C;
 		}
+		int lanePriority[4] = {};
+		for (const CEmpiresMod::CapturePointObservation& cp : mod->getCapturePoints())
+		{
+			if (!cp.originKnown || cp.entityIndex <= 0 || !EmpiresCapturePointOnMesh(cp))
+				continue;
+			const int side = flankOf(cp.groundApproachKnown ? cp.groundApproachOrigin : cp.origin);
+			if (side >= FLANK_A && side <= FLANK_C)
+				lanePriority[side] += 3;
+		}
 		AssignSquadLanesWithHysteresis(activeBotSquad, humanLed, activeLanes, activeLaneCount, now,
-			state.squadLane, state.squadLaneSince);
+			state.squadLane, state.squadLaneSince, botSquadMembers, lanePriority);
 		// Assign field engineers to their squad's lane (or balance squadless engineers across active lanes).
 		int engPerLane[4] = {};
 		for (int k = 0; k < engCount; ++k)
@@ -1851,11 +2051,82 @@ void CBotEmpires::tickTeamDirector()
 			state.squadLaneSince[sq] = 0.0f;
 		}
 	}
-	// TODO 32 build-up: every lane its outer refinery and the forward barracks before the push (own half only).
+	// TODO 63: Detect finished own buildings below 50% HP (hysteresis holds until >= 75%) and
+	// assign each endangered building to its owning lane's squad (or base slot FLANK_NONE).
+	for (int s = 0; s < 4; ++s)
+		board.laneDefend[s] = Goal();
+	{
+		int bestWeight[4] = {};
+		float bestHpShare[4] = { 2.0f, 2.0f, 2.0f, 2.0f };
+		int bestHp[4] = {};
+		int bestMaxHp[4] = {};
+		std::unordered_map<int, bool> nextDefending;
+		auto laneHasSquad = [&](int side) -> bool {
+			if (side < FLANK_A || side > FLANK_C || !board.flanks)
+				return false;
+			if (mapLanes && board.laneCount >= 2)
+			{
+				for (int l = 0; l < board.laneCount; ++l)
+					if (board.lanes[l] == side)
+						return true;
+				return false;
+			}
+			return side == FLANK_A || side == FLANK_B || (threeLanes && side == FLANK_C);
+		};
+		for (const Watched& w : watched)
+		{
+			if (std::strcmp(w.kind, "cv") == 0)
+				continue;
+			const bool already = state.defendingBuildings.find(w.entity) != state.defendingBuildings.end();
+			if (!ShouldDefendDamagedBuilding(w.fullyBuilt, w.health, w.maxHealth, already))
+				continue;
+			nextDefending[w.entity] = true;
+			int slot = FLANK_NONE;
+			if (board.flanks && (!ownCvKnown || Dist2D(w.at, ownCv) > 2600.0f))
+			{
+				const int bLane = flankOf(w.at);
+				if (laneHasSquad(bLane))
+					slot = bLane;
+			}
+			const float hpShare = w.maxHealth > 0 ? static_cast<float>(w.health) / static_cast<float>(w.maxHealth) : 1.0f;
+			if (w.weight > bestWeight[slot] || (w.weight == bestWeight[slot] && hpShare < bestHpShare[slot]))
+			{
+				Vector spot;
+				if (ApproachSpot(w.at, homeKnown, home, 300.0f, spot))
+				{
+					bestWeight[slot] = w.weight;
+					bestHpShare[slot] = hpShare;
+					bestHp[slot] = w.health;
+					bestMaxHp[slot] = w.maxHealth;
+					SetGoal(board.laneDefend[slot], w.entity, spot, w.kind);
+				}
+			}
+		}
+		state.defendingBuildings = std::move(nextDefending);
+		for (int s = 0; s < 4; ++s)
+		{
+			const int ent = board.laneDefend[s].valid() ? board.laneDefend[s].entity : -1;
+			if (ent != state.lastLaneDefendEntity[s])
+			{
+				state.lastLaneDefendEntity[s] = ent;
+				if (ent >= 0)
+					RCBOT_DIAG("[RCBOT2] team-director lane-defend team=%d lane=%s building=%s:%d hp=%d/%d t=%.0f\n",
+						team, FlankName(s), board.laneDefend[s].kind, ent, bestHp[s], bestMaxHp[s], now);
+				else
+					RCBOT_DIAG("[RCBOT2] team-director lane-defend-clear team=%d lane=%s t=%.0f\n",
+						team, FlankName(s), now);
+			}
+		}
+	}
+	// TODO 32 + Playtest 10.12. smart build-up: restrict to own-half expansion ONLY during the
+	// opening window (<= 150 s, or <= 90 s once a forward barracks stands) AND ONLY when real
+	// own-half expansion objectives (free resource nodes or neutral/enemy flags) actually exist.
+	// Never lock linear/zero-expansion maps (e.g. emp_rainbowroad) into fake buildup-rally spots.
 	board.buildup = false;
 	if (mapLanes && board.laneCount >= 2 && rcbot_empires_buildup_phase.GetBool())
 	{
 		int lanesWithRefinery = 0;
+		bool hasRealOwnHalfObjective = false;
 		for (int l = 0; l < board.laneCount; ++l)
 		{
 			const int lane = board.lanes[l];
@@ -1863,34 +2134,54 @@ void CBotEmpires::tickTeamDirector()
 			for (const Candidate& r : ownForward)
 				served = served || (std::strcmp(r.kind, "own-refinery") == 0 && flankOf(r.spot) == lane &&
 					axisFraction(r.spot) >= kLaneRefineryMinFraction && Dist2D(r.spot, home) >= kLaneRefineryMinDist);
-			if (!served)
+			bool freePoint = false;
+			for (const Candidate& r : resources)
 			{
-				// No free point left on the own half of this lane: nothing to build there.
-				bool freePoint = false;
-				for (const Candidate& r : resources)
-				{
-					if (flankOf(r.spot) != lane || axisFraction(r.spot) > kLaneOwnHalfFraction)
-						continue;
-					bool taken = false;
-					for (const Vector& ref : refineries)
-						taken = taken || Dist2D(ref, r.spot) < 400.0f;
-					freePoint = freePoint || !taken;
-				}
-				served = !freePoint;
+				if (flankOf(r.spot) != lane || axisFraction(r.spot) > kLaneOwnHalfFraction)
+					continue;
+				if (homeKnown && Dist2D(r.spot, home) < kLaneRefineryMinDist)
+					continue;
+				bool taken = false;
+				for (const Vector& ref : refineries)
+					taken = taken || Dist2D(ref, r.spot) < 400.0f;
+				if (!taken)
+					freePoint = true;
 			}
+			if (freePoint)
+				hasRealOwnHalfObjective = true;
+			if (!served)
+				served = !freePoint;
 			if (served)
 				++lanesWithRefinery;
+		}
+		if (!hasRealOwnHalfObjective && homeKnown && enemyCvKnown)
+		{
+			for (const CEmpiresMod::CapturePointObservation& cp : mod->getCapturePoints())
+			{
+				if (!cp.originKnown || cp.entityIndex <= 0 || !EmpiresCapturePointOnMesh(cp))
+					continue;
+				if (cp.teamOwnerKnown && cp.teamOwner == team)
+					continue;
+				const Vector cpSpot = cp.groundApproachKnown ? cp.groundApproachOrigin : cp.origin;
+				if (axisFraction(cpSpot) <= kLaneOwnHalfFraction)
+				{
+					hasRealOwnHalfObjective = true;
+					break;
+				}
+			}
 		}
 		int forwardBarracks = 0;
 		for (const Candidate& b : ownBarracks)
 			if (axisFraction(b.spot) >= 0.20f)
 				++forwardBarracks;
-		board.buildup = !BuildupDone(board.laneCount, lanesWithRefinery, forwardBarracks, now);
+		const bool buildupWanted = !BuildupDone(board.laneCount, lanesWithRefinery, forwardBarracks, now);
+		board.buildup = ShouldRestrictBuildupToOwnHalf(
+			buildupWanted, hasRealOwnHalfObjective, now, forwardBarracks, board.laneCount);
 		if (!board.buildup && !state.buildupLogged)
 		{
 			state.buildupLogged = true;
-			RCBOT_DIAG("[RCBOT2] team-director team=%d buildup-done t=%.0f lanes=%d refinery_lanes=%d forward_barracks=%d\n",
-				team, now, board.laneCount, lanesWithRefinery, forwardBarracks);
+			RCBOT_DIAG("[RCBOT2] team-director team=%d buildup-done t=%.0f lanes=%d refinery_lanes=%d forward_barracks=%d own_half_obj=%d\n",
+				team, now, board.laneCount, lanesWithRefinery, forwardBarracks, hasRealOwnHalfObjective ? 1 : 0);
 		}
 	}
 
@@ -1995,7 +2286,8 @@ void CBotEmpires::tickTeamDirector()
 				{
 					const int rSide = flankOf(r.spot);
 					const float share = FrontShare(dHome, dEnemy);
-					if ((rSide == FLANK_A || rSide == FLANK_B) && share >= kBuildupResourceMinShare)
+					if ((rSide == FLANK_A || rSide == FLANK_B || (threeLanes && rSide == FLANK_C)) &&
+						share >= kBuildupResourceMinShare)
 						score = 1.0f + (0.55f - share);
 				}
 			}
@@ -2100,102 +2392,10 @@ void CBotEmpires::tickTeamDirector()
 	}
 	const bool isEndgameOnly = !board.buildup && push.size() == 1 &&
 		(std::strcmp(push[0].kind, "enemy-cv") == 0 || std::strcmp(push[0].kind, "enemy-base") == 0);
-	// P1-b: Maintain spatial flank separation across active lanes whenever non-endgame objectives
-	// exist. If one active lane temporarily has no push candidate (e.g. its own-half node was just
-	// built or pushAvoid'd), synthesize a walkable corridor advance/staging point on that lane so
-	// its squad holds its own coast/flank instead of collapsing onto the opposite side.
-	if (board.flanks && board.laneCount >= 2 && !isEndgameOnly && homeKnown && enemyCvKnown)
-	{
-		const float hArr[3] = { home.x, home.y, home.z };
-		const float eArr[3] = { enemyCv.x, enemyCv.y, enemyCv.z };
-		const bool flip = (eArr[0] < hArr[0]) || (eArr[0] == hArr[0] && eArr[1] < hArr[1]);
-		const float* const base0 = flip ? eArr : hArr;
-		const float* const base1 = flip ? hArr : eArr;
-		const float ax = base1[0] - base0[0];
-		const float ay = base1[1] - base0[1];
-		const float axisLen = std::sqrt(ax * ax + ay * ay);
-		for (int l = 0; l < board.laneCount; ++l)
-		{
-			const int lane = board.lanes[l];
-			bool hasOnLane = false;
-			for (const Candidate& c : push)
-				if (flankOf(c.spot) == lane)
-				{
-					hasOnLane = true;
-					break;
-				}
-			if (hasOnLane)
-				continue;
-			// Estimate this lane's natural lateral corridor distance from the map's own points on `lane`.
-			float latSum = 0.0f;
-			int latCnt = 0;
-			if (axisLen > 1.0f)
-			{
-				for (const Candidate& r : resources)
-				{
-					if (flankOf(r.spot) != lane)
-						continue;
-					const float lat = std::fabs((ax * (r.spot.y - base0[1]) - ay * (r.spot.x - base0[0])) / axisLen);
-					latSum += lat;
-					++latCnt;
-				}
-			}
-			const float latMag = latCnt > 0 ? (std::max)(1600.0f, (std::min)(6000.0f, latSum / static_cast<float>(latCnt))) : 2500.0f;
-			Vector laneSpot;
-			bool foundSpot = false;
-			static const float kLaneFracsBuildup[] = { 0.46f, 0.40f, 0.52f, 0.32f };
-			static const float kLaneFracsPush[] = { 0.54f, 0.48f, 0.62f, 0.40f };
-			const float* fracs = board.buildup ? kLaneFracsBuildup : kLaneFracsPush;
-			for (float snapR : { 700.0f, 1600.0f })
-			{
-				for (int fi = 0; fi < 4 && !foundSpot; ++fi)
-				{
-					float raw[3] = {};
-					if (!ComputeLaneCorridorPoint(hArr, eArr, lane, latMag, fracs[fi], raw))
-						continue;
-					Vector onMesh;
-					if (!SnapToMesh(Vector(raw[0], raw[1], raw[2]), snapR, onMesh) || !reachable(onMesh))
-						continue;
-					if (flankOf(onMesh) != lane)
-						continue;
-					const float f = axisFraction(onMesh);
-					if (f < 0.20f || (board.buildup && f > kLaneOwnHalfFraction))
-						continue;
-					laneSpot = onMesh;
-					foundSpot = true;
-				}
-				if (foundSpot)
-					break;
-			}
-			if (!foundSpot)
-			{
-				// Fallback to the furthest reachable resource or own building along this lane corridor.
-				float bestFrac = -1.0f;
-				auto tryAnchor = [&](const Vector& anchor) {
-					if (flankOf(anchor) != lane)
-						return;
-					const float f = axisFraction(anchor);
-					if (f < 0.15f || (board.buildup && f > kLaneOwnHalfFraction))
-						return;
-					Vector spot;
-					if (f > bestFrac && ApproachSpot(anchor, homeKnown, home, 350.0f, spot) &&
-						reachable(spot) && flankOf(spot) == lane)
-					{
-						bestFrac = f;
-						laneSpot = spot;
-						foundSpot = true;
-					}
-				};
-				for (const Candidate& r : resources)
-					tryAnchor(r.spot);
-				for (const Candidate& o : ownForward)
-					tryAnchor(o.spot);
-			}
-			if (foundSpot)
-				push.push_back({ -1, laneSpot, board.buildup ? "buildup-rally" : "lane-advance",
-					200000.0f + static_cast<float>(l) });
-		}
-	}
+	// Playtest 10.12.: Do NOT synthesize fake empty-grass `lane-advance:-1` coordinates when a
+	// lane has no real push target (e.g. emp_coast FLANK_C after capturing flag:169). Squads
+	// always target real tactical objectives: their own lane's captured flag (ROLE_HOLD) or the
+	// nearest spatially distinct real enemy/expansion objective.
 	std::sort(push.begin(), push.end(), [](const Candidate& a, const Candidate& b) { return a.sortKey < b.sortKey; });
 	{
 		std::vector<int> sides;
@@ -2208,8 +2408,9 @@ void CBotEmpires::tickTeamDirector()
 			summaries.push_back({ c.entity, { c.spot.x, c.spot.y, c.spot.z }, c.kind, c.sortKey });
 		}
 		int pick[kMaxGoals];
+		const int maxPushPicks = (distinctBotSquads >= 4 && threeLanes) ? kMaxGoals : (threeLanes ? 3 : 2);
 		board.pushCount = PickSeparatedFlankGoals(summaries.data(), sides.data(), static_cast<int>(push.size()),
-			board.flanks, threeLanes, kFlankMinGoalSeparation, pick);
+			board.flanks, threeLanes, kFlankMinGoalSeparation, pick, maxPushPicks);
 		for (int g = 0; g < board.pushCount; ++g)
 		{
 			const Candidate& c = push[pick[g]];
@@ -2283,18 +2484,74 @@ void CBotEmpires::tickTeamDirector()
 	board.split = ApplyGoalAvailabilityToSplit(board.split, board.pushCount, board.holdCount, board.allDefend, count);
 	int roles[kMaxClients];
 	AssignRoles(prev, locked, count, board.split, roles);
-	// TODO 39 / P1-b: Use persistent squad-to-lane bindings with hysteresis so squads keep
-	// Flank A / Flank B cleanly without mid-match flipping, and keep ROLE_HOLD on lanes that actually
-	// have a hold objective instead of pulling another lane's squad across the map.
+	// TODO 39 / P1-b / Playtest 10.12.: Use persistent squad-to-lane bindings with hysteresis,
+	// scope alertHold to the threatened lane's own squad (never pulling Flank A across the map to
+	// Flank B), and when a lane just captured its flag (push cleared -> flag now in hold[]), keep
+	// that lane's squad holding its flag instead of bouncing across opposite flanks.
+	const int alertHoldSide = (alertHold >= 0 && alertHold < board.holdCount) ? board.holdSide[alertHold] : FLANK_NONE;
+	bool alertLaneHasSquad = false;
+	if (alertHoldSide >= FLANK_A && alertHoldSide <= FLANK_C)
+	{
+		for (int k = 0; k < count; ++k)
+		{
+			const int sq = squads[k];
+			if (sq > 0 && sq < kMaxClients && !humanLed[sq] && state.squadLane[sq] == alertHoldSide)
+			{
+				alertLaneHasSquad = true;
+				break;
+			}
+		}
+	}
 	int botFlanks[kMaxClients] = {};
+	int botLaneFlagHold[kMaxClients];
 	for (int k = 0; k < count; ++k)
 	{
+		botLaneFlagHold[k] = -1;
 		const int squad = squads[k];
 		const bool squadHumanLed = squad > 0 && squad < kMaxClients && humanLed[squad];
 		botFlanks[k] = (!board.flanks || squad <= 0 || squad >= kMaxClients || squadHumanLed)
 			? FLANK_NONE : state.squadLane[squad];
+		const int effAlertHold = (alertHold >= 0 &&
+			ShouldSquadAnswerHoldAlert(botFlanks[k], alertHoldSide, alertLaneHasSquad)) ? alertHold : -1;
 		roles[k] = ResolveLaneHoldRole(roles[k], botFlanks[k],
-			board.holdSide, board.holdCount, board.pushSide, board.pushCount, alertHold);
+			board.holdSide, board.holdCount, board.pushSide, board.pushCount, effAlertHold);
+		if (!board.allDefend && roles[k] == ROLE_PUSH && botFlanks[k] != FLANK_NONE)
+		{
+			int ownFlagHoldIdx = -1;
+			if (ShouldHoldOwnLaneFlagWhenPushCleared(botFlanks[k], board.pushSide, board.pushCount,
+				board.hold, board.holdSide, board.holdCount, ownFlagHoldIdx))
+			{
+				roles[k] = ROLE_HOLD;
+				botLaneFlagHold[k] = ownFlagHoldIdx;
+			}
+		}
+	}
+	// Compute per-squad live centroid for locality-aware fallback when a squad's lane has no push goal.
+	float squadCentroid[kMaxClients][3] = {};
+	int squadCentroidCount[kMaxClients] = {};
+	for (int k = 0; k < count; ++k)
+	{
+		const int sq = squads[k];
+		if (sq <= 0 || sq >= kMaxClients)
+			continue;
+		edict_t* pe = engine->PEntityOfEntIndex(clients[k]);
+		if (pe == nullptr || pe->IsFree() || !CBotGlobals::entityIsAlive(pe))
+			continue;
+		const Vector p = CBotGlobals::entityOrigin(pe);
+		squadCentroid[sq][0] += p.x;
+		squadCentroid[sq][1] += p.y;
+		squadCentroid[sq][2] += p.z;
+		++squadCentroidCount[sq];
+	}
+	for (int s = 1; s < kMaxClients; ++s)
+	{
+		if (squadCentroidCount[s] > 0)
+		{
+			const float inv = 1.0f / static_cast<float>(squadCentroidCount[s]);
+			squadCentroid[s][0] *= inv;
+			squadCentroid[s][1] *= inv;
+			squadCentroid[s][2] *= inv;
+		}
 	}
 	// Wave 9: Keep pure-bot squads unified on one role (PUSH or HOLD) and one objective.
 	int squadUnifiedRole[kMaxClients] = {};
@@ -2320,8 +2577,56 @@ void CBotEmpires::tickTeamDirector()
 		{
 			const int sq = squads[k];
 			if (sq > 0 && sq < kMaxClients && !humanLed[sq] && roles[k] != ROLE_DEFENSE && squadUnifiedRole[sq] != 0)
+			{
+				const int effAlertHold = (alertHold >= 0 &&
+					ShouldSquadAnswerHoldAlert(botFlanks[k], alertHoldSide, alertLaneHasSquad)) ? alertHold : -1;
 				roles[k] = ResolveLaneHoldRole(squadUnifiedRole[sq], botFlanks[k],
-					board.holdSide, board.holdCount, board.pushSide, board.pushCount, alertHold);
+					board.holdSide, board.holdCount, board.pushSide, board.pushCount, effAlertHold);
+				if (botLaneFlagHold[k] >= 0 && roles[k] == ROLE_PUSH)
+					roles[k] = ROLE_HOLD;
+			}
+		}
+	}
+	// TODO 71 (Wave 2): Do not pull bots already standing directly at/in an uncaptured enemy/neutral
+	// flag (< 500 HU) away to answer a distant refinery alert unless main base is under BASE_SIEGE.
+	int protectedFlagEntity[kMaxClients] = {};
+	if (!board.baseSiege && !board.allDefend && board.alert.valid() && board.pushCount > 0 &&
+		std::strcmp(board.alert.kind, "refinery") == 0)
+	{
+		const Vector alertPos = GoalVector(board.alert);
+		for (int k = 0; k < count; ++k)
+		{
+			if (roles[k] != ROLE_DEFENSE && !(roles[k] == ROLE_HOLD && alertHold >= 0))
+				continue;
+			edict_t* pe = engine->PEntityOfEntIndex(clients[k]);
+			if (pe == nullptr || pe->IsFree() || !CBotGlobals::entityIsAlive(pe))
+				continue;
+			const Vector botPos = CBotGlobals::entityOrigin(pe);
+			int nearCapEnt = -1;
+			for (const CEmpiresMod::CapturePointObservation& pt : mod->getCapturePoints())
+			{
+				if (!pt.originKnown || pt.entityIndex <= 0)
+					continue;
+				if (pt.teamOwnerKnown && pt.teamOwner == team)
+					continue;
+				const bool capKnown = team == EMP_TEAM_NF ? pt.nfCappableKnown : pt.beCappableKnown;
+				const int capVal = team == EMP_TEAM_NF ? pt.nfCappable : pt.beCappable;
+				if (capKnown && capVal == 0)
+					continue;
+				const Vector anchor = pt.groundApproachKnown ? pt.groundApproachOrigin : pt.origin;
+				if (Dist2D(botPos, anchor) < EmpiresGoalRoam::kFlagCaptureAlertProtectDist &&
+					std::fabs(botPos.z - anchor.z) < 260.0f)
+				{
+					nearCapEnt = pt.entityIndex;
+					break;
+				}
+			}
+			if (nearCapEnt > 0 && EmpiresGoalRoam::ShouldProtectFlagCapturerFromAlert(
+				true, board.baseSiege, true, Dist2D(botPos, alertPos)))
+			{
+				roles[k] = ROLE_PUSH;
+				protectedFlagEntity[k] = nearCapEnt;
+			}
 		}
 	}
 	int pushGoalCounts[kMaxGoals] = {};
@@ -2336,16 +2641,37 @@ void CBotEmpires::tickTeamDirector()
 		board.flank[i] = botFlanks[k];
 		if (roles[k] == ROLE_PUSH)
 		{
-			if (pureBotSquad && squadPushGoal[squad] != -2)
+			int pinnedPush = -1;
+			if (protectedFlagEntity[k] > 0)
+			{
+				for (int g = 0; g < board.pushCount; ++g)
+					if (board.push[g].entity == protectedFlagEntity[k])
+					{
+						pinnedPush = g;
+						break;
+					}
+			}
+			if (pinnedPush >= 0)
+			{
+				board.goal[i] = pinnedPush;
+			}
+			else if (pureBotSquad && squadPushGoal[squad] != -2)
 			{
 				board.goal[i] = squadPushGoal[squad];
 			}
 			else
 			{
+				const int stickyEnt = (pureBotSquad && squad > 0 && squad < kMaxClients) ? state.squadStickyGoal[squad] : -1;
+				const float* centroid = (pureBotSquad && squad > 0 && squad < kMaxClients && squadCentroidCount[squad] > 0)
+					? squadCentroid[squad] : nullptr;
 				board.goal[i] = SelectGoalForFlank(board.flank[i], board.pushSide, board.pushCount,
-					pushGoalCounts, isEndgameOnly);
+					pushGoalCounts, isEndgameOnly, board.push, stickyEnt, centroid);
 				if (pureBotSquad)
+				{
 					squadPushGoal[squad] = board.goal[i];
+					if (board.goal[i] >= 0 && board.goal[i] < board.pushCount && board.push[board.goal[i]].entity > 0)
+						state.squadStickyGoal[squad] = board.push[board.goal[i]].entity;
+				}
 			}
 			if (board.goal[i] >= 0 && board.goal[i] < board.pushCount)
 				++pushGoalCounts[board.goal[i]];
@@ -2356,9 +2682,17 @@ void CBotEmpires::tickTeamDirector()
 			{
 				board.goal[i] = squadHoldGoal[squad];
 			}
+			else if (botLaneFlagHold[k] >= 0 && botLaneFlagHold[k] < board.holdCount)
+			{
+				board.goal[i] = botLaneFlagHold[k];
+				if (pureBotSquad)
+					squadHoldGoal[squad] = board.goal[i];
+			}
 			else
 			{
-				board.goal[i] = alertHold >= 0 ? alertHold :
+				const bool useAlertHold = alertHold >= 0 &&
+					ShouldSquadAnswerHoldAlert(board.flank[i], alertHoldSide, alertLaneHasSquad);
+				board.goal[i] = useAlertHold ? alertHold :
 					SelectGoalForFlank(board.flank[i], board.holdSide, board.holdCount, holdGoalCounts, false);
 				if (pureBotSquad)
 					squadHoldGoal[squad] = board.goal[i];
@@ -2380,8 +2714,10 @@ void CBotEmpires::tickTeamDirector()
 		const int goalEntity = roles[k] == ROLE_PUSH || roles[k] == ROLE_HOLD ? (goal != nullptr ? goal->entity : -1) : -2;
 		if (goalEntity != state.lastGoalEntity[i])
 		{
-			const int goalSide = goal == nullptr || board.goal[i] < 0 ? FLANK_NONE :
-				(roles[k] == ROLE_PUSH ? board.pushSide[board.goal[i]] : board.holdSide[board.goal[i]]);
+			const Goal* laneDef = LaneBuildingDefendGoal(board, i);
+			const int goalSide = (goal != nullptr && goal == laneDef) ? board.flank[i] :
+				(goal == nullptr || board.goal[i] < 0 ? FLANK_NONE :
+				(roles[k] == ROLE_PUSH ? board.pushSide[board.goal[i]] : board.holdSide[board.goal[i]]));
 			if (goalEntity != -2)
 				RCBOT_DIAG("[RCBOT2] team-director goal team=%d userid=%d role=%s squad=%d flank=%s goal=%s:%d side=%s flanks=%d\n",
 					team, engine->GetPlayerUserId(engine->PEntityOfEntIndex(i)), RoleName(roles[k]), squad,
@@ -2474,12 +2810,14 @@ void CBotEmpires::tickTeamDirector()
 				}
 			}
 		}
-		if (state.resourceProgress[goal.entity].update(now, arrived, contestedOrEng))
+		const float clearSecs = (!board.buildup && now > 90.0f)
+			? kResourceScoutPostOpeningClearSeconds : kResourceScoutClearSeconds;
+		if (state.resourceProgress[goal.entity].update(now, arrived, contestedOrEng, clearSecs))
 		{
 			state.pushAvoid[goal.entity] = now + kFlagAvoid;
 			state.resourceProgress.erase(goal.entity);
 			RCBOT_DIAG("[RCBOT2] stall-escalate who=director-push stage=1 reason=resource-clear team=%d entity=%d seconds=%.0f\n",
-				team, goal.entity, kResourceScoutClearSeconds);
+				team, goal.entity, clearSecs);
 			RCBOT_DIAG("[RCBOT2] team-director team=%d push-avoid entity=%d seconds=%.0f reason=resource-clear\n",
 				team, goal.entity, kFlagAvoid);
 		}
@@ -2510,14 +2848,16 @@ void CBotEmpires::tickTeamDirector()
 	char pushText[96], holdText[96];
 	goalText(board.push, board.pushCount, pushText, sizeof(pushText));
 	goalText(board.hold, board.holdCount, holdText, sizeof(holdText));
-	char sideText[16];
-	snprintf(sideText, sizeof(sideText), "%s%s%s/%s%s%s",
+	char sideText[24];
+	snprintf(sideText, sizeof(sideText), "%s%s%s%s/%s%s%s%s",
 		board.pushCount > 0 ? FlankName(board.pushSide[0]) : "",
 		board.pushCount > 1 ? FlankName(board.pushSide[1]) : "",
 		board.pushCount > 2 ? FlankName(board.pushSide[2]) : "",
+		board.pushCount > 3 ? FlankName(board.pushSide[3]) : "",
 		board.holdCount > 0 ? FlankName(board.holdSide[0]) : "",
 		board.holdCount > 1 ? FlankName(board.holdSide[1]) : "",
-		board.holdCount > 2 ? FlankName(board.holdSide[2]) : "");
+		board.holdCount > 2 ? FlankName(board.holdSide[2]) : "",
+		board.holdCount > 3 ? FlankName(board.holdSide[3]) : "");
 	int flankBotCounts[4] = {};
 	for (int i = 1; i < kMaxClients; ++i)
 		if (board.flank[i] >= FLANK_A && board.flank[i] <= FLANK_C)
@@ -2563,6 +2903,9 @@ void CBotEmpires::tickTeamDirector()
 	}
 	auto isBuiltFn = [this](edict_t* e)
 	{
+		int health = 1;
+		if (readEmpiresEntityIntProperty(e, "m_iHealth", health) && health <= 0)
+			return false;
 		bool built = false;
 		return !readEmpiresEntityBoolProperty(e, "m_bFullyBuilt", built) || built;
 	};
@@ -2623,13 +2966,141 @@ bool CBotEmpires::findNearestEmpiresSpawn(int team, const Vector& to, int& spawn
 	return spawnId >= 0;
 }
 
-// Kill-spawn removed for living bots in the open field (Wave 1 fair-play):
-// bots never vanish mid-field to buy vehicles or answer base defense alerts;
-// instead, base defenders return on foot/vehicle and the next naturally killed bot
-// spawns at the threatened base or VF.
+// TODO 70 (Wave 2): Fair-play emergency kill-spawn strictly during an active main-base
+// BASE_SIEGE for at most 3 far Grenadiers/Engineers (>= 3500 HU from base, saving >= 2000 HU),
+// strictly out of enemy sight (including reverse LOS check from living enemies <= 3500 HU) and
+// >= 6 s out of combat. General open-field / VF-buyer kill-spawns remain permanently disabled.
 void CBotEmpires::tickEmpiresKillSpawn()
 {
-	m_killSpawn.missed = false;
-	m_killSpawn.id = -1;
-	m_killSpawn.idUntil = 0.0f;
+	if (gpGlobals == nullptr || engine == nullptr || helpers == nullptr ||
+		m_pEdict == nullptr || m_pEdict->IsFree())
+		return;
+	const float now = gpGlobals->curtime;
+	if (now < m_killSpawn.nextCheck)
+		return;
+	m_killSpawn.nextCheck = now + 1.0f;
+	if (m_killSpawn.missed)
+	{
+		// Pre-selected spawn was unusable at respawn: cool down this bot for 10 min.
+		m_killSpawn.missed = false;
+		m_killSpawn.last = now + 600.0f;
+		RCBOT_DIAG("[RCBOT2] kill-spawn missed userid=%d cooldown=690\n", engine->GetPlayerUserId(m_pEdict));
+	}
+	if (!rcbot_empires_base_defense_all.GetBool() || EmpiresIsEngibot(m_pEdict))
+		return;
+	const int team = getTeam();
+	TeamState* state = team == EMP_TEAM_NF || team == EMP_TEAM_BE ? &s_team[team] : nullptr;
+	const Board* board = EmpiresTeamDirectorBoard(team);
+	if (state == nullptr || board == nullptr || !board->baseSiege || !board->alert.valid())
+		return;
+	const int client = engine->IndexOfEdict(m_pEdict);
+	if (client <= 0 || client >= kMaxClients || EmpiresLawlietIsCrew(team, client))
+		return;
+
+	int classId = -1;
+	bool classDesired = false, classDesiredKnown = false;
+	const char* classProp = nullptr;
+	if (!readEmpiresClass(m_pEdict, classId, classDesired, classDesiredKnown, classProp))
+		return;
+
+	const Vector goal = GoalVector(board->alert);
+	int spawnId = -1;
+	Vector spawnAt;
+	if (!findNearestEmpiresSpawn(team, goal, spawnId, spawnAt))
+		return;
+	const Vector origin = getOrigin();
+
+	BaseSiegeKillSpawnInput in;
+	in.enabled = rcbot_empires_base_defense_all.GetBool();
+	in.baseSiegeActive = board->baseSiege;
+	in.alive = isAlive() && m_pPlayerInfo != nullptr && !m_pPlayerInfo->IsDead();
+	in.onFoot = EmpiresVehiclePlayerVehicle(this, m_pEdict) < 0 && m_commanderEntry.stage == 0 &&
+		!commanderVehicleEntryActive() && m_vehicle.stage == EmpiresVehicleStage::NONE;
+	in.isGrenadier = classId == EMP_CLASS_GRENADIER;
+	in.isEngineer = classId == EMP_CLASS_ENGINEER;
+	in.busy = m_buildAssign.stage != 0 || m_revive.target != 0 || m_heal.target != 0 ||
+		m_commanderBuild.stage != 0 || m_buildingAttack.mode != 0 ||
+		m_engRepairAction.barracks.get() != nullptr || isEmpiresMortarActionActive() ||
+		isEmpiresMineActionActive() || m_turretAttack.rocketUntil > 0.0f ||
+		(m_rpg.guideUntil > 0.0f && now < m_rpg.guideUntil) ||
+		empiresDeployBusy() || m_ammoCrate.stage != 0 ||
+		m_turretBuild.armed || m_turretBuild.building != 0 || empiresVehicleRepairClaimed();
+	int order = 0;
+	in.foreignOrder = hasActiveHumanCommanderOrder() || hasActiveEmpiresMoveAnchor() ||
+		isFollowingHumanSquadLeader() ||
+		(readEmpiresIntProperty(m_pEdict, "m_iCommandType", order) && order != 0 &&
+			!EmpiresCommanderOrderIsOurs(team, client));
+	const float realNow = engine->Time();
+	const float lastCombat = (std::max)(m_fLastHurtTime, m_fLastSeeEnemy);
+	in.sinceCombat = lastCombat > 0.0f ? realNow - lastCombat : 1.0e9f;
+	in.inEnemySight = hasEnemy() || hasSomeConditions(CONDITION_SEE_CUR_ENEMY) ||
+		m_skirmish.active || m_skirmish.phase != 0;
+	in.nearUncapturedFlag = isNearUncapturedEmpiresFlag(EmpiresGoalRoam::kFlagCaptureAlertProtectDist);
+	in.distToBase = Dist2D(origin, goal);
+	in.savedDistance = in.distToBase - Dist2D(spawnAt, goal);
+	in.ticketsKnown = board->ticketsKnown;
+	in.tickets = board->tickets;
+	in.ticketsMax = board->ticketsMax;
+	in.sinceOwnKillSpawn = now - m_killSpawn.last;
+	in.sinceTeamKillSpawn = now - state->board.lastKillSpawn;
+	in.siegeKillSpawnsUsed = state->siegeKillSpawns;
+	in.siegeGrenadiersUsed = state->siegeGrenadierKillSpawns;
+	in.siegeEngineersUsed = state->siegeEngineerKillSpawns;
+
+	const char* block = BaseSiegeKillSpawnBlock(in);
+	if (block == nullptr)
+	{
+		// Strict bidirectional fair-play check: verify no living enemy player/vehicle within 3500 HU
+		// currently has line of sight to this bot before allowing emergency base-siege recall.
+		const int enemyTeam = team == EMP_TEAM_NF ? EMP_TEAM_BE : EMP_TEAM_NF;
+		const Vector myChest = origin + Vector(0.0f, 0.0f, 44.0f);
+		for (int i = 1; i <= gpGlobals->maxClients && !in.inEnemySight; ++i)
+		{
+			edict_t* e = engine->PEntityOfEntIndex(i);
+			IPlayerInfo* info = e != nullptr && !e->IsFree() && playerinfomanager != nullptr
+				? playerinfomanager->GetPlayerInfo(e) : nullptr;
+			if (info == nullptr || !info->IsConnected() || info->IsDead() || info->IsObserver() ||
+				info->GetTeamIndex() != enemyTeam || info->GetHealth() <= 0)
+				continue;
+			Vector enemyPos = CBotGlobals::entityOrigin(e);
+			const int vehIdx = EmpiresVehiclePlayerVehicle(this, e);
+			if (vehIdx > 0 && vehIdx < gpGlobals->maxEntities)
+			{
+				edict_t* ve = engine->PEntityOfEntIndex(vehIdx);
+				if (ve != nullptr && !ve->IsFree())
+					enemyPos = CBotGlobals::entityOrigin(ve);
+			}
+			const Vector enemyEye = enemyPos + Vector(0.0f, 0.0f, vehIdx > 0 ? 96.0f : 64.0f);
+			if ((enemyEye - myChest).Length() <= 3500.0f && CBotGlobals::isVisible(enemyEye, myChest))
+				in.inEnemySight = true;
+		}
+		block = BaseSiegeKillSpawnBlock(in);
+	}
+	if (block != nullptr)
+	{
+		if ((in.isGrenadier || in.isEngineer) && in.distToBase >= kBaseSiegeKillSpawnMinDist &&
+			now >= m_killSpawn.nextBlockLog &&
+			std::strcmp(block, "siege-cap") != 0 && std::strcmp(block, "grenadier-cap") != 0 &&
+			std::strcmp(block, "engineer-cap") != 0)
+		{
+			m_killSpawn.nextBlockLog = now + 20.0f;
+			RCBOT_DIAG("[RCBOT2] kill-spawn skip userid=%d reason=base-siege block=%s dist=%.0f saved_dist=%.0f\n",
+				engine->GetPlayerUserId(m_pEdict), block, in.distToBase, in.savedDistance);
+		}
+		return;
+	}
+
+	++state->siegeKillSpawns;
+	if (in.isGrenadier)
+		++state->siegeGrenadierKillSpawns;
+	else if (in.isEngineer)
+		++state->siegeEngineerKillSpawns;
+	m_killSpawn.last = now;
+	state->board.lastKillSpawn = now;
+	m_killSpawn.id = spawnId;
+	m_killSpawn.idUntil = now + 30.0f;
+	RCBOT_DIAG("[RCBOT2] kill-spawn userid=%d team=%d reason=base-siege class=%d spawn_id=%d dist=%.0f saved_dist=%.0f used=%d/%d tickets=%.0f\n",
+		engine->GetPlayerUserId(m_pEdict), team, classId, spawnId, in.distToBase, in.savedDistance,
+		state->siegeKillSpawns, kBaseSiegeMaxKillSpawns, in.tickets);
+	helpers->ClientCommand(m_pEdict, "kill\n");
 }
