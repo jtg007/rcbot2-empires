@@ -7,6 +7,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/dev_cpu.sh"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 [[ -f "$ROOT/scripts/dev.local" ]] && source "$ROOT/scripts/dev.local"
+SRC="${RCBOT_BUILD_SRC:-$ROOT}"
 CLEAN="${RCBOT_DEPS_DIR:-$(dirname "$ROOT")/rcbot2-clean}"
 MIRROR="${RCBOT_DEV_MIRROR:-$HOME/.cache/rcbot2-dev-build}"
 SDK="$CLEAN/alliedmodders"
@@ -14,11 +15,17 @@ SDK="$CLEAN/alliedmodders"
 mkdir -p "$MIRROR"
 exec {build_lock}>"$MIRROR/.dev-build.lock"
 flock -x "$build_lock"
-# -t keeps mtimes, so untouched files stay up to date for AMBuild.
-rsync -rlt --delete \
-  --exclude=/.git --exclude=/post --exclude=/.dev-build.lock --exclude='.ambuild2' \
+# -t keeps mtimes so untouched files stay up to date for AMBuild.
+# RCBOT_BUILD_CHECKSUM=1 uses content checksums without clobbering mirror mtimes
+# on identical files (fast incremental builds from detached git worktrees/exports).
+RSYNC_FLAGS=(-rlt)
+if [[ "${RCBOT_BUILD_CHECKSUM:-0}" == "1" ]]; then
+  RSYNC_FLAGS=(-rlc)
+fi
+rsync "${RSYNC_FLAGS[@]}" --delete \
+  --exclude=/.git --exclude=/post --exclude=/.dev-build.lock --exclude=/.last-good-build-hash --exclude='.ambuild2' \
   --exclude=/hl2sdk-manifests --exclude=/alliedmodders \
-  "$ROOT/" "$MIRROR/"
+  "$SRC/" "$MIRROR/"
 
 mkdir -p "$MIRROR/alliedmodders"
 ln -sfn "$CLEAN/hl2sdk-manifests" "$MIRROR/hl2sdk-manifests"
@@ -41,4 +48,20 @@ if [[ ! -f post/.ambuild2/vars ]]; then
 fi
 (cd post && ambuild >&2)
 
-echo "$MIRROR/post/package/addons/rcbot2/bin/rcbot.2.sdk2013.so"
+SO="$MIRROR/post/package/addons/rcbot2/bin/rcbot.2.sdk2013.so"
+if command -v nm >/dev/null 2>&1; then
+  UNDEF="$(nm -uC "$SO" | grep -E 'Empires|RCBotNavMesh|RCBotNavSpread' || true)"
+  if [[ -n "$UNDEF" ]]; then
+    rm -f "$MIRROR/.last-good-build-hash"
+    echo "dev_build.sh ERROR: undefined Empires/NavMesh symbols in $SO:" >&2
+    echo "$UNDEF" >&2
+    exit 1
+  fi
+fi
+
+if [[ -x "$ROOT/scripts/check_build_sync.sh" ]]; then
+  "$ROOT/scripts/check_build_sync.sh" --hash-dir "$SRC" > "$MIRROR/.last-good-build-hash.tmp"
+  mv -f "$MIRROR/.last-good-build-hash.tmp" "$MIRROR/.last-good-build-hash"
+fi
+
+echo "$SO"
