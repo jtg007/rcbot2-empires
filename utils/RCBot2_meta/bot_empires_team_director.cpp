@@ -329,18 +329,19 @@ float EmpiresTeamDirectorVehicleBuyWait(int team, bool ready, bool reset)
 	return now - s_vehicleBuyReadySince[team];
 }
 
-static float EffectiveVehicleGraceSeconds()
+static float EffectiveVehicleGraceSeconds(int team)
 {
-	if (gpGlobals != nullptr && MapDisablesVehicleGrace(gpGlobals->mapname.ToCStr()))
-		return 0.0f;
-	return rcbot_empires_vehicle_vf_grace.GetFloat();
+	const bool mapExempt = gpGlobals != nullptr && MapDisablesVehicleGrace(gpGlobals->mapname.ToCStr());
+	const float now = gpGlobals != nullptr ? gpGlobals->curtime : -1.0f;
+	const float factoryAt = (team >= 0 && team < 4) ? s_team[team].vfGrace.factoryAt : -1.0f;
+	return EffectiveVehicleGraceForMatchTime(rcbot_empires_vehicle_vf_grace.GetFloat(), mapExempt, now, factoryAt);
 }
 
 float EmpiresTeamDirectorVehicleGraceLeft(int team)
 {
 	if (team < 0 || team >= 4 || gpGlobals == nullptr)
 		return 0.0f;
-	return s_team[team].vfGrace.remaining(gpGlobals->curtime, EffectiveVehicleGraceSeconds());
+	return s_team[team].vfGrace.remaining(gpGlobals->curtime, EffectiveVehicleGraceSeconds(team));
 }
 
 void EmpiresTeamDirectorNotifyFactoryReady(int team)
@@ -352,14 +353,15 @@ void EmpiresTeamDirectorNotifyFactoryReady(int team)
 		return;
 	const float now = gpGlobals->curtime;
 	const bool mapExempt = MapDisablesVehicleGrace(gpGlobals->mapname.ToCStr());
-	const float grace = EffectiveVehicleGraceSeconds();
+	const float configured = rcbot_empires_vehicle_vf_grace.GetFloat();
 	state.vfGrace.update(now, true, false);
+	const float grace = EffectiveVehicleGraceSeconds(team);
 	RCBOT_DIAG("[RCBOT2] vf-grace team=%d start t=%.0f seconds=%.0f\n", team, now, grace);
 	if (!state.vfGrace.loggedEnd && !state.vfGrace.blocks(now, grace))
 	{
 		state.vfGrace.loggedEnd = true;
 		RCBOT_DIAG("[RCBOT2] vf-grace team=%d end reason=%s t=%.0f after=0\n", team,
-			mapExempt ? "map-exempt" : (grace <= 0.0f ? "off" : "elapsed"), now);
+			mapExempt ? "map-exempt" : (configured <= 0.0f ? "off" : (grace <= 0.0f ? "late-match" : "elapsed")), now);
 	}
 }
 
@@ -1782,16 +1784,18 @@ void CBotEmpires::tickTeamDirector()
 	// Infantry opening before the first vehicle purchase (rcbot_empires_vehicle_vf_grace).
 	{
 		const bool mapExempt = gpGlobals != nullptr && MapDisablesVehicleGrace(gpGlobals->mapname.ToCStr());
-		const float grace = EffectiveVehicleGraceSeconds();
+		const float configured = rcbot_empires_vehicle_vf_grace.GetFloat();
 		const bool hadFactory = state.vfGrace.factoryAt >= 0.0f;
 		const bool early = state.vfGrace.update(now, coreCounts[1] > 0, !enemyVehicles.empty());
+		const float grace = EffectiveVehicleGraceSeconds(team);
 		if (!hadFactory && state.vfGrace.factoryAt >= 0.0f)
 			RCBOT_DIAG("[RCBOT2] vf-grace team=%d start t=%.0f seconds=%.0f\n", team, now, grace);
 		if (!state.vfGrace.loggedEnd && state.vfGrace.factoryAt >= 0.0f && !state.vfGrace.blocks(now, grace))
 		{
 			state.vfGrace.loggedEnd = true;
 			RCBOT_DIAG("[RCBOT2] vf-grace team=%d end reason=%s t=%.0f after=%.0f\n", team,
-				mapExempt ? "map-exempt" : (early ? "enemy-vehicle" : (grace <= 0.0f ? "off" : (state.vfGrace.released ? "enemy-vehicle" : "elapsed"))), now,
+				mapExempt ? "map-exempt" : (early ? "enemy-vehicle" : (configured <= 0.0f ? "off" :
+					(grace <= 0.0f ? "late-match" : (state.vfGrace.released ? "enemy-vehicle" : "elapsed")))), now,
 				now - state.vfGrace.factoryAt);
 		}
 	}

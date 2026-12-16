@@ -1798,6 +1798,26 @@ inline bool MapDisablesVehicleGrace(const char* mapName)
 	return std::strstr(lower, "rainbowroad") != nullptr ||
 		std::strstr(lower, "monochromeroad") != nullptr;
 }
+
+// Blocker 3A (Palmbay 20261216-154547): Infantry opening grace applies only during the early
+// match window (~5 min live gameplay after ~60 s vote/freeze = 360 s curtime). When a real-econ
+// team does not even finish its first VF until 7+ minutes into the match, pure infantry combat
+// has already lasted long enough and vehicles should roll out immediately (fixes M4 LATE +124 s).
+constexpr float kVehicleGraceInfantryWindowSec = 360.0f;
+
+inline float EffectiveVehicleGraceForMatchTime(float configuredGraceSec, bool mapExempt,
+	float matchTimeSec, float factoryAtSec = -1.0f)
+{
+	if (mapExempt || configuredGraceSec <= 0.0f)
+		return 0.0f;
+	const float refSec = factoryAtSec >= 0.0f ? factoryAtSec : matchTimeSec;
+	if (refSec < 0.0f)
+		return configuredGraceSec;
+	const float windowLeft = kVehicleGraceInfantryWindowSec - refSec;
+	if (windowLeft <= 0.0f)
+		return 0.0f;
+	return windowLeft < configuredGraceSec ? windowLeft : configuredGraceSec;
+}
 struct VehicleGrace
 {
 	float factoryAt = -1.0f;   // first finished own factory, -1 = not yet

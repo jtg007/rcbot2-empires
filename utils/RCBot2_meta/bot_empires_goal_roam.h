@@ -26,6 +26,14 @@ inline bool SectorHoldEntityUsable(bool isCapPoint, bool ownerKnown, int owner, 
 	return !isCapPoint || !DefendPointLost(ownerKnown, owner, team);
 }
 
+// Blocker 2A (Palmbay 20261216-154547): Sector-hold fallback must respect the bot's no-path
+// avoid table; otherwise an isolated bot with a sector-hold order re-picks the same entity
+// every tick (56x goal-roam fail elapsed=0.0 avoid=300 on entity=221).
+inline bool ShouldEmitSectorHoldFallback(bool goalUsable, bool goalAvoided)
+{
+	return goalUsable && !goalAvoided;
+}
+
 // A goal dropped right after its pick (the target was never valid) waits before the next pick,
 // doubling while it repeats, so any drop reason the pick does not foresee cannot loop every think.
 constexpr float kQuickDropWindow = 1.0f;  // drop within this many seconds of the pick

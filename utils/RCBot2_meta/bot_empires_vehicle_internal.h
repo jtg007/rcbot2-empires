@@ -138,6 +138,7 @@ struct EmpiresVehicleTickContext
 	Vector maneuverFrom = Vector(0, 0, 0);
 	Vector maneuverNext = Vector(0, 0, 0);
 	float curveSpeed = 0.0f;
+	float previewCurvature = 0.0f;
 	bool routeTight = false;
 	bool regulateCurveSpeed = false;
 	bool precisionBraking = false;
@@ -222,6 +223,7 @@ extern ConVar rcbot_empires_vehicle_maneuvers;
 extern ConVar rcbot_empires_vehicle_context_steer;
 extern ConVar rcbot_empires_vehicle_maneuver_budget;
 extern ConVar rcbot_empires_vehicle_arena_mode;
+extern ConVar rcbot_empires_vehicle_control_v2;
 
 constexpr float kPi = 3.14159265f;
 constexpr float kMaxMove = 368.0f;          // forwardmove/sidemove full scale (UpdateDriverControls)
@@ -521,7 +523,7 @@ float MeasureVehicleCurvedArcClearance(const edict_t* vehicle, const Vector& ori
 VehicleTurnModel TurnModel(int chassis);
 float TurnRadius(int chassis, float speed);
 float RouteCurveSpeed(const Vector& origin, const std::vector<Vector>& route, std::size_t first, int chassis,
-	bool chassisBrakeDecel = false);
+	bool chassisBrakeDecel = false, float overrideBrakeDecel = 0.0f, float latAccelScale = 1.0f);
 
 bool IsRepairableVehicleClass(const edict_t* e);
 edict_t* RepairRequestVehicle(int team);

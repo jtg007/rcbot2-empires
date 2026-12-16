@@ -60,7 +60,7 @@ Each takes `[map] [timescale]` unless noted and ends at the observable result. P
 
 | Script | Checks | Approx. time |
 |---|---|---|
-| `dev_check.sh [map]` | **Regression (`6/6`)**: 79 offline unit tests plus 5 parallel scenarios (chain, move, pad, turret, revive); PASS/FAIL per test | 1-1.5 min |
+| `dev_check.sh [map]` | **Regression (`6/6`)**: 80 offline unit tests plus 5 parallel scenarios (chain, move, pad, turret, revive); PASS/FAIL per test | 1-1.5 min |
 | `dev_quality.sh <fast\|match\|full\|--audit\|--compare>` | Quality and bug audit (`dev_quality_audit.py`): close encounters without a kill, sniper scope, `no-armour-weapon`, CV retreat distance, refinery order distance, field class-switch suicides, vehicle clumping, goal loops, stuck/idle, `stall-escalate`, `MATCH_FLOW.md`, CPU spikes >= 15 ms; `--audit RUN_DIR` / `--compare OLD NEW` read saved runs | 1 s (audit), 3 min (fast), 10 min per match |
 | `dev_chain.sh` | Commander seat, barracks placement, engineer builds it | 1-2 min |
 | `dev_quick.sh [map] [min]` | Short targeted run: few bots (`QUICK_ROSTER`), instant purchase, 1x; `QUICK_PRE/CMDS/UNTIL/SHOW`, `QUICK_FAIR=1` fair tank start | 1-4 min |
@@ -70,6 +70,7 @@ Each takes `[map] [timescale]` unless noted and ends at the observable result. P
 | `dev_buy.sh` | Vehicle purchase only (instant VF, extra money) | about 30-60 s |
 | `dev_vf_drive.sh [0\|1\|place] [map] [nf\|be] ["x y z"]` | Regular purchase, VF exit, drive; `place` stops at first factory placement; `DEV_VF_APPROACH` | - |
 | `dev_turn.sh <1-4> [map] [nf\|be]` | Steering, handbrake pulse, coast, brake at 1x | - |
+| `dev_drive_bench.sh [reps] [suite]` | Parallel 1x A/B vehicle controller benchmark (`coast_light` wheeled NF Light Tanks + `cross_heavy` tracked BE Heavy column), comparing `rcbot_empires_vehicle_control_v2` `0` vs `1` on speed, arrival time, flips, heading error, and CPU | about 2-3 min |
 | `dev_vehicle_obstacle.sh [0\|1] [map] [nf\|be] [ahead] [lateral] [model]` | Prop placed on the driver's route; ends at `vehicle obstacle passed\|timeout\|abort` | - |
 | `dev_wallwalk.sh [walls] [spacing] [lift] [yaw_step] [map] [nf\|be]` | Bot on foot crosses unfinished engineer walls (single, behind/inside each other, higher, chain with negative spacing) | 30 s |
 | `dev_cvwalk.sh [nf\|be]` | Four bots on foot go round the Commander vehicle after it has driven once | 1 min |
@@ -89,7 +90,7 @@ Each takes `[map] [timescale]` unless noted and ends at the observable result. P
 | `manual_match.sh [map] [bots]` | Watch match with a person (production economy + `sv_cheats 0` by default, start resources as set by the map; `MANUAL_FAST_ECON=1` for fast test economy); records server.log, recorder and a SourceTV demo, writes `fehler.txt` error counts | - |
 | `update_rcbot2.sh`, `update_rcbot2.ps1` | Dedicated-server updaters for Linux (`bash`) and Windows (PowerShell 5.1+/7+), attached to GitHub Releases; SHA-256 verification, config preservation, SourceMod auto-detect, `--check`/`--rollback` (see [docs/UPDATING.md](../docs/UPDATING.md)) | - |
 | `run_updater_tests.sh [--live]` | Offline regression tests for `update_rcbot2.sh` + static parity check for `update_rcbot2.ps1` (`--live` also probes live GitHub `--check`; runs in `run_unit_tests.sh`) | about 1 s |
-| `run_unit_tests.sh` | All 79 offline unit tests in parallel (needs only a C++17 compiler and python3); runs inside `dev_check` | about 5 s |
+| `run_unit_tests.sh` | All 80 offline unit tests in parallel (needs only a C++17 compiler and python3); runs inside `dev_check` | about 5 s |
 | `run_*_tests.sh` | One header's unit tests (capture_retry, combat_relevance, lawliet, squad_*, team_director, vehicle_loadout ...) | - |
 | `publish_tree.sh ["subject"] ["extra"]` | Builds the public branch commit (internal notes excluded); pushing is a separate manual step | - |
 

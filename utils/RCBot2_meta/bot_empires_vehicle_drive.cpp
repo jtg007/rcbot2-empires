@@ -74,9 +74,12 @@ bool CBotEmpires::tickEmpiresVehicleDrivingInit(EmpiresVehicleTickContext& ctx)
 	if (vehicle->GetCollideable() != nullptr)
 		bodyAngles = vehicle->GetCollideable()->GetCollisionAngles();
 	heading = NormalizeYaw(bodyAngles.y + 90.0f); // models face local +Y
+	chassis = EmpiresVehicleReadInt(this, vehicle, "m_iChassis", -1);
 	turnTestMode = rcbot_empires_vehicle_turn_test.GetInt();
 	turnTest = v.buyInPlace && turnTestMode >= 1 && turnTestMode <= 4 &&
 		v.turnTestStart >= 0.0f;
+	EmpiresVehicleControl::UpdateKinematics(
+		v.control, now, chassis, origin.x, origin.y, origin.z, bodyAngles.x, bodyAngles.y, bodyAngles.z);
 	dt = now - v.lastSampleTime;
 	if (dt >= (turnTest ? 0.03f : 0.1f))
 	{
@@ -84,11 +87,20 @@ bool CBotEmpires::tickEmpiresVehicleDrivingInit(EmpiresVehicleTickContext& ctx)
 		v.lastVehicleOrigin = origin;
 		v.lastSampleTime = now;
 	}
-	speed = std::sqrt(v.velocity.x * v.velocity.x + v.velocity.y * v.velocity.y);
-	// Signed: negative while rolling backwards (speed alone hid that, and
-	// "brake" reverse throttle then drove off the rear edge, run 201712).
-	forwardSpeed = DotProduct(v.velocity, YawDir(heading));
-	chassis = EmpiresVehicleReadInt(this, vehicle, "m_iChassis", -1);
+	if (rcbot_empires_vehicle_control_v2.GetBool() && !turnTest && v.control.initialized)
+	{
+		v.velocity.x = v.control.vx;
+		v.velocity.y = v.control.vy;
+		speed = v.control.speed2D;
+		forwardSpeed = v.control.forwardSpeed;
+	}
+	else
+	{
+		speed = std::sqrt(v.velocity.x * v.velocity.x + v.velocity.y * v.velocity.y);
+		// Signed: negative while rolling backwards (speed alone hid that, and
+		// "brake" reverse throttle then drove off the rear edge, run 201712).
+		forwardSpeed = DotProduct(v.velocity, YawDir(heading));
+	}
 	if (v.width <= 0.0f)
 	{
 		v.width = (chassis == 0 || chassis == 8) ? 110.0f : 150.0f;
@@ -1238,8 +1250,38 @@ bool CBotEmpires::tickEmpiresVehicleRoute(EmpiresVehicleTickContext& ctx)
 			if (pick + 1 < v.route.size() || Dist2D(origin, driveTo) > 300.0f || v.routePartial)
 				arrive = 0.0f;
 			// Preview curvature along the actual upcoming route (arc-length resampled, all chassis).
+			ctx.previewCurvature = 0.0f;
+			if (rcbot_empires_vehicle_control_v2.GetBool())
+			{
+				constexpr std::size_t kMaxPreviewPts = 24u;
+				EmpiresContextSteer::Point2D prevPts[kMaxPreviewPts];
+				std::size_t prevCount = 0;
+				float prevArc = 0.0f;
+				Vector lastPt = origin;
+				for (std::size_t ri = v.routeIndex; ri < v.route.size() && prevCount < kMaxPreviewPts; ++ri)
+				{
+					prevPts[prevCount++] = {v.route[ri].x, v.route[ri].y};
+					prevArc += Dist2D(lastPt, v.route[ri]);
+					lastPt = v.route[ri];
+					if (prevArc > 1500.0f)
+						break;
+				}
+				ctx.previewCurvature = EmpiresVehicleControl::PreviewSignedRouteCurvature(
+					{origin.x, origin.y}, forwardSpeed, prevPts, prevCount, 0u);
+			}
 			if (regulateCurveSpeed)
-				curveSpeed = RouteCurveSpeed(origin, v.route, v.routeIndex, chassis, precisionBraking);
+			{
+				if (rcbot_empires_vehicle_control_v2.GetBool())
+				{
+					const float effDecel = EmpiresVehicleControl::EffectiveBrakeDecel(chassis, v.control);
+					curveSpeed = RouteCurveSpeed(origin, v.route, v.routeIndex, chassis, precisionBraking,
+						effDecel, v.control.yawGainScale);
+				}
+				else
+				{
+					curveSpeed = RouteCurveSpeed(origin, v.route, v.routeIndex, chassis, precisionBraking);
+				}
+			}
 			// Slow down before a sharp corner (legacy fallback when curve_speed is off).
 			else if (pick + 1 < v.route.size())
 			{
@@ -1700,12 +1742,34 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 
 	forward = kMaxMove * throttle;
 	const bool tightOrPadRamp = atPassageNow || routeTight || v.padInside;
+	const bool controlV2 = rcbot_empires_vehicle_control_v2.GetBool();
 	const float rawRouteSteer = EmpiresContextSteer::SmoothSteerInput(err, speed, tightOrPadRamp);
 	const bool hazardOverride = !headingSafe || v.ctxSlot >= 0 ||
 		std::fabs(NormalizeYaw(chosen - desired)) > 3.5f || facing || v.fightMove;
 	const bool drivingToPadNow = v.retreating && v.padStation > 0 && !v.queueWait.padWaiting;
 	float routeSteer = rawRouteSteer;
-	if (rcbot_empires_vehicle_lane_pass.GetBool() &&
+	if (controlV2 && !v.padInside && v.exitUntil <= 0.0f && !v.billNye && !ram)
+	{
+		const float steerDt = (v.laneDrive.lastSteerAt > 0.0f && now >= v.laneDrive.lastSteerAt)
+			? (std::max)(0.01f, (std::min)(0.12f, now - v.laneDrive.lastSteerAt))
+			: 0.03f;
+		v.laneDrive.lastSteerAt = now;
+		EmpiresVehicleControl::LateralControlInput latIn;
+		latIn.chassis = chassis;
+		latIn.errDeg = err;
+		latIn.forwardSpeed = forwardSpeed;
+		latIn.yawRateDegPerSec = v.control.yawRateDegPerSec;
+		latIn.slipAngleDeg = v.control.slipAngleDeg;
+		latIn.rightDownSin = v.control.pose.rightDownSin;
+		latIn.previewCurvature = ctx.previewCurvature;
+		latIn.dt = steerDt;
+		latIn.onRoute = onRoute;
+		latIn.tightPassage = tightOrPadRamp;
+		latIn.hazardOverride = hazardOverride;
+		latIn.boosting = false;
+		routeSteer = EmpiresVehicleControl::ComputeLateralSteer(v.control, latIn).steerNorm;
+	}
+	else if (!controlV2 && rcbot_empires_vehicle_lane_pass.GetBool() &&
 		EmpiresVehicleHighway::ShouldDampOpenRoadSteer(
 			onRoute, tightOrPadRamp, v.padInside, drivingToPadNow, v.exitUntil > 0.0f))
 	{
@@ -1891,8 +1955,18 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 				effectiveCap = effectiveCap > 0.0f ? (std::min)(effectiveCap, errCap) : errCap;
 		}
 		if (effectiveCap > 0.0f && forward >= 0.0f)
-			forward = kMaxMove * EmpiresContextSteer::RegulateCurveThrottle(forward / kMaxMove, forwardSpeed,
-				effectiveCap, routeTight);
+		{
+			if (controlV2)
+			{
+				forward = kMaxMove * EmpiresVehicleControl::TrackSpeedCapVPhysics(
+					forward / kMaxMove, forwardSpeed, effectiveCap, v.control.pose.uphillSin, routeTight);
+			}
+			else
+			{
+				forward = kMaxMove * EmpiresContextSteer::RegulateCurveThrottle(forward / kMaxMove, forwardSpeed,
+					effectiveCap, routeTight);
+			}
+		}
 	}
 	// Measure lateral flank clearance once per tick before turn-mode arbitration & retreat corridor checks.
 	MeasureVehicleSideClearance(vehicle, origin, heading, 420.0f, ctx.sideClearLeft, ctx.sideClearRight);
@@ -1997,8 +2071,11 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 	// TODO 48 (Stage 2): K-Turn steers toward the unwarped raw route yaw (desired - heading),
 	// never toward a cliff-repelled ctx-steer yaw, and probes real curved turning arcs.
 	const float rawRouteErr = NormalizeYaw(desired - heading);
+	const bool wheeledSharpTurnV2 = controlV2 && !pivots && !v.commanderCV && !v.retreatCorridor.active &&
+		(!headingSafe || std::fabs(err) > 68.0f);
 	const bool needLongitudinalProbe = !ctx.localEscapeActive && (v.kTurn.active ||
-		(pivots && !v.retreatCorridor.active && std::fabs(err) > pivotMinErr));
+		(pivots && !v.retreatCorridor.active && std::fabs(err) > pivotMinErr) ||
+		wheeledSharpTurnV2);
 	if (needLongitudinalProbe)
 	{
 		MeasureVehicleLongitudinalClearance(vehicle, origin, heading, v.width, 420.0f,
@@ -2123,7 +2200,77 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 			forward = forwardSpeed > 150.0f ? -kMaxMove * 0.6f : forwardSpeed < -150.0f ? kMaxMove * 0.6f : 0.0f;
 		}
 	}
-	else if (!ctx.localEscapeActive && !ctx.kTurnActive && !pivots && !v.retreatCorridor.active && headingObstacleClose && std::fabs(err) > 22.0f && forward > 0.0f)
+	bool wheeledHandledV2 = false;
+	if (controlV2 && !ctx.localEscapeActive && !ctx.kTurnActive && !pivots && !v.commanderCV &&
+		!v.retreatCorridor.active && !applyManeuver && !v.billNye && !facing && !v.padInside &&
+		!holdBrake && v.cvBackUntil == 0.0f && !(arrive > 0.0f && goalDistance < arrive))
+	{
+		EmpiresVehicleControl::WheeledTurnInput wIn;
+		wIn.pivots = false;
+		wIn.commanderCV = false;
+		wIn.onRoute = onRoute;
+		wIn.headingSafe = headingSafe;
+		wIn.rearSafe = rearSafe;
+		wIn.headingObstacleClose = headingObstacleClose;
+		wIn.atPassage = atPassageNow;
+		wIn.kTurnAllowed = kTurnAllowed;
+		wIn.kTurnCooldownReady = (now >= v.kTurn.cooldownUntil);
+		wIn.errDeg = err;
+		wIn.rawRouteErrDeg = rawRouteErr;
+		wIn.forwardSpeed = forwardSpeed;
+		wIn.minTurnRadiusHU = EmpiresContextSteer::ProfileForChassis(chassis).minRadius;
+		wIn.vehicleWidth = v.width;
+		wIn.frontClearHU = ctx.frontClearHU;
+		wIn.rearClearHU = ctx.rearClearHU;
+		wIn.leftClearHU = ctx.sideClearLeft;
+		wIn.rightClearHU = ctx.sideClearRight;
+		const EmpiresVehicleControl::WheeledTurnAction wAct =
+			EmpiresVehicleControl::EvaluateWheeledTurnAction(wIn);
+		if (wAct == EmpiresVehicleControl::WheeledTurnAction::ROLLING_UTURN)
+		{
+			side = err > 0.0f ? -kMaxMove : kMaxMove;
+			forward = EmpiresVehicleKTurn::ComputeRollingArcThrottle(std::fabs(err), forwardSpeed, kMaxMove);
+			wheeledHandledV2 = true;
+		}
+		else if (wAct == EmpiresVehicleControl::WheeledTurnAction::START_KTURN && kTurnAllowed)
+		{
+			EmpiresVehicleKTurn::KTurnStartInput sIn;
+			sIn.now = now;
+			sIn.posX = origin.x;
+			sIn.posY = origin.y;
+			sIn.errDeg = rawRouteErr;
+			sIn.forwardSpeed = forwardSpeed;
+			sIn.maxMove = kMaxMove;
+			sIn.frontSafe = headingSafe;
+			sIn.rearSafe = rearSafe;
+			sIn.frontClearHU = ctx.frontClearHU;
+			sIn.rearClearHU = ctx.rearClearHU;
+			sIn.revLeftArcHU = MeasureVehicleCurvedArcClearance(vehicle, origin, heading, v.width, chassis, -1.0f, 1.0f, 300.0f);
+			sIn.revRightArcHU = MeasureVehicleCurvedArcClearance(vehicle, origin, heading, v.width, chassis, -1.0f, -1.0f, 300.0f);
+			sIn.fwdLeftArcHU = MeasureVehicleCurvedArcClearance(vehicle, origin, heading, v.width, chassis, 1.0f, 1.0f, 300.0f);
+			sIn.fwdRightArcHU = MeasureVehicleCurvedArcClearance(vehicle, origin, heading, v.width, chassis, 1.0f, -1.0f, 300.0f);
+			const EmpiresVehicleKTurn::KTurnStartResult sRes = EmpiresVehicleKTurn::StartKTurn(v.kTurn, sIn);
+			if (sRes.started)
+			{
+				ctx.kTurnActive = true;
+				forward = sRes.forwardMove;
+				side = sRes.sideMove;
+				v.slowSince = 0.0f;
+				if (precisionBraking)
+					v.ctxHasPrev = false;
+				wheeledHandledV2 = true;
+				RCBOT_DIAG("[RCBOT2] vehicle kturn-start userid=%d veh=%d trigger=wheeled-turn leg=%s err=%.0f front=%.0f rear=%.0f clr=(%.0f %.0f) arc=(%.0f %.0f/%.0f %.0f)\n",
+					userId, v.vehicleIndex, EmpiresVehicleKTurn::LegName(sRes.initialLeg), rawRouteErr,
+					ctx.frontClearHU, ctx.rearClearHU, ctx.sideClearLeft, ctx.sideClearRight,
+					sIn.revLeftArcHU, sIn.revRightArcHU, sIn.fwdLeftArcHU, sIn.fwdRightArcHU);
+			}
+		}
+		else if (wAct == EmpiresVehicleControl::WheeledTurnAction::NORMAL_STEER)
+		{
+			wheeledHandledV2 = headingSafe; // prevent premature open-road reverse back-turns
+		}
+	}
+	if (!wheeledHandledV2 && !ctx.localEscapeActive && !ctx.kTurnActive && !pivots && !v.retreatCorridor.active && headingObstacleClose && std::fabs(err) > 22.0f && forward > 0.0f)
 	{
 		// Non-pivot chassis (e.g. NF APC approaching east-edge prop_dynamic trees at err=50..69 deg):
 		// brake/moderate forward speed instead of slamming full-throttle straight into the trunk.
@@ -2135,7 +2282,8 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 	// turning (rainbowroad run 20261112-170711: 18 of 20 falls were vehicles, e.g. 120 u/s
 	// with safe=1/0, err 142). Back up with the opposite lock until the nose points within
 	// 60 degrees and ahead is ground, at most 3 s.
-	const bool mayBack = !applyManeuver && !pivots && !v.billNye && !facing && !v.padInside &&
+	const bool mayBack = !wheeledHandledV2 && !ctx.kTurnActive && !ctx.localEscapeActive &&
+		!applyManeuver && !pivots && !v.billNye && !facing && !v.padInside &&
 		!(arrive > 0.0f && goalDistance < arrive);
 	backTurnStalled = false;
 	if (!holdBrake && (mayBack || v.cvBackUntil > 0.0f))
@@ -2217,15 +2365,43 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 	// multi-point route where arrive==0, preventing 600 HU/s perpendicular overshoots past padEntry),
 	// then stop dead inside arrive (which for padEntry is kPadEntryArriveRadiusHU = 65 < 95 HU so
 	// PadEntryAligned immediately promotes the slowed tank into padInside=true to pivot & climb).
+	const float effStopDecelV2 = controlV2
+		? EmpiresVehicleControl::EffectiveBrakeDecel(chassis, v.control)
+		: 300.0f;
 	if (v.retreating && !v.padInside && v.padStation > 0 && v.padEntryValid && !v.queueWait.padWaiting)
 	{
-		if (Dist2D(origin, v.padEntry) < 620.0f && forwardSpeed > 240.0f)
+		const float dPadEntry = Dist2D(origin, v.padEntry);
+		if (controlV2)
+		{
+			const float arrCap = EmpiresVehicleControl::ComputeArrivalSpeedCap(
+				dPadEntry, EmpiresContextSteer::kPadEntryArriveRadiusHU, 140.0f, effStopDecelV2, 680.0f);
+			if (arrCap > 0.0f && forward >= 0.0f)
+			{
+				forward = kMaxMove * EmpiresVehicleControl::TrackSpeedCapVPhysics(
+					forward / kMaxMove, forwardSpeed, arrCap, v.control.pose.uphillSin, true);
+			}
+		}
+		else if (dPadEntry < 620.0f && forwardSpeed > 240.0f)
+		{
 			forward = -kMaxMove * 0.6f;
+		}
 	}
 	if (v.retreating && !v.padInside && arrive > 0.0f)
 	{
-		if (goalDistance < arrive + 400.0f && forwardSpeed > 250.0f)
+		if (controlV2 && goalDistance >= arrive)
+		{
+			const float arrCap = EmpiresVehicleControl::ComputeArrivalSpeedCap(
+				goalDistance, arrive, 95.0f, effStopDecelV2, 560.0f);
+			if (arrCap > 0.0f && forward >= 0.0f)
+			{
+				forward = kMaxMove * EmpiresVehicleControl::TrackSpeedCapVPhysics(
+					forward / kMaxMove, forwardSpeed, arrCap, v.control.pose.uphillSin, true);
+			}
+		}
+		else if (goalDistance < arrive + 400.0f && forwardSpeed > 250.0f)
+		{
 			forward = -kMaxMove * 0.6f;
+		}
 		if (goalDistance < arrive)
 		{
 			side = 0.0f;
@@ -2238,8 +2414,20 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 	// on the way in, stop dead, handbrake.
 	if (approachingHold)
 	{
-		if (toHold < holdArrive + 500.0f && forwardSpeed > 250.0f)
+		if (controlV2 && !holdBrake)
+		{
+			const float arrCap = EmpiresVehicleControl::ComputeArrivalSpeedCap(
+				toHold, holdArrive, 95.0f, effStopDecelV2, 650.0f);
+			if (arrCap > 0.0f && forward >= 0.0f)
+			{
+				forward = kMaxMove * EmpiresVehicleControl::TrackSpeedCapVPhysics(
+					forward / kMaxMove, forwardSpeed, arrCap, v.control.pose.uphillSin, false);
+			}
+		}
+		else if (toHold < holdArrive + 500.0f && forwardSpeed > 250.0f)
+		{
 			forward = -kMaxMove * 0.6f;
+		}
 		if (holdBrake)
 		{
 			side = 0.0f;
@@ -2253,8 +2441,21 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 	// (runs 20261120-182055, -205131; BE stall 20261121-161716 at 443 u/s).
 	if (v.commanderCV && target == nullptr)
 	{
-		if (Dist2D(origin, v.cvGoal) < v.cvArrive + 500.0f && forwardSpeed > 250.0f)
+		const float dCvGoal = Dist2D(origin, v.cvGoal);
+		if (controlV2)
+		{
+			const float arrCap = EmpiresVehicleControl::ComputeArrivalSpeedCap(
+				dCvGoal, v.cvArrive, 85.0f, effStopDecelV2, 680.0f);
+			if (arrCap > 0.0f && forward >= 0.0f)
+			{
+				forward = kMaxMove * EmpiresVehicleControl::TrackSpeedCapVPhysics(
+					forward / kMaxMove, forwardSpeed, arrCap, v.control.pose.uphillSin, false);
+			}
+		}
+		else if (dCvGoal < v.cvArrive + 500.0f && forwardSpeed > 250.0f)
+		{
 			forward = -kMaxMove * 0.6f;
+		}
 	}
 	if (v.commanderCV && target == nullptr && arrive > 0.0f)
 	{
@@ -2357,8 +2558,9 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 	{
 		int peerIdx = -1;
 		float nearestAhead = 1.0e9f;
+		float nearestAheadSpeed = 0.0f;
 		const EmpiresVehicleQuarantine::EncounterAction encAct =
-			evaluateFriendlyVehicleEncounter(ctx, false, &peerIdx, &nearestAhead);
+			evaluateFriendlyVehicleEncounter(ctx, false, &peerIdx, &nearestAhead, &nearestAheadSpeed);
 		if (encAct.suppressStuckTimer)
 		{
 			if (v.gateQueueYieldSince <= 0.0f)
@@ -2382,17 +2584,44 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 		else if (encAct.kind == EmpiresVehicleQuarantine::EncounterActionKind::WINNER_PROCEED)
 		{
 			friendlyAheadClose = nearestAhead < 500.0f;
-			if (encAct.speedCap > 0.0f && forward > 0.0f && forwardSpeed > encAct.speedCap)
-				forward = forwardSpeed > encAct.speedCap + 80.0f ? -kMaxMove * 0.4f : 0.0f;
+			if (encAct.speedCap > 0.0f && forward > 0.0f)
+			{
+				if (controlV2)
+				{
+					forward = kMaxMove * EmpiresVehicleControl::TrackSpeedCapVPhysics(
+						forward / kMaxMove, forwardSpeed, encAct.speedCap, v.control.pose.uphillSin, routeTight);
+				}
+				else if (forwardSpeed > encAct.speedCap)
+				{
+					forward = forwardSpeed > encAct.speedCap + 80.0f ? -kMaxMove * 0.4f : 0.0f;
+				}
+			}
 		}
 		else if (forward > 0.0f && forwardSpeed > 60.0f)
 		{
 			if (nearestAhead < 500.0f)
 				friendlyAheadClose = true;
-			if (nearestAhead < 260.0f)
-				forward = -kMaxMove * 0.45f;
-			else if (nearestAhead < 380.0f && forwardSpeed > 180.0f)
-				forward = 0.0f;
+			if (controlV2 && nearestAhead < 520.0f)
+			{
+				const float leadCap = EmpiresVehicleControl::ComputeLeadFollowSpeedCap(
+					nearestAhead, forwardSpeed, nearestAheadSpeed, effStopDecelV2);
+				if (leadCap <= 5.0f && nearestAhead <= 225.0f)
+				{
+					forward = -kMaxMove * 0.45f;
+				}
+				else if (leadCap > 0.0f)
+				{
+					forward = kMaxMove * EmpiresVehicleControl::TrackSpeedCapVPhysics(
+						forward / kMaxMove, forwardSpeed, leadCap, v.control.pose.uphillSin, routeTight);
+				}
+			}
+			else
+			{
+				if (nearestAhead < 260.0f)
+					forward = -kMaxMove * 0.45f;
+				else if (nearestAhead < 380.0f && forwardSpeed > 180.0f)
+					forward = 0.0f;
+			}
 		}
 	}
 	else
@@ -2657,7 +2886,11 @@ void CBotEmpires::tickEmpiresVehicleControls(EmpiresVehicleTickContext& ctx)
 		boostIn.forwardSpeed = forwardSpeed;
 		boostIn.curveSpeedCap = curveSpeed;
 		boostIn.remainingRouteDist = remainingRouteDist;
-		if (EmpiresContextSteer::ShouldCruiseBoost(boostIn))
+		const bool allowBoost = rcbot_empires_vehicle_control_v2.GetBool()
+			? EmpiresVehicleControl::ShouldCruiseBoostV2(
+				boostIn, std::fabs(v.control.yawRateDegPerSec), std::fabs(ctx.previewCurvature))
+			: EmpiresContextSteer::ShouldCruiseBoost(boostIn);
+		if (allowBoost)
 			buttons |= IN_SPEED;
 	}
 	// Boomtanking: a sharp turn at speed swings the tail round with the handbrake

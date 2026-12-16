@@ -75,6 +75,10 @@ ConVar rcbot_empires_vehicle_maneuver_budget("rcbot_empires_vehicle_maneuver_bud
 	"Local maneuver evaluations per server tick for all vehicles together (others wait a tick)");
 ConVar rcbot_empires_vehicle_arena_mode("rcbot_empires_vehicle_arena_mode", "-1", 0,
 	"TODO 56: All-bot vehicle buying mode on commanderless Vehicle Factory maps (e.g. emp_vehicletraining_2013): -1 = auto (excludes escort/as_ maps), 0 = off, 1 = force on");
+ConVar rcbot_empires_vehicle_control_v2("rcbot_empires_vehicle_control_v2", "1", 0,
+	"Openpilot-inspired VPhysics vehicle controller: curvature feedforward, yaw-rate/slip PD damping, "
+	"SteeringRest fast-center snap, 3D hull roll/pitch compensation, online yaw/brake adaptation, "
+	"column time-gap following, and wheeled rolling-arc/K-turn arbitration (0 = legacy)");
 
 // Float send prop of the entity's own server class (readEmpiresFloatProperty
 // looks only in CEmpPlayer, so vehicle health and heat never read).
@@ -1205,7 +1209,7 @@ float TurnRadius(int chassis, float speed)
 }
 
 float RouteCurveSpeed(const Vector& origin, const std::vector<Vector>& route, std::size_t first, int chassis,
-	bool chassisBrakeDecel)
+	bool chassisBrakeDecel, float overrideBrakeDecel, float latAccelScale)
 {
 	if (first >= route.size())
 		return 0.0f;
@@ -1222,9 +1226,13 @@ float RouteCurveSpeed(const Vector& origin, const std::vector<Vector>& route, st
 		if (dist > 1900.0f)
 			break;
 	}
-	const EmpiresContextSteer::TurnProfile profile = EmpiresContextSteer::ProfileForChassis(chassis);
-	return EmpiresContextSteer::PolylineCurveSpeed({origin.x, origin.y}, pts, count, 0, profile,
-		chassisBrakeDecel ? profile.brakeDecel : EmpiresContextSteer::kBrakeDecel);
+	EmpiresContextSteer::TurnProfile profile = EmpiresContextSteer::ProfileForChassis(chassis);
+	if (latAccelScale > 0.1f && std::fabs(latAccelScale - 1.0f) > 1.0e-3f)
+		profile.lateralAccel *= (std::max)(0.68f, (std::min)(1.25f, latAccelScale));
+	const float decel = overrideBrakeDecel > 50.0f
+		? overrideBrakeDecel
+		: (chassisBrakeDecel ? profile.brakeDecel : EmpiresContextSteer::kBrakeDecel);
+	return EmpiresContextSteer::PolylineCurveSpeed({origin.x, origin.y}, pts, count, 0, profile, decel);
 }
 
 // A damaged vehicle's call for engineers (emp_menu_command 30), one per team.
@@ -5129,13 +5137,15 @@ const EmpiresVehicleQuarantine::QuarantinedVehicleRegistry& EmpiresGetVehicleQua
 
 EmpiresVehicleQuarantine::EncounterAction CBotEmpires::evaluateFriendlyVehicleEncounter(
 	const EmpiresVehicleTickContext& ctx, const bool stuckFrontPeer,
-	int* outPeerIndex, float* outNearestAhead)
+	int* outPeerIndex, float* outNearestAhead, float* outNearestAheadSpeed)
 {
 	using namespace EmpiresVehicleInternal;
 	if (outPeerIndex != nullptr)
 		*outPeerIndex = -1;
 	if (outNearestAhead != nullptr)
 		*outNearestAhead = 1.0e9f;
+	if (outNearestAheadSpeed != nullptr)
+		*outNearestAheadSpeed = 0.0f;
 
 	EmpiresVehicleBrain& v = ctx.v;
 	const Vector fwdDir = YawDir(ctx.heading);
@@ -5167,6 +5177,7 @@ EmpiresVehicleQuarantine::EncounterAction CBotEmpires::evaluateFriendlyVehicleEn
 	bool bestOtherParked = false;
 	bool bestSelfGateThroatAdvantage = false;
 
+	int nearestAheadIdx = -1;
 	const float scanMaxDist = stuckFrontPeer ? 360.0f : 520.0f;
 	for (int oi = gpGlobals->maxClients + 1; oi < gpGlobals->maxEntities; ++oi)
 	{
@@ -5185,7 +5196,12 @@ EmpiresVehicleQuarantine::EncounterAction CBotEmpires::evaluateFriendlyVehicleEn
 			continue;
 		const float fwdDot = (rel.x * fwdDir.x + rel.y * fwdDir.y) / d;
 		if (fwdDot > 0.85f && outNearestAhead != nullptr && d < *outNearestAhead)
+		{
 			*outNearestAhead = d;
+			nearestAheadIdx = oi;
+			if (outNearestAheadSpeed != nullptr)
+				*outNearestAheadSpeed = 0.0f;
+		}
 		const float minDot = stuckFrontPeer ? 0.35f : 0.45f;
 		if (fwdDot < minDot)
 			continue;
@@ -5208,7 +5224,11 @@ EmpiresVehicleQuarantine::EncounterAction CBotEmpires::evaluateFriendlyVehicleEn
 
 		Vector oVel(0, 0, 0);
 		CClassInterface::getVelocity(oe, &oVel);
+		if (rcbot_empires_vehicle_control_v2.GetBool() && oVel.Length2D() < 1.0f && otherBot != nullptr)
+			oVel = otherBot->m_vehicle.velocity;
 		const float oSpeed = oVel.Length2D();
+		if (oi == nearestAheadIdx && outNearestAheadSpeed != nullptr)
+			*outNearestAheadSpeed = (std::max)(0.0f, oVel.x * fwdDir.x + oVel.y * fwdDir.y);
 		QAngle oAng(0, 0, 0);
 		if (oe->GetCollideable() != nullptr)
 			oAng = oe->GetCollideable()->GetCollisionAngles();

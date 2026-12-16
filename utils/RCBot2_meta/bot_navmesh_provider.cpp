@@ -1419,8 +1419,14 @@ void Frame()
 						const float maxBoxDim = isDoor ? 600.0f : (isPropDynamic ? 256.0f : (isVehicle ? 800.0f : 450.0f));
 						if ((!hereInsideBox || isVehicle) && sizeX <= maxBoxDim && sizeY <= maxBoxDim)
 						{
-							links = RCBotNavMesh::BlockEdgesThroughBox(padMins, padMaxs, blockSeconds, true, &here);
-							links += RCBotNavMesh::BlockEdgesBehindBox(here, padMins, padMaxs, blockSeconds);
+							const int exactDoorArea = RCBotNavMesh::GetAreaIdAtPosition(here);
+							const int keepDoorArea = exactDoorArea > 0 ? exactDoorArea : RCBotNavMesh::GetNearestAreaId(here);
+							const bool keepLast = rcbot_empires_nav_keep_last_exit.GetBool();
+							links = RCBotNavMesh::BlockEdgesThroughBox(padMins, padMaxs, blockSeconds, true, &here,
+								keepDoorArea, false, keepLast);
+							if (RCBotNavStuckBlock::ShouldUseBehindBoxBlockForObstacle(cls))
+								links += RCBotNavMesh::BlockEdgesBehindBox(here, padMins, padMaxs, blockSeconds,
+									keepLast, keepDoorArea);
 						}
 						else
 							boxSkipped = true;

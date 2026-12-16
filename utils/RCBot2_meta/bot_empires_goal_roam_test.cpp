@@ -240,6 +240,16 @@ int main()
 			"PT1012-9 unassigned engineer keeps full map repair coverage");
 	}
 
+	// Palmbay blocker 2A: sector-hold fallback respects no-path avoid table.
+	{
+		Expect(ShouldEmitSectorHoldFallback(true, false),
+			"PB-2A-1 usable non-avoided sector-hold entity emits DEFEND fallback");
+		Expect(!ShouldEmitSectorHoldFallback(true, true),
+			"PB-2A-2 avoided sector-hold entity is suppressed to prevent 56x no-path loop");
+		Expect(!ShouldEmitSectorHoldFallback(false, false),
+			"PB-2A-3 unusable sector-hold entity does not emit fallback");
+	}
+
 	if (g_failures == 0)
 		std::printf("goal roam tests: PASS\n");
 	return g_failures == 0 ? 0 : 1;

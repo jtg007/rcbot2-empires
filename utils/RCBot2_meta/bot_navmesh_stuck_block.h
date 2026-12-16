@@ -84,6 +84,14 @@ inline bool ShouldKeepLastExitOnPermanentInfantryBoxBlock(bool infantryOnly, flo
 	return infantryOnly && seconds <= 0.0f && keepLastExit && otherOpenExits <= 0;
 }
 
+// Blocker 2B (Palmbay 20261216-154547): Extend the last-exit guard to timed box blocks too
+// (e.g. emp_eng_walls 60 s door-closed block sealing all 43 links around areas 55351 & 119706,
+// trapping bots inside a self-inflicted 0-exit island and causing no-path-trap-respawn suicides).
+inline bool ShouldKeepLastExitOnBoxBlock(bool keepLastExit, int otherOpenExits)
+{
+	return keepLastExit && otherOpenExits <= 0;
+}
+
 // Plans that keep failing with no-path from one spot (as_escort 20261204-163417: #10 at (2677 2880), three
 // learned blocks around area 1007, 3 min without a route while other exits still counted as open).
 // Returns true when the spot should be checked for a trap; the caller then plans to points nearby.
@@ -182,6 +190,15 @@ enum class WallObstacleClass
 inline bool IsEngineerWallClass(const char* name)
 {
 	return name != nullptr && std::strncmp(name, "emp_eng_wall", 12) == 0;
+}
+
+// BlockEdgesBehindBox was built for wide func_door/prop_door gates spanning half of a giant nav
+// area (as_escort gate 228). On clustered engineer walls around a refinery (emp_eng_walls),
+// blocking all portals "behind" the wall AABB from a bot standing 8 HU outside seals adjacent
+// walkways and traps teammates inside the wall U-shape.
+inline bool ShouldUseBehindBoxBlockForObstacle(const char* className)
+{
+	return !IsEngineerWallClass(className);
 }
 
 inline WallObstacleClass ClassifyWallHeight(float wallTopAboveFeet)

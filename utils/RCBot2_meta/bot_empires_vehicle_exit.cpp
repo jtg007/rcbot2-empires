@@ -1008,6 +1008,30 @@ void CBotEmpires::tickEmpiresVehicleDrivingFinalize(EmpiresVehicleTickContext& c
 	v.side = side;
 	v.buttons = buttons;
 	v.view = view;
+	const bool pureRouteCruise = onRoute && target == nullptr && !v.fightMove &&
+		!ctx.kTurnActive && !ctx.localEscapeActive && !activeReverse && !activeNeutralTurn;
+	if (pureRouteCruise)
+	{
+		EmpiresVehicleControl::RecordDrivingTelemetryTick(
+			v.control, now, ctx.forwardSpeed, err, side / kMaxMove, forward / kMaxMove);
+	}
+	else
+	{
+		v.control.lastSteerNorm = side / kMaxMove;
+		v.control.lastFwdNorm = forward / kMaxMove;
+	}
+	if (v.control.telemTicks > 0 && now >= v.control.nextTelemLogAt)
+	{
+		v.control.nextTelemLogAt = now + 4.0f;
+		const float invTicks = 1.0f / static_cast<float>(v.control.telemTicks);
+		RCBOT_DIAG("[RCBOT2] vehicle ctrl-stats userid=%d veh=%d ch=%d v2=%d ticks=%d avg_spd=%.0f "
+			"flips=%d over=%d avg_err=%.1f yaw_k=%.2f brk_k=%.2f\n",
+			userId, v.vehicleIndex, chassis, rcbot_empires_vehicle_control_v2.GetBool() ? 1 : 0,
+			v.control.telemTicks, v.control.telemSpeedSum * invTicks,
+			v.control.telemSteerFlips, v.control.telemOvershootTicks,
+			v.control.telemAbsErrSum * invTicks,
+			v.control.yawGainScale, v.control.brakeDecelScale);
+	}
 
 	if (now >= v.nextLog)
 	{

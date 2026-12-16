@@ -5254,7 +5254,7 @@ bool CBotEmpires::pickEmpiresNavmeshGoal()
 					}
 				}
 				Vector spot;
-				if (goalClass != nullptr &&
+				if (EmpiresGoalRoam::ShouldEmitSectorHoldFallback(goalClass != nullptr, avoided(goal->entity)) &&
 					(pickEmpiresDefendSpot(sector, (m_navGoal.picks % 2) == 0, spot, 120.0f, 420.0f, &origin) ||
 					 pickEmpiresDefendSpot(origin, (m_navGoal.picks % 2) == 0, spot, 150.0f, 420.0f, &origin)))
 				{

@@ -1092,6 +1092,19 @@ int main()
 			Check(MapDisablesVehicleGrace("EMP_MONOCHROMEROAD_B4"), "PT1012-18 case-insensitive monochromeroad exemption");
 			Check(!MapDisablesVehicleGrace("emp_coast") && !MapDisablesVehicleGrace("emp_crossroads"),
 				"PT1012-19 normal maps keep vf_grace active");
+
+			// Palmbay blocker 3A: cap vf_grace to early infantry-opening window (360 s curtime).
+			Check(EffectiveVehicleGraceForMatchTime(90.0f, false, 100.0f, 100.0f) == 90.0f,
+				"PB-3A-1 early/fast-econ VF at t=100 keeps full 90 s infantry opening grace");
+			Check(EffectiveVehicleGraceForMatchTime(90.0f, false, 300.0f, 300.0f) == 60.0f,
+				"PB-3A-2 mid-opening VF at t=300 tapers grace smoothly to end at 360 s");
+			Check(EffectiveVehicleGraceForMatchTime(90.0f, false, 330.0f, 300.0f) == 60.0f,
+				"PB-3A-3 grace latched to factoryAt=300 stays constant while now advances");
+			Check(EffectiveVehicleGraceForMatchTime(90.0f, false, 505.0f, 505.0f) == 0.0f,
+				"PB-3A-4 late real-econ VF at t=505 spawns vehicles immediately (0 s grace)");
+			Check(EffectiveVehicleGraceForMatchTime(90.0f, true, 100.0f, 100.0f) == 0.0f &&
+				EffectiveVehicleGraceForMatchTime(0.0f, false, 100.0f, 100.0f) == 0.0f,
+				"PB-3A-5 map-exempt and disabled cvar remain 0 s");
 		}
 	}
 	if (g_failures == 0)

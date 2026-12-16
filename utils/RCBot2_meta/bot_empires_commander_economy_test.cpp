@@ -1058,6 +1058,79 @@ int main()
 			"TODO73-11 ClearSite resets both site and engineer cooldowns once refinery is placed");
 	}
 
+	// Palmbay blockers (1A sticky commander seat, 1B own-CV lane fallback for VF,
+	// 1C defer self-build for pending VF & forward-barracks funds guard, 3B pad-fallback range).
+	{
+		// 1A: Returning commander #9 right next to CV (406 HU) beats lower-userid engineer #3 (9824 HU).
+		CommanderSeatCandidateInfo cands[3];
+		cands[0] = {0, 3, true, 9824.0f};
+		cands[1] = {1, 9, true, 406.0f};
+		cands[2] = {2, 5, false, 300.0f};
+		Require(SelectCommanderSeatCandidate(cands, 3, true, 9, true) == 1,
+			"PB-1A-1 sticky returning commander #9 at 406 HU re-enters CV instead of pulling #3 from 9824 HU");
+		// Without sticky history, proximity guard still prefers nearby engineer #9 (406 HU) over far #3 (9824 HU).
+		Require(SelectCommanderSeatCandidate(cands, 3, true, 0, true) == 1,
+			"PB-1A-2 proximity guard picks nearby engineer at 406 HU over distant lowest-userid engineer at 9824 HU");
+		// At match start (everyone at spawn <= 1500 HU), deterministic lowest-userid tie-break is preserved.
+		CommanderSeatCandidateInfo startCands[2];
+		startCands[0] = {0, 3, true, 900.0f};
+		startCands[1] = {1, 9, true, 600.0f};
+		Require(SelectCommanderSeatCandidate(startCands, 2, true, 0, true) == 0,
+			"PB-1A-3 round start keeps deterministic lowest-userid engineer when all spawn near CV");
+		// Sticky commander who walked far away (> 2500 HU) while another engineer is closer yields cleanly.
+		CommanderSeatCandidateInfo farSticky[2];
+		farSticky[0] = {0, 3, true, 800.0f};
+		farSticky[1] = {1, 9, true, 4500.0f};
+		Require(SelectCommanderSeatCandidate(farSticky, 2, true, 9, true) == 0,
+			"PB-1A-4 sticky commander far away (>2500 HU) yields to closer eligible engineer");
+
+		// 1B: Own CV exit lane fallback applies ONLY to VehicleFactory with clear exit & zero existing building lane hits.
+		Require(AllowOwnCvLaneFallbackForFactory(VehicleFactory, false, true),
+			"PB-1B-1 VehicleFactory with clear exit and no existing building lane hit allows own-CV lane fallback");
+		Require(!AllowOwnCvLaneFallbackForFactory(VehicleFactory, true, true),
+			"PB-1B-2 VehicleFactory NEVER violates an existing VF/RepairPad building lane");
+		Require(!AllowOwnCvLaneFallbackForFactory(VehicleFactory, false, false),
+			"PB-1B-3 VehicleFactory without clear exit never uses own-CV lane fallback");
+		Require(!AllowOwnCvLaneFallbackForFactory(Barracks, false, true) &&
+			!AllowOwnCvLaneFallbackForFactory(MgTurret, false, true) &&
+			!AllowOwnCvLaneFallbackForFactory(Repair, false, true),
+			"PB-1B-4 non-VF buildings keep strict AP 4 own-CV exit corridor protection");
+
+		// 1C: Defer commander self-build of barracks/turret when unlocked affordable VF can be placed now.
+		Require(ShouldDeferCommanderSelfBuildForPendingFactory(Barracks, true, true, 0, 1, 2, 2400.0f, 500.0f, false),
+			"PB-1C-1 defers commander exit for barracks while unlocked affordable VF has a free unfinished slot");
+		Require(ShouldDeferCommanderSelfBuildForPendingFactory(MlTurret, true, true, 0, 1, 2, 1200.0f, 500.0f, false),
+			"PB-1C-2 defers commander exit for ML turret while unlocked affordable VF can be placed first");
+		Require(!ShouldDeferCommanderSelfBuildForPendingFactory(VehicleFactory, true, true, 0, 1, 2, 2400.0f, 500.0f, false) &&
+			!ShouldDeferCommanderSelfBuildForPendingFactory(Refinery, true, true, 0, 1, 2, 2400.0f, 500.0f, false) &&
+			!ShouldDeferCommanderSelfBuildForPendingFactory(Radar, true, true, 0, 1, 2, 2400.0f, 500.0f, false),
+			"PB-1C-3 never defers commander self-build for VF, Refinery, or Radar");
+		Require(!ShouldDeferCommanderSelfBuildForPendingFactory(Barracks, true, true, 0, 1, 1, 2400.0f, 500.0f, false) &&
+			!ShouldDeferCommanderSelfBuildForPendingFactory(Barracks, true, true, 0, 1, 2, 300.0f, 500.0f, false) &&
+			!ShouldDeferCommanderSelfBuildForPendingFactory(Barracks, true, true, 0, 1, 2, 2400.0f, 500.0f, true) &&
+			!ShouldDeferCommanderSelfBuildForPendingFactory(Barracks, false, true, 0, 1, 2, 2400.0f, 500.0f, false),
+			"PB-1C-4 allows self-build when no open slot, insufficient res, VF site blocked, or VF locked");
+		Require(ShouldSkipFarEngineerAssignWhenDeferringForVf(true, 557.0f, 15795.0f, 2500.0f),
+			"PB-1C-4b skips cross-map engineer dispatch (15,795 HU) while commander pauses 1 tick for VF");
+		Require(!ShouldSkipFarEngineerAssignWhenDeferringForVf(true, 557.0f, 1200.0f, 2500.0f) &&
+			!ShouldSkipFarEngineerAssignWhenDeferringForVf(true, 4500.0f, 15795.0f, 2500.0f) &&
+			!ShouldSkipFarEngineerAssignWhenDeferringForVf(false, 557.0f, 15795.0f, 2500.0f),
+			"PB-1C-4c still assigns nearby field engineers (<=2500 HU) or buildings far from CV");
+
+		// 1C: Forward-barracks swap before remote VF requires funds for BOTH barracks + VF.
+		Require(ShouldSwapFactoryForForwardBarracks(2, 950.0f, 400.0f, 500.0f, 6000.0f, 4000.0f),
+			"PB-1C-5 swaps VF for forward barracks when room for 2 unfinished & res covers both");
+		Require(!ShouldSwapFactoryForForwardBarracks(2, 650.0f, 400.0f, 500.0f, 6000.0f, 4000.0f) &&
+			!ShouldSwapFactoryForForwardBarracks(1, 2000.0f, 400.0f, 500.0f, 6000.0f, 4000.0f) &&
+			!ShouldSwapFactoryForForwardBarracks(2, 2000.0f, 400.0f, 500.0f, 2000.0f, 4000.0f),
+			"PB-1C-6 does not drain VF funds or swap with 1 unfinished slot or nearby barracks");
+
+		// 3B: Pad fallback skips buildings outside CV build range (<= 3800 HU).
+		Require(ShouldIncludePadFallbackCenter(1400.0f) && ShouldIncludePadFallbackCenter(3800.0f) &&
+			!ShouldIncludePadFallbackCenter(7200.0f),
+			"PB-3B-1 pad fallback filters out distant plateau buildings outside 3800 HU CV range");
+	}
+
 	std::cout << "PASS commander economy policy\n";
 	return 0;
 }

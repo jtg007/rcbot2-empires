@@ -110,7 +110,8 @@ int BlockEdgesThroughBox(const Vector &mins, const Vector &maxs, float seconds, 
 // True when the navmesh area at point is too narrow (or prop-choked) for a vehicle of width.
 bool IsVehicleAreaNarrowAt(const Vector &point, float width);
 // Links of areas under the box whose shared edge lies behind it, seen from 'from'.
-int BlockEdgesBehindBox(const Vector &from, const Vector &mins, const Vector &maxs, float seconds);
+int BlockEdgesBehindBox(const Vector &from, const Vector &mins, const Vector &maxs, float seconds,
+	bool keepLastExit = true, int keepFromArea = -1);
 // True iff edict is a built, solid emp_eng_map_brush or emp_eng_map_model (unbuilt holograms return false).
 bool IsBuiltEmpiresMapObject(edict_t *edict);
 // Highest engineer wall top where a player hull stopped at hullAt lands after a jump along dir; -1e9 = none.

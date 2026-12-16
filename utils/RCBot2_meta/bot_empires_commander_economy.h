@@ -1451,6 +1451,167 @@ struct LaneEscortRotation
 				s = SiteSlot();
 	}
 };
+
+// Blocker 1A (Palmbay 20261216-154547): Sticky commander seat re-entry & proximity guard.
+// When the bot commander exits the CV to self-build a nearby radar/barracks and finishes right
+// beside the CV (dist=406 HU), a lower-userid engineer 9,800 HU across the map must NOT steal
+// the seat and leave the team commanderless / research-stalled for 80+ s while inflating idle_share.
+constexpr float kStickyCommanderMaxDistHu = 2500.0f;
+constexpr float kNearCommanderMaxDistHu = 1500.0f;
+constexpr float kFarCommanderMinDistHu = 2500.0f;
+constexpr float kNearCommanderAdvantageHu = 2000.0f;
+
+struct CommanderSeatCandidateInfo
+{
+	int index = -1;
+	int userId = 0;
+	bool isEngineer = false;
+	float distToCv = 0.0f;
+};
+
+inline int SelectCommanderSeatCandidate(
+	const CommanderSeatCandidateInfo* candidates,
+	int count,
+	bool preferEngineer,
+	int lastCommanderUserId,
+	bool hasCvOrigin)
+{
+	if (candidates == nullptr || count <= 0)
+		return -1;
+
+	auto matchesPref = [preferEngineer](const CommanderSeatCandidateInfo& c) {
+		return preferEngineer ? c.isEngineer : !c.isEngineer;
+	};
+
+	bool anyPref = false;
+	for (int i = 0; i < count; ++i)
+	{
+		if (matchesPref(candidates[i]))
+		{
+			anyPref = true;
+			break;
+		}
+	}
+
+	// Pick default baseline matching legacy order: lowest userid for preferred engineer,
+	// first slot for non-engineer fallback.
+	int best = -1;
+	for (int i = 0; i < count; ++i)
+	{
+		if (anyPref && !matchesPref(candidates[i]))
+			continue;
+		if (best < 0)
+		{
+			best = i;
+			continue;
+		}
+		if (preferEngineer && anyPref)
+		{
+			if (candidates[i].userId < candidates[best].userId)
+				best = i;
+		}
+	}
+	if (best < 0)
+		return -1;
+
+	// 1. Sticky returning commander: keep the commander who just stepped out to self-build if
+	// still eligible in the preferred pool and within kStickyCommanderMaxDistHu (or closer than baseline).
+	if (lastCommanderUserId > 0)
+	{
+		for (int i = 0; i < count; ++i)
+		{
+			if (candidates[i].userId != lastCommanderUserId)
+				continue;
+			if (anyPref && !matchesPref(candidates[i]))
+				break;
+			if (!hasCvOrigin || candidates[i].distToCv <= kStickyCommanderMaxDistHu ||
+				candidates[i].distToCv <= candidates[best].distToCv)
+				return candidates[i].index;
+			break;
+		}
+	}
+
+	// 2. Proximity guard when CV origin is known: if baseline is far away (> 2500 HU) while an
+	// eligible candidate in the same pool is right beside the CV (<= 1500 HU and >= 2000 HU closer),
+	// take the nearby candidate instead of pulling someone across the map. At round start everyone
+	// spawns together (<= 1500 HU), preserving deterministic lowest-userid tie-break.
+	if (hasCvOrigin && candidates[best].distToCv > kFarCommanderMinDistHu)
+	{
+		int nearest = best;
+		for (int i = 0; i < count; ++i)
+		{
+			if (anyPref && !matchesPref(candidates[i]))
+				continue;
+			if (candidates[i].distToCv <= kNearCommanderMaxDistHu &&
+				candidates[best].distToCv - candidates[i].distToCv >= kNearCommanderAdvantageHu)
+			{
+				if (nearest == best || candidates[i].distToCv < candidates[nearest].distToCv ||
+					(candidates[i].distToCv == candidates[nearest].distToCv &&
+					 candidates[i].userId < candidates[nearest].userId))
+					nearest = i;
+			}
+		}
+		best = nearest;
+	}
+
+	return candidates[best].index;
+}
+
+// Blocker 1B (Palmbay 20261216-154547): When the CV drives to a remote factory clearing facing
+// the site, its own AP 4 exit corridor can intersect all valid VehicleFactory spots even though
+// no existing VF/RepairPad exit lane is blocked. Keep own-CV exit corridor strictly enforced for
+// all non-VF buildings (turrets/armory/radar/barracks/pad) and preferred first for VF, but allow
+// VF to fall back to a clear-exit spot that clears all existing building lanes instead of NO_SPOT.
+inline bool AllowOwnCvLaneFallbackForFactory(int buildingType, bool blocksExistingBuildingLane,
+	bool hasClearExit)
+{
+	return buildingType == VehicleFactory && !blocksExistingBuildingLane && hasClearExit;
+}
+
+// Blocker 1C (Palmbay 20261216-154547): Do not abandon the CV to self-build a barracks/turret/
+// armory/pad when a Vehicle Factory is unlocked, affordable, not site-blocked, and we still have
+// an open unfinished building slot — place the VF first (1 tick later), then exit to build.
+inline bool ShouldDeferCommanderSelfBuildForPendingFactory(int targetBuildingType,
+	bool factoryUnlocked, bool vehiclesEnabled, int factoryCount, int unfinishedCount,
+	int maxUnfinished, float resources, float factoryCost, bool factorySiteBlocked)
+{
+	if (!factoryUnlocked || !vehiclesEnabled || factoryCount > 0 || factorySiteBlocked)
+		return false;
+	if (targetBuildingType == VehicleFactory || targetBuildingType == Refinery ||
+		targetBuildingType == Radar)
+		return false;
+	return unfinishedCount < maxUnfinished && resources >= factoryCost;
+}
+
+// When the commander briefly defers self-building a nearby structure (< helperRange from CV)
+// solely to place an unlocked VF first, do not dispatch a distant field engineer (> helperRange,
+// e.g. 15,795 HU across Palmbay) who would lock the builder slot for 90+ s while walking.
+inline bool ShouldSkipFarEngineerAssignWhenDeferringForVf(bool selfBuildDeferredForVf,
+	float buildingDistFromCv, float nearestCandidateDist, float helperRange)
+{
+	return selfBuildDeferredForVf && buildingDistFromCv < helperRange &&
+		nearestCandidateDist > helperRange;
+}
+
+// Blocker 1C: Only precede a remote Vehicle Factory with a Forward Barracks when the team has
+// room for two unfinished buildings AND enough resources for BOTH Barracks + VF, so placing the
+// barracks never drains VF funds and delays the factory by another full resource cycle.
+inline bool ShouldSwapFactoryForForwardBarracks(int maxUnfinished, float resources,
+	float barracksCost, float factoryCost, float nearestBarracksDist, float thresholdDist)
+{
+	return maxUnfinished >= 2 && nearestBarracksDist > thresholdDist &&
+		resources >= barracksCost + factoryCost;
+}
+
+// Blocker 3B (Palmbay 20261216-154547): Repair pad fallback centers beyond CV build range
+// (~4000 HU, e.g. north-plateau barracks 7200 HU from valley CV) always fail mask 0x8.
+constexpr float kMaxPadFallbackCvRangeHu = 3800.0f;
+
+inline bool ShouldIncludePadFallbackCenter(float distFromCv,
+	float maxCvRange = kMaxPadFallbackCvRangeHu)
+{
+	return distFromCv <= maxCvRange;
+}
 }
 
 #endif

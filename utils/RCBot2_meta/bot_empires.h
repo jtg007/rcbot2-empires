@@ -23,6 +23,7 @@
 #include "bot_empires_vehicle_kturn.h"
 #include "bot_empires_vehicle_escape.h"
 #include "bot_empires_vehicle_quarantine.h"
+#include "bot_empires_vehicle_control.h"
 #include "bot_empires_human_feel.h"
 #include "bot_empires_squad_doctrine.h"
 #include "bot_empires_combat_relevance.h"
@@ -648,6 +649,7 @@ struct EmpiresVehicleBrain
 	EmpiresVehicleKTurn::KTurnState kTurn;
 	EmpiresVehicleEscape::EscapeState localEscape; // TODO 48: bounded local curved escape + open trail
 	EmpiresVehicleQuarantine::EncounterYieldState encounterYield;
+	EmpiresVehicleControl::ControlState control;
 	// Engineer repairing a team vehicle (REPAIR_ASSIST).
 	MyEHandle assistVehicle;
 	float nextAssistNav = 0.0f;
@@ -730,7 +732,8 @@ public:
 	bool tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx);
 	EmpiresVehicleQuarantine::EncounterAction evaluateFriendlyVehicleEncounter(
 		const EmpiresVehicleTickContext& ctx, bool stuckFrontPeer,
-		int* outPeerIndex = nullptr, float* outNearestAhead = nullptr);
+		int* outPeerIndex = nullptr, float* outNearestAhead = nullptr,
+		float* outNearestAheadSpeed = nullptr);
 	bool tickEmpiresVehicleUnstickEscalate(EmpiresVehicleTickContext& ctx);
 	void tickEmpiresVehicleControls(EmpiresVehicleTickContext& ctx);
 	void tickEmpiresVehicleCombatFire(EmpiresVehicleTickContext& ctx);

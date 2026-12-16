@@ -443,7 +443,8 @@ static bool SegmentCrossesBox(const Vector &a, const Vector &b, const Vector &mi
 	return true;
 }
 
-int BlockEdgesBehindBox(const Vector &from, const Vector &mins, const Vector &maxs, const float seconds)
+int BlockEdgesBehindBox(const Vector &from, const Vector &mins, const Vector &maxs, const float seconds,
+	const bool keepLastExit, const int keepFromArea)
 {
 	if (!IsLoaded())
 		return 0;
@@ -466,7 +467,7 @@ int BlockEdgesBehindBox(const Vector &from, const Vector &mins, const Vector &ma
 	FOR_EACH_VEC(candidates, i)
 	{
 		CNavArea *area = candidates[i];
-		if (area == nullptr)
+		if (area == nullptr || (keepFromArea >= 0 && area->GetID() == static_cast<unsigned>(keepFromArea)))
 			continue;
 		const Vector &nw = area->GetCorner(NORTH_WEST);
 		const Vector &se = area->GetCorner(SOUTH_EAST);
@@ -484,6 +485,9 @@ int BlockEdgesBehindBox(const Vector &from, const Vector &mins, const Vector &ma
 				float halfWidth = 0.0f;
 				area->ComputePortal(other, static_cast<NavDirType>(dir), &portal, &halfWidth);
 				if (!SegmentCrossesBox(from + lift, portal + lift, mins, maxs))
+					continue;
+				if (RCBotNavStuckBlock::ShouldKeepLastExitOnBoxBlock(
+					keepLastExit, OpenExitCount(area->GetID(), other->GetID())))
 					continue;
 				BlockEdge(area->GetID(), other->GetID(), seconds);
 				++count;
@@ -981,7 +985,12 @@ int BlockEdgesThroughBox(const Vector &mins, const Vector &maxs, const float sec
 					s_infantryPermanentBlockedEdges.insert({area->GetID(), other->GetID()});
 				}
 				else
+				{
+					if (RCBotNavStuckBlock::ShouldKeepLastExitOnBoxBlock(
+						keepLastExit, OpenExitCount(area->GetID(), other->GetID())))
+						continue;
 					BlockEdge(area->GetID(), other->GetID(), seconds, learned);
+				}
 				++count;
 			}
 	}

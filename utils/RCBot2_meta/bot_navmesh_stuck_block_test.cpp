@@ -744,6 +744,21 @@ int main()
 			"TODO54-7 ramp steep-block uses bounded 30 s TTL while flat impassable curb stays permanent");
 	}
 
+	// Palmbay blocker 2B: timed box blocks honor keepLastExit and emp_eng_walls skips BehindBox.
+	{
+		Expect(ShouldKeepLastExitOnBoxBlock(true, 0),
+			"PB-2B-1 timed box block preserves last open exit of an area when keepLastExit is on");
+		Expect(!ShouldKeepLastExitOnBoxBlock(true, 1) && !ShouldKeepLastExitOnBoxBlock(false, 0),
+			"PB-2B-2 box block still blocks links when alternative exits remain or guard is off");
+		Expect(!ShouldUseBehindBoxBlockForObstacle("emp_eng_walls") &&
+			!ShouldUseBehindBoxBlockForObstacle("emp_eng_wall"),
+			"PB-2B-3 engineer walls skip BlockEdgesBehindBox to prevent refinery wall U-shape traps");
+		Expect(ShouldUseBehindBoxBlockForObstacle("func_door") &&
+			ShouldUseBehindBoxBlockForObstacle("prop_door_rotating") &&
+			ShouldUseBehindBoxBlockForObstacle("emp_vehicle"),
+			"PB-2B-4 real doors/gates and vehicles preserve BlockEdgesBehindBox behavior");
+	}
+
 	if (g_failures != 0)
 	{
 		std::fprintf(stderr, "%d nav stuck block test(s) failed\n", g_failures);

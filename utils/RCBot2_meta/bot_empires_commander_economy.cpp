@@ -187,6 +187,7 @@ constexpr float kCommanderHuntSeconds = 120.0f;
 constexpr float kCommanderHuntReach = 3000.0f; // the vehicle brain picks infantry up to 3000 away
 Vector s_cvHome[4];
 int s_cvHomeVehicle[4] = {}; // CV entity the home belongs to (new map, new CV)
+int s_lastCommanderUserId[4] = {}; // Blocker 1A: sticky returning commander after self-build
 constexpr float kCommanderBuildEnemyRange = 2000.0f;
 constexpr float kCommanderBuildHelperRange = 2500.0f;
 
@@ -419,63 +420,237 @@ std::vector<Vector> TeammateSearchCenters(int team, const Vector& cv, const edic
 	return centers;
 }
 
-// Base factory spot (user 2026-11-20, Palmbay screenshot: humans fit a factory into the BE base). A cramped
-// base can have one exact free spot (RE buildings.md: BE (-7444 -9281)) that the nav-area candidates and the
-// coarse remote grid miss, and the first radar/barracks then covers it. Fine ground grid around the CV; the
-// native check is exact, so a single free point that is reachable and has an exit lane is enough.
-bool FindNearFactorySite(const EmpiresNativePlacement::ContextIdentity& context, int team, const Vector& cv,
-	const std::vector<Vector>& excluded, Vector& site,
-	const EmpiresPlacementFallback::RejectedSpotCache* rejectedSpots = nullptr, float now = 0.0f)
+// Reserved drive lanes (own CV exit corridor + existing VF/Repair Pad drive-out strips).
+// isOwnCv=true marks the AP 4 own-CV corridor; building lanes (isOwnCv=false) are always hard.
+struct Lane { Vector a, b; float halfWidth; bool isOwnCv = false; };
+
+// Pre-sorted radial (dx, dy) grid offsets for budgeted near-base scans (nearest first -> instant early exit).
+const std::vector<std::pair<int, int>>& RadialGridOffsets(int radius, int step, int minRadius)
+{
+	struct CacheEntry
+	{
+		int radius = 0;
+		int step = 0;
+		int minRadius = 0;
+		std::vector<std::pair<int, int>> offsets;
+	};
+	static std::vector<CacheEntry> s_cache;
+	for (const CacheEntry& entry : s_cache)
+		if (entry.radius == radius && entry.step == step && entry.minRadius == minRadius)
+			return entry.offsets;
+	CacheEntry fresh;
+	fresh.radius = radius;
+	fresh.step = step;
+	fresh.minRadius = minRadius;
+	const int r2Max = radius * radius;
+	const int r2Min = minRadius * minRadius;
+	for (int dx = -radius; dx <= radius; dx += step)
+		for (int dy = -radius; dy <= radius; dy += step)
+		{
+			const int d2 = dx * dx + dy * dy;
+			if (d2 >= r2Min && d2 <= r2Max)
+				fresh.offsets.push_back({dx, dy});
+		}
+	std::sort(fresh.offsets.begin(), fresh.offsets.end(),
+		[](const std::pair<int, int>& a, const std::pair<int, int>& b)
+		{
+			const int da = a.first * a.first + a.second * a.second;
+			const int db = b.first * b.first + b.second * b.second;
+			if (da != db)
+				return da < db;
+			if (a.first != b.first)
+				return a.first < b.first;
+			return a.second < b.second;
+		});
+	s_cache.push_back(std::move(fresh));
+	return s_cache.back().offsets;
+}
+
+// Resumable, frame-budgeted near-base ground scan (Blocker 4 + Blocker 3B):
+// Replaces the synchronous 4,071-point FindNearFactorySite loop that caused 107-151 ms server
+// frame freezes on Palmbay, and also serves as a budgeted Repair Pad fallback when dense
+// displacement navmeshes truncate SearchBarracksCandidates inside a VF footprint.
+struct NearBuildingScan
+{
+	bool active = false;
+	bool ready = false;
+	bool found = false;
+	int team = 0;
+	int buildingType = VehicleFactory;
+	int radius = 3600;
+	int step = 100;
+	int minRadius = 400;
+	bool skipRange = true;
+	EmpiresNativePlacement::ContextIdentity context;
+	Vector cv = Vector(0, 0, 0);
+	Vector anchor = Vector(0, 0, 0);
+	std::vector<Vector> excluded;
+	std::vector<Lane> lanes;
+	Vector boxMins = Vector(0, 0, 0);
+	Vector boxMaxs = Vector(0, 0, 0);
+	float frontYaw = 0.0f;
+	Vector site = Vector(0, 0, 0);
+	Vector cvOnMesh = Vector(0, 0, 0);
+	bool cvMesh = false;
+	std::size_t index = 0;
+	int clear = 0;
+	int unreachable = 0;
+	int noLane = 0;
+	int steps = 0;
+	long long us = 0;
+	float startedAt = 0.0f;
+
+	bool SameInputs(int bType, const Vector& c, const Vector& a, const std::vector<Vector>& ex) const
+	{
+		if (buildingType != bType || (cv - c).LengthSqr() > 4.0f || (anchor - a).LengthSqr() > 4.0f ||
+			excluded.size() != ex.size())
+			return false;
+		for (std::size_t i = 0; i < ex.size(); ++i)
+			if ((excluded[i] - ex[i]).LengthSqr() > 4.0f)
+				return false;
+		return true;
+	}
+};
+
+void StartNearBuildingScan(NearBuildingScan& scan, const EmpiresNativePlacement::ContextIdentity& context,
+	int team, int buildingType, const Vector& cv, const Vector& anchor, const std::vector<Vector>& excluded,
+	const std::vector<Lane>& lanes, const Vector& boxMins, const Vector& boxMaxs, float frontYaw,
+	int radius, int step, int minRadius, bool skipRange, float now)
+{
+	scan = NearBuildingScan();
+	scan.active = true;
+	scan.team = team;
+	scan.buildingType = buildingType;
+	scan.radius = radius;
+	scan.step = step;
+	scan.minRadius = minRadius;
+	scan.skipRange = skipRange;
+	scan.context = context;
+	scan.cv = cv;
+	scan.anchor = anchor;
+	scan.excluded = excluded;
+	scan.lanes = lanes;
+	scan.boxMins = boxMins;
+	scan.boxMaxs = boxMaxs;
+	scan.frontYaw = frontYaw;
+	scan.startedAt = now;
+	scan.cvMesh = RCBotNavMesh::ClosestPointOnMesh(cv, 600.0f, scan.cvOnMesh);
+}
+
+bool StepNearBuildingScan(NearBuildingScan& scan, long long budgetUs,
+	const EmpiresPlacementFallback::RejectedSpotCache* rejectedSpots, float now)
 {
 	if (enginetrace == nullptr)
-		return false;
-	constexpr float kNearRadius = 3600.0f, kNearStep = 100.0f;
+	{
+		scan.active = false;
+		scan.ready = true;
+		scan.found = false;
+		return true;
+	}
+	const std::vector<std::pair<int, int>>& offsets = RadialGridOffsets(scan.radius, scan.step, scan.minRadius);
+	const auto stepStart = std::chrono::steady_clock::now();
+	++scan.steps;
 	CTraceFilterWorldOnly filter;
-	Vector cvOnMesh;
-	const bool cvMesh = RCBotNavMesh::ClosestPointOnMesh(cv, 600.0f, cvOnMesh);
-	bool found = false;
-	float best = 0.0f;
-	int clear = 0, unreachable = 0, noLane = 0;
-	for (float dx = -kNearRadius; dx <= kNearRadius; dx += kNearStep)
-		for (float dy = -kNearRadius; dy <= kNearRadius; dy += kNearStep)
+	int sinceCheck = 0;
+	for (; scan.index < offsets.size(); ++scan.index)
+	{
+		if (budgetUs > 0 && ++sinceCheck >= 8)
 		{
-			const float d = std::sqrt(dx * dx + dy * dy);
-			if (d > kNearRadius || (found && d >= best))
-				continue;
-			const Vector top(cv.x + dx, cv.y + dy, cv.z + 800.0f);
-			Ray_t ray;
-			ray.Init(top, top - Vector(0, 0, 2400.0f));
-			trace_t hit;
-			enginetrace->TraceRay(ray, MASK_PLAYERSOLID_BRUSHONLY, &filter, &hit);
-			if (hit.startsolid || hit.fraction >= 1.0f)
-				continue;
-			const Vector at = hit.endpos + Vector(0, 0, 1.0f);
-			bool skip = rejectedSpots != nullptr && rejectedSpots->IsBlocked(5, at.x, at.y, at.z, now);
-			for (const Vector& bad : excluded)
-				skip = skip || (at - bad).Length2D() < 400.0f;
-			if (skip || EmpiresPlacementFallback::CanPlaceWithFallback(context, at, 5, nullptr, true).result != EmpiresNativePlacement::Result::Valid)
-				continue;
-			++clear;
-			Vector mesh;
-			if (cvMesh && (!RCBotNavMesh::ClosestPointOnMesh(at, 150.0f, mesh) || std::fabs(mesh.z - at.z) > 64.0f ||
-				!RCBotNavMesh::CanReachComponent(cvOnMesh, mesh)))
-			{
-				++unreachable; // Palmbay BE: the rock plateau south of the base (-4600 -11900, z -2079)
-				continue;
-			}
-			if (!SelectBuildingExitYawAtFront(VehicleFactory, team, at, 0.0f).hasClearYaw)
-			{
-				++noLane;
-				continue;
-			}
-			site = at;
-			best = d;
-			found = true;
+			sinceCheck = 0;
+			if (std::chrono::duration_cast<std::chrono::microseconds>(
+				std::chrono::steady_clock::now() - stepStart).count() >= budgetUs)
+				break;
 		}
-	RCBOT_DIAG("[RCBOT2] commander-econ factory-site near clear=%d unreachable=%d no_lane=%d found=%d site=(%.0f %.0f %.0f) cv_distance=%.0f\n",
-		clear, unreachable, noLane, found ? 1 : 0, found ? site.x : 0.0f, found ? site.y : 0.0f, found ? site.z : 0.0f, best);
-	return found;
+		const float dx = static_cast<float>(offsets[scan.index].first);
+		const float dy = static_cast<float>(offsets[scan.index].second);
+		const Vector top(scan.anchor.x + dx, scan.anchor.y + dy, scan.anchor.z + 800.0f);
+		if (!scan.skipRange && (Vector(top.x, top.y, 0.0f) - Vector(scan.cv.x, scan.cv.y, 0.0f)).Length2D() >
+			EmpiresCommanderEconomy::kMaxPadFallbackCvRangeHu)
+			continue;
+		Ray_t ray;
+		ray.Init(top, top - Vector(0, 0, 2400.0f));
+		trace_t hit;
+		enginetrace->TraceRay(ray, MASK_PLAYERSOLID_BRUSHONLY, &filter, &hit);
+		if (hit.startsolid || hit.fraction >= 1.0f)
+			continue;
+		const Vector at = hit.endpos + Vector(0, 0, 1.0f);
+		bool skip = rejectedSpots != nullptr && rejectedSpots->IsBlocked(scan.buildingType, at.x, at.y, at.z, now);
+		for (const Vector& bad : scan.excluded)
+			skip = skip || (at - bad).Length2D() < 400.0f;
+		if (skip || EmpiresPlacementFallback::CanPlaceWithFallback(
+			scan.context, at, scan.buildingType, nullptr, scan.skipRange).result != EmpiresNativePlacement::Result::Valid)
+			continue;
+		++scan.clear;
+		Vector mesh;
+		if (scan.cvMesh && (!RCBotNavMesh::ClosestPointOnMesh(at, 150.0f, mesh) || std::fabs(mesh.z - at.z) > 64.0f ||
+			!RCBotNavMesh::CanReachComponent(scan.cvOnMesh, mesh)))
+		{
+			++scan.unreachable; // Palmbay BE: the rock plateau south of the base (-4600 -11900, z -2079)
+			continue;
+		}
+		if (!scan.lanes.empty())
+		{
+			bool hitsLane = false;
+			if (scan.buildingType == Repair)
+			{
+				for (float yaw = 0.0f; yaw < 180.0f && !hitsLane; yaw += 45.0f)
+					for (const Lane& lane : scan.lanes)
+						if (EmpiresCommanderEconomy::LaneHitsBox(at.x, at.y, yaw, scan.boxMins.x, scan.boxMins.y,
+								scan.boxMaxs.x, scan.boxMaxs.y, lane.a.x, lane.a.y, lane.b.x, lane.b.y, lane.halfWidth))
+						{
+							hitsLane = true;
+							break;
+						}
+			}
+			else
+			{
+				for (const Lane& lane : scan.lanes)
+					if (EmpiresCommanderEconomy::LaneHitsBox(at.x, at.y, 0.0f, scan.boxMins.x, scan.boxMins.y,
+							scan.boxMaxs.x, scan.boxMaxs.y, lane.a.x, lane.a.y, lane.b.x, lane.b.y, lane.halfWidth))
+					{
+						hitsLane = true;
+						break;
+					}
+			}
+			if (hitsLane)
+			{
+				++scan.noLane;
+				continue;
+			}
+		}
+		if (!SelectBuildingExitYawAtFront(scan.buildingType, scan.team, at, scan.frontYaw).hasClearYaw)
+		{
+			++scan.noLane;
+			continue;
+		}
+		// Radial order guarantees the first valid point is nearest to the anchor -> early exit.
+		scan.site = at;
+		scan.found = true;
+		scan.index = offsets.size();
+		break;
+	}
+	scan.us += std::chrono::duration_cast<std::chrono::microseconds>(
+		std::chrono::steady_clock::now() - stepStart).count();
+	if (scan.index < offsets.size())
+		return false;
+	scan.active = false;
+	scan.ready = true;
+	const float cvDist = scan.found ? (scan.site - scan.cv).Length2D() : 0.0f;
+	if (scan.buildingType == VehicleFactory)
+		RCBOT_DIAG("[RCBOT2] commander-econ factory-site near clear=%d unreachable=%d no_lane=%d found=%d site=(%.0f %.0f %.0f) cv_distance=%.0f us=%lld steps=%d\n",
+			scan.clear, scan.unreachable, scan.noLane, scan.found ? 1 : 0,
+			scan.found ? scan.site.x : 0.0f, scan.found ? scan.site.y : 0.0f, scan.found ? scan.site.z : 0.0f,
+			cvDist, scan.us, scan.steps);
+	else
+		RCBOT_DIAG("[RCBOT2] commander-econ pad-site near clear=%d unreachable=%d no_lane=%d found=%d site=(%.0f %.0f %.0f) cv_distance=%.0f us=%lld steps=%d\n",
+			scan.clear, scan.unreachable, scan.noLane, scan.found ? 1 : 0,
+			scan.found ? scan.site.x : 0.0f, scan.found ? scan.site.y : 0.0f, scan.found ? scan.site.z : 0.0f,
+			cvDist, scan.us, scan.steps);
+	return true;
 }
+
+static NearBuildingScan s_nearFactoryScan[4];
+static NearBuildingScan s_nearPadScan[4];
 
 // Remote factory site (TODO 5.8c, emp_palmbay NF): ground scan around the CV for a spot where the factory
 // box is free (native obstruction flags without the CV-distance flag 0x8). Prefers a cluster of free points
@@ -914,8 +1089,6 @@ namespace
 // the pad into the NF factory exit (crossroads 20261126-102206 / 105230). A new building must keep them free (run
 // 20261112-125413: the factory was placed on the pad's open entrance and the
 // tank climbed onto it).
-struct Lane { Vector a, b; float halfWidth; };
-
 std::vector<Lane> ReservedLanes(const Vector& cv, edict_t* ownCvVehicle = nullptr)
 {
 	std::vector<Lane> lanes;
@@ -929,7 +1102,7 @@ std::vector<Lane> ReservedLanes(const Vector& cv, edict_t* ownCvVehicle = nullpt
 		const Vector fwd(std::cos(r), std::sin(r), 0.0f);
 		lanes.push_back({cvPos - fwd * EmpiresCommanderEconomy::kCvExitLaneHalfLength,
 			cvPos + fwd * EmpiresCommanderEconomy::kCvExitLaneHalfLength,
-			EmpiresCommanderEconomy::kCvExitLaneHalfWidth});
+			EmpiresCommanderEconomy::kCvExitLaneHalfWidth, true});
 	}
 	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 	{
@@ -1254,6 +1427,15 @@ bool BlocksLane(const Vector& at, float yaw, const Vector& mins, const Vector& m
 	return false;
 }
 
+bool BlocksBuildingLane(const Vector& at, float yaw, const Vector& mins, const Vector& maxs, const std::vector<Lane>& lanes)
+{
+	for (const Lane& lane : lanes)
+		if (!lane.isOwnCv && EmpiresCommanderEconomy::LaneHitsBox(at.x, at.y, yaw, mins.x, mins.y, maxs.x, maxs.y,
+				lane.a.x, lane.a.y, lane.b.x, lane.b.y, lane.halfWidth))
+			return true;
+	return false;
+}
+
 // Portable CEmpTeam resource balance: reads DT_Team::m_iTeamNum and DT_SDKTeam::resource_balance
 // (which CEmpTeam::Think 0x680c76 syncs every think from ledger +0x30), falling back to the
 // Linux ledger pointer (+0x3b4 -> +0x30) only if SendProps are unavailable.
@@ -1360,13 +1542,21 @@ bool CBotEmpires::isEmpiresEngineerClass() const
 	return readEmpiresClass(m_pEdict, classId, desired, desiredKnown, propertyName) && classId == EMP_CLASS_ENGINEER;
 }
 
-// The bot that should take the empty commander seat next: the team's first Engineer
-// (lowest userid) when rcbot_empires_commander_engineer is on, else the lowest-slot living
-// non-Engineer. nullptr while somebody of the team holds, approaches or is out of the seat.
+// The bot that should take the empty commander seat next: sticky returning commander after
+// self-build (Blocker 1A), else the team's first Engineer (lowest userid, proximity-guarded)
+// when rcbot_empires_commander_engineer is on, else the lowest-slot living non-Engineer.
+// nullptr while somebody of the team holds, approaches or is out of the seat.
 CBotEmpires* CBotEmpires::commanderSeatCandidate(int team)
 {
-	CBotEmpires* chosen = nullptr;
-	CBotEmpires* engineer = nullptr;
+	if (team < 0 || team >= 4)
+		return nullptr;
+	edict_t* teamCv = FindTeamCommandVehicleEdict(team);
+	const bool hasCv = teamCv != nullptr && !teamCv->IsFree();
+	const Vector cvPos = hasCv ? CBotGlobals::entityOrigin(teamCv) : Vector(0, 0, 0);
+
+	EmpiresCommanderEconomy::CommanderSeatCandidateInfo cands[RCBOT_MAXPLAYERS];
+	CBotEmpires* ptrs[RCBOT_MAXPLAYERS] = {};
+	int candCount = 0;
 	for (int slot = 0; slot < RCBOT_MAXPLAYERS; ++slot)
 	{
 		CBot* bot = CBots::getBot(slot);
@@ -1380,15 +1570,21 @@ CBotEmpires* CBotEmpires::commanderSeatCandidate(int team)
 		if (candidate->m_commanderEntry.stage != 0 || candidate->m_commanderBuild.stage != 0 ||
 			(CEmpiresMod::readCommanderFlag(candidate->getEdict(), isCmdFlag) && isCmdFlag))
 			return nullptr;
-		if (chosen == nullptr && !candidate->isEmpiresEngineerClass())
-			chosen = candidate;
-		if (candidate->isEmpiresEngineerClass() && (engineer == nullptr ||
-			engine->GetPlayerUserId(candidate->getEdict()) < engine->GetPlayerUserId(engineer->getEdict())))
-			engineer = candidate;
+		if (candCount < RCBOT_MAXPLAYERS)
+		{
+			EmpiresCommanderEconomy::CommanderSeatCandidateInfo info;
+			info.index = candCount;
+			info.userId = engine != nullptr ? engine->GetPlayerUserId(candidate->getEdict()) : slot;
+			info.isEngineer = candidate->isEmpiresEngineerClass();
+			info.distToCv = hasCv ? (CBotGlobals::entityOrigin(candidate->getEdict()) - cvPos).Length2D() : 0.0f;
+			cands[candCount] = info;
+			ptrs[candCount] = candidate;
+			++candCount;
+		}
 	}
-	if (rcbot_empires_commander_engineer.GetBool() && engineer != nullptr)
-		chosen = engineer;
-	return chosen;
+	const int picked = EmpiresCommanderEconomy::SelectCommanderSeatCandidate(
+		cands, candCount, rcbot_empires_commander_engineer.GetBool(), s_lastCommanderUserId[team], hasCv);
+	return picked >= 0 && picked < candCount ? ptrs[picked] : nullptr;
 }
 
 // Run 121241 (production values): both seat candidates spent 20 min on refinery turrets
@@ -1436,6 +1632,7 @@ bool CBotEmpires::adoptElectedCommanderSeatIfNeeded()
 	m_commanderEntry.spot = CBotGlobals::entityOrigin(teamCv);
 	m_commanderEconomy.entryAttempts = 0;
 	m_commanderEconomy.nextTick = 0.0f;
+	s_lastCommanderUserId[team] = m_commanderEntry.userId;
 	EmpiresTriggerEngineerQuotaNow(team);
 	RCBOT_DIAG("[RCBOT2] commander-entry result=COMPLETE reason=elected-spawn userid=%d vehicle=%d team=%d commander=1 m_bCommander=1\n",
 		m_commanderEntry.userId, engine->IndexOfEdict(teamCv), team);
@@ -1467,11 +1664,37 @@ void CBotEmpires::tickCommanderEconomy()
 	const float now = engine->Time();
 	CommanderEconomyState& state = m_commanderEconomy;
 	{
-		// A remote factory-site scan in progress: one budgeted step per server frame, the economy tick
-		// runs again (and takes the result) once it is complete.
+		// A budgeted ground scan in progress (near factory/pad or remote factory): one budgeted step
+		// per server frame, the economy tick runs again (and takes the result) once complete.
 		const int scanTeam = getTeam();
+		const int myUid = engine->GetPlayerUserId(m_pEdict);
+		NearBuildingScan* nearScans[2] = {
+			scanTeam >= 0 && scanTeam < 4 ? &s_nearFactoryScan[scanTeam] : nullptr,
+			scanTeam >= 0 && scanTeam < 4 ? &s_nearPadScan[scanTeam] : nullptr
+		};
+		for (NearBuildingScan* nscan : nearScans)
+		{
+			if (nscan == nullptr || !nscan->active || nscan->context.userid != myUid)
+				continue;
+			if (now < nscan->startedAt || now - nscan->startedAt > 10.0f)
+				nscan->active = false;
+			else
+			{
+				if (!EmpiresHeavyBudgetCanStart(false))
+					return;
+				const auto stepStart = std::chrono::steady_clock::now();
+				const bool done = StepNearBuildingScan(*nscan,
+					static_cast<long long>((std::max)(0, rcbot_empires_frame_heavy_budget_us.GetInt())),
+					&state.rejectedSpots, now);
+				EmpiresHeavyBudgetConsume(std::chrono::duration_cast<std::chrono::microseconds>(
+					std::chrono::steady_clock::now() - stepStart).count());
+				if (done)
+					state.nextTick = now;
+				return;
+			}
+		}
 		RemoteFactoryScan* scan = scanTeam >= 0 && scanTeam < 4 ? &s_remoteFactoryScan[scanTeam] : nullptr;
-		if (scan != nullptr && scan->active && scan->context.userid == engine->GetPlayerUserId(m_pEdict))
+		if (scan != nullptr && scan->active && scan->context.userid == myUid)
 		{
 			if (now < scan->startedAt || now - scan->startedAt > 10.0f)
 				scan->active = false;
@@ -1755,6 +1978,8 @@ void CBotEmpires::tickCommanderEconomy()
 			return;
 		RCBOT_DIAG("[RCBOT2] commander-build result=%s userid=%d turret=1\n", noStart ? "NO_START" : "DONE",
 			engine->GetPlayerUserId(m_pEdict));
+		s_lastCommanderUserId[team] = engine->GetPlayerUserId(m_pEdict);
+		state.nextEntryTry = 0.0f;
 		m_commanderBuild.stage = 0;
 	}
 	if (m_commanderBuild.stage == 2)
@@ -1772,6 +1997,8 @@ void CBotEmpires::tickCommanderEconomy()
 			state.entryAttempts = 0;
 		}
 		RCBOT_DIAG("[RCBOT2] commander-build result=DONE userid=%d\n", engine->GetPlayerUserId(m_pEdict));
+		s_lastCommanderUserId[team] = engine->GetPlayerUserId(m_pEdict);
+		state.nextEntryTry = 0.0f;
 		m_commanderBuild.stage = 0;
 	}
 
@@ -1800,6 +2027,7 @@ void CBotEmpires::tickCommanderEconomy()
 	if (m_commanderEntry.stage != 4)
 		return;
 	state.entryAttempts = 0;
+	s_lastCommanderUserId[team] = engine->GetPlayerUserId(m_pEdict);
 
 	edict_t* vehicle = m_commanderEntry.vehicle.get();
 	if (vehicle == nullptr)
@@ -2585,7 +2813,11 @@ void CBotEmpires::tickCommanderEconomy()
 		const bool scratch = info.health * 4 >= info.maxHealth * 3;
 		if (scratch && candidates.empty())
 			continue;
-		if (selfBuild && !scratch)
+		const bool deferSelfBuildForVf = EmpiresCommanderEconomy::ShouldDeferCommanderSelfBuildForPendingFactory(
+			info.type, researchUnlocked, rcbot_empires_vehicles.GetBool(), inventory.count[VehicleFactory],
+			unfinished, MaxUnfinished(livingEngineers), haveResources ? resources : 0.0f,
+			kCost[VehicleFactory], now < state.blockedUntil[VehicleFactory]);
+		if (selfBuild && !scratch && !deferSelfBuildForVf)
 		{
 			const Vector at = CBotGlobals::entityOrigin(building);
 			const float cvDistance = (at - vehicleOrigin).Length();
@@ -2676,6 +2908,8 @@ void CBotEmpires::tickCommanderEconomy()
 				continue;
 			}
 		}
+		if (candidates.empty())
+			continue;
 		// Idle engineers first, then the one on the lowest-priority job, then the nearest; the engineer that
 		// last held this order goes last when another one exists (a stalled walk is not repeated by him).
 		// The vehicle factory: the nearest preemptable engineer, whatever his job (the walk dominated:
@@ -2697,6 +2931,11 @@ void CBotEmpires::tickCommanderEconomy()
 				b->empiresEngineerJob(), distB, rcbot_empires_build_assign_near.GetFloat());
 		});
 		CBotEmpires* const chosen = candidates.front();
+		if (EmpiresCommanderEconomy::ShouldSkipFarEngineerAssignWhenDeferringForVf(
+				selfBuild && deferSelfBuildForVf,
+				(CBotGlobals::entityOrigin(building) - vehicleOrigin).Length(),
+				chosen->distanceFrom(building), kCommanderBuildHelperRange))
+			continue;
 		// Do not dispatch a cross-map repair walk (> 2900 HU) for an already-finished refinery;
 		// nearby lane engineers repair it naturally while unfinished refineries stay governed by R1.
 		if (info.type == Refinery && !info.underConstruction && chosen->distanceFrom(building) > 2900.0f)
@@ -4063,13 +4302,31 @@ void CBotEmpires::tickCommanderEconomy()
 		// Reserve the base factory spot before the first radar/barracks covers it (Palmbay BE: the radar at
 		// (-6694 -9388) took the only spot (-7444 -9281), so the CV drove 8500 away). The existing site
 		// placement below builds the factory there; until then other buildings keep kFactoryReserveClear off.
+		// Blocker 4: runs as a resumable radial-sorted scan bounded by rcbot_empires_frame_heavy_budget_us
+		// so it never causes 107-151 ms single-frame freezes.
 		if (!state.nearSiteTried && inventory.count[VehicleFactory] == 0 && !state.siteValid)
 		{
-			state.nearSiteTried = true;
-			Vector reserved;
-			if (FindNearFactorySite(context, team, vehicleOrigin, state.siteExcluded, reserved, &state.rejectedSpots, now))
+			NearBuildingScan& nearScan = s_nearFactoryScan[team];
+			const long long scanBudget = rcbot_empires_factory_site_steps.GetBool() ?
+				static_cast<long long>((std::max)(0, rcbot_empires_frame_heavy_budget_us.GetInt())) : 0LL;
+			const bool haveNearResult = nearScan.ready && nearScan.context.matches(context) &&
+				now >= nearScan.startedAt && now - nearScan.startedAt < 10.0f &&
+				nearScan.SameInputs(VehicleFactory, vehicleOrigin, vehicleOrigin, state.siteExcluded);
+			if (!haveNearResult)
 			{
-				state.site = reserved;
+				const std::vector<Lane> noLanes;
+				StartNearBuildingScan(nearScan, context, team, VehicleFactory, vehicleOrigin, vehicleOrigin,
+					state.siteExcluded, noLanes, Vector(0, 0, 0), Vector(0, 0, 0), 0.0f,
+					3600, 100, 400, true, now);
+				StepNearBuildingScan(nearScan, scanBudget, &state.rejectedSpots, now);
+				if (!nearScan.ready)
+					return; // resumed at the top of tickCommanderEconomy, one step per server frame
+			}
+			nearScan.ready = false;
+			state.nearSiteTried = true;
+			if (nearScan.found)
+			{
+				state.site = nearScan.site;
 				state.siteValid = true;
 			}
 		}
@@ -4090,6 +4347,10 @@ void CBotEmpires::tickCommanderEconomy()
 		EmpiresSpatial::Point gapFallback{};
 		float gapFallbackGap = -1.0f;
 		int gapFallbackRing = -1;
+		bool haveCvLaneFallback = false;
+		EmpiresSpatial::Point cvLaneFallback{};
+		float cvLaneFallbackGap = -1.0e9f;
+		int cvLaneFallbackRing = -1;
 		Vector boxMins, boxMaxs;
 		Footprint(int(type), team, boxMins, boxMaxs);
 		// The pad's final yaw is only known after planning its routes: test the drive lanes at four yaws.
@@ -4150,8 +4411,10 @@ void CBotEmpires::tickCommanderEconomy()
 			if (type == Repair)
 			{
 				// No pad spot around the CV (Palmbay NF plateau 20261125-165938: NO_SPOT x7, no pad in 15 min):
-				// search beside the own finished factories and barracks, nearest to the CV first.
-				std::vector<std::pair<float, Vector>> own;
+				// search beside the own finished factories and barracks WITHIN CV build range (Blocker 3B:
+				// skip distant plateau buildings > 3800 HU that always fail mask 0x8, and add offset centers
+				// beside/behind nearby VFs so MaxAreas=128 searches outside the VF's own 1334x1656 footprint).
+				std::vector<std::pair<float, std::pair<int, edict_t*>>> own;
 				for (const BuildingInfo& info : buildings)
 				{
 					if ((info.type != VehicleFactory && info.type != Barracks) || info.underConstruction)
@@ -4159,15 +4422,44 @@ void CBotEmpires::tickCommanderEconomy()
 					edict_t* b = engine->PEntityOfEntIndex(info.entity);
 					if (b == nullptr || b->IsFree())
 						continue;
-					const Vector at = CBotGlobals::entityOrigin(b);
-					if ((at - searchOrigin).Length2D() > 600.0f)
-						own.push_back({(at - vehicleOrigin).Length2D(), at});
+					const Vector bAt = CBotGlobals::entityOrigin(b);
+					const float cvDist = (bAt - vehicleOrigin).Length2D();
+					if (!EmpiresCommanderEconomy::ShouldIncludePadFallbackCenter(cvDist))
+						continue;
+					if ((bAt - searchOrigin).Length2D() > 600.0f || info.type == VehicleFactory)
+						own.push_back({cvDist, {info.type, b}});
 				}
-				std::sort(own.begin(), own.end(), [](const std::pair<float, Vector>& a, const std::pair<float, Vector>& b) {
-					return a.first < b.first;
-				});
+				std::sort(own.begin(), own.end(),
+					[](const std::pair<float, std::pair<int, edict_t*>>& a,
+					   const std::pair<float, std::pair<int, edict_t*>>& b) {
+						if (a.second.first != b.second.first)
+							return a.second.first == VehicleFactory;
+						return a.first < b.first;
+					});
+				auto pushUniqueCenter = [&](const Vector& pt) {
+					if (!EmpiresCommanderEconomy::ShouldIncludePadFallbackCenter((pt - vehicleOrigin).Length2D(), 3600.0f))
+						return;
+					for (const Vector& existing : teammateCenters)
+						if ((existing - pt).Length2D() < 600.0f)
+							return;
+					if (teammateCenters.size() < 8)
+						teammateCenters.push_back(pt);
+				};
 				for (const auto& entry : own)
-					teammateCenters.push_back(entry.second);
+				{
+					edict_t* b = entry.second.second;
+					const Vector bAt = CBotGlobals::entityOrigin(b);
+					if (entry.second.first == VehicleFactory && b->GetCollideable() != nullptr)
+					{
+						const float r = b->GetCollideable()->GetCollisionAngles().y * 0.017453293f;
+						const Vector exitDir(std::cos(r), std::sin(r), 0.0f);
+						const Vector side(-exitDir.y, exitDir.x, 0.0f);
+						pushUniqueCenter(bAt + side * 1450.0f);
+						pushUniqueCenter(bAt - side * 1450.0f);
+						pushUniqueCenter(bAt - exitDir * 1350.0f);
+					}
+					pushUniqueCenter(bAt);
+				}
 				RCBOT_DIAG("[RCBOT2] commander-econ pad-fallback team=%d centers=%zu forward=%d\n", team, teammateCenters.size(),
 					forwardPad ? 1 : 0);
 				return !teammateCenters.empty();
@@ -4309,6 +4601,21 @@ void CBotEmpires::tickCommanderEconomy()
 				}
 				if (!lanes.empty() && BlocksLane(spot, yaw, boxMins, boxMaxs, lanes))
 				{
+					// Blocker 1B: For VehicleFactory, remember clear-exit spots that clear ALL existing
+					// VF/Pad building lanes and only overlap the own CV's exit corridor (e.g. after
+					// driving 8600 HU to a remote valley site facing the clearing).
+					if (EmpiresCommanderEconomy::AllowOwnCvLaneFallbackForFactory(
+							int(type), BlocksBuildingLane(spot, yaw, boxMins, boxMaxs, lanes), true))
+					{
+						const float cvGap = BuildingGapMargin(int(type), team, spot, yaw, vehicleOrigin, buildings);
+						if (!haveCvLaneFallback || cvGap > cvLaneFallbackGap)
+						{
+							cvLaneFallback = candidate.origin;
+							cvLaneFallbackGap = cvGap;
+							cvLaneFallbackRing = ring;
+							haveCvLaneFallback = true;
+						}
+					}
 					++laneSkipped;
 					continue;
 				}
@@ -4419,6 +4726,16 @@ void CBotEmpires::tickCommanderEconomy()
 			at = gapFallback;
 			laneFree = true;
 			usedRing = gapFallbackRing;
+		}
+		if (!laneFree && haveCvLaneFallback)
+		{
+			// Blocker 1B: All valid VF spots cleared existing building lanes and only touched the
+			// own CV's exit corridor; accept the roomiest one instead of stalling on NO_SPOT drive-lane.
+			at = cvLaneFallback;
+			laneFree = true;
+			usedRing = cvLaneFallbackRing;
+			RCBOT_DIAG("[RCBOT2] commander-econ vf-cv-lane-fallback team=%d ring=%d gap=%.0f at=(%.0f %.0f %.0f)\n",
+				team, usedRing, cvLaneFallbackGap, at.x, at.y, at.z);
 		}
 		if (gapSkipped > 0)
 			RCBOT_DIAG("[RCBOT2] commander-econ building-gap team=%d type=%d skipped=%d fallback=%d fallback_gap=%.0f min=%.0f\n",
@@ -4702,6 +5019,57 @@ void CBotEmpires::tickCommanderEconomy()
 				return;
 			}
 		}
+		// Blocker 3B: On dense displacement navmeshes (emp_palmbay valley), MaxAreas=128 nav search
+		// can miss open ground next to a remote VF for a Repair Pad. Run a budgeted coarse radial
+		// ground scan (step=250, <= 3600 HU around nearest VF / CV) before giving up with NO_SPOT.
+		if (!haveFirst && !wished && type == Repair)
+		{
+			Vector padAnchor = vehicleOrigin;
+			float bestVfDist = 1.0e9f;
+			for (const BuildingInfo& info : buildings)
+			{
+				if (info.type != VehicleFactory || info.underConstruction)
+					continue;
+				edict_t* f = engine->PEntityOfEntIndex(info.entity);
+				if (f == nullptr || f->IsFree())
+					continue;
+				const Vector fAt = CBotGlobals::entityOrigin(f);
+				const float d = (fAt - vehicleOrigin).Length2D();
+				if (EmpiresCommanderEconomy::ShouldIncludePadFallbackCenter(d) && d < bestVfDist)
+				{
+					bestVfDist = d;
+					padAnchor = fAt;
+				}
+			}
+			float padFront = 0.0f;
+			const char* padFrontSrc = nullptr;
+			FrontYaw(padAnchor, team, padFront, padFrontSrc);
+			NearBuildingScan& padScan = s_nearPadScan[team];
+			const long long scanBudget = rcbot_empires_factory_site_steps.GetBool() ?
+				static_cast<long long>((std::max)(0, rcbot_empires_frame_heavy_budget_us.GetInt())) : 0LL;
+			const std::vector<Vector> noExcluded;
+			const bool havePadResult = padScan.ready && padScan.context.matches(context) &&
+				now >= padScan.startedAt && now - padScan.startedAt < 10.0f &&
+				padScan.SameInputs(Repair, vehicleOrigin, padAnchor, noExcluded);
+			if (!havePadResult)
+			{
+				StartNearBuildingScan(padScan, context, team, Repair, vehicleOrigin, padAnchor,
+					noExcluded, lanes, boxMins, boxMaxs, padFront, 3400, 250, 500, false, now);
+				StepNearBuildingScan(padScan, scanBudget, &state.rejectedSpots, now);
+				if (!padScan.ready)
+					return; // resumed at the top of tickCommanderEconomy, one step per server frame
+			}
+			padScan.ready = false;
+			if (padScan.found)
+			{
+				at = {padScan.site.x, padScan.site.y, padScan.site.z};
+				haveFirst = true;
+				haveExitValid = true;
+				firstExitValid = at;
+				laneFree = true;
+				usedRing = 98;
+			}
+		}
 		if (!haveFirst)
 		{
 			const int failures = ++state.failures[type];
@@ -4766,8 +5134,7 @@ void CBotEmpires::tickCommanderEconomy()
 		// Only with room for two unfinished buildings (TODO 9.4b): with one Engineer the factory would wait
 		// for the half-built barracks (Palmbay BE 20261125-144235: +217 s); then the factory goes first and
 		// forward-barracks-after places the barracks beside it once the factory stands.
-		if (!wished && type == VehicleFactory && MaxUnfinished(livingEngineers) >= 2 && now >= state.forwardBarracksRetryAt &&
-			resources >= kCost[Barracks])
+		if (!wished && type == VehicleFactory && now >= state.forwardBarracksRetryAt)
 		{
 			const Vector vf(at.x, at.y, at.z);
 			float nearestBarracks = 1.0e9f;
@@ -4778,7 +5145,9 @@ void CBotEmpires::tickCommanderEconomy()
 					if (b != nullptr && !b->IsFree())
 						nearestBarracks = (std::min)(nearestBarracks, (CBotGlobals::entityOrigin(b) - vf).Length2D());
 				}
-			if (nearestBarracks > kForwardBarracksDistance)
+			if (EmpiresCommanderEconomy::ShouldSwapFactoryForForwardBarracks(
+					MaxUnfinished(livingEngineers), resources, kCost[Barracks], kCost[VehicleFactory],
+					nearestBarracks, kForwardBarracksDistance))
 			{
 				state.forwardBarracksRetryAt = now + 90.0f; // one try per site; a refusal falls back to the factory
 				const float exitYaw = EmpiresFactoryExitYaw(vf, team, true) * 0.017453293f;
@@ -5103,5 +5472,9 @@ void EmpiresCommanderEconomyLevelReset()
 		s_testYieldRequest[i] = false;
 		s_cvHome[i] = Vector();
 		s_cvHomeVehicle[i] = 0;
+		s_lastCommanderUserId[i] = 0;
+		s_nearFactoryScan[i] = NearBuildingScan();
+		s_nearPadScan[i] = NearBuildingScan();
+		s_remoteFactoryScan[i] = RemoteFactoryScan();
 	}
 }
