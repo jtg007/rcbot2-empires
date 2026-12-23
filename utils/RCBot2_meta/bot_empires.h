@@ -17,6 +17,7 @@
 #include "bot_empires_vehicle_loadout.h"
 #include "bot_empires_vehicle_context_steer.h"
 #include "bot_empires_vehicle_push_contract.h"
+#include "bot_empires_vehicle_flag_capture.h"
 #include "bot_empires_vehicle_retreat.h"
 #include "bot_empires_vehicle_corridor.h"
 #include "bot_empires_vehicle_highway.h"
@@ -509,8 +510,12 @@ struct EmpiresVehicleBrain
 	float mgEngHullOff = 0.0f;   // 3.21a: summed |hull yaw - target yaw| per tick
 	float mgEngTurretOff = 0.0f; // summed |turret yaw - target yaw| per tick
 	int goalKind = -1; // strategic goal: 0 defend, 1 hunt, 2 front support, 3 push (building), 4 CV
+	int noRouteCount = 0; // consecutive failed vehicle route plans to the current strategic goal
 	Vector skippedFront = Vector(0, 0, 0);
 	float skipFrontUntil = 0;
+	bool skipFrontEpochScoped = false;
+	std::uint64_t skipFrontNavEpoch = 0;
+	unsigned skipFrontBlockGen = 0;
 	// Push hold point before an enemy building (kind=push): ~1000 HU on the own side, fanned out per bot.
 	Vector pushHoldFor = Vector(0, 0, 0);
 	Vector pushHold = Vector(0, 0, 0);
@@ -524,6 +529,9 @@ struct EmpiresVehicleBrain
 	int pushHoldBadCount = 0;
 	Vector pushAvoidFor = Vector(0, 0, 0);
 	float pushAvoidUntil = 0.0f;
+	bool pushAvoidEpochScoped = false;
+	std::uint64_t pushAvoidNavEpoch = 0;
+	unsigned pushAvoidBlockGen = 0;
 	float escortWaitSince = 0.0f;       // TODO 8.4: holding for the escorting engineer
 	float escortWaitBlockedUntil = 0.0f;
 	float escortRepairHoldSince = 0.0f;
@@ -543,6 +551,7 @@ struct EmpiresVehicleBrain
 	Vector supportFlag = Vector(0, 0, 0); // front flag the support spot belongs to
 	Vector supportSpot = Vector(0, 0, 0);
 	bool supportKnown = false;
+	EmpiresVehicleFlagCap::RuntimeState flagCap; // active in-zone flag capture & anti-runaway state
 	Vector goalLogged = Vector(0, 0, 0); // diagnosis only (rcbot_empires_vehicle_shell_trace)
 	// Turret loadout of the active fire group, read from the turret's send props (see
 	// VehicleWeaponButtons in bot_empires_vehicle.cpp). Masks of IN_ATTACK / IN_ATTACK2.

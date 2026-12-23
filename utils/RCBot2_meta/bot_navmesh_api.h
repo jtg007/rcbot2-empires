@@ -131,6 +131,9 @@ void SetMapBrushUnbuiltBlocked(int entIndex, bool blocked);
 bool IsMapBrushUnbuiltBlocked(int entIndex);
 int ClearTimedBlocksInBox(const Vector &mins, const Vector &maxs);
 void NotifyMapBrushBuilt(edict_t *brush);
+// Clears timed doorway edge blocks and unconditionally bumps BlockGeneration() + vehicle
+// world epoch whenever an input-only door, func_movelinear gate, or lock brush opens/disappears.
+void NotifyGateOpened(const Vector &prevMins, const Vector &prevMaxs);
 // Team-only no-go circles (2D), e.g. hostile MG turret ranges: routes of that team's
 // bots strongly avoid entering an area whose centre lies inside any active circle
 // (leaving stays allowed). radius <= 0 / count == 0 clears them. Cleared with the map.

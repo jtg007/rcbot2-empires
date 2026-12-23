@@ -19,6 +19,7 @@
 #include "bot_empires_vehicle_aim.h"
 #include "bot_empires_vehicle_clearance.h"
 #include "bot_empires_vehicle_context_steer.h"
+#include "bot_empires_vehicle_gate_wall.h"
 #include "bot_buttons.h"
 #include "bot_cvars.h"
 #include "bot_empires_team_director.h"
@@ -224,6 +225,7 @@ extern ConVar rcbot_empires_vehicle_context_steer;
 extern ConVar rcbot_empires_vehicle_maneuver_budget;
 extern ConVar rcbot_empires_vehicle_arena_mode;
 extern ConVar rcbot_empires_vehicle_control_v2;
+extern ConVar rcbot_empires_vehicle_flag_capture;
 
 constexpr float kPi = 3.14159265f;
 constexpr float kMaxMove = 368.0f;          // forwardmove/sidemove full scale (UpdateDriverControls)
@@ -483,6 +485,8 @@ extern int g_maneuverTick;
 extern int g_maneuverTickCalls;
 extern VehicleObstacleTest g_obstacleTest;
 extern BotAbandonRecord g_botAbandon[MAX_EDICTS];
+extern EmpiresVehicleFlagCap::FlagCaptureSlotRegistry g_flagCapRegistry;
+extern EmpiresVehicleGateWall::VehicleUnreachableGoalCache g_vehicleUnreachableGoals;
 
 float* EntityFloatProp(const edict_t* e, const char* name);
 bool ReadEntityFloat(const edict_t* e, const char* name, float& out);
@@ -577,6 +581,11 @@ bool WaitSpotOutranked(int team, int vehicle, const Vector& spot,
 	bool holding, bool crowdedFallback, float claimedAt, float now);
 bool VehicleSpotFree(const Vector& spot);
 bool ApcParkSpotFree(const Vector& spot, float vehicleWidth);
+Vector VehicleDriverWorldSeatPos(edict_t* driverEdict, const Vector& vehicleOrigin);
+bool IsPointInsideCapPointBrush(edict_t* capEdict, const CEmpiresMod::CapturePointObservation& pt,
+	const Vector& worldPt, float xyInset = 0.0f);
+bool VehicleCapSpotFree(const Vector& spot, float vehicleWidth, float clearanceHeight,
+	float waterDepth, const edict_t* selfVehicle);
 bool EnemyCommanderOrigin(int enemyTeam, Vector& out);
 bool DebugBuildVehicles();
 Vector EntityCenter(edict_t* e);

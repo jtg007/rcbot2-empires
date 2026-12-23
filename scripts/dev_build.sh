@@ -8,7 +8,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/dev_cpu.sh"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 [[ -f "$ROOT/scripts/dev.local" ]] && source "$ROOT/scripts/dev.local"
 SRC="${RCBOT_BUILD_SRC:-$ROOT}"
-CLEAN="${RCBOT_DEPS_DIR:-$(dirname "$ROOT")/rcbot2-clean}"
+CLEAN="${RCBOT_DEPS_DIR:-$(dirname "$ROOT")/rcbot2-deps}"
 MIRROR="${RCBOT_DEV_MIRROR:-$HOME/.cache/rcbot2-dev-build}"
 SDK="$CLEAN/alliedmodders"
 

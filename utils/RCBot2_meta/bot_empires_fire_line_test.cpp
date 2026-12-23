@@ -152,6 +152,58 @@ void TestDeliveryClassificationAndStandoff()
 	Expect(!ShouldIgnoreEntityClassForFireLine("player"), "players not unconditionally ignored");
 }
 
+void TestOpticalSightEntityIgnoreFilter()
+{
+	// Barracks / Vehicle Factory interior vehicle-only physbox (EF_NODRAW, CollisionGroup=12)
+	// and restrict/trigger/cap volumes must never blind CBot::FVisible optical sight.
+	Expect(ShouldIgnoreEntityClassForOpticalSight("emp_building_vehicle_physbox"),
+		"optical sight ignores emp_building_vehicle_physbox");
+	Expect(ShouldIgnoreEntityClassForOpticalSight("emp_building_nf_barracks_physbox"),
+		"optical sight ignores emp_building_*_physbox");
+	Expect(ShouldIgnoreEntityClassForOpticalSight("emp_comm_restrict"),
+		"optical sight ignores emp_comm_restrict");
+	Expect(ShouldIgnoreEntityClassForOpticalSight("emp_eng_restrict"),
+		"optical sight ignores emp_eng_restrict");
+	Expect(ShouldIgnoreEntityClassForOpticalSight("trigger_hurt"),
+		"optical sight ignores trigger_*");
+	Expect(ShouldIgnoreEntityClassForOpticalSight("emp_cap_point"),
+		"optical sight ignores emp_cap_point");
+	Expect(ShouldIgnoreEntityClassForOpticalSight("emp_resource_point"),
+		"optical sight ignores emp_resource_point");
+	Expect(ShouldIgnoreEntityClassForOpticalSight("emp_nf_ammo_crate"),
+		"optical sight ignores ammo crate");
+	Expect(ShouldIgnoreEntityClassForOpticalSight("emp_imp_health_crate"),
+		"optical sight ignores health crate");
+
+	// Solid opaque map props, closed doors, barracks exterior walls, engineer walls, and vehicles still occlude sight.
+	Expect(!ShouldIgnoreEntityClassForOpticalSight("func_physbox"),
+		"optical sight does not see through generic func_physbox");
+	Expect(!ShouldIgnoreEntityClassForOpticalSight("func_physbox_multiplayer"),
+		"optical sight does not see through func_physbox_multiplayer");
+	Expect(!ShouldIgnoreEntityClassForOpticalSight("func_movelinear"),
+		"optical sight does not see through func_movelinear doors");
+	Expect(!ShouldIgnoreEntityClassForOpticalSight("func_door"),
+		"optical sight does not see through func_door");
+	Expect(!ShouldIgnoreEntityClassForOpticalSight("emp_building_barracks"),
+		"optical sight still respects barracks solid walls");
+	Expect(!ShouldIgnoreEntityClassForOpticalSight("emp_building_nf_barracks"),
+		"optical sight still respects NF barracks solid walls");
+	Expect(!ShouldIgnoreEntityClassForOpticalSight("emp_building_imp_barracks"),
+		"optical sight still respects BE barracks solid walls");
+	Expect(!ShouldIgnoreEntityClassForOpticalSight("emp_eng_walls"),
+		"optical sight still respects engineer walls");
+	Expect(!ShouldIgnoreEntityClassForOpticalSight("emp_vehicle"),
+		"optical sight still respects vehicles");
+	Expect(!ShouldIgnoreEntityClassForOpticalSight("worldspawn"),
+		"optical sight still respects worldspawn");
+	Expect(!ShouldIgnoreEntityClassForOpticalSight("player"),
+		"optical sight does not ignore players");
+	Expect(!ShouldIgnoreEntityClassForOpticalSight(nullptr),
+		"optical sight handles nullptr safely");
+	Expect(!ShouldIgnoreEntityClassForOpticalSight(""),
+		"optical sight handles empty classname safely");
+}
+
 } // namespace
 
 int main()
@@ -160,6 +212,7 @@ int main()
 	TestStreetsoffireC3GrateSeparation();
 	TestMultiPointFullFenceVsWaistRailing();
 	TestDeliveryClassificationAndStandoff();
+	TestOpticalSightEntityIgnoreFilter();
 
 	if (g_failed != 0)
 	{

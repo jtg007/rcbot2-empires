@@ -33,6 +33,7 @@
 
 #include "bot.h"
 #include "bot_cvars.h"
+#include "bot_empires_fire_line.h"
 #include "bot_globals.h"
 #include "bot_strings.h"
 #include "bot_waypoint_locations.h"
@@ -95,6 +96,20 @@ namespace
 
 		return (std::max)(0, (std::min)(CBotGlobals::maxClients(), gpGlobals->maxClients));
 	}
+
+	bool ShouldIgnoreEntityInEmpiresVisTrace(IHandleEntity* pHandleEntity)
+	{
+		if (pHandleEntity == nullptr || servergameents == nullptr)
+			return false;
+		const CBotMod* pMod = CBotGlobals::getCurrentMod();
+		if (pMod == nullptr || pMod->getBotType() != BOTTYPE_EMPIRES)
+			return false;
+		IServerUnknown* unk = static_cast<IServerUnknown*>(pHandleEntity);
+		CBaseEntity* base = unk != nullptr ? unk->GetBaseEntity() : nullptr;
+		edict_t* ed = base != nullptr ? servergameents->BaseEntityToEdict(base) : nullptr;
+		const char* cls = (ed != nullptr && !ed->IsFree()) ? ed->GetClassName() : nullptr;
+		return cls != nullptr && EmpiresFireLine::ShouldIgnoreEntityClassForOpticalSight(cls);
+	}
 }
 
 class CTraceFilterVis : public CTraceFilter
@@ -114,6 +129,9 @@ public:
 			return false;
 
 		if ( m_pHit && pServerEntity == static_cast<IHandleEntity*>(m_pHit->GetIServerEntity()) )
+			return false;
+
+		if ( ShouldIgnoreEntityInEmpiresVisTrace(pServerEntity) )
 			return false;
 
 		return true; 
@@ -451,6 +469,8 @@ public:
 		if ( m_pPassEnt1 == pHandleEntity )
 			return false;
 		if ( m_pPassEnt2 == pHandleEntity )
+			return false;
+		if ( ShouldIgnoreEntityInEmpiresVisTrace(pHandleEntity) )
 			return false;
 #if defined(_DEBUG) && !defined(__linux__)
 		if ( CClients::clientsDebugging(BOT_DEBUG_VIS) )

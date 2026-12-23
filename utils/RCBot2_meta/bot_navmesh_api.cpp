@@ -10,6 +10,7 @@
 #include "bot_empires_vehicle_clearance.h"
 #include "bot_empires_vehicle_context_steer.h"
 #include "bot_empires_vehicle_corridor.h"
+#include "bot_empires_vehicle_gate_wall.h"
 #include "bot_navmesh_spread.h"
 #include "bot_empires_vehicle_highway.h"
 #include "bot_empires_vehicle_quarantine.h"
@@ -913,6 +914,16 @@ void NotifyMapBrushBuilt(edict_t *brush)
 	if (wasUnbuiltBlocked && cleared == 0)
 		++s_blockGeneration;
 	++s_mapBrushBuiltGen;
+}
+
+void NotifyGateOpened(const Vector &prevMins, const Vector &prevMaxs)
+{
+	const int cleared = ClearTimedBlocksInBox(
+		prevMins - Vector(16.0f, 16.0f, 16.0f),
+		prevMaxs + Vector(16.0f, 16.0f, 16.0f));
+	if (cleared == 0)
+		++s_blockGeneration;
+	++s_vehicleBlockGen;
 }
 
 int BlockEdgesThroughBox(const Vector &mins, const Vector &maxs, const float seconds, const bool learned,
@@ -4543,11 +4554,112 @@ bool ActiveVehicleClip(edict_t* edict)
 	if (edict == nullptr || edict->IsFree())
 		return false;
 	const char* name = edict->GetClassName();
-	if (name == nullptr || std::strcmp(name, "func_vehicleclip") != 0)
+	if (!EmpiresVehicleGateWall::IsVehicleClipClassName(name))
 		return false;
 	const ICollideable* clip = edict->GetCollideable();
-	return clip != nullptr && clip->GetCollisionGroup() == COLLISION_GROUP_VEHICLE_CLIP &&
-		clip->GetSolid() != SOLID_NONE && (clip->GetSolidFlags() & FSOLID_NOT_SOLID) == 0;
+	if (clip == nullptr)
+		return false;
+	const bool isVPhysicsClip = std::strcmp(name, "func_clip_vphysics") == 0;
+	if (!isVPhysicsClip && clip->GetCollisionGroup() != COLLISION_GROUP_VEHICLE_CLIP)
+		return false;
+	const bool solidNotNone = clip->GetSolid() != SOLID_NONE;
+	const bool hasNotSolid = (clip->GetSolidFlags() & FSOLID_NOT_SOLID) != 0;
+	bool disabledKnown = false;
+	bool disabledVal = false;
+	const char* filterName = nullptr;
+	if (isVPhysicsClip)
+	{
+		disabledKnown = EmpiresPropCache::ReadEntityBool(edict, "m_bDisabled", disabledVal);
+		CBaseEntity* base = edict->GetUnknown() != nullptr ? edict->GetUnknown()->GetBaseEntity() : nullptr;
+		const datamap_t* map = base != nullptr ? CBaseEntity_GetDataDescMap(base) : nullptr;
+		const unsigned filterOff = map != nullptr ? UTIL_FindInDataMap(map, "m_iFilterName") : 0;
+		if (filterOff != 0)
+		{
+			filterName = *reinterpret_cast<const char* const*>(
+				reinterpret_cast<const char*>(base) + filterOff);
+		}
+	}
+	return EmpiresVehicleGateWall::IsActiveVehicleClipEntity(
+		name, solidNotNone, hasNotSolid, disabledKnown, disabledVal, filterName);
+}
+
+std::vector<BuildingBox> CollectThinVehicleBarriers(const edict_t* drivenVehicle)
+{
+	EmpiresCpuProfile::Scope cpuScope(EmpiresCpuProfile::Subsystem::EntScan);
+	std::vector<BuildingBox> barriers;
+	if (drivenVehicle == nullptr || engine == nullptr || gpGlobals == nullptr || enginetrace == nullptr)
+		return barriers;
+	const bool wallDetourOn = rcbot_empires_nav_wall_detour.GetBool();
+	if (rcbot_empires_world_snapshot_cache.GetBool())
+	{
+		const EmpiresWorldSnapshot& snap = GetEmpiresWorldSnapshot();
+		for (const EmpiresSnapshotBox& mg : snap.movableGates)
+		{
+			if (mg.handle == nullptr || mg.edict == drivenVehicle)
+				continue;
+			BuildingBox box;
+			box.handle = mg.handle;
+			box.className = mg.className;
+			box.entIndex = mg.entIndex;
+			box.serial = mg.serial;
+			box.solidFlags = mg.solidFlags;
+			box.mins = mg.worldMins;
+			box.maxs = mg.worldMaxs;
+			barriers.push_back(box);
+		}
+		for (const EmpiresSnapshotWall& w : snap.walls)
+		{
+			if (w.handle == nullptr || w.edict == drivenVehicle)
+				continue;
+			const bool isBuiltModel = w.isMapWall && w.isBuiltMapWall &&
+				std::strcmp(w.className, "emp_eng_map_model") == 0;
+			const bool isEngWall = !w.isMapWall;
+			if (!EmpiresVehicleGateWall::IsThinVehicleEdgeBarrier(
+					false, isEngWall, isBuiltModel, w.solid, w.height, wallDetourOn))
+				continue;
+			BuildingBox box;
+			box.handle = w.handle;
+			box.className = w.className;
+			box.entIndex = w.entIndex;
+			box.serial = w.serial;
+			box.solidFlags = w.solidFlags;
+			box.mins = w.worldMins;
+			box.maxs = w.worldMaxs;
+			barriers.push_back(box);
+		}
+		return barriers;
+	}
+	for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+	{
+		edict_t* edict = engine->PEntityOfEntIndex(i);
+		if (edict == nullptr || edict == drivenVehicle || edict->IsFree())
+			continue;
+		const char* name = edict->GetClassName();
+		if (name == nullptr)
+			continue;
+		const bool isGate = IsSolidMovableGateForVehicle(edict, name);
+		const bool isBuiltModel = !isGate && std::strcmp(name, "emp_eng_map_model") == 0 &&
+			IsBuiltEmpiresMapObject(edict);
+		const bool isEngWall = !isGate && !isBuiltModel &&
+			RCBotNavStuckBlock::IsEngineerWallClass(name) &&
+			IsSolidTallEngineerWall(edict, true);
+		if (!isGate && !isBuiltModel && !isEngWall)
+			continue;
+		ICollideable* col = edict->GetCollideable();
+		IServerEntity* se = edict->GetIServerEntity();
+		if (col == nullptr || se == nullptr || col->GetSolid() == SOLID_NONE ||
+			(col->GetSolidFlags() & FSOLID_NOT_SOLID) != 0)
+			continue;
+		BuildingBox box;
+		box.handle = se;
+		box.className = name;
+		box.entIndex = i;
+		box.serial = static_cast<int>(edict->m_NetworkSerialNumber);
+		box.solidFlags = col->GetSolidFlags();
+		col->WorldSpaceSurroundingBounds(&box.mins, &box.maxs);
+		barriers.push_back(box);
+	}
+	return barriers;
 }
 
 void InitVehicleClipSweep(Ray_t& ray, const Vector& from, const Vector& to, float width)
@@ -4568,8 +4680,15 @@ std::vector<BuildingBox> CollectVehicleClips()
 		clips.reserve(snap.vehicleClips.size());
 		for (const EmpiresSnapshotBox& c : snap.vehicleClips)
 		{
+			if (c.edict == nullptr || c.edict->IsFree() ||
+				static_cast<int>(c.edict->m_NetworkSerialNumber) != c.serial ||
+				!ActiveVehicleClip(c.edict))
+				continue;
+			IServerEntity* liveHandle = c.edict->GetIServerEntity();
+			if (liveHandle == nullptr)
+				continue;
 			BuildingBox bounds;
-			bounds.handle = c.handle;
+			bounds.handle = liveHandle;
 			bounds.className = c.className;
 			bounds.mins = c.worldMins;
 			bounds.maxs = c.worldMaxs;
@@ -5249,11 +5368,12 @@ public:
 			}
 			if (mayHitClips)
 			{
+				const bool isStartStep = (fromArea == m_startArea);
 				const std::uint64_t edgeKey =
 					(static_cast<std::uint64_t>(fromArea->GetID()) << 32) | static_cast<std::uint64_t>(areaId);
 				bool clipBlocked = false;
 				bool foundClip = false;
-				if (m_clipEdgeCache != nullptr)
+				if (!isStartStep && m_clipEdgeCache != nullptr)
 				{
 					const auto it = m_clipEdgeCache->find(edgeKey);
 					if (it != m_clipEdgeCache->end())
@@ -5270,11 +5390,14 @@ public:
 						Vector center;
 						fromArea->ComputePortal(area, dir, &center, &cachedHalfWidth);
 						havePortal = true;
+						const Vector segFrom = isStartStep
+							? Vector(m_from.x, m_from.y, fromArea->GetZ(m_from))
+							: fromArea->GetCenter();
 						clipBlocked =
-							ClipsBlockSegment(m_clips, fromArea->GetCenter(), center, m_width) ||
+							ClipsBlockSegment(m_clips, segFrom, center, m_width) ||
 							ClipsBlockSegment(m_clips, center, area->GetCenter(), m_width);
 					}
-					if (m_clipEdgeCache != nullptr)
+					if (!isStartStep && m_clipEdgeCache != nullptr)
 						(*m_clipEdgeCache)[edgeKey] = clipBlocked;
 				}
 				if (clipBlocked)
@@ -6327,22 +6450,7 @@ bool VehicleClipBlocks(const Vector& from, const Vector& to, float width)
 {
 	if (enginetrace == nullptr)
 		return false;
-	class ClipFilter : public CTraceFilter
-	{
-	public:
-		TraceType_t GetTraceType() const override { return TRACE_ENTITIES_ONLY; }
-		bool ShouldHitEntity(IHandleEntity* handle, int) override
-		{
-			IServerUnknown* unknown = static_cast<IServerUnknown*>(handle);
-			IServerNetworkable* networkable = unknown != nullptr ? unknown->GetNetworkable() : nullptr;
-			return networkable != nullptr && ActiveVehicleClip(networkable->GetEdict());
-		}
-	} filter;
-	Ray_t ray;
-	InitVehicleClipSweep(ray, from, to, width);
-	trace_t hit;
-	enginetrace->TraceRay(ray, MASK_SOLID, &filter, &hit);
-	return EmpiresDoors::VehicleClipHitBlocks(hit.DidHit(), hit.startsolid, hit.allsolid, hit.plane.normal.z);
+	return ClipsBlockSegment(CollectVehicleClips(), from, to, width);
 }
 
 bool IsVehicleAreaNarrowAt(const Vector &point, float width)
@@ -6404,10 +6512,15 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 		return PathResult::NO_PATH;
 
 	const std::vector<BuildingBox> clips = CollectVehicleClips();
-	const std::uint64_t clipsEpochSig = ComputeBuildingBoxesSignature(clips);
+	const std::vector<BuildingBox> thinBarriers = CollectThinVehicleBarriers(drivenVehicle);
+	std::vector<BuildingBox> edgeBarriers;
+	edgeBarriers.reserve(clips.size() + thinBarriers.size());
+	edgeBarriers.insert(edgeBarriers.end(), clips.begin(), clips.end());
+	edgeBarriers.insert(edgeBarriers.end(), thinBarriers.begin(), thinBarriers.end());
+	const std::uint64_t clipsEpochSig = ComputeBuildingBoxesSignature(edgeBarriers);
 	Vector clipsUnionMin(1.0e9f, 1.0e9f, 1.0e9f);
 	Vector clipsUnionMax(-1.0e9f, -1.0e9f, -1.0e9f);
-	for (const BuildingBox& c : clips)
+	for (const BuildingBox& c : edgeBarriers)
 	{
 		clipsUnionMin.x = (std::min)(clipsUnionMin.x, c.mins.x);
 		clipsUnionMin.y = (std::min)(clipsUnionMin.y, c.mins.y);
@@ -6416,7 +6529,7 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 		clipsUnionMax.y = (std::max)(clipsUnionMax.y, c.maxs.y);
 		clipsUnionMax.z = (std::max)(clipsUnionMax.z, c.maxs.z);
 	}
-	const bool haveClipsUnion = !clips.empty();
+	const bool haveClipsUnion = !edgeBarriers.empty();
 
 	CNavArea *closestArea = nullptr;
 	const auto occupiedStarted = std::chrono::steady_clock::now();
@@ -6706,12 +6819,19 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 			}
 			clipEntry.areaNearClip.assign(static_cast<std::size_t>(maxId) + 1u, 0u);
 			const float clipPad = width * 0.5f + 24.0f;
-			for (const BuildingBox& c : clips)
+			for (const BuildingBox& c : edgeBarriers)
 			{
-				ForEachNavAreaInPaddedBox(c, clipPad, [&](CNavArea* a) {
+				Extent query;
+				query.lo = c.mins - Vector(clipPad, clipPad, 96.0f);
+				query.hi = c.maxs + Vector(clipPad, clipPad, 96.0f);
+				CUtlVector<CNavArea*> nearAreas;
+				TheNavMesh->CollectAreasOverlappingExtent(query, &nearAreas);
+				FOR_EACH_VEC(nearAreas, ni)
+				{
+					CNavArea* a = nearAreas[ni];
 					if (a != nullptr && static_cast<std::size_t>(a->GetID()) < clipEntry.areaNearClip.size())
 						clipEntry.areaNearClip[a->GetID()] = 1u;
-				});
+				}
 			}
 			clipEntry.areaNearClipBuilt = true;
 		}
@@ -6769,7 +6889,7 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 			{
 				Vector frontierPt;
 				frontier->GetClosestPointOnArea(to, &frontierPt);
-				VehicleNavMeshCost costFrontier(width, maxWaterDepth, clips, nullptr,
+				VehicleNavMeshCost costFrontier(width, maxWaterDepth, edgeBarriers, nullptr,
 					startArea, nullptr, true, from, frontierPt, useFlatOccupied, useFlatHot,
 					clipEdgeCache, haveClipsUnion ? &clipsUnionMin : nullptr, haveClipsUnion ? &clipsUnionMax : nullptr,
 					nullptr, areaNearClip, requiredHeight);
@@ -6802,7 +6922,7 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 		int dummyVal = 0;
 		if (s_vehicleStrictBypassCache.Lookup(strictKey, nowCur, 0.0f, 0.0f, astarTarget.x, astarTarget.y, &dummyVal))
 		{
-			VehicleNavMeshCost costBypass(width, maxWaterDepth, clips, nullptr,
+			VehicleNavMeshCost costBypass(width, maxWaterDepth, edgeBarriers, nullptr,
 				startArea, nullptr, false, from, astarTarget, useFlatOccupied, useFlatHot,
 				clipEdgeCache, haveClipsUnion ? &clipsUnionMin : nullptr, haveClipsUnion ? &clipsUnionMax : nullptr,
 				nullptr, areaNearClip, requiredHeight);
@@ -6824,7 +6944,7 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 	{
 		if (hadBlockedStart)
 		{
-			VehicleNavMeshCost cost1(width, maxWaterDepth, clips, nullptr,
+			VehicleNavMeshCost cost1(width, maxWaterDepth, edgeBarriers, nullptr,
 				startArea, &blockedStartExits, true, from, astarTarget, useFlatOccupied, useFlatHot,
 				clipEdgeCache, haveClipsUnion ? &clipsUnionMin : nullptr, haveClipsUnion ? &clipsUnionMax : nullptr,
 				&s_strictBlockedTargets, areaNearClip, requiredHeight);
@@ -6838,7 +6958,7 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 		}
 		else
 		{
-			VehicleNavMeshCost cost2(width, maxWaterDepth, clips, nullptr,
+			VehicleNavMeshCost cost2(width, maxWaterDepth, edgeBarriers, nullptr,
 				startArea, nullptr, true, from, astarTarget, useFlatOccupied, useFlatHot,
 				clipEdgeCache, haveClipsUnion ? &clipsUnionMin : nullptr, haveClipsUnion ? &clipsUnionMax : nullptr,
 				&s_strictBlockedTargets, areaNearClip, requiredHeight);
@@ -6861,7 +6981,7 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 
 		if (!full && esc.runDropStartBlocksPass)
 		{
-			VehicleNavMeshCost cost2(width, maxWaterDepth, clips, nullptr,
+			VehicleNavMeshCost cost2(width, maxWaterDepth, edgeBarriers, nullptr,
 				startArea, nullptr, true, from, astarTarget, useFlatOccupied, useFlatHot,
 				clipEdgeCache, haveClipsUnion ? &clipsUnionMin : nullptr, haveClipsUnion ? &clipsUnionMax : nullptr,
 				&s_strictBlockedTargets, areaNearClip, requiredHeight);
@@ -6883,7 +7003,7 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 		{
 			if (hadBlockedStart)
 			{
-				VehicleNavMeshCost cost3(width, maxWaterDepth, clips, nullptr,
+				VehicleNavMeshCost cost3(width, maxWaterDepth, edgeBarriers, nullptr,
 					startArea, &blockedStartExits, false, from, astarTarget, useFlatOccupied, useFlatHot,
 					clipEdgeCache, haveClipsUnion ? &clipsUnionMin : nullptr, haveClipsUnion ? &clipsUnionMax : nullptr,
 					nullptr, areaNearClip, requiredHeight);
@@ -6898,7 +7018,7 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 				EmpiresPerf::EvaluateVehiclePassEscalation(
 					{ false, staticTopologicallyUnreachable, true, anyBlockedStartExitUnvisited(), false, false }).runDropStartBlocksPass))
 			{
-				VehicleNavMeshCost cost4(width, maxWaterDepth, clips, nullptr,
+				VehicleNavMeshCost cost4(width, maxWaterDepth, edgeBarriers, nullptr,
 					startArea, nullptr, false, from, astarTarget, useFlatOccupied, useFlatHot,
 					clipEdgeCache, haveClipsUnion ? &clipsUnionMin : nullptr, haveClipsUnion ? &clipsUnionMax : nullptr,
 					nullptr, areaNearClip, requiredHeight);
@@ -6960,6 +7080,46 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 		{
 			rememberNegResult(PathResult::NO_PATH, sawTimedBlock);
 			return PathResult::NO_PATH;
+		}
+		if (!edgeBarriers.empty())
+		{
+			bool localBarrierDeadEnd = false;
+			float probeX = 0.0f, probeY = 0.0f, probeZ = 0.0f;
+			if (EmpiresVehicleGateWall::ComputePartialDeadEndProbe(
+					near.x, near.y, near.z, walkGoal.x, walkGoal.y, walkGoal.z,
+					EmpiresVehicleGateWall::kDefaultPartialDeadEndProbeHU,
+					probeX, probeY, probeZ))
+			{
+				if (ClipsBlockSegment(edgeBarriers, near, Vector(probeX, probeY, probeZ), width))
+					localBarrierDeadEnd = true;
+			}
+			if (!localBarrierDeadEnd)
+			{
+				for (int dir = 0; dir < NUM_DIRECTIONS && !localBarrierDeadEnd; ++dir)
+				{
+					const NavConnectVector* adj = closestArea->GetAdjacentAreas(static_cast<NavDirType>(dir));
+					for (int k = 0; k < adj->Count(); ++k)
+					{
+						CNavArea* nb = adj->Element(k).area;
+						if (nb == nullptr || (nb->GetCenter() - walkGoal).Length2D() + 24.0f >= nearToGoal2D)
+							continue;
+						Vector portalPt;
+						float portalHalf = 0.0f;
+						closestArea->ComputePortal(nb, static_cast<NavDirType>(dir), &portalPt, &portalHalf);
+						if (ClipsBlockSegment(edgeBarriers, near, portalPt, width) ||
+							ClipsBlockSegment(edgeBarriers, portalPt, nb->GetCenter(), width))
+						{
+							localBarrierDeadEnd = true;
+							break;
+						}
+					}
+				}
+			}
+			if (EmpiresVehicleGateWall::ShouldRejectBarrierDeadEndPartial(full, allowPartial, localBarrierDeadEnd))
+			{
+				rememberNegResult(PathResult::NO_PATH, sawTimedBlock);
+				return PathResult::NO_PATH;
+			}
 		}
 		if ((near - to).Length2D() > (from - to).Length2D() - 800.0f)
 		{
@@ -7185,7 +7345,7 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 			{
 				for (std::size_t i = 1; i < smoothed.size(); ++i)
 				{
-					if (ClipsBlockSegment(clips, smoothed[i - 1], smoothed[i], width))
+					if (ClipsBlockSegment(edgeBarriers, smoothed[i - 1], smoothed[i], width))
 					{
 						clipIntroduced = true;
 						break;
@@ -7214,6 +7374,12 @@ PathResult BuildVehiclePath(const Vector &from, const Vector &to, Path &path, fl
 			path.clear();
 			rememberNegResult(PathResult::VEHICLE_CLIP_BLOCKED, sawTimedBlock);
 			return PathResult::VEHICLE_CLIP_BLOCKED;
+		}
+		if (!thinBarriers.empty() && ClipsBlockSegment(thinBarriers, path.points[i - 1], path.points[i], width))
+		{
+			path.clear();
+			rememberNegResult(PathResult::NO_PATH, sawTimedBlock);
+			return PathResult::NO_PATH;
 		}
 		path.length += (path.points[i] - path.points[i - 1]).Length();
 	}
@@ -7571,6 +7737,8 @@ std::uint64_t VehicleNavWorldEpoch()
 	h = EmpiresPerf::MixFnv1a64(h, s_syncedMeshRevision);
 	h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(s_mapBrushBuiltGen));
 	h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(s_vehicleObstacleRemovedGen));
+	h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(s_blockGeneration));
+	h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(s_vehicleBlockGen));
 	auto mixBox = [&](const int entIndex, const int serial, const int solidFlags,
 		const Vector& mins, const Vector& maxs)
 	{
@@ -7579,15 +7747,25 @@ std::uint64_t VehicleNavWorldEpoch()
 		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(solidFlags)));
 		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(EmpiresPerf::ObstacleCacheKey::QuantizeCoord(mins.x))));
 		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(EmpiresPerf::ObstacleCacheKey::QuantizeCoord(mins.y))));
+		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(EmpiresPerf::ObstacleCacheKey::QuantizeCoord(mins.z))));
 		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(EmpiresPerf::ObstacleCacheKey::QuantizeCoord(maxs.x))));
 		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(EmpiresPerf::ObstacleCacheKey::QuantizeCoord(maxs.y))));
+		h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(EmpiresPerf::ObstacleCacheKey::QuantizeCoord(maxs.z))));
 	};
 	h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(snap.movableGates.size()));
 	for (const EmpiresSnapshotBox& g : snap.movableGates)
 		mixBox(g.entIndex, g.serial, g.solidFlags, g.worldMins, g.worldMaxs);
-	h = EmpiresPerf::MixFnv1a64(h, static_cast<std::uint64_t>(snap.vehicleClips.size()));
+	std::uint64_t liveClipCount = 0u;
 	for (const EmpiresSnapshotBox& c : snap.vehicleClips)
+	{
+		if (c.edict == nullptr || c.edict->IsFree() ||
+			static_cast<int>(c.edict->m_NetworkSerialNumber) != c.serial ||
+			!ActiveVehicleClip(c.edict))
+			continue;
+		++liveClipCount;
 		mixBox(c.entIndex, c.serial, c.solidFlags, c.worldMins, c.worldMaxs);
+	}
+	h = EmpiresPerf::MixFnv1a64(h, liveClipCount);
 	s_cachedVehicleNavWorldEpoch = (h == 0 ? 1ULL : h);
 	return s_cachedVehicleNavWorldEpoch;
 }

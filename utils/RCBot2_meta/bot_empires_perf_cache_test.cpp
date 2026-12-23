@@ -123,6 +123,7 @@ void TestSnapshotClassificationAndTracker()
 	Expect(ClassifyEntityClass("emp_eng_crate") == SnapshotCategory::Crate, "ammo crate");
 	Expect(ClassifyEntityClass("prop_dynamic") == SnapshotCategory::PropDynamic, "prop_dynamic");
 	Expect(ClassifyEntityClass("func_vehicleclip") == SnapshotCategory::VehicleClip, "func_vehicleclip");
+	Expect(ClassifyEntityClass("func_clip_vphysics") == SnapshotCategory::VehicleClip, "func_clip_vphysics");
 	Expect(ClassifyEntityClass("func_movelinear") == SnapshotCategory::MovableGate, "func_movelinear is MovableGate");
 	Expect(ClassifyEntityClass("func_door") == SnapshotCategory::MovableGate, "func_door is MovableGate");
 	Expect(ClassifyEntityClass("func_door_rotating") == SnapshotCategory::MovableGate, "func_door_rotating is MovableGate");

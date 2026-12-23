@@ -6,7 +6,7 @@ Sources: [AGENTS.md](../AGENTS.md), [EMPIRES_ANALYSIS_RECORDER.md](../EMPIRES_AN
 ## Setup
 
 1. Copy `scripts/dev.local.example` to `scripts/dev.local` (not in git) and set `EMPIRES_TEST_SERVER` to an **isolated** Empires dedicated server
-   (Linux, SteamCMD) with Metamod:Source and this plugin installed once. Optional: `RCBOT_DEPS_DIR` (default sibling checkout `../rcbot2-clean`
+   (Linux, SteamCMD) with Metamod:Source and this plugin installed once. Optional: `RCBOT_DEPS_DIR` (default sibling checkout `../rcbot2-deps`
    containing `alliedmodders/{hl2sdk-sdk2013,metamod-source,sourcemod}` and `hl2sdk-manifests/`).
 2. Every map needs `empires/maps/<map>.nav`; see [Maps](Maps.md) and `scripts/dev_navgen.sh`.
 3. Never build, deploy or test in a production server directory. Never kill processes by name or pattern (`pkill`, `killall srcds`); stop only PIDs
@@ -19,7 +19,7 @@ Sources: [AGENTS.md](../AGENTS.md), [EMPIRES_ANALYSIS_RECORDER.md](../EMPIRES_AN
 | Command | Use |
 |---|---|
 | `scripts/dev_build.sh` | Incremental build (about 5 s) in a persistent mirror (`~/.cache/rcbot2-dev-build`); prints the `.so` path. Filter errors with `2>&1 \| grep error:`. |
-| `SDK_ROOT=../rcbot2-clean/alliedmodders MANIFEST_DIR=../rcbot2-clean/hl2sdk-manifests scripts/build_empires.sh` | Clean from-scratch build of a disposable snapshot (SDK2013 x86, GCC, optimized). Applies tracked diff plus untracked sources, never touches the real index; writes `rcbot.2.sdk2013.so` and a `.build.json` provenance manifest (commit, plugin hash, compilers, ELF Build ID). Overrides: `AMBUILD_PYTHON`, `AMBUILD_BIN`. Linker warnings about `.rodata` relocations / `DT_TEXTREL` are expected. |
+| `SDK_ROOT=../rcbot2-deps/alliedmodders MANIFEST_DIR=../rcbot2-deps/hl2sdk-manifests scripts/build_empires.sh` | Clean from-scratch build of a disposable snapshot (SDK2013 x86, GCC, optimized). Applies tracked diff plus untracked sources, never touches the real index; writes `rcbot.2.sdk2013.so` and a `.build.json` provenance manifest (commit, plugin hash, compilers, ELF Build ID). Overrides: `AMBUILD_PYTHON`, `AMBUILD_BIN`. Linker warnings about `.rodata` relocations / `DT_TEXTREL` are expected. |
 | `scripts/build_provenance.py` | Provenance helper of the clean build (own test `build_provenance_test.py`). |
 
 CI (GitHub Actions `.github/workflows/build.yml`) builds Linux and Windows (MSVC x86) on every push; a push to `main` refreshes the `latest` release.
@@ -60,7 +60,7 @@ Each takes `[map] [timescale]` unless noted and ends at the observable result. P
 
 | Script | Checks | Approx. time |
 |---|---|---|
-| `dev_check.sh [map]` | **Regression (`6/6`)**: 80 offline unit tests plus 5 parallel scenarios (chain, move, pad, turret, revive); PASS/FAIL per test | 1-1.5 min |
+| `dev_check.sh [map]` | **Regression (`6/6`)**: 82 offline unit tests plus 5 parallel scenarios (chain, move, pad, turret, revive); PASS/FAIL per test | 1-1.5 min |
 | `dev_quality.sh <fast\|match\|full\|--audit\|--compare>` | Quality and bug audit (`dev_quality_audit.py`): close encounters without a kill, sniper scope, `no-armour-weapon`, CV retreat distance, refinery order distance, field class-switch suicides, vehicle clumping, goal loops, stuck/idle, `stall-escalate`, `MATCH_FLOW.md`, CPU spikes >= 15 ms; `--audit RUN_DIR` / `--compare OLD NEW` read saved runs | 1 s (audit), 3 min (fast), 10 min per match |
 | `dev_chain.sh` | Commander seat, barracks placement, engineer builds it | 1-2 min |
 | `dev_quick.sh [map] [min]` | Short targeted run: few bots (`QUICK_ROSTER`), instant purchase, 1x; `QUICK_PRE/CMDS/UNTIL/SHOW`, `QUICK_FAIR=1` fair tank start | 1-4 min |
@@ -90,7 +90,7 @@ Each takes `[map] [timescale]` unless noted and ends at the observable result. P
 | `manual_match.sh [map] [bots]` | Watch match with a person (production economy + `sv_cheats 0` by default, start resources as set by the map; `MANUAL_FAST_ECON=1` for fast test economy); records server.log, recorder and a SourceTV demo, writes `fehler.txt` error counts | - |
 | `update_rcbot2.sh`, `update_rcbot2.ps1` | Dedicated-server updaters for Linux (`bash`) and Windows (PowerShell 5.1+/7+), attached to GitHub Releases; SHA-256 verification, config preservation, SourceMod auto-detect, `--check`/`--rollback` (see [docs/UPDATING.md](../docs/UPDATING.md)) | - |
 | `run_updater_tests.sh [--live]` | Offline regression tests for `update_rcbot2.sh` + static parity check for `update_rcbot2.ps1` (`--live` also probes live GitHub `--check`; runs in `run_unit_tests.sh`) | about 1 s |
-| `run_unit_tests.sh` | All 80 offline unit tests in parallel (needs only a C++17 compiler and python3); runs inside `dev_check` | about 5 s |
+| `run_unit_tests.sh` | All 82 offline unit tests in parallel (needs only a C++17 compiler and python3); runs inside `dev_check` | about 5 s |
 | `run_*_tests.sh` | One header's unit tests (capture_retry, combat_relevance, lawliet, squad_*, team_director, vehicle_loadout ...) | - |
 | `publish_tree.sh ["subject"] ["extra"]` | Builds the public branch commit (internal notes excluded); pushing is a separate manual step | - |
 

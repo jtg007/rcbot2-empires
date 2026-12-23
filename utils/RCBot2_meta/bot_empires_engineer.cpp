@@ -180,6 +180,42 @@ bool CBotEmpires::handleEmpiresBarracksRepair()
 			readEmpiresEntityIntProperty(building, "m_iHealth", health) && health > 0 &&
 			readEmpiresEntityIntProperty(building, "m_iMaxHealth", maxHealth) && maxHealth > 0;
 	};
+	const auto hasCloseOrIndoorVisibleEnemy = [&](edict_t* raxEdict) -> bool {
+		edict_t* curEnemy = m_pEnemy.get();
+		if (curEnemy != nullptr && !curEnemy->IsFree() && CBotGlobals::entityIsAlive(curEnemy) &&
+			isEnemy(curEnemy, false) && isVisible(curEnemy) &&
+			EmpiresSkirmishLogic::ShouldAbortBarracksRepairForCloseEnemy(
+				true, (CBotGlobals::entityOrigin(curEnemy) - origin).Length()))
+		{
+			return true;
+		}
+		if (rcbot_empires_world_snapshot_cache.GetBool())
+		{
+			const ICollideable* raxCol = (raxEdict != nullptr && !raxEdict->IsFree())
+				? raxEdict->GetCollideable() : nullptr;
+			const int myTeam = getTeam();
+			const EmpiresWorldSnapshot& snap = GetEmpiresWorldSnapshot();
+			for (const EmpiresSnapshotPlayer& sp : snap.players)
+			{
+				if (!sp.alive || sp.inVehicle || sp.edict == nullptr || sp.edict == m_pEdict ||
+					sp.team == myTeam || (sp.team != EMP_TEAM_NF && sp.team != EMP_TEAM_BE))
+					continue;
+				const float dist = (sp.origin - origin).Length();
+				const bool insideRax = raxCol != nullptr && InsideBarracks(*raxCol, sp.origin);
+				if (!insideRax && !EmpiresSkirmishLogic::ShouldAbortBarracksRepairForCloseEnemy(true, dist))
+					continue;
+				if (isVisible(sp.edict) || FVisible(sp.edict, true))
+					return true;
+			}
+		}
+		return false;
+	};
+	if (barracks != nullptr && hasCloseOrIndoorVisibleEnemy(barracks))
+	{
+		if (isEmpiresEngineerRepairActionActive())
+			interruptEmpiresEngineerSupportForCombat("barracks-enemy-close");
+		return finish("enemy-close");
+	}
 	if (barracks == nullptr)
 	{
 		m_engRepairAction.barracksScanAt = now + 0.35f;
@@ -213,7 +249,7 @@ bool CBotEmpires::handleEmpiresBarracksRepair()
 			barracks = b;
 			break;
 		}
-		if (barracks == nullptr)
+		if (barracks == nullptr || hasCloseOrIndoorVisibleEnemy(barracks))
 			return false;
 
 		releaseCompetingEmpiresEngineerModes(EmpiresActionOwner::BARRACKS_REPAIR, "barracks-repair");

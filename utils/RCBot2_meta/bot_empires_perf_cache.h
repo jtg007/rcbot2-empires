@@ -109,7 +109,7 @@ inline SnapshotCategory ClassifyEntityClass(const char* cls)
 		return SnapshotCategory::MapWall;
 	if (std::strcmp(cls, "prop_dynamic") == 0)
 		return SnapshotCategory::PropDynamic;
-	if (std::strcmp(cls, "func_vehicleclip") == 0)
+	if (std::strcmp(cls, "func_vehicleclip") == 0 || std::strcmp(cls, "func_clip_vphysics") == 0)
 		return SnapshotCategory::VehicleClip;
 	if (std::strcmp(cls, "func_movelinear") == 0 || std::strcmp(cls, "func_door") == 0 ||
 		std::strcmp(cls, "func_door_rotating") == 0 || std::strcmp(cls, "func_brush") == 0)

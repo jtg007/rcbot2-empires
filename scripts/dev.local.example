@@ -2,5 +2,5 @@
 # Isolated Empires dedicated server with Metamod:Source and this plugin installed once.
 export EMPIRES_TEST_SERVER="$HOME/empires-test-server"
 # Folder with alliedmodders/{hl2sdk-sdk2013,metamod-source,sourcemod} and hl2sdk-manifests/
-# (default: ../rcbot2-clean next to this repository).
+# (default: ../rcbot2-deps next to this repository).
 # export RCBOT_DEPS_DIR="$HOME/src/rcbot2-deps"

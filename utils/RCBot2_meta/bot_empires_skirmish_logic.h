@@ -438,6 +438,14 @@ inline bool ShouldBreakBarracksRepairUnderFire(int healthNow, bool damageOriginV
 	return damageOriginValid && damageOriginDist < 450.0f;
 }
 
+// Community feedback (emp_canyon): an engineer inside a damaged barracks must immediately
+// holster the kit and engage when a visible enemy intruder is inside or right at the doorway,
+// even before taking personal damage.
+inline bool ShouldAbortBarracksRepairForCloseEnemy(bool hasVisibleEnemy, float enemyDist)
+{
+	return hasVisibleEnemy && enemyDist <= 650.0f;
+}
+
 enum HurtCoverAction
 {
 	HURT_COVER_NONE = 0,

@@ -159,6 +159,39 @@ inline bool ShouldIgnoreEntityClassForFireLine(const char* className)
 	return false;
 }
 
+// Non-visual, pass-through collision volumes in Empires that must NEVER occlude optical
+// player sight traces (CBot::FVisible -> CBotGlobals::isVisibleHitAllExceptPlayer /
+// isShotVisible / quickTraceline):
+// - CEmpBuildingVehiclePhysbox ("emp_building_vehicle_physbox", Spawn @ 0x619640) sets
+//   SOLID_VPHYSICS + EF_NODRAW + CollisionGroup=12 with NO FSOLID_NOT_SOLID and fills
+//   the hollow interior of Barracks and Vehicle Factories.
+// - CEmpCommRestrict (@ 0x625d40) and CEmpEngRestrict (@ 0x636a20) set SOLID_VPHYSICS
+//   without FSOLID_NOT_SOLID (e.g. emp_canyon comm_restrict, emp_rainbowroad restrict).
+// Unlike ShouldIgnoreEntityClassForFireLine, generic map func_physbox props still block
+// optical sight so bots do not see through solid map physics doors/walls.
+inline bool ShouldIgnoreEntityClassForOpticalSight(const char* className)
+{
+	if (className == nullptr || className[0] == '\0')
+		return false;
+	if (std::strncmp(className, "emp_building_", 13) == 0 &&
+		std::strstr(className, "physbox") != nullptr)
+		return true;
+	if (std::strncmp(className, "trigger_", 8) == 0)
+		return true;
+	if (std::strcmp(className, "emp_eng_restrict") == 0 ||
+		std::strcmp(className, "emp_comm_restrict") == 0 ||
+		std::strcmp(className, "emp_resource_point") == 0 ||
+		std::strcmp(className, "emp_cap_point") == 0 ||
+		std::strcmp(className, "emp_nf_ammo_crate") == 0 ||
+		std::strcmp(className, "emp_imp_ammo_crate") == 0 ||
+		std::strcmp(className, "emp_nf_health_crate") == 0 ||
+		std::strcmp(className, "emp_imp_health_crate") == 0)
+	{
+		return true;
+	}
+	return false;
+}
+
 inline FireLineVerdict EvaluateSample(const LineTraceSample& sample)
 {
 	if (sample.startSolid || sample.allSolid)

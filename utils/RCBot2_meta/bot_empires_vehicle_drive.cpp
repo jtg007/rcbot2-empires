@@ -226,6 +226,76 @@ bool CBotEmpires::tickEmpiresVehicleDriveGoal(EmpiresVehicleTickContext& ctx)
 	bool& lawlietHold = ctx.lawlietHold;
 	bool& lawlietDrive = ctx.lawlietDrive;
 
+	// Live in-zone flag capture latch (runs every driving tick, not just every 0.5 s target pick):
+	// 1) If an overwatch vehicle is pushed onto an uncaptured/contested flag by a human, immediately
+	//    hold inside the capture brush instead of driving back out to the 1200 HU ring.
+	// 2) If an approaching capturer rolls solidly inside the brush, engage holdBrake inside the zone.
+	if (!v.commanderCV && !v.billNye && !v.retreating && rcbot_empires_vehicle_flag_capture.GetBool() &&
+		(!v.goalValid || v.goalKind == 2))
+	{
+		const CBotMod* pCapMod = CBotGlobals::getCurrentMod();
+		if (pCapMod != nullptr && pCapMod->getBotType() == BOTTYPE_EMPIRES)
+		{
+			const Vector seatWorld = VehicleDriverWorldSeatPos(m_pEdict, origin);
+			bool stillInsideTarget = false;
+			for (const CEmpiresMod::CapturePointObservation& pt :
+				static_cast<const CEmpiresMod*>(pCapMod)->getCapturePoints())
+			{
+				if (!pt.originKnown || pt.entityIndex <= 0)
+					continue;
+				if (v.flagCap.flagEnt > 0 && pt.entityIndex != v.flagCap.flagEnt && Dist2D(origin, pt.origin) > 700.0f)
+					continue;
+				const bool ownPoint = pt.teamOwnerKnown && pt.teamOwner == team;
+				const bool attacked = ownPoint && (team == 2 ?
+					(!pt.beOccupantUserIds.empty() || (pt.beStatusKnown && pt.beStatus == 3)) :
+					(!pt.nfOccupantUserIds.empty() || (pt.nfStatusKnown && pt.nfStatus == 3)));
+				const bool cappable = !ownPoint && (team == 2 ?
+					(!pt.nfCappableKnown || pt.nfCappable != 0) :
+					(!pt.beCappableKnown || pt.beCappable != 0));
+				if (!cappable && !attacked)
+					continue;
+				if (Dist2D(origin, pt.origin) > 1400.0f)
+					continue;
+				edict_t* capEdict = engine->PEntityOfEntIndex(pt.entityIndex);
+				const bool insideNow = IsPointInsideCapPointBrush(capEdict, pt, seatWorld, 0.0f);
+				if (!insideNow)
+					continue;
+				const bool solidlyInside = !v.flagCap.activeInZoneGoal ||
+					Dist2D(origin, Vector(v.flagCap.spotX, v.flagCap.spotY, v.flagCap.spotZ)) < 180.0f ||
+					IsPointInsideCapPointBrush(capEdict, pt, seatWorld, 28.0f);
+				if (solidlyInside)
+				{
+					stillInsideTarget = true;
+					if (!v.flagCap.holdingInsideBrush || v.flagCap.flagEnt != pt.entityIndex)
+					{
+						const bool pushedIn = !v.flagCap.activeInZoneGoal || v.flagCap.flagEnt != pt.entityIndex;
+						v.flagCap.flagEnt = pt.entityIndex;
+						v.flagCap.activeInZoneGoal = true;
+						v.flagCap.holdingInsideBrush = true;
+						v.flagCap.spotX = origin.x;
+						v.flagCap.spotY = origin.y;
+						v.flagCap.spotZ = origin.z;
+						v.flagCap.bestDist = 0.0f;
+						v.flagCap.progressAt = now;
+						v.goal = origin;
+						v.goalValid = true;
+						v.goalKind = 2;
+						ReleaseWaitSpot(v.vehicleIndex);
+						g_flagCapRegistry.Claim(team, pt.entityIndex, v.vehicleIndex,
+							origin.x, origin.y, origin.z, 0.0f, true,
+							IsApcChassis(chassis) && !EmpiresLawlietIsCrew(team, client), now);
+						if (pushedIn)
+							RCBOT_DIAG("[RCBOT2] vehicle flag-cap userid=%d veh=%d flag=%d role=pushed-hold-inside spot=(%.0f %.0f %.0f)\n",
+								userId, v.vehicleIndex, pt.entityIndex, origin.x, origin.y, origin.z);
+					}
+					break;
+				}
+			}
+			if (v.flagCap.holdingInsideBrush && !stillInsideTarget)
+				v.flagCap.holdingInsideBrush = false;
+		}
+	}
+
 	// -------- where to drive
 	driveTo = v.goalValid ? v.goal : origin + YawDir(heading) * 1000.0f;
 	v.fightMove = false;
@@ -234,7 +304,19 @@ bool CBotEmpires::tickEmpiresVehicleDriveGoal(EmpiresVehicleTickContext& ctx)
 	// Unified arrival radius contract (bot_empires_vehicle_push_contract.h):
 	// goalKind == 2 (front) and goalKind == 3 with verified pushHold both arrive tightly (~250 HU)
 	// so tanks never pull the handbrake 400-600 HU behind cover before reaching their firing slot.
+	// Active in-zone flag capture tightens approach arrival to 55 HU until inside the trigger brush.
 	arrive = EmpiresVehiclePushContract::StrategicGoalArriveRadius(v.goalKind, v.pushHoldKnown);
+	if (v.goalValid && v.goalKind == 2 && v.flagCap.activeInZoneGoal)
+	{
+		arrive = v.flagCap.holdingInsideBrush
+			? EmpiresVehicleFlagCap::kInZoneHoldArriveRadius
+			: EmpiresVehicleFlagCap::kInZoneApproachArriveRadius;
+		if (v.flagCap.holdingInsideBrush && target == nullptr)
+		{
+			driveTo = v.goal;
+			throttle = 0.0f;
+		}
+	}
 	spawnApcHold = IsApcChassis(chassis) && !EmpiresLawlietIsCrew(team, client) && !v.billNye &&
 		rcbot_empires_apc_cover_park.GetBool();
 	if (IsApcChassis(chassis) && v.goalValid && v.goalKind == 2 && !EmpiresLawlietIsCrew(team, client))
@@ -362,6 +444,15 @@ bool CBotEmpires::tickEmpiresVehicleDriveGoal(EmpiresVehicleTickContext& ctx)
 			arrive = 0.0f;
 			throttle = 0.55f;
 			v.fightMove = true;
+		}
+		else if (EmpiresVehicleFlagCap::ShouldSuppressCombatWeaveWhileCapturingFlag(
+			v.flagCap.holdingInsideBrush, chassis, now < v.pitchLimitUntil && v.pitchLimitDown, false, v.retreating))
+		{
+			// Hold position inside the capture trigger while the 360-degree turret engages enemies.
+			driveTo = v.goalValid ? v.goal : origin;
+			arrive = EmpiresVehicleFlagCap::kInZoneHoldArriveRadius;
+			throttle = 0.0f;
+			v.fightMove = false;
 		}
 		else if (targetIsBuilding)
 		{
@@ -692,6 +783,15 @@ bool CBotEmpires::tickEmpiresVehicleRoute(EmpiresVehicleTickContext& ctx)
 			(v.route.empty() || now >= v.lastReplanAt + 6.0f);
 		bool deferPeriodicReplan = false;
 		const std::uint64_t navEpochNow = RCBotNavMesh::VehicleNavWorldEpoch();
+		if (!v.retreating && v.lastReplanEpoch != 0 && navEpochNow != v.lastReplanEpoch)
+		{
+			// A map gate/door opened, a clip disabled/removed, or a wall was destroyed:
+			// re-evaluate unlocked flags and shorter open-door corridors promptly.
+			if (v.nextReplan > now + 0.5f)
+				v.nextReplan = now + 0.5f;
+			if (v.nextTargetPick > now + 0.5f)
+				v.nextTargetPick = now + 0.5f;
+		}
 		if (now >= v.nextReplan && !goalShifted && !wallOrQuarantineInvalidated)
 		{
 			EmpiresPerf::VehicleReplanThrottleInput rtIn;
@@ -776,12 +876,25 @@ bool CBotEmpires::tickEmpiresVehicleRoute(EmpiresVehicleTickContext& ctx)
 					path.partial ? "-partial" : "", path.points.size(), path.length, origin.x, origin.y, origin.z,
 					driveTo.x, driveTo.y, driveTo.z, v.width,
 					path.points.empty() ? -1.0f : Dist2D(path.points.back(), driveTo));
+			if (ok)
+			{
+				v.noRouteCount = 0;
+			}
+			else if (!v.retreating && !drivingToPad && now >= v.padExitUntil && !v.commanderCV && v.exitUntil <= 0.0f)
+			{
+				++v.noRouteCount;
+			}
+			float prevWallTmp = 0.0f;
+			const bool prevRouteBlocked = !v.route.empty() &&
+				(RCBotNavMesh::HasBlockedVehicleEdgeOnAreas(v.routeAreas, v.clearanceHeight) ||
+				 (EngineerWallOnRoute(origin, v.route, v.routeIndex, v.width * 0.5f, 1600.0f, prevWallTmp) != 0));
 			// No path from here (slid off the route on a slope): without a route the driver steered
 			// straight at the goal, over the shore into the sea, and the NF CV drowned (Palmbay
 			// 20261125-135810, game over at 7:14). Keep driving the last route to the same goal
 			// until a new plan succeeds; it leads back onto mesh the planner knows.
-			if (!ok && sameGoal && target == nullptr && v.route.size() >= 2 &&
-				rcbot_empires_vehicle_keep_route.GetBool())
+			if (!ok && EmpiresVehicleGateWall::ShouldKeepPreviousRouteOnFailedReplan(
+				rcbot_empires_vehicle_keep_route.GetBool(), sameGoal, target != nullptr,
+				v.route.size(), wallOrQuarantineInvalidated, prevRouteBlocked, false))
 			{
 				if (static_cast<int>(result) != v.routeResult)
 					RCBOT_DIAG("[RCBOT2] vehicle route-keep userid=%d result=%s idx=%zu/%zu pos=(%.0f %.0f %.0f)\n",
@@ -938,6 +1051,54 @@ bool CBotEmpires::tickEmpiresVehicleRoute(EmpiresVehicleTickContext& ctx)
 			v.cvEnd = "no-path";
 			RCBOT_DIAG("[RCBOT2] stall-escalate who=cv userid=%d stage=3 reason=no-path pos=(%.0f %.0f %.0f) "
 				"goal=(%.0f %.0f %.0f)\n", userId, origin.x, origin.y, origin.z, driveTo.x, driveTo.y, driveTo.z);
+		}
+		if (v.route.empty() && v.routeFailed && !v.commanderCV && !v.retreating &&
+			!drivingToPad && !v.padInside && now >= v.padExitUntil &&
+			!v.billNye && target == nullptr && v.exitUntil <= 0.0f)
+		{
+			if (v.noRouteCount >= 2 && v.goalValid)
+			{
+				const unsigned blockGen = RCBotNavMesh::BlockGeneration();
+				RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle stage=2 reason=goal-no-path userid=%d veh=%d kind=%d goal=(%.0f %.0f)\n",
+					userId, v.vehicleIndex, v.goalKind, v.goal.x, v.goal.y);
+				if (v.stuckReverses == 0 && !v.kTurn.active && !v.localEscape.active)
+				{
+					g_vehicleUnreachableGoals.MarkPointBlocked(
+						team, v.goal.x, v.goal.y, navEpochNow, blockGen, now, v.vehicleIndex);
+				}
+				if (v.goalKind == 2)
+				{
+					v.skippedFront = v.supportFlag;
+					v.skipFrontUntil = now + 30.0f;
+					v.skipFrontEpochScoped = true;
+					v.skipFrontNavEpoch = navEpochNow;
+					v.skipFrontBlockGen = blockGen;
+					v.supportKnown = false;
+					g_flagCapRegistry.Release(v.vehicleIndex);
+					v.flagCap.ClearActiveGoal();
+				}
+				else if (v.goalKind == 3)
+				{
+					v.pushAvoidFor = v.pushHoldFor;
+					v.pushAvoidUntil = now + 30.0f;
+					v.pushAvoidEpochScoped = true;
+					v.pushAvoidNavEpoch = navEpochNow;
+					v.pushAvoidBlockGen = blockGen;
+					v.pushHoldKnown = false;
+				}
+				v.goalValid = false;
+				v.goalKind = -1;
+				v.route.clear();
+				v.routeAreas.clear();
+				v.nextTargetPick = now;
+				v.noRouteCount = 0;
+			}
+			// Never drive blind straight-line full throttle into a closed door, placed engineer wall, or cliff.
+			driveTo = origin;
+			throttle = 0.0f;
+			arrive = 250.0f;
+			holdGoal = origin;
+			holdArrive = 250.0f;
 		}
 		if (!v.route.empty())
 		{
@@ -1995,6 +2156,9 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 	holdIn.billNye = v.billNye;
 	holdIn.applyManeuver = applyManeuver;
 	holdIn.crowdedFallback = v.pushHoldState.crowdedFallback;
+	holdIn.forceHoldWithTarget = EmpiresVehicleFlagCap::ShouldSuppressCombatWeaveWhileCapturingFlag(
+		v.flagCap.holdingInsideBrush, chassis, now < v.pitchLimitUntil && v.pitchLimitDown,
+		v.runOverTarget > 0, v.retreating);
 	holdIn.speed = speed;
 	holdIn.holdArriveOverride = holdArrive;
 	holdIn.distToHoldGoal = Dist2D(origin, holdGoal);

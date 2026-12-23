@@ -861,6 +861,10 @@ public:
 		bool nfCappableKnown = false;
 		int beCappable = -1;
 		bool beCappableKnown = false;
+		int nfPlayersRequired = 1;
+		bool nfPlayersRequiredKnown = false;
+		int bePlayersRequired = 1;
+		bool bePlayersRequiredKnown = false;
 		bool linearMap = false;
 		bool linearMapKnown = false;
 		bool nfEnabled = false;
@@ -870,6 +874,9 @@ public:
 		Vector origin;
 		bool originKnown = false;
 		bool originFromCollisionBounds = false;
+		Vector captureMins = vec3_origin;
+		Vector captureMaxs = vec3_origin;
+		bool captureBoundsKnown = false;
 		Vector groundApproachOrigin = vec3_origin;
 		bool groundApproachKnown = false;
 		int captureWaypoint = -1;

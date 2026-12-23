@@ -61,7 +61,7 @@ No rewrite, no parallel "AI v2", no new framework without a measured gap.
 | What | Where |
 |---|---|
 | Source | `utils/RCBot2_meta/` |
-| Build dependencies | folder with `alliedmodders/{hl2sdk-sdk2013,metamod-source,sourcemod}` and `hl2sdk-manifests/`; default `../rcbot2-clean`, override with `RCBOT_DEPS_DIR` |
+| Build dependencies | folder with `alliedmodders/{hl2sdk-sdk2013,metamod-source,sourcemod}` and `hl2sdk-manifests/`; default `../rcbot2-deps`, override with `RCBOT_DEPS_DIR` |
 | Test server | isolated Empires dedicated server (Linux, SteamCMD) with Metamod:Source + RCBot2; set `EMPIRES_TEST_SERVER` in `scripts/dev.local` (copy `scripts/dev.local.example`) |
 | Navmeshes | `empires/maps/<map>.nav`; missing ones: load map, `sv_cheats 1; p_nav_generate`, then `sv_cheats 0` |
 | Test runs | `<test server>/dev-runs/` (recorder sessions: `<test server>/empires/analysis/session-*`) |
@@ -71,12 +71,12 @@ No rewrite, no parallel "AI v2", no new framework without a measured gap.
 
 ```sh
 scripts/dev_build.sh                          # incremental build (~5 s), prints the .so path
-scripts/run_unit_tests.sh                     # 80 offline unit tests (~5 s, no SDK or server)
+scripts/run_unit_tests.sh                     # 82 offline unit tests (~5 s, no SDK or server)
 scripts/dev_check.sh                          # regression: unit + 5 parallel scenarios (6/6, ~1 min)
 scripts/dev.sh <map> <bots> <minutes>         # build, deploy, run, summary
 scripts/dev_quality.sh <fast|match|full|--audit RUN|--compare A B>  # quality & bug audit
 scripts/dev_run.py --summarize RUN_DIR SESSION_DIR
-SDK_ROOT=../rcbot2-clean/alliedmodders MANIFEST_DIR=../rcbot2-clean/hl2sdk-manifests scripts/build_empires.sh  # clean build
+SDK_ROOT=../rcbot2-deps/alliedmodders MANIFEST_DIR=../rcbot2-deps/hl2sdk-manifests scripts/build_empires.sh  # clean build
 ```
 
 GitHub Actions builds Linux and Windows (MSVC, x86) on every push; pushes to `main` refresh the

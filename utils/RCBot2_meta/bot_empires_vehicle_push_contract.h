@@ -68,6 +68,7 @@ struct PushHoldStateInput
 	bool billNye = false;
 	bool applyManeuver = false;
 	bool crowdedFallback = false;
+	bool forceHoldWithTarget = false; // e.g. rotatable-turret tank holding inside a capture brush while firing
 	float speed = 0.0f;
 	float distToHoldGoal = 0.0f;
 	float holdArriveOverride = -1.0f; // < 0 uses StrategicGoalArriveRadius(goalKind, pushHoldKnown)
@@ -91,7 +92,7 @@ inline PushHoldStateResult EvaluatePushHoldState(const PushHoldStateInput& in)
 		? in.holdArriveOverride
 		: StrategicGoalArriveRadius(in.goalKind, in.pushHoldKnown);
 	out.approachingHold = in.holdBrakeEnabled && out.arriveRadius > 0.0f &&
-		!in.hasTarget && !in.commanderCV && !in.retreating && !in.padInside &&
+		(!in.hasTarget || in.forceHoldWithTarget) && !in.commanderCV && !in.retreating && !in.padInside &&
 		!in.lawlietHold && !in.billNye && !in.applyManeuver;
 	out.holdBrake = out.approachingHold && in.distToHoldGoal < out.arriveRadius;
 

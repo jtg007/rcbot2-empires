@@ -471,6 +471,14 @@ int main()
 			"barracks repair breaks out on close-range fire (< 450 HU)");
 		Expect(!ShouldBreakBarracksRepairUnderFire(85, true, 1200.0f),
 			"healthy barracks repair holds against distant grazing hit");
+		Expect(ShouldAbortBarracksRepairForCloseEnemy(true, 180.0f),
+			"barracks repair aborts for visible enemy inside barracks");
+		Expect(ShouldAbortBarracksRepairForCloseEnemy(true, 650.0f),
+			"barracks repair aborts at doorway threshold (650 HU)");
+		Expect(!ShouldAbortBarracksRepairForCloseEnemy(true, 900.0f),
+			"barracks repair holds against distant visible enemy (> 650 HU)");
+		Expect(!ShouldAbortBarracksRepairForCloseEnemy(false, 180.0f),
+			"barracks repair does not abort for unseen enemy");
 
 		// TODO 26 & 3.25 (AP 6): Continuous skirmish sight grace & anti-infantry HE grenade gating.
 		Expect(SkirmishSightGrace(true, false) == 2.5f && SkirmishSightGrace(false, true) == 2.5f &&

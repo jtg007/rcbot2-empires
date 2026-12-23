@@ -4,6 +4,7 @@
 #include "bot_cvars.h"
 #include "bot_empires.h"
 #include "bot_empires_telemetry.h"
+#include "bot_empires_vehicle_gate_wall.h"
 #include "bot_getprop.h"
 #include "bot_globals.h"
 #include "bot_navmesh_api.h"
@@ -164,12 +165,35 @@ EmpiresPerf::FrameHeavyBudget g_heavyBudget;
 
 bool ActiveVehicleClipSnapshot(edict_t* edict)
 {
-	if (edict == nullptr || edict->IsFree() || edict->GetClassName() == nullptr ||
-		std::strcmp(edict->GetClassName(), "func_vehicleclip") != 0)
+	if (edict == nullptr || edict->IsFree() || edict->GetClassName() == nullptr)
+		return false;
+	const char* cls = edict->GetClassName();
+	if (!EmpiresVehicleGateWall::IsVehicleClipClassName(cls))
 		return false;
 	ICollideable* col = edict->GetCollideable();
-	if (col == nullptr || col->GetSolid() == SOLID_NONE ||
-		(col->GetSolidFlags() & FSOLID_NOT_SOLID) != 0)
+	if (col == nullptr)
+		return false;
+	const bool solidNotNone = col->GetSolid() != SOLID_NONE;
+	const bool hasNotSolid = (col->GetSolidFlags() & FSOLID_NOT_SOLID) != 0;
+	bool disabledKnown = false;
+	bool disabledVal = false;
+	const char* filterName = nullptr;
+	if (std::strcmp(cls, "func_clip_vphysics") == 0)
+	{
+		disabledKnown = EmpiresPropCache::ReadEntityBool(edict, "m_bDisabled", disabledVal);
+		CBaseEntity* base = GetBaseEntitySafe(edict);
+		if (base != nullptr)
+		{
+			const unsigned filterOff = LookupDataMapOffset(base, "m_iFilterName");
+			if (filterOff != 0)
+			{
+				filterName = *reinterpret_cast<const char* const*>(
+					reinterpret_cast<const char*>(base) + filterOff);
+			}
+		}
+	}
+	if (!EmpiresVehicleGateWall::IsActiveVehicleClipEntity(
+			cls, solidNotNone, hasNotSolid, disabledKnown, disabledVal, filterName))
 		return false;
 	Vector mins(0, 0, 0), maxs(0, 0, 0);
 	col->WorldSpaceSurroundingBounds(&mins, &maxs);

@@ -587,6 +587,20 @@ void CEmpiresMod::updateCapturePoints()
 			observation.beCappable = previous->beCappable;
 			observation.beCappableKnown = previous->beCappableKnown;
 		}
+		observation.nfPlayersRequiredKnown = readEmpiresKeyValueInt(
+			pEntity, "playersRequiredNF", observation.nfPlayersRequired);
+		observation.bePlayersRequiredKnown = readEmpiresKeyValueInt(
+			pEntity, "playersRequiredImp", observation.bePlayersRequired);
+		if (!observation.nfPlayersRequiredKnown && previous != nullptr)
+		{
+			observation.nfPlayersRequired = previous->nfPlayersRequired;
+			observation.nfPlayersRequiredKnown = previous->nfPlayersRequiredKnown;
+		}
+		if (!observation.bePlayersRequiredKnown && previous != nullptr)
+		{
+			observation.bePlayersRequired = previous->bePlayersRequired;
+			observation.bePlayersRequiredKnown = previous->bePlayersRequiredKnown;
+		}
 		int linearMapValue = -1;
 		if (readEmpiresKeyValueInt(pEntity, "linearMap", linearMapValue) &&
 			(linearMapValue == 0 || linearMapValue == 1))
@@ -626,6 +640,9 @@ void CEmpiresMod::updateCapturePoints()
 			{
 				observation.origin = (worldMins + worldMaxs) * 0.5f;
 				observation.originFromCollisionBounds = true;
+				observation.captureMins = worldMins;
+				observation.captureMaxs = worldMaxs;
+				observation.captureBoundsKnown = true;
 				captureMins = worldMins;
 				captureMaxs = worldMaxs;
 				captureBoundsKnown = true;
@@ -832,6 +849,10 @@ void CEmpiresMod::updateCapturePoints()
 				left.nfCappableKnown != right.nfCappableKnown ||
 				left.beCappable != right.beCappable ||
 				left.beCappableKnown != right.beCappableKnown ||
+				left.nfPlayersRequired != right.nfPlayersRequired ||
+				left.nfPlayersRequiredKnown != right.nfPlayersRequiredKnown ||
+				left.bePlayersRequired != right.bePlayersRequired ||
+				left.bePlayersRequiredKnown != right.bePlayersRequiredKnown ||
 				left.linearMap != right.linearMap ||
 				left.linearMapKnown != right.linearMapKnown ||
 				left.nfEnabled != right.nfEnabled ||

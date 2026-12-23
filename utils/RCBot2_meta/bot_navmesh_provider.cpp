@@ -290,16 +290,32 @@ bool DoorClosed(edict_t* door)
 void UpdateInputOnlyDoorBlocks()
 {
 	static float s_next = 0.0f;
-	static std::vector<int> s_closed;
+	static std::vector<int> s_doorClosed;
+	static std::vector<int> s_gateLinks;
+	static std::vector<Vector> s_closedMins;
+	static std::vector<Vector> s_closedMaxs;
+	static std::vector<int> s_brushClosed;
 	if (gpGlobals == nullptr || engine == nullptr || !RCBotNavMesh::IsLoaded())
 		return;
 	const float now = gpGlobals->curtime;
 	if (now < s_next && now > s_next - 5.0f)
 		return;
 	if (now < s_next - 5.0f)
-		s_closed.clear();
+	{
+		s_doorClosed.clear();
+		s_gateLinks.clear();
+		s_closedMins.clear();
+		s_closedMaxs.clear();
+		s_brushClosed.clear();
+	}
 	s_next = now + 1.0f;
-	s_closed.resize(gpGlobals->maxEntities, -1);
+	s_doorClosed.resize(gpGlobals->maxEntities, -1);
+	s_gateLinks.resize(gpGlobals->maxEntities, -1);
+	s_closedMins.resize(gpGlobals->maxEntities, vec3_origin);
+	s_closedMaxs.resize(gpGlobals->maxEntities, vec3_origin);
+	s_brushClosed.resize(gpGlobals->maxEntities, -1);
+	std::vector<std::uint8_t> seenDoor(gpGlobals->maxEntities, 0u);
+	std::vector<std::uint8_t> seenGate(gpGlobals->maxEntities, 0u);
 
 	auto isLockGateBrushName = [](const char* tn) -> bool {
 		if (tn == nullptr || tn[0] == '\0')
@@ -415,30 +431,92 @@ void UpdateInputOnlyDoorBlocks()
 				box.first.z <= d.maxs.z + 96.0f && box.second.z >= d.mins.z - 96.0f);
 		if (triggered)
 			continue;
+		seenDoor[d.index] = 1u;
 		const bool closed = DoorClosed(d.edict);
 		int links = 0;
 		if (closed)
 		{
 			links = RCBotNavMesh::BlockEdgesThroughBox(d.mins - Vector(8, 8, 0), d.maxs + Vector(8, 8, 0), 2.5f,
-				s_closed[d.index] != 1);
+				s_doorClosed[d.index] != 1);
+			s_closedMins[d.index] = d.mins;
+			s_closedMaxs[d.index] = d.maxs;
 		}
-		if (s_closed[d.index] != (closed ? 1 : 0))
+		else if (s_doorClosed[d.index] == 1)
+		{
+			RCBotNavMesh::NotifyGateOpened(s_closedMins[d.index], s_closedMaxs[d.index]);
+		}
+		if (s_doorClosed[d.index] != (closed ? 1 : 0))
 			RCBOT_DIAG("[RCBOT2] navmesh-input-door door=%d state=%s links=%d\n", d.index,
 				closed ? "closed" : "open", links);
-		s_closed[d.index] = closed ? 1 : 0;
+		s_doorClosed[d.index] = closed ? 1 : 0;
+	}
+	for (std::size_t idx = 0; idx < s_doorClosed.size(); ++idx)
+	{
+		if (s_doorClosed[idx] == 1 && (idx >= seenDoor.size() || seenDoor[idx] == 0u))
+		{
+			RCBotNavMesh::NotifyGateOpened(s_closedMins[idx], s_closedMaxs[idx]);
+			RCBOT_DIAG("[RCBOT2] navmesh-input-door door=%zu state=open reason=removed\n", idx);
+			s_doorClosed[idx] = 0;
+		}
 	}
 
 	// 2. Sliding gates (func_movelinear) and solid lock/gate func_brush barriers.
+	// Track blocked link count and bounds so sliding gates that retract into wall pockets
+	// (still overlapping 1 tiny wall-trim nav area while uncovering the main roadway) still
+	// immediately clear uncovered doorway links and bump BlockGeneration().
 	for (const GateCandidate& g : gates)
 	{
-		const int links = RCBotNavMesh::BlockEdgesThroughBox(g.mins - Vector(8, 8, 0), g.maxs + Vector(8, 8, 0), 2.5f,
-			false);
-		const bool closed = links > 0;
-		if (s_closed[g.index] != (closed ? 1 : 0))
+		seenGate[g.index] = 1u;
+		const int prevLinks = s_gateLinks[g.index];
+		const Vector prevMins = s_closedMins[g.index];
+		const Vector prevMaxs = s_closedMaxs[g.index];
+		const bool boxMoved = prevLinks > 0 &&
+			((g.mins - prevMins).LengthSqr() > 24.0f * 24.0f ||
+			 (g.maxs - prevMaxs).LengthSqr() > 24.0f * 24.0f);
+		if (boxMoved)
+		{
+			RCBotNavMesh::ClearTimedBlocksInBox(
+				prevMins - Vector(16.0f, 16.0f, 16.0f),
+				prevMaxs + Vector(16.0f, 16.0f, 16.0f));
+		}
+		int links = RCBotNavMesh::BlockEdgesThroughBox(
+			g.mins - Vector(8, 8, 0), g.maxs + Vector(8, 8, 0), 2.5f, false);
+		if (prevLinks > 0 && (links < prevLinks || boxMoved))
+		{
+			RCBotNavMesh::NotifyGateOpened(prevMins, prevMaxs);
+			if (links > 0)
+			{
+				links = RCBotNavMesh::BlockEdgesThroughBox(
+					g.mins - Vector(8, 8, 0), g.maxs + Vector(8, 8, 0), 2.5f, false);
+			}
+		}
+		if (links > 0)
+		{
+			s_closedMins[g.index] = g.mins;
+			s_closedMaxs[g.index] = g.maxs;
+		}
+		const char* gateState = (links <= 0) ? "open" :
+			((prevLinks > 0 && links < prevLinks) ? "opening" : "closed");
+		if ((prevLinks < 0 && links > 0) ||
+			(prevLinks >= 0 && ((prevLinks > 0) != (links > 0) || (prevLinks > 0 && links < prevLinks))))
+		{
 			RCBOT_DIAG("[RCBOT2] navmesh-gate gate=%d class=%s state=%s links=%d box=(%.0f %.0f %.0f)-(%.0f %.0f %.0f)\n",
-				g.index, g.className, closed ? "closed" : "open", links,
+				g.index, g.className, gateState, links,
 				g.mins.x, g.mins.y, g.mins.z, g.maxs.x, g.maxs.y, g.maxs.z);
-		s_closed[g.index] = closed ? 1 : 0;
+		}
+		s_gateLinks[g.index] = links;
+	}
+
+	// 2b. Gates that were previously blocking links and then Kill'ed or set non-solid
+	// (e.g. emp_dmz_b1 tunnel1_lock_* / tunnel2_lock_* on players_unlock_*).
+	for (std::size_t idx = 0; idx < s_gateLinks.size(); ++idx)
+	{
+		if (s_gateLinks[idx] > 0 && (idx >= seenGate.size() || seenGate[idx] == 0u))
+		{
+			RCBotNavMesh::NotifyGateOpened(s_closedMins[idx], s_closedMaxs[idx]);
+			RCBOT_DIAG("[RCBOT2] navmesh-gate gate=%zu state=open reason=removed\n", idx);
+			s_gateLinks[idx] = 0;
+		}
 	}
 
 	// 3. Built and unbuilt engineer map brushes (e.g. Crossroads one-way ramps, emp_mvalley dam ramps).
@@ -449,7 +527,7 @@ void UpdateInputOnlyDoorBlocks()
 		const char* stateLabel = "open";
 		if (RCBotNavMesh::IsBuiltEmpiresMapObject(b.edict))
 		{
-			links = RCBotNavMesh::BlockSteepBrushEdges(b.edict, b.mins, b.maxs, 2.5f, s_closed[b.index] != 1);
+			links = RCBotNavMesh::BlockSteepBrushEdges(b.edict, b.mins, b.maxs, 2.5f, s_brushClosed[b.index] != 1);
 			if (links > 0)
 			{
 				newState = 1;
@@ -458,14 +536,14 @@ void UpdateInputOnlyDoorBlocks()
 		}
 		else
 		{
-			links = RCBotNavMesh::BlockUnsupportedBrushEdges(b.mins, b.maxs, 2.5f, s_closed[b.index] != 2);
+			links = RCBotNavMesh::BlockUnsupportedBrushEdges(b.mins, b.maxs, 2.5f, s_brushClosed[b.index] != 2);
 			if (links > 0)
 			{
 				newState = 2;
 				stateLabel = "unbuilt-blocked";
 			}
 		}
-		const int prevState = s_closed[b.index];
+		const int prevState = s_brushClosed[b.index];
 		RCBotNavMesh::SetMapBrushUnbuiltBlocked(b.index, newState == 2);
 		if (prevState == 2 && newState != 2)
 		{
@@ -475,7 +553,7 @@ void UpdateInputOnlyDoorBlocks()
 		}
 		if (prevState != newState)
 			RCBOT_DIAG("[RCBOT2] navmesh-map-brush brush=%d state=%s links=%d\n", b.index, stateLabel, links);
-		s_closed[b.index] = newState;
+		s_brushClosed[b.index] = newState;
 	}
 }
 

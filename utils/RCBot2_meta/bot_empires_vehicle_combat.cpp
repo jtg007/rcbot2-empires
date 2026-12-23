@@ -443,10 +443,10 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 				enemyCvOrigin = known;
 		}
 		const float enemyCvDist = enemyCvKnown ? Dist2D(origin, enemyCvOrigin) : 1.0e9f;
-		if (armed && !v.billNye)
+		if (!v.commanderCV && !v.billNye)
 		{
-			// Tank role in the game flow (user 20.11.): defend, hunt spotted armour, support the
-			// front from outside, push forward economy only when the front holds, CV last.
+			// Tank role in the game flow (user 20.11.): defend, hunt spotted armour, capture/support
+			// the front, push forward economy only when the front holds, CV last.
 			auto worldClear = [&](const Vector& from, const Vector& to) {
 				trace_t hit;
 				Ray_t ray;
@@ -456,6 +456,8 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 				return hit.fraction > 0.97f;
 			};
 			std::vector<Vector> ownAssets;
+			Vector ownSideOrigin = ownCvOrigin;
+			bool ownSideKnown = ownCvKnown;
 			if (ownCvKnown)
 				ownAssets.push_back(ownCvOrigin);
 			for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
@@ -472,7 +474,17 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 					buildingTeam = std::strncmp(e->GetClassName(), "emp_building_nf_", 16) == 0 ? 2 :
 						(std::strncmp(e->GetClassName(), "emp_building_imp_", 17) == 0 ? 3 : -1);
 				if (buildingTeam == team)
-					ownAssets.push_back(CBotGlobals::entityOrigin(e));
+				{
+					const Vector bOrigin = CBotGlobals::entityOrigin(e);
+					ownAssets.push_back(bOrigin);
+					if (!ownSideKnown &&
+						(std::strstr(e->GetClassName(), "vehiclefactory") != nullptr ||
+						 std::strstr(e->GetClassName(), "barracks") != nullptr))
+					{
+						ownSideOrigin = bOrigin;
+						ownSideKnown = true;
+					}
+				}
 			}
 			// 1. Defend: enemy armour within 3000 of the own CV or an own refinery/barracks/VF.
 			// 2. Hunt: enemy armour within 6000 that this tank or a living teammate sees.
@@ -483,7 +495,7 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 			int defendApcChassis = -1, huntApcChassis = -1;
 			float defendApcDist = 0.0f, huntApcDist = 0.0f;
 			float defendApcAssetDist = 1.0e9f, huntApcAssetDist = 1.0e9f;
-			for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
+			for (int i = gpGlobals->maxClients + 1; armed && canDamageArmour && i < gpGlobals->maxEntities; ++i)
 			{
 				edict_t* e = engine->PEntityOfEntIndex(i);
 				const int eChassis = IsClass(e, "emp_vehicle") ? EmpiresVehicleReadInt(this, e, "m_iChassis", -1) : -1;
@@ -621,7 +633,7 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 				return !WaitSpotTaken(team, v.vehicleIndex, spot, now);
 			};
 			int rejOwnPark = 0;
-			if (!spawnApc && canDamageArmour && bestDefend < 1.0e9f)
+			if (!spawnApc && armed && canDamageArmour && bestDefend < 1.0e9f)
 			{
 				v.goal = defendAt;
 				v.goalValid = true;
@@ -630,7 +642,7 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 					RCBOT_DIAG("[RCBOT2] anti-apc-priority who=vehicle-goal userid=%d apc=%d chassis=%d dist=%.0f asset_dist=%.0f\n",
 						userId, defendApcEnt, defendApcChassis, defendApcDist, defendApcAssetDist);
 			}
-			else if (!spawnApc && canDamageArmour && bestHunt < 1.0e9f)
+			else if (!spawnApc && armed && canDamageArmour && bestHunt < 1.0e9f)
 			{
 				v.goal = huntAt;
 				v.goalValid = true;
@@ -639,15 +651,27 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 					RCBOT_DIAG("[RCBOT2] anti-apc-priority who=vehicle-goal userid=%d apc=%d chassis=%d dist=%.0f asset_dist=%.0f\n",
 						userId, huntApcEnt, huntApcChassis, huntApcDist, huntApcAssetDist);
 			}
-			// 3. Front: a contested flag (own one under attack, or one we can take). The tank holds a
-			// reachable spot about 1200 HU before it on its own side and never drives in (emp_coast:
-			// centre flag in a bunker).
+			// 3. Front: a contested flag (own one under attack, or one we can take).
+			// On vehicle-reachable flags where foot infantry cannot satisfy playersRequired
+			// (e.g. emp_vehicletraining_2013), up to a bounded capturer quota drive inside the
+			// capture brush while extra tanks hold the outer overwatch arc; unreachable flags
+			// (emp_coast bunker, emp_palmbay boats, emp_slaughtered towers) fall back to 1200 HU.
 			const CBotMod* pMod = CBotGlobals::getCurrentMod();
 			if (!v.goalValid && pMod != nullptr && pMod->getBotType() == BOTTYPE_EMPIRES)
 			{
+				const std::uint64_t frontNavEpoch = RCBotNavMesh::VehicleNavWorldEpoch();
+				const unsigned frontBlockGen = RCBotNavMesh::BlockGeneration();
+				for (int frontTry = 0; frontTry < 3 && !v.goalValid; ++frontTry)
+				{
 				bool found = false;
+				bool supportBudgetDenied = false;
 				float bestFront = 1.0e9f;
 				Vector front(0, 0, 0);
+				const CEmpiresMod::CapturePointObservation* chosenCapPt = nullptr;
+				bool chosenCappable = false;
+				bool chosenAttacked = false;
+				bool chosenInside = false;
+				const Vector seatWorldScan = VehicleDriverWorldSeatPos(m_pEdict, origin);
 				for (const CEmpiresMod::CapturePointObservation& pt :
 					static_cast<const CEmpiresMod*>(pMod)->getCapturePoints())
 				{
@@ -660,16 +684,36 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 					const bool cappable = !ownPoint && (team == 2 ?
 						(!pt.nfCappableKnown || pt.nfCappable != 0) :
 						(!pt.beCappableKnown || pt.beCappable != 0));
-					if (spawnApc && now < v.skipFrontUntil && Dist2D(pt.origin, v.skippedFront) < 50)
-						continue;
 					if (!attacked && !cappable)
 						continue;
-					// The front nearest to the own side first (own CV, else this tank).
-					const float d = Dist2D(ownCvKnown ? ownCvOrigin : origin, pt.origin) - (attacked ? 1500.0f : 0.0f);
-					if (d < bestFront)
+					// If our driver is already inside this uncaptured/contested flag's brush,
+					// always stick to it so CombatTarget and DriveGoal stay in lockstep.
+					const bool insideThis = rcbot_empires_vehicle_flag_capture.GetBool() &&
+						pt.entityIndex > 0 && Dist2D(origin, pt.origin) <= 1400.0f &&
+						IsPointInsideCapPointBrush(engine->PEntityOfEntIndex(pt.entityIndex), pt, seatWorldScan, 0.0f);
+					if (!insideThis)
+					{
+						if (EmpiresVehicleGateWall::IsEpochScopedSkipActive(
+								now, v.skipFrontUntil, v.skipFrontEpochScoped,
+								v.skipFrontNavEpoch, v.skipFrontBlockGen, frontNavEpoch, frontBlockGen) &&
+							Dist2D(pt.origin, v.skippedFront) < 50.0f)
+							continue;
+						if (pt.entityIndex > 0 &&
+							(EmpiresTeamDirectorIsFlagNoPath(team, pt.entityIndex, frontBlockGen) ||
+							 g_vehicleUnreachableGoals.IsFlagBlocked(
+								team, pt.entityIndex, frontNavEpoch, frontBlockGen, now, v.vehicleIndex)))
+							continue;
+					}
+					// The front nearest to the own side first (own CV, else own VF/barracks, else this tank).
+					const float d = Dist2D(ownSideKnown ? ownSideOrigin : origin, pt.origin) - (attacked ? 1500.0f : 0.0f);
+					if ((insideThis && !chosenInside) || (insideThis == chosenInside && d < bestFront))
 					{
 						bestFront = d;
 						front = pt.origin;
+						chosenCapPt = &pt;
+						chosenCappable = cappable;
+						chosenAttacked = attacked;
+						chosenInside = insideThis;
 						found = true;
 					}
 				}
@@ -764,10 +808,227 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 				}
 				if (found)
 				{
-					const bool changed = Dist2D(front, v.supportFlag) > 50.0f;
+					bool handledByFlagCap = false;
+					if (!enemyAnchor && chosenCapPt != nullptr && chosenCapPt->entityIndex > 0)
+					{
+						const bool flagCapCvar = rcbot_empires_vehicle_flag_capture.GetBool();
+						edict_t* capEdict = engine->PEntityOfEntIndex(chosenCapPt->entityIndex);
+						const Vector seatWorld = VehicleDriverWorldSeatPos(m_pEdict, origin);
+						const bool driverInside = IsPointInsideCapPointBrush(capEdict, *chosenCapPt, seatWorld, 0.0f);
+						if (v.flagCap.flagEnt != chosenCapPt->entityIndex)
+							v.flagCap.ResetForFlag(chosenCapPt->entityIndex, now);
+
+						// Case A: Already inside the capture trigger (drove in or pushed onto the flag by a human).
+						// Hold position inside the brush until the flag is captured/cleared instead of running back
+						// to the 1200 HU outer circle.
+						if (EmpiresVehicleFlagCap::ShouldHoldCurrentPositionInsideFlag(
+							flagCapCvar, driverInside, chosenCappable, chosenAttacked,
+							v.commanderCV, v.billNye, v.retreating))
+						{
+							const Vector latched(v.flagCap.spotX, v.flagCap.spotY, v.flagCap.spotZ);
+							if (!v.flagCap.holdingInsideBrush || Dist2D(origin, latched) >= 160.0f)
+							{
+								v.flagCap.spotX = origin.x;
+								v.flagCap.spotY = origin.y;
+								v.flagCap.spotZ = origin.z;
+							}
+							v.flagCap.activeInZoneGoal = true;
+							v.flagCap.holdingInsideBrush = true;
+							v.flagCap.bestDist = 0.0f;
+							v.flagCap.progressAt = now;
+							g_flagCapRegistry.Claim(team, chosenCapPt->entityIndex, v.vehicleIndex,
+								v.flagCap.spotX, v.flagCap.spotY, v.flagCap.spotZ, 0.0f, true, spawnApc, now);
+							ReleaseWaitSpot(v.vehicleIndex);
+							v.goal = Vector(v.flagCap.spotX, v.flagCap.spotY, v.flagCap.spotZ);
+							v.goalValid = true;
+							goalKind = 2;
+							handledByFlagCap = true;
+							if (v.flagCap.loggedFlagEnt != chosenCapPt->entityIndex || !v.flagCap.loggedHolding)
+							{
+								v.flagCap.loggedFlagEnt = chosenCapPt->entityIndex;
+								v.flagCap.loggedHolding = true;
+								RCBOT_DIAG("[RCBOT2] vehicle flag-cap userid=%d veh=%d flag=%d role=hold-inside spot=(%.0f %.0f %.0f) cappable=%d attacked=%d\n",
+									userId, v.vehicleIndex, chosenCapPt->entityIndex,
+									v.flagCap.spotX, v.flagCap.spotY, v.flagCap.spotZ,
+									chosenCappable ? 1 : 0, chosenAttacked ? 1 : 0);
+							}
+						}
+						else if (flagCapCvar)
+						{
+							v.flagCap.holdingInsideBrush = false;
+							int teamPlayers = 0;
+							int friendlyFootNear = 0;
+							for (int pi = 1; pi <= gpGlobals->maxClients; ++pi)
+							{
+								edict_t* pe = engine->PEntityOfEntIndex(pi);
+								IPlayerInfo* pinfo = pe != nullptr && !pe->IsFree() && playerinfomanager != nullptr ?
+									playerinfomanager->GetPlayerInfo(pe) : nullptr;
+								if (pinfo == nullptr || !pinfo->IsConnected() || pinfo->GetTeamIndex() != team)
+									continue;
+								++teamPlayers;
+								if (pinfo->IsDead() || pinfo->IsObserver() || pinfo->GetHealth() <= 0 ||
+									EmpiresPlayerLifeStateDead(pe) || EmpiresVehiclePlayerVehicle(this, pe) >= 0)
+									continue;
+								bool seatedCmd = false;
+								if (CEmpiresMod::readCommanderFlag(pe, seatedCmd) && seatedCmd)
+									continue;
+								const Vector ppos = pinfo->GetAbsOrigin();
+								if (Dist2D(ppos, front) <= EmpiresVehicleFlagCap::kFootCapturerNearRadiusHU &&
+									std::fabs(ppos.z - front.z) <= EmpiresVehicleFlagCap::kFootCapturerMaxDzHU)
+									++friendlyFootNear;
+							}
+							const bool arenaMode = DetectEmpiresVehicleMapMode(this, team) ==
+								EmpiresTeamEconomy::VehicleMapMode::COMMANDERLESS_VEHICLE_ARENA;
+							const int rawReq = team == EMP_TEAM_NF ? chosenCapPt->nfPlayersRequired : chosenCapPt->bePlayersRequired;
+							const bool reqKnown = team == EMP_TEAM_NF ? chosenCapPt->nfPlayersRequiredKnown : chosenCapPt->bePlayersRequiredKnown;
+							const int effReq = EmpiresVehicleFlagCap::EffectivePlayersRequired(rawReq, reqKnown, teamPlayers);
+							const float sizeX = chosenCapPt->captureBoundsKnown ?
+								(chosenCapPt->captureMaxs.x - chosenCapPt->captureMins.x) : 500.0f;
+							const float sizeY = chosenCapPt->captureBoundsKnown ?
+								(chosenCapPt->captureMaxs.y - chosenCapPt->captureMins.y) : 500.0f;
+							const int desiredVeh = EmpiresVehicleFlagCap::ComputeDesiredVehicleCapturers(
+								flagCapCvar, chosenCappable, chosenAttacked, arenaMode,
+								effReq, friendlyFootNear, sizeX, sizeY);
+
+							// Local progress watch while approaching an in-zone capture spot.
+							if (v.flagCap.activeInZoneGoal)
+							{
+								const Vector curSpot(v.flagCap.spotX, v.flagCap.spotY, v.flagCap.spotZ);
+								const int stallStage = v.flagCap.TickProgress(now, Dist2D(origin, curSpot), false);
+								if (stallStage > 0)
+								{
+									g_flagCapRegistry.Release(v.vehicleIndex);
+									RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle-flag-cap stage=%d reason=%s userid=%d veh=%d flag=%d\n",
+										stallStage, stallStage == 1 ? "no-progress" : "fallback-overwatch",
+										userId, v.vehicleIndex, chosenCapPt->entityIndex);
+								}
+							}
+
+							const std::uint64_t navEpoch = RCBotNavMesh::VehicleNavWorldEpoch();
+							const float distToFlag = Dist2D(origin, front);
+							if (desiredVeh > 0 &&
+								EmpiresVehicleFlagCap::IsVehicleEligibleToInitiateCapture(
+									flagCapCvar, v.commanderCV, v.billNye, spawnApc, arenaMode, v.retreating) &&
+								now >= v.flagCap.overwatchFallbackUntil &&
+								!g_flagCapRegistry.IsFlagCachedUnreachable(team, chosenCapPt->entityIndex, now, navEpoch) &&
+								g_flagCapRegistry.CanClaimOrKeepSlot(
+									team, chosenCapPt->entityIndex, v.vehicleIndex, distToFlag,
+									false, spawnApc, desiredVeh, now))
+							{
+								const float minSpacing = EmpiresVehicleFlagCap::MinCapSpotSpacing(v.width);
+								const float inset = EmpiresVehicleFlagCap::ComputeBrushSeatInset(sizeX, sizeY);
+								bool haveCapSpot = false;
+								Vector capSpot(v.flagCap.spotX, v.flagCap.spotY, v.flagCap.spotZ);
+								if (v.flagCap.activeInZoneGoal &&
+									!v.flagCap.IsSpotMarkedBad(capSpot.x, capSpot.y) &&
+									IsPointInsideCapPointBrush(capEdict, *chosenCapPt, capSpot + Vector(0.0f, 0.0f, 44.0f), inset * 0.45f) &&
+									g_flagCapRegistry.IsSpotSpacingClear(team, chosenCapPt->entityIndex, v.vehicleIndex, capSpot.x, capSpot.y, now, minSpacing))
+								{
+									haveCapSpot = true;
+								}
+								if (!haveCapSpot)
+								{
+									const float bMinX = chosenCapPt->captureBoundsKnown ? chosenCapPt->captureMins.x : (front.x - 240.0f);
+									const float bMaxX = chosenCapPt->captureBoundsKnown ? chosenCapPt->captureMaxs.x : (front.x + 240.0f);
+									const float bMinY = chosenCapPt->captureBoundsKnown ? chosenCapPt->captureMins.y : (front.y - 240.0f);
+									const float bMaxY = chosenCapPt->captureBoundsKnown ? chosenCapPt->captureMaxs.y : (front.y + 240.0f);
+									const Vector fromBase = (ownSideKnown ? ownSideOrigin : origin) - front;
+									const float approachYaw = (fromBase.x * fromBase.x + fromBase.y * fromBase.y) > 1.0f ?
+										RAD2DEG(std::atan2(fromBase.y, fromBase.x)) : 0.0f;
+									float candXY[17][2];
+									const int candCount = EmpiresVehicleFlagCap::BuildInZoneCandidatePoints2D(
+										bMinX, bMinY, bMaxX, bMaxY, approachYaw, candXY, 17);
+									const float baseZ = chosenCapPt->groundApproachKnown ? chosenCapPt->groundApproachOrigin.z :
+										(chosenCapPt->captureBoundsKnown ? chosenCapPt->captureMins.z : front.z);
+									bool ranRouteProbe = false;
+									bool budgetDenied = false;
+									int geomCandidates = 0;
+									for (int ci = 0; ci < candCount && !haveCapSpot; ++ci)
+									{
+										if (v.flagCap.IsSpotMarkedBad(candXY[ci][0], candXY[ci][1]))
+											continue;
+										if (!g_flagCapRegistry.IsSpotSpacingClear(
+											team, chosenCapPt->entityIndex, v.vehicleIndex, candXY[ci][0], candXY[ci][1], now, minSpacing))
+											continue;
+										Vector mesh;
+										if (!projectToMeshTerrain(Vector(candXY[ci][0], candXY[ci][1], baseZ), 180.0f, mesh))
+											continue;
+										if (!IsPointInsideCapPointBrush(capEdict, *chosenCapPt, mesh + Vector(0.0f, 0.0f, 44.0f), inset * 0.50f))
+											continue;
+										if (!VehicleCapSpotFree(mesh, v.width, v.clearanceHeight, v.waterDepth, vehicle))
+											continue;
+										++geomCandidates;
+										if (!EmpiresHeavyBudgetCanStart(distToFlag <= 1200.0f, distToFlag))
+										{
+											budgetDenied = true;
+											break;
+										}
+										ranRouteProbe = true;
+										RCBotNavMesh::Path drive;
+										const RCBotNavMesh::PathResult pr = RCBotNavMesh::BuildVehiclePath(
+											origin, mesh, drive, v.width, false, v.waterDepth, vehicle, 0.0f, v.clearanceHeight);
+										if (pr == RCBotNavMesh::PathResult::SUCCESS && !drive.partial &&
+											!drive.points.empty() && Dist2D(drive.points.back(), mesh) <= 140.0f)
+										{
+											capSpot = mesh;
+											haveCapSpot = true;
+										}
+									}
+									// Cache unreachable infantry-only flags (emp_coast bunker, emp_palmbay boats,
+									// emp_slaughtered towers, emp_dmz rock) for 30 s so 12 tanks don't re-run A*.
+									// Never cache unreachable while still exiting the VF bay (origin is inside the VF box).
+									if (!haveCapSpot && !budgetDenied && v.exitUntil <= 0.0f &&
+										(geomCandidates == 0 || ranRouteProbe) &&
+										!g_flagCapRegistry.HasAnyLiveClaimForFlag(team, chosenCapPt->entityIndex, now))
+									{
+										g_flagCapRegistry.MarkFlagUnreachable(team, chosenCapPt->entityIndex, now, navEpoch);
+										RCBOT_DIAG("[RCBOT2] vehicle flag-cap-unreachable userid=%d veh=%d flag=%d geom=%d probed=%d -> overwatch 30s\n",
+											userId, v.vehicleIndex, chosenCapPt->entityIndex, geomCandidates, ranRouteProbe ? 1 : 0);
+									}
+								}
+								if (haveCapSpot)
+								{
+									const bool spotChanged = !v.flagCap.activeInZoneGoal ||
+										Dist2D(Vector(v.flagCap.spotX, v.flagCap.spotY, v.flagCap.spotZ), capSpot) > 50.0f;
+									v.flagCap.spotX = capSpot.x;
+									v.flagCap.spotY = capSpot.y;
+									v.flagCap.spotZ = capSpot.z;
+									v.flagCap.activeInZoneGoal = true;
+									v.flagCap.holdingInsideBrush = false;
+									if (spotChanged)
+									{
+										v.flagCap.bestDist = Dist2D(origin, capSpot);
+										v.flagCap.progressAt = now;
+									}
+									g_flagCapRegistry.Claim(team, chosenCapPt->entityIndex, v.vehicleIndex,
+										capSpot.x, capSpot.y, capSpot.z, distToFlag, false, spawnApc, now);
+									ReleaseWaitSpot(v.vehicleIndex);
+									v.goal = capSpot;
+									v.goalValid = true;
+									goalKind = 2;
+									handledByFlagCap = true;
+									if (spotChanged || v.flagCap.loggedFlagEnt != chosenCapPt->entityIndex)
+									{
+										v.flagCap.loggedFlagEnt = chosenCapPt->entityIndex;
+										v.flagCap.loggedHolding = false;
+										RCBOT_DIAG("[RCBOT2] vehicle flag-cap userid=%d veh=%d flag=%d role=capture spot=(%.0f %.0f %.0f) req=%d foot=%d quota=%d arena=%d\n",
+											userId, v.vehicleIndex, chosenCapPt->entityIndex,
+											capSpot.x, capSpot.y, capSpot.z,
+											effReq, friendlyFootNear, desiredVeh, arenaMode ? 1 : 0);
+									}
+								}
+							}
+						}
+					}
+					if (!handledByFlagCap)
+					{
+						g_flagCapRegistry.Release(v.vehicleIndex);
+						v.flagCap.ClearActiveGoal();
+					}
+					const bool changed = !handledByFlagCap && Dist2D(front, v.supportFlag) > 50.0f;
 					// Another vehicle of the team holds this spot (it claimed it while this one hunted or
 					// both picked before a claim existed): search a free one.
-					if (v.supportKnown && !changed && WaitSpotTaken(team, v.vehicleIndex, v.supportSpot, now))
+					if (!handledByFlagCap && v.supportKnown && !changed && WaitSpotTaken(team, v.vehicleIndex, v.supportSpot, now))
 					{
 						RCBOT_DIAG("[RCBOT2] vehicle wait-spread userid=%d reason=taken spot=(%.0f %.0f %.0f)\n", userId,
 							v.supportSpot.x, v.supportSpot.y, v.supportSpot.z);
@@ -775,7 +1036,7 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 						if (spawnApc)
 							v.nextParkSearch = now;
 					}
-					if (spawnApc && v.supportKnown && !changed)
+					if (!handledByFlagCap && spawnApc && v.supportKnown && !changed)
 					{
 						const float left = Dist2D(origin, v.supportSpot);
 						if (left < 250.0f || left + 100.0f < v.parkBestDistance || v.retreating)
@@ -793,8 +1054,9 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 							RCBOT_DIAG("[RCBOT2] stall-escalate who=apc-park stage=1 reason=%s\n", exposed ? "exposed" : "no-progress");
 						}
 					}
-					if ((!spawnApc && (changed || !v.supportKnown)) ||
-						(spawnApc && EmpiresVehicleAim::ShouldRefreshApcCoverPark(v.supportKnown, changed, now, v.nextParkSearch)))
+					int supportRejDrive = 0;
+					if (!handledByFlagCap && ((!spawnApc && (changed || !v.supportKnown)) ||
+						(spawnApc && EmpiresVehicleAim::ShouldRefreshApcCoverPark(v.supportKnown, changed, now, v.nextParkSearch))))
 					{
 						// A periodic re-search that finds nothing keeps the current spot (run 20261125-105533:
 						// spot <-> staging every 5 s while an enemy saw the candidates); exposed/no-progress drop it above.
@@ -802,7 +1064,7 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 						const Vector prevSpot = v.supportSpot;
 						v.supportFlag = front;
 						v.supportKnown = false;
-						Vector home = (ownCvKnown ? ownCvOrigin : origin) - front;
+						Vector home = (ownSideKnown ? ownSideOrigin : origin) - front;
 						home.z = 0.0f;
 						const float homeYaw = home.Length() > 1.0f ? RAD2DEG(std::atan2(home.y, home.x)) : 0.0f;
 						static const float kOffsets[] = {0.0f, 30.0f, -30.0f, 60.0f, -60.0f, 90.0f, -90.0f};
@@ -910,6 +1172,22 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 									v.parkProgressAt = now;
 									break;
 								}
+								// Verify full vehicle reachability (no partial dead-ends behind closed DMZ doors
+								// or placed engineer walls) before accepting any overwatch/support spot.
+								if (!EmpiresHeavyBudgetCanStart(false, Dist2D(origin, mesh)))
+								{
+									supportBudgetDenied = true;
+									break;
+								}
+								{
+									RCBotNavMesh::Path drive;
+									if (RCBotNavMesh::BuildVehiclePath(origin, mesh, drive, v.width, false, v.waterDepth,
+											vehicle, 0.0f, v.clearanceHeight) != RCBotNavMesh::PathResult::SUCCESS)
+									{
+										++rejDrive;
+										continue;
+									}
+								}
 								if (WaitSpotTaken(team, v.vehicleIndex, mesh, now))
 								{
 									if (!takenFallbackKnown)
@@ -932,9 +1210,10 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 									break;
 								}
 							}
-							if (v.supportKnown)
+							if (v.supportKnown || supportBudgetDenied)
 								break;
 						}
+						supportRejDrive = rejDrive;
 						if (!v.supportKnown && fallbackKnown)
 						{
 							v.supportSpot = fallback;
@@ -957,7 +1236,7 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 							RCBOT_DIAG("[RCBOT2] apc-cover-park userid=%d anchor=(%.0f %.0f) spot=(%.0f %.0f %.0f) walk=%.0f\n", userId,
 								front.x, front.y, v.supportSpot.x, v.supportSpot.y, v.supportSpot.z, Dist2D(v.supportSpot, front));
 					}
-					if (spawnApc && !v.supportKnown && enemyAnchor)
+					if (!handledByFlagCap && spawnApc && !v.supportKnown && enemyAnchor)
 					{
 						// No hidden spot (yet): stage off the main road (flank angles first, hidden preferred,
 						// verified free for an APC footprint) instead of parking on the Crossroads middle crossing.
@@ -1113,12 +1392,35 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 									userId, staged ? "staging" : "hold", front.x, front.y, stage.x, stage.y, stage.z, rejOwnPark);
 						}
 					}
-					else if (spawnApc && !v.supportKnown)
+					else if (!handledByFlagCap && !v.supportKnown)
 					{
-						v.skippedFront = front;
-						v.skipFrontUntil = now + 20.0f;
+						if (!enemyAnchor && chosenCapPt != nullptr && chosenCapPt->entityIndex > 0 &&
+							!supportBudgetDenied && v.exitUntil <= 0.0f)
+						{
+							if (!v.retreating && v.stuckReverses == 0 && !v.kTurn.active && !v.localEscape.active)
+							{
+								g_vehicleUnreachableGoals.MarkFlagBlocked(
+									team, chosenCapPt->entityIndex, frontNavEpoch, frontBlockGen, now, v.vehicleIndex);
+							}
+							v.skippedFront = front;
+							v.skipFrontUntil = now + 30.0f;
+							v.skipFrontEpochScoped = true;
+							v.skipFrontNavEpoch = frontNavEpoch;
+							v.skipFrontBlockGen = frontBlockGen;
+							RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle-front stage=2 reason=front-no-path userid=%d veh=%d flag=%d rej_drive=%d\n",
+								userId, v.vehicleIndex, chosenCapPt->entityIndex, supportRejDrive);
+							continue;
+						}
+						if (spawnApc)
+						{
+							v.skippedFront = front;
+							v.skipFrontUntil = now + 20.0f;
+							v.skipFrontEpochScoped = true;
+							v.skipFrontNavEpoch = frontNavEpoch;
+							v.skipFrontBlockGen = frontBlockGen;
+						}
 					}
-					if (v.supportKnown)
+					if (!handledByFlagCap && v.supportKnown)
 					{
 						v.goal = v.supportSpot;
 						v.goalValid = true;
@@ -1126,11 +1428,16 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 						ClaimWaitSpot(team, v.vehicleIndex, v.supportSpot, now);
 					}
 				}
+				if (!found || supportBudgetDenied)
+					break;
+				}
 			}
 			// 4. Push: when the front holds, closer enemy economy/spawn buildings (refinery/barracks/VF/radar).
 			// Not for a spawn APC (5.14a) or vehicles without armour-damaging ammo (TODO 23).
-			if (!v.goalValid && canDamageArmour && !(spawnApc && rcbot_empires_apc_cover_park.GetBool()))
+			if (!v.goalValid && armed && canDamageArmour && !(spawnApc && rcbot_empires_apc_cover_park.GetBool()))
 			{
+				const std::uint64_t pushNavEpoch = RCBotNavMesh::VehicleNavWorldEpoch();
+				const unsigned pushBlockGen = RCBotNavMesh::BlockGeneration();
 				float bestBldgDist = enemyCvDist - 1500.0f;
 				for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; ++i)
 				{
@@ -1159,7 +1466,13 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 					const bool isTeamThreatTurret = isEnemyMgTurret && EmpiresIsTeamTurretThreat(team, i);
 					if (fairIntel && !isTeamThreatTurret && !EmpiresTeamIntelKnownPos(team, e, at))
 						continue;
-					if (now < v.pushAvoidUntil && Dist2D(at, v.pushAvoidFor) < 50.0f)
+					if (EmpiresVehicleGateWall::IsEpochScopedSkipActive(
+							now, v.pushAvoidUntil, v.pushAvoidEpochScoped,
+							v.pushAvoidNavEpoch, v.pushAvoidBlockGen, pushNavEpoch, pushBlockGen) &&
+						Dist2D(at, v.pushAvoidFor) < 50.0f)
+						continue;
+					if (g_vehicleUnreachableGoals.IsPointBlocked(
+							team, at.x, at.y, pushNavEpoch, pushBlockGen, now, v.vehicleIndex))
 						continue;
 					const float d = Dist2D(origin, at);
 					float score = d;
@@ -1250,6 +1563,8 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 						}
 					}
 
+					bool pushBudgetDenied = false;
+					int pushRejDrive = 0;
 					if (needSearch)
 					{
 						v.pushHoldFor = building;
@@ -1291,7 +1606,7 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 							{
 								float spreadAngles[7];
 								EmpiresSquadDoctrine::FillPushSpreadAngles(pushDoc, searchPlan.startAngleIndex, spreadAngles);
-								for (int ri = 0; ri < searchPlan.rangeCount && !v.pushHoldKnown; ++ri)
+								for (int ri = 0; ri < searchPlan.rangeCount && !v.pushHoldKnown && !pushBudgetDenied; ++ri)
 								{
 									const float range = EmpiresSquadDoctrine::ScalePushHoldRange(
 										searchPlan.ranges[ri], searchPlan.minBuildingDist, pushDoc);
@@ -1313,6 +1628,20 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 											continue;
 										if (!holdCanSeeBuilding(mesh))
 											continue;
+										if (!EmpiresHeavyBudgetCanStart(false, Dist2D(origin, mesh)))
+										{
+											pushBudgetDenied = true;
+											break;
+										}
+										{
+											RCBotNavMesh::Path drive;
+											if (RCBotNavMesh::BuildVehiclePath(origin, mesh, drive, v.width, false, v.waterDepth,
+													vehicle, 0.0f, v.clearanceHeight) != RCBotNavMesh::PathResult::SUCCESS)
+											{
+												++pushRejDrive;
+												continue;
+											}
+										}
 										bool crowded = WaitSpotTaken(team, v.vehicleIndex, mesh, now);
 										for (const Vector& ov : otherOwnVehicles)
 											if (!crowded && Dist2D(mesh, ov) < EmpiresVehiclePushContract::kPushHoldVehicleSpacing)
@@ -1346,7 +1675,7 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 							else
 							{
 								static const float kLaterals[] = {0.0f, 300.0f, -300.0f};
-								for (int ri = 0; ri < searchPlan.rangeCount && !v.pushHoldKnown; ++ri)
+								for (int ri = 0; ri < searchPlan.rangeCount && !v.pushHoldKnown && !pushBudgetDenied; ++ri)
 								{
 									const float range = EmpiresSquadDoctrine::ScalePushHoldRange(
 										searchPlan.ranges[ri], searchPlan.minBuildingDist, pushDoc);
@@ -1368,6 +1697,20 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 											continue;
 										if (!holdCanSeeBuilding(mesh))
 											continue;
+										if (!EmpiresHeavyBudgetCanStart(false, Dist2D(origin, mesh)))
+										{
+											pushBudgetDenied = true;
+											break;
+										}
+										{
+											RCBotNavMesh::Path drive;
+											if (RCBotNavMesh::BuildVehiclePath(origin, mesh, drive, v.width, false, v.waterDepth,
+													vehicle, 0.0f, v.clearanceHeight) != RCBotNavMesh::PathResult::SUCCESS)
+											{
+												++pushRejDrive;
+												continue;
+											}
+										}
 										v.pushHold = mesh;
 										v.pushHoldKnown = true;
 										RCBOT_DIAG("[RCBOT2] vehicle push-hold userid=%d building=(%.0f %.0f) hold=(%.0f %.0f %.0f) range=%.0f lateral=%.0f tried=%d vrole=%s\n",
@@ -1377,8 +1720,8 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 								}
 							}
 							if (!v.pushHoldKnown)
-								RCBOT_DIAG("[RCBOT2] vehicle push-hold userid=%d building=(%.0f %.0f) none tried=%d\n",
-									userId, building.x, building.y, tried);
+								RCBOT_DIAG("[RCBOT2] vehicle push-hold userid=%d building=(%.0f %.0f) none tried=%d rej_drive=%d\n",
+									userId, building.x, building.y, tried, pushRejDrive);
 						}
 						if (v.pushHoldKnown)
 						{
@@ -1403,11 +1746,33 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 								v.pushHoldState.crowdedFallback, &v.pushHoldState.claimedAt);
 						}
 					}
+					else if (pushRejDrive > 0)
+					{
+						v.goalValid = false;
+						goalKind = -1;
+						if (!pushBudgetDenied && v.exitUntil <= 0.0f)
+						{
+							v.pushAvoidFor = building;
+							v.pushAvoidUntil = now + 30.0f;
+							v.pushAvoidEpochScoped = true;
+							v.pushAvoidNavEpoch = pushNavEpoch;
+							v.pushAvoidBlockGen = pushBlockGen;
+							if (!v.retreating && v.stuckReverses == 0 && !v.kTurn.active && !v.localEscape.active)
+							{
+								g_vehicleUnreachableGoals.MarkPointBlocked(
+									team, building.x, building.y, pushNavEpoch, pushBlockGen, now, v.vehicleIndex);
+							}
+							RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle-push stage=2 reason=building-no-path userid=%d veh=%d building=(%.0f %.0f) rej_drive=%d\n",
+								userId, v.vehicleIndex, building.x, building.y, pushRejDrive);
+						}
+					}
 				}
 			}
 		}
-		if (!v.goalValid && canDamageArmour && enemyCvKnown &&
-			!(IsApcChassis(chassis) && !EmpiresLawlietIsCrew(team, client) && rcbot_empires_apc_cover_park.GetBool()))
+		if (!v.goalValid && armed && canDamageArmour && enemyCvKnown &&
+			!(IsApcChassis(chassis) && !EmpiresLawlietIsCrew(team, client) && rcbot_empires_apc_cover_park.GetBool()) &&
+			!g_vehicleUnreachableGoals.IsPointBlocked(team, enemyCvOrigin.x, enemyCvOrigin.y,
+				RCBotNavMesh::VehicleNavWorldEpoch(), RCBotNavMesh::BlockGeneration(), now, v.vehicleIndex))
 		{
 			v.goal = enemyCvOrigin;
 			v.goalValid = true;
@@ -1437,6 +1802,11 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 					goalKind = 0;
 				}
 			}
+		}
+		if (!v.goalValid || goalKind != 2)
+		{
+			g_flagCapRegistry.Release(v.vehicleIndex);
+			v.flagCap.ClearActiveGoal();
 		}
 		if (v.goalValid && (goalKind != v.goalKind || Dist2D(v.goal, v.goalLogged) > 500.0f))
 		{
@@ -2295,6 +2665,7 @@ void CBotEmpires::tickEmpiresVehicleCombatFire(EmpiresVehicleTickContext& ctx)
 			{
 				v.pushAvoidFor = v.pushHoldFor;
 				v.pushAvoidUntil = now + EmpiresVehiclePushContract::kPushHoldGiveUpSeconds;
+				v.pushAvoidEpochScoped = false;
 				v.goalValid = false;
 			}
 			RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle-push-hold userid=%d stage=%d reason=%s building=(%.0f %.0f) hold=(%.0f %.0f)\n",

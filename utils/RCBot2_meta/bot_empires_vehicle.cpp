@@ -79,6 +79,10 @@ ConVar rcbot_empires_vehicle_control_v2("rcbot_empires_vehicle_control_v2", "1",
 	"Openpilot-inspired VPhysics vehicle controller: curvature feedforward, yaw-rate/slip PD damping, "
 	"SteeringRest fast-center snap, 3D hull roll/pitch compensation, online yaw/brake adaptation, "
 	"column time-gap following, and wheeled rolling-arc/K-turn arbitration (0 = legacy)");
+ConVar rcbot_empires_vehicle_flag_capture("rcbot_empires_vehicle_flag_capture", "1", 0,
+	"Vehicles drive onto vehicle-reachable capture points when friendly infantry on foot cannot satisfy "
+	"playersRequired (e.g. emp_vehicletraining_2013), up to a bounded capturer quota while extra tanks "
+	"hold overwatch, and hold inside the zone when already touching an uncaptured flag (0 = always hold 1200 HU outside)");
 
 // Float send prop of the entity's own server class (readEmpiresFloatProperty
 // looks only in CEmpPlayer, so vehicle health and heat never read).
@@ -3290,6 +3294,8 @@ bool FindFactoryStandSpot(edict_t* factory, const Vector& near, Vector& spot, in
 // Backed by the shared PushSlotRegistry contract (bot_empires_vehicle_push_contract.h) for
 // deterministic slot priority and anti-pingpong ownership.
 EmpiresVehiclePushContract::PushSlotRegistry g_waitSpotRegistry;
+EmpiresVehicleFlagCap::FlagCaptureSlotRegistry g_flagCapRegistry;
+EmpiresVehicleGateWall::VehicleUnreachableGoalCache g_vehicleUnreachableGoals;
 
 void ClaimWaitSpot(int team, int vehicle, const Vector& spot, float now,
 	bool holding, bool crowdedFallback, float* outClaimedAt)
@@ -3356,6 +3362,114 @@ bool ApcParkSpotFree(const Vector& spot, float vehicleWidth)
 	ray.Init(spot + Vector(0.0f, 0.0f, lift), spot + Vector(0.0f, 0.0f, lift + 1.0f),
 		Vector(-half, -half, 0.0f), Vector(half, half, EmpiresVehicleAim::kApcParkClearanceHeight));
 	CTraceFilterNoPlayers filter;
+	trace_t hit;
+	enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &filter, &hit);
+	return !hit.startsolid && !hit.allsolid && hit.fraction >= 1.0f;
+}
+
+Vector VehicleDriverWorldSeatPos(edict_t* driverEdict, const Vector& vehicleOrigin)
+{
+	if (driverEdict != nullptr && !driverEdict->IsFree() && playerinfomanager != nullptr)
+	{
+		IPlayerInfo* info = playerinfomanager->GetPlayerInfo(driverEdict);
+		if (info != nullptr && info->IsConnected())
+		{
+			const Vector seat = info->GetAbsOrigin();
+			if (seat.IsValid() && (seat - vehicleOrigin).Length() <= 260.0f)
+				return seat;
+		}
+	}
+	return vehicleOrigin + Vector(0.0f, 0.0f, 44.0f);
+}
+
+bool IsPointInsideCapPointBrush(edict_t* capEdict, const CEmpiresMod::CapturePointObservation& pt,
+	const Vector& worldPt, float xyInset)
+{
+	auto aabbContains = [&](const Vector& p) -> bool {
+		if (!pt.captureBoundsKnown)
+			return false;
+		return p.x >= pt.captureMins.x && p.x <= pt.captureMaxs.x &&
+			p.y >= pt.captureMins.y && p.y <= pt.captureMaxs.y &&
+			p.z >= pt.captureMins.z - 8.0f && p.z <= pt.captureMaxs.z + 8.0f;
+	};
+	auto pointInside = [&](const Vector& p) -> bool {
+		if (pt.captureBoundsKnown && !aabbContains(p))
+			return false;
+		if (capEdict != nullptr && !capEdict->IsFree() && capEdict->GetIServerEntity() != nullptr &&
+			enginetrace != nullptr)
+		{
+			Ray_t ray;
+			ray.Init(p, p + Vector(0.0f, 0.0f, 1.0f));
+			trace_t tr;
+			enginetrace->ClipRayToEntity(ray, MASK_ALL, capEdict->GetIServerEntity(), &tr);
+			return tr.startsolid || tr.allsolid;
+		}
+		return aabbContains(p);
+	};
+	if (!pointInside(worldPt))
+		return false;
+	if (xyInset > 1.0f)
+	{
+		static const float kDirs[4][2] = { { 1.0f, 0.0f }, { -1.0f, 0.0f }, { 0.0f, 1.0f }, { 0.0f, -1.0f } };
+		for (int i = 0; i < 4; ++i)
+		{
+			if (!pointInside(worldPt + Vector(kDirs[i][0] * xyInset, kDirs[i][1] * xyInset, 0.0f)))
+				return false;
+		}
+	}
+	return true;
+}
+
+bool VehicleCapSpotFree(const Vector& spot, float vehicleWidth, float clearanceHeight,
+	float waterDepth, const edict_t* selfVehicle)
+{
+	const float half = (std::max)(68.0f, (std::min)(125.0f, vehicleWidth * 0.5f + 12.0f));
+	const float corners[5][2] = {
+		{ 0.0f, 0.0f }, { half, half }, { half, -half }, { -half, half }, { -half, -half }
+	};
+	for (const auto& c : corners)
+	{
+		if (!GroundAt(spot + Vector(c[0], c[1], 0.0f), spot.z))
+			return false;
+	}
+	if (enginetrace == nullptr)
+		return true;
+	const Vector waterProbe = spot + Vector(0.0f, 0.0f, (std::max)(1.0f, waterDepth));
+	if ((enginetrace->GetPointContents(waterProbe) & MASK_WATER) != 0)
+		return false;
+	class CTraceFilterCapSpot : public CTraceFilter
+	{
+	public:
+		explicit CTraceFilterCapSpot(const edict_t* skip) : m_skip(skip) {}
+		bool ShouldHitEntity(IHandleEntity* handle, int) override
+		{
+			if (handle == nullptr)
+				return false;
+			if (staticpropmgr != nullptr && staticpropmgr->IsStaticProp(handle))
+				return true;
+			IServerUnknown* unk = static_cast<IServerUnknown*>(handle);
+			IServerNetworkable* net = unk != nullptr ? unk->GetNetworkable() : nullptr;
+			edict_t* e = net != nullptr ? net->GetEdict() : nullptr;
+			if (e == nullptr || e == m_skip)
+				return false;
+			const int idx = engine != nullptr ? engine->IndexOfEdict(e) : 0;
+			if (idx >= 1 && gpGlobals != nullptr && idx <= gpGlobals->maxClients)
+				return false;
+			// Ignore vehicles here: friendly capturer separation is enforced by
+			// FlagCaptureSlotRegistry::IsSpotSpacingClear, and an enemy vehicle parked on a flag
+			// must not cause the flag to look geometrically unreachable for 30 s.
+			if (IsClass(e, "emp_vehicle"))
+				return false;
+			return true;
+		}
+	private:
+		const edict_t* m_skip = nullptr;
+	};
+	const float boxHeight = (std::max)(140.0f, clearanceHeight - 36.0f);
+	Ray_t ray;
+	ray.Init(spot + Vector(0.0f, 0.0f, 36.0f), spot + Vector(0.0f, 0.0f, 37.0f),
+		Vector(-half, -half, 0.0f), Vector(half, half, boxHeight));
+	CTraceFilterCapSpot filter(selfVehicle);
 	trace_t hit;
 	enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &filter, &hit);
 	return !hit.startsolid && !hit.allsolid && hit.fraction >= 1.0f;
@@ -3607,7 +3721,10 @@ void CBotEmpires::resetEmpiresVehicle(const char* reason, float cooldown)
 		}
 	}
 	if (m_vehicle.vehicleIndex > 0)
+	{
 		ReleaseWaitSpot(m_vehicle.vehicleIndex);
+		g_flagCapRegistry.Release(m_vehicle.vehicleIndex);
+	}
 	const float now = gpGlobals->curtime;
 	const int failures = m_vehicle.failures;
 	const int abandonedVehicle = m_vehicle.abandonedVehicle;
@@ -5113,6 +5230,8 @@ void EmpiresVehicleLevelReset()
 			r = EmpiresAmmoRequest();
 	EmpiresAmmoResupplyLevelReset();
 	g_waitSpotRegistry.Clear();
+	g_flagCapRegistry.Clear();
+	g_vehicleUnreachableGoals.Reset();
 	g_vehicleQuarantine.Clear();
 	for (VehicleEmptyTrack& tr : g_vehicleEmpty)
 		tr = VehicleEmptyTrack();
