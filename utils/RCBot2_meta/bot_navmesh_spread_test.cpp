@@ -70,6 +70,27 @@ int main()
 	Check(medOff < -20.0f && std::fabs(medOff) <= 90.0f - kWidePortalEdgeMarginHU + 0.01f,
 		"SPREAD-12 medium portal (halfWidth 90) clamps safely to 42 HU (48 HU from edge)");
 
+	// 5. Narrow 1-cell (25 HU) doorway strip recentering against physical brush jambs.
+	// Boohouse 46 HU doorway [1721, 1767] snapped to 25 HU area [1725, 1750] (center 1737.5 -> 1744.0).
+	Check(std::fabs(ComputeCenteredNarrowCorridorCoord(1737.5f, 1721.0f, 1767.0f, true, true) - 1744.0f) < 0.01f,
+		"SPREAD-13 46 HU doorway [1721, 1767] recenters 25 HU strip from 1737.5 to 1744.0");
+	// Boohouse 46 HU doorway [1259, 1305] snapped to 25 HU area [1275, 1300] (center 1287.5 -> 1282.0).
+	Check(std::fabs(ComputeCenteredNarrowCorridorCoord(1287.5f, 1259.0f, 1305.0f, true, true) - 1282.0f) < 0.01f,
+		"SPREAD-14 46 HU doorway [1259, 1305] recenters 25 HU strip from 1287.5 to 1282.0");
+	// One-sided wall (balcony/ledge) or wide hall (> 68 HU) or impassable crack (< 31 HU) stays untouched.
+	Check(ComputeCenteredNarrowCorridorCoord(500.0f, 480.0f, 540.0f, true, false) == 500.0f,
+		"SPREAD-15 one-sided wall leaves area center unchanged");
+	Check(ComputeCenteredNarrowCorridorCoord(500.0f, 450.0f, 550.0f, true, true) == 500.0f,
+		"SPREAD-16 wide opening (> 68 HU) leaves area center unchanged");
+	Check(ComputeCenteredNarrowCorridorCoord(500.0f, 490.0f, 510.0f, true, true) == 500.0f,
+		"SPREAD-17 sub-hull crack (< 31 HU) leaves area center unchanged");
+	float exactCenter = 0.0f;
+	Check(TryCenterNarrowCorridorCoord(1287.5f, 1264.5f, 1310.5f, true, true, &exactCenter) &&
+		std::fabs(exactCenter - 1287.5f) < 0.01f,
+		"SPREAD-18 narrow doorway already aligned with strip center still flags doorway-centered");
+	Check(!TryCenterNarrowCorridorCoord(500.0f, 480.0f, 540.0f, true, false, &exactCenter),
+		"SPREAD-19 one-sided corner wall returns false so normal room-center inset applies");
+
 	if (g_failures != 0)
 	{
 		std::printf("bot_navmesh_spread_test: %d FAILURE(S)\n", g_failures);

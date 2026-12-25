@@ -277,6 +277,36 @@ bool InputOnlyDoor(edict_t* door)
 	return (flags & (256 | 1024)) == 0 || (lockedKnown && (locked & 0xff) != 0);
 }
 
+// Doors that open when a player presses +use (prop_door*, or func_door* with SF_DOOR_PUSE 256
+// and without SF_DOOR_IGNORE_USE 32768). Touch-only doors (SF_DOOR_PTOUCH 1024 without 256,
+// e.g. emp_boohouse_b1 rotating room/base doors) ignore +use in CBaseDoor::Use (@ 0x5f74c0).
+bool DoorOpensOnUse(edict_t* door)
+{
+	const char* name = door != nullptr ? door->GetClassName() : nullptr;
+	if (name == nullptr)
+		return false;
+	int locked = 0;
+	const bool isLocked = DoorDatamapInt(door, "m_bLocked", locked) && (locked & 0xff) != 0;
+	if (std::strncmp(name, "prop_door", 9) == 0)
+		return !isLocked;
+	int flags = 0;
+	if (std::strncmp(name, "func_door", 9) != 0 || !DoorDatamapInt(door, "m_spawnflags", flags))
+		return false;
+	return EmpiresDoors::FuncDoorOpensOnUse(flags, isLocked);
+}
+
+bool DoorOpensOnTouch(edict_t* door)
+{
+	const char* name = door != nullptr ? door->GetClassName() : nullptr;
+	int flags = 0;
+	if (name == nullptr || std::strncmp(name, "func_door", 9) != 0 ||
+		!DoorDatamapInt(door, "m_spawnflags", flags))
+		return false;
+	int locked = 0;
+	const bool isLocked = DoorDatamapInt(door, "m_bLocked", locked) && (locked & 0xff) != 0;
+	return EmpiresDoors::FuncDoorOpensOnTouch(flags, isLocked);
+}
+
 // Closed = resting in its start position (TS_AT_BOTTOM); start-open doors are skipped.
 bool DoorClosed(edict_t* door)
 {
@@ -599,8 +629,8 @@ edict_t* DoorAhead(CBot* bot, const Vector& target, Vector& aim)
 	const char* name = door != nullptr ? door->GetClassName() : nullptr;
 	if (name == nullptr || (strncmp(name, "func_door", 9) != 0 && strncmp(name, "prop_door", 9) != 0))
 		return nullptr;
-	// Use never opens it (as_escort gate 228: three uses, then stuck).
-	if (InputOnlyDoor(door))
+	// Use never opens input-only or touch-only doors (as_escort gate 228; emp_boohouse_b1 SF_DOOR_PTOUCH=1024).
+	if (!DoorOpensOnUse(door))
 		return nullptr;
 	// Only a door that stands across the way; an opened rotating door lies along it and
 	// another use would close it again (toggle).
@@ -1271,9 +1301,11 @@ void Frame()
 						edict_t* e = hit.m_pEnt != nullptr && servergameents != nullptr ?
 							servergameents->BaseEntityToEdict(hit.m_pEnt) : nullptr;
 						// A door still shut after we pressed use (as_escort BE gate 228 opens
-						// by a button after a timer): plan around it for a while.
+						// by a button after a timer): plan around it for a while. Unlocked
+						// touch-open doors (SF_DOOR_PTOUCH) open on contact and must not be sealed.
 						if (!hit.startsolid && hit.fraction < 1.0f && e != nullptr && e->GetClassName() != nullptr &&
-							std::strncmp(e->GetClassName(), "func_door", 9) == 0 && route.lastDoorUse > 0.0f)
+							std::strncmp(e->GetClassName(), "func_door", 9) == 0 && route.lastDoorUse > 0.0f &&
+							!DoorOpensOnTouch(e))
 						{
 							doorBlocked = true;
 							closedDoor = e;
@@ -1338,10 +1370,22 @@ void Frame()
 							std::strncmp(hitName, "emp_building", 12) != 0 &&
 							std::strncmp(hitName, "func_door", 9) != 0 && std::strncmp(hitName, "prop_door", 9) != 0)
 						{
-							doorBlocked = true;
-							closedDoor = e;
-							if (std::strcmp(hitName, "emp_eng_walls") == 0)
-								wallNormal = Vector(hit.plane.normal.x, hit.plane.normal.y, 0.0f);
+							float propTopAboveFeet = 1000.0f;
+							if (e != nullptr && e->GetCollideable() != nullptr &&
+								RCBotNavStuckBlock::IsPhysicsOrDynamicPropClass(hitName))
+							{
+								Vector pmins, pmaxs;
+								e->GetCollideable()->WorldSpaceSurroundingBounds(&pmins, &pmaxs);
+								propTopAboveFeet = pmaxs.z - here.z;
+							}
+							if (!RCBotNavStuckBlock::ShouldSkipPropBoxBlockOnLedgeClimb(
+								hitName, target.z - here.z, propTopAboveFeet))
+							{
+								doorBlocked = true;
+								closedDoor = e;
+								if (std::strcmp(hitName, "emp_eng_walls") == 0)
+									wallNormal = Vector(hit.plane.normal.x, hit.plane.normal.y, 0.0f);
+							}
 						}
 						RCBOT_DIAG("[RCBOT2] navmesh-stuck-trace lift=%.0f frac=%.2f start_solid=%d hit=%s index=%d end=(%.0f %.0f %.0f) normal=(%.2f %.2f %.2f)\n",
 							lift, hit.fraction, hit.startsolid ? 1 : 0,

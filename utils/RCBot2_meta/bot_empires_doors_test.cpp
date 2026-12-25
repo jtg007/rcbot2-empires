@@ -155,6 +155,78 @@ void TestUnbuiltBrushSupportPolicy()
 	Expect(!EmpiresDoors::UnbuiltBrushExitAllowed(false, 0.0f, -4378.0f),
 		"no exit allowed when there is no ground underneath");
 }
+
+void TestTriggerBrokenBreakablesAndDoorFlags()
+{
+	// emp_boohouse_b1: reveal_eyes_break (health=0, spawnflags=1) is broken by walk-through
+	// trigger_once volumes, whereas secret_fake_painting is only broken by a func_button,
+	// and disabled_break is behind a StartDisabled=1 trigger.
+	const char* ents =
+		"{\n"
+		"\"model\" \"*56\"\n"
+		"\"targetname\" \"reveal_eyes_break\"\n"
+		"\"spawnflags\" \"1\"\n"
+		"\"origin\" \"-128 1023 356.5\"\n"
+		"\"health\" \"0\"\n"
+		"\"classname\" \"func_breakable\"\n"
+		"}\n"
+		"{\n"
+		"\"model\" \"*68\"\n"
+		"\"StartDisabled\" \"0\"\n"
+		"\"spawnflags\" \"1\"\n"
+		"\"origin\" \"-128 624 144\"\n"
+		"\"classname\" \"trigger_once\"\n"
+		"\"OnTrigger\" \"reveal_eyes_break,Break,,0,-1\"\n"
+		"}\n"
+		"{\n"
+		"\"model\" \"*156\"\n"
+		"\"targetname\" \"secret_fake_painting\"\n"
+		"\"spawnflags\" \"1\"\n"
+		"\"origin\" \"431.5 2911.5 390\"\n"
+		"\"health\" \"0\"\n"
+		"\"classname\" \"func_breakable\"\n"
+		"}\n"
+		"{\n"
+		"\"model\" \"*189\"\n"
+		"\"origin\" \"1194.5 2840 155\"\n"
+		"\"classname\" \"func_button\"\n"
+		"\"OnPressed\" \"secret_fake_painting,Break,,0,-1\"\n"
+		"}\n"
+		"{\n"
+		"\"model\" \"*200\"\n"
+		"\"targetname\" \"disabled_break\"\n"
+		"\"classname\" \"func_breakable\"\n"
+		"}\n"
+		"{\n"
+		"\"StartDisabled\" \"1\"\n"
+		"\"classname\" \"trigger_multiple\"\n"
+		"\"OnTrigger\" \"disabled_break,Break,,0,-1\"\n"
+		"}\n";
+
+	const auto broken = EmpiresDoors::ParseTriggerBrokenBreakables(ents);
+	Expect(broken.size() == 1, "only enabled walk-trigger breakable is returned");
+	if (broken.size() == 1)
+	{
+		Expect(broken[0].targetName == "reveal_eyes_break", "reveal_eyes_break targetname matched");
+		Expect(broken[0].model == "*56", "reveal_eyes_break brush model parsed");
+		Expect(broken[0].hasOrigin && std::fabs(broken[0].origin[1] - 1023.0f) < 0.1f,
+			"reveal_eyes_break origin parsed");
+	}
+
+	// Touch-only doors (SF_DOOR_PTOUCH = 1024 without SF_DOOR_PUSE = 256) open on touch, not +use.
+	Expect(!EmpiresDoors::FuncDoorOpensOnUse(1024, false),
+		"SF_DOOR_PTOUCH-only func_door_rotating does not open on +use");
+	Expect(EmpiresDoors::FuncDoorOpensOnTouch(1024, false),
+		"SF_DOOR_PTOUCH-only func_door_rotating opens on touch");
+	Expect(!EmpiresDoors::FuncDoorOpensOnTouch(1024, true),
+		"locked SF_DOOR_PTOUCH door does not open on touch");
+	Expect(EmpiresDoors::FuncDoorOpensOnUse(256, false) &&
+		EmpiresDoors::FuncDoorOpensOnUse(288, false),
+		"SF_DOOR_PUSE (256 / 288) func_door opens on +use");
+	Expect(!EmpiresDoors::FuncDoorOpensOnUse(256, true) &&
+		!EmpiresDoors::FuncDoorOpensOnUse(256 | 32768, false),
+		"locked or SF_DOOR_IGNORE_USE func_door does not open on +use");
+}
 } // namespace
 
 int main()
@@ -164,6 +236,7 @@ int main()
 	TestMvalleyDuplicateButtonNames();
 	TestDirectionalClipAndBrushPolicies();
 	TestUnbuiltBrushSupportPolicy();
+	TestTriggerBrokenBreakablesAndDoorFlags();
 	if (g_failures > 0)
 	{
 		std::fprintf(stderr, "bot_empires_doors_test: %d failure(s)\n", g_failures);

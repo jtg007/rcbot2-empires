@@ -314,12 +314,107 @@ inline DirectedMainReachability ComputeDirectedMainReachability(
 }
 
 // TODO 5.16 (AP 6): Crouch-jump step-up rescue for unreachable high pockets (e.g. emp_dmz_b1
-// northflag rock: 31717 -> 18257 drop is 60.7 HU; Empires max crouch-jump is 68 HU).
+// northflag rock: 31717 -> 18257 drop is 60.7 HU; Empires max crouch-jump is 68 HU) AND sunken
+// low bases/pockets whose only exit into mainScc climbs 40..64 HU (e.g. emp_boohouse_b1 NF porch
+// -> house window sill +50..63 HU, where House->NF drop gave reachableFromMain=true, canReachMain=false).
 constexpr float kMaxCrouchJumpClimbHeight = 64.0f;
 
 inline bool IsCrouchJumpRescueStep(float dropDz)
 {
 	return dropDz > 40.0f && dropDz <= kMaxCrouchJumpClimbHeight;
+}
+
+inline bool ShouldAddCrouchJumpRescueClimb(const DirectedMainReachability& reach,
+	int lowIdx, int highIdx, float riseFromLow)
+{
+	if (!IsCrouchJumpRescueStep(riseFromLow))
+		return false;
+	if (lowIdx < 0 || highIdx < 0 || lowIdx == highIdx)
+		return false;
+	const std::size_t low = static_cast<std::size_t>(lowIdx);
+	const std::size_t high = static_cast<std::size_t>(highIdx);
+	if (low >= reach.reachableFromMain.size() || high >= reach.reachableFromMain.size() ||
+		low >= reach.canReachMain.size() || high >= reach.canReachMain.size())
+		return false;
+	// 1. High plateau unreachable from mainScc (mainScc reaches lowIdx, cannot yet reach highIdx).
+	if (reach.reachableFromMain[low] && !reach.reachableFromMain[high])
+		return true;
+	// 2. Low sunken pocket/base unable to climb back into mainScc (lowIdx cannot reach mainScc, highIdx can).
+	if (!reach.canReachMain[low] && reach.canReachMain[high])
+		return true;
+	return false;
+}
+
+// Cardinal gap test for bridging pre-generated .nav components separated by a trigger-broken
+// func_breakable doorway (e.g. emp_boohouse_b1 reveal_eyes_break 50-HU gap across y=975..1025).
+// outDir is 0=NORTH(-Y), 1=EAST(+X), 2=SOUTH(+Y), 3=WEST(-X) matching Source NavDirType.
+struct NavArea2DBox
+{
+	float nwX = 0.0f, nwY = 0.0f;
+	float seX = 0.0f, seY = 0.0f;
+};
+
+inline bool MatchCardinalBreakableGap(const NavArea2DBox& a, const NavArea2DBox& b,
+	float maxGapXY, float minSharedWidth, int& outDir, float& outMidX, float& outMidY)
+{
+	outDir = -1;
+	// NORTH (-Y): b lies north of a (b.seY <= a.nwY)
+	if (b.seY <= a.nwY + 1.0f)
+	{
+		const float gap = (std::max)(0.0f, a.nwY - b.seY);
+		const float loX = (std::max)(a.nwX, b.nwX);
+		const float hiX = (std::min)(a.seX, b.seX);
+		if (gap <= maxGapXY && (hiX - loX) >= minSharedWidth)
+		{
+			outDir = 0; // NORTH
+			outMidX = 0.5f * (loX + hiX);
+			outMidY = 0.5f * (a.nwY + b.seY);
+			return true;
+		}
+	}
+	// SOUTH (+Y): b lies south of a (a.seY <= b.nwY)
+	if (a.seY <= b.nwY + 1.0f)
+	{
+		const float gap = (std::max)(0.0f, b.nwY - a.seY);
+		const float loX = (std::max)(a.nwX, b.nwX);
+		const float hiX = (std::min)(a.seX, b.seX);
+		if (gap <= maxGapXY && (hiX - loX) >= minSharedWidth)
+		{
+			outDir = 2; // SOUTH
+			outMidX = 0.5f * (loX + hiX);
+			outMidY = 0.5f * (a.seY + b.nwY);
+			return true;
+		}
+	}
+	// EAST (+X): b lies east of a (a.seX <= b.nwX)
+	if (a.seX <= b.nwX + 1.0f)
+	{
+		const float gap = (std::max)(0.0f, b.nwX - a.seX);
+		const float loY = (std::max)(a.nwY, b.nwY);
+		const float hiY = (std::min)(a.seY, b.seY);
+		if (gap <= maxGapXY && (hiY - loY) >= minSharedWidth)
+		{
+			outDir = 1; // EAST
+			outMidX = 0.5f * (a.seX + b.nwX);
+			outMidY = 0.5f * (loY + hiY);
+			return true;
+		}
+	}
+	// WEST (-X): b lies west of a (b.seX <= a.nwX)
+	if (b.seX <= a.nwX + 1.0f)
+	{
+		const float gap = (std::max)(0.0f, a.nwX - b.seX);
+		const float loY = (std::max)(a.nwY, b.nwY);
+		const float hiY = (std::min)(a.seY, b.seY);
+		if (gap <= maxGapXY && (hiY - loY) >= minSharedWidth)
+		{
+			outDir = 3; // WEST
+			outMidX = 0.5f * (a.nwX + b.seX);
+			outMidY = 0.5f * (loY + hiY);
+			return true;
+		}
+	}
+	return false;
 }
 
 inline bool NeedsLedgeCrouchJump(float stepDz, float dist2D)

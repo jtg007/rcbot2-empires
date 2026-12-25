@@ -108,6 +108,45 @@ inline float ComputeWidePortalSpreadOffset(float lanePref, float portalHalfWidth
 		off = -usableHalf;
 	return off;
 }
+
+constexpr float kNarrowCorridorAreaWidthMaxHU = 40.0f;
+constexpr float kNarrowDoorwayMinOpeningHU = 31.0f;
+constexpr float kNarrowDoorwayMaxOpeningHU = 68.0f;
+constexpr float kNarrowDoorwayMaxRecenterShiftHU = 16.0f;
+
+// Given negative-side and positive-side brush wall coordinates measured perpendicular to a narrow
+// navmesh corridor strip (< 40 HU wide, where 25 HU grid snapping can offset a 1-cell area by up
+// to 12.5 HU from a 44-48 HU doorway's true center), writes the centered doorway coordinate and
+// returns true when both jambs are hit and span a narrow doorway/chokepoint [31, 68] HU within
+// +/-16 HU of areaCenter.
+inline bool TryCenterNarrowCorridorCoord(
+	float areaCenterCoord, float wallNegCoord, float wallPosCoord,
+	bool hitNeg, bool hitPos, float* outCenteredCoord)
+{
+	if (outCenteredCoord != nullptr)
+		*outCenteredCoord = areaCenterCoord;
+	if (!hitNeg || !hitPos)
+		return false;
+	const float opening = wallPosCoord - wallNegCoord;
+	if (opening < kNarrowDoorwayMinOpeningHU || opening > kNarrowDoorwayMaxOpeningHU)
+		return false;
+	const float centered = 0.5f * (wallNegCoord + wallPosCoord);
+	if (std::fabs(centered - areaCenterCoord) > kNarrowDoorwayMaxRecenterShiftHU)
+		return false;
+	if (outCenteredCoord != nullptr)
+		*outCenteredCoord = centered;
+	return true;
+}
+
+inline float ComputeCenteredNarrowCorridorCoord(
+	float areaCenterCoord, float wallNegCoord, float wallPosCoord,
+	bool hitNeg, bool hitPos)
+{
+	float centered = areaCenterCoord;
+	TryCenterNarrowCorridorCoord(
+		areaCenterCoord, wallNegCoord, wallPosCoord, hitNeg, hitPos, &centered);
+	return centered;
+}
 } // namespace RCBotNavSpread
 
 #endif // BOT_NAVMESH_SPREAD_H

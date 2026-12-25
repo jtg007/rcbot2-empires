@@ -6,6 +6,7 @@
 #include "bot_navmesh_api.h"
 #include "bot_navmesh_perf_logic.h"
 #include "bot_navmesh_stuck_block.h"
+#include "bot_empires_doors.h"
 #include "bot_empires_building_exit.h"
 #include "bot_empires_vehicle_clearance.h"
 #include "bot_empires_vehicle_context_steer.h"
@@ -153,22 +154,61 @@ void AppendPoint(RCBotNavMesh::Path &path, const Vector &point)
 }
 
 Vector InsetPortalPoint(const CNavArea *area, const Vector &portalPoint,
-	float maxInset)
+	float maxInset, NavDirType direction = NUM_DIRECTIONS,
+	bool preserveLateral = false)
 {
 	if (area == nullptr)
 		return portalPoint;
 
-	Vector towardCenter = area->GetCenter() - portalPoint;
+	// When crossing a JumpConnector-stitched gap (e.g. 50 HU across a window sill),
+	// portalPoint sits on the source area's edge outside `area`. Snap onto `area`'s
+	// entry edge first so the inset advances inside the destination floor rather
+	// than clamping back to 0 HU on the outer ledge lip.
+	Vector entry = portalPoint;
+	if (!area->Contains(entry))
+		area->GetClosestPointOnArea(portalPoint, &entry);
+	if (preserveLateral)
+	{
+		if (direction == EAST || direction == WEST)
+			entry.y = portalPoint.y;
+		else if (direction == NORTH || direction == SOUTH)
+			entry.x = portalPoint.x;
+	}
+
+	// Only step strictly perpendicular to the portal on verified two-sided narrow
+	// doorways (`preserveLateral == true`), where pulling toward a large asymmetric
+	// room's center would yank the exit point sideways into the doorframe jamb. On
+	// general corners and drops (`preserveLateral == false`), keep stepping toward
+	// `area->GetCenter()` so corner-clamped portal points pull inward clear of walls.
+	if (preserveLateral && direction < NUM_DIRECTIONS)
+	{
+		const float spanAlong = (direction == NORTH || direction == SOUTH)
+			? area->GetSizeY()
+			: area->GetSizeX();
+		if (spanAlong > 1.0f)
+		{
+			const float inset = (std::min)(maxInset, 0.5f * spanAlong);
+			Vector point = entry;
+			AddDirectionVector(&point, direction, inset);
+			point.z = area->GetZ(point);
+			return point;
+		}
+	}
+
+	Vector towardCenter = area->GetCenter() - entry;
 	towardCenter.z = 0.0f;
 	const float distance = towardCenter.Length2D();
 	if (distance <= 1.0f)
-		return portalPoint;
+	{
+		entry.z = area->GetZ(entry);
+		return entry;
+	}
 
 	// ComputeClosestPointInPortal deliberately returns a point on the shared
 	// edge. Move only one generation step into the destination area so a
 	// player hull does not have to turn while straddling that edge.
 	const float inset = (std::min)(maxInset, 0.5f * distance);
-	Vector point = portalPoint + towardCenter * (inset / distance);
+	Vector point = entry + towardCenter * (inset / distance);
 	point.z = area->GetZ(point);
 	if (area->Contains(point))
 		return point;
@@ -3348,10 +3388,174 @@ namespace
 bool WalkableEitherWay(CNavArea* a, CNavArea* b)
 {
 	const float up = a->ComputeAdjacentConnectionHeightChange(b);
-	if (up <= kMaxClimbHeight && up >= -kMaxDropHeight)
+	if (up <= RCBotNavPerf::kMaxCrouchJumpClimbHeight && up >= -kMaxDropHeight)
 		return true;
 	const float back = b->ComputeAdjacentConnectionHeightChange(a);
-	return back <= kMaxClimbHeight && back >= -kMaxDropHeight;
+	return back <= RCBotNavPerf::kMaxCrouchJumpClimbHeight && back >= -kMaxDropHeight;
+}
+
+// Heal pre-existing .nav files generated while a walk-trigger-broken func_breakable
+// (e.g. emp_boohouse_b1 reveal_eyes_break, health=0 + SF_BREAK_TRIGGER_ONLY) blocked sampling.
+int BridgeTriggerBrokenBreakableGaps()
+{
+	if (TheNavMesh == nullptr || engine == nullptr || gpGlobals == nullptr)
+		return 0;
+	const char* entitiesText = engine->GetMapEntitiesString();
+	if (entitiesText == nullptr || entitiesText[0] == '\0')
+		return 0;
+	const std::vector<EmpiresDoors::TriggerBrokenBreakable> specs =
+		EmpiresDoors::ParseTriggerBrokenBreakables(entitiesText);
+	if (specs.empty())
+		return 0;
+
+	static std::string s_cachedBoundsMap;
+	static std::vector<std::pair<Vector, Vector>> s_cachedBounds;
+	const char* curMap = STRING(gpGlobals->mapname);
+	if (curMap == nullptr)
+		curMap = "";
+	if (s_cachedBoundsMap != curMap)
+	{
+		s_cachedBoundsMap = curMap;
+		s_cachedBounds.clear();
+	}
+
+	for (int index = gpGlobals->maxClients + 1; index < gpGlobals->maxEntities; ++index)
+	{
+		edict_t* ent = engine->PEntityOfEntIndex(index);
+		if (ent == nullptr || ent->IsFree())
+			continue;
+		const char* cls = ent->GetClassName();
+		if (cls == nullptr || std::strncmp(cls, "func_breakable", 14) != 0)
+			continue;
+		ICollideable* col = ent->GetCollideable();
+		IServerEntity* se = ent->GetIServerEntity();
+		if (col == nullptr)
+			continue;
+		const char* model = se != nullptr ? se->GetModelName().ToCStr() : nullptr;
+		const Vector org = col->GetCollisionOrigin();
+		bool matched = false;
+		for (const EmpiresDoors::TriggerBrokenBreakable& b : specs)
+		{
+			if (model != nullptr && !b.model.empty() && b.model == model)
+			{
+				matched = true;
+				break;
+			}
+			if (b.hasOrigin &&
+				(org - Vector(b.origin[0], b.origin[1], b.origin[2])).LengthSqr() <= 4.0f)
+			{
+				matched = true;
+				break;
+			}
+		}
+		if (!matched)
+			continue;
+		Vector mins, maxs;
+		col->WorldSpaceSurroundingBounds(&mins, &maxs);
+		bool dup = false;
+		for (const auto& existing : s_cachedBounds)
+		{
+			if ((existing.first - mins).LengthSqr() <= 4.0f &&
+				(existing.second - maxs).LengthSqr() <= 4.0f)
+			{
+				dup = true;
+				break;
+			}
+		}
+		if (!dup)
+			s_cachedBounds.emplace_back(mins, maxs);
+	}
+	if (s_cachedBounds.empty())
+		return 0;
+
+	class SkipBreakableBridgeFilter : public CTraceFilter
+	{
+	public:
+		bool ShouldHitEntity(IHandleEntity* entity, int) override
+		{
+			if (entity == nullptr || servergameents == nullptr)
+				return true;
+			IServerUnknown* unknown = static_cast<IServerUnknown*>(entity);
+			CBaseEntity* base = unknown != nullptr ? unknown->GetBaseEntity() : nullptr;
+			edict_t* e = base != nullptr ? servergameents->BaseEntityToEdict(base) : nullptr;
+			const char* name = e != nullptr ? e->GetClassName() : nullptr;
+			if (name == nullptr)
+				return true;
+			return std::strncmp(name, "func_breakable", 14) != 0 &&
+				std::strncmp(name, "func_door", 9) != 0 &&
+				std::strncmp(name, "prop_door", 9) != 0 &&
+				std::strcmp(name, "func_illusionary") != 0;
+		}
+	} clearFilter;
+
+	int bridged = 0;
+	for (const auto& box : s_cachedBounds)
+	{
+		const Vector& bmins = box.first;
+		const Vector& bmaxs = box.second;
+		Extent query;
+		query.lo = Vector(bmins.x - 75.0f, bmins.y - 75.0f, bmins.z - 75.0f);
+		query.hi = Vector(bmaxs.x + 75.0f, bmaxs.y + 75.0f, bmaxs.z + 32.0f);
+		CUtlVector<CNavArea*> local;
+		TheNavMesh->CollectAreasOverlappingExtent(query, &local);
+		for (int i = 0; i < local.Count(); ++i)
+		{
+			CNavArea* a = local[i];
+			if (a == nullptr)
+				continue;
+			Extent ea;
+			a->GetExtent(&ea);
+			const RCBotNavPerf::NavArea2DBox boxA{ ea.lo.x, ea.lo.y, ea.hi.x, ea.hi.y };
+			for (int j = i + 1; j < local.Count(); ++j)
+			{
+				CNavArea* b = local[j];
+				if (b == nullptr)
+					continue;
+				Extent eb;
+				b->GetExtent(&eb);
+				const RCBotNavPerf::NavArea2DBox boxB{ eb.lo.x, eb.lo.y, eb.hi.x, eb.hi.y };
+				int dirInt = -1;
+				float midX = 0.0f, midY = 0.0f;
+				if (!RCBotNavPerf::MatchCardinalBreakableGap(boxA, boxB, 64.0f, 20.0f, dirInt, midX, midY))
+					continue;
+				if (midX < bmins.x - 32.0f || midX > bmaxs.x + 32.0f ||
+					midY < bmins.y - 32.0f || midY > bmaxs.y + 32.0f)
+					continue;
+				const NavDirType dir = static_cast<NavDirType>(dirInt);
+				const NavDirType oppDir = static_cast<NavDirType>((dirInt + 2) & 3);
+				if (a->IsConnected(b, dir) && b->IsConnected(a, oppDir))
+					continue;
+
+				Vector ptA, ptB;
+				a->GetClosestPointOnArea(Vector(midX, midY, ea.lo.z), &ptA);
+				b->GetClosestPointOnArea(Vector(midX, midY, eb.lo.z), &ptB);
+				ptA.z = a->GetZ(ptA);
+				ptB.z = b->GetZ(ptB);
+				const float dz = std::fabs(ptB.z - ptA.z);
+				if (dz > RCBotNavPerf::kMaxCrouchJumpClimbHeight)
+					continue;
+
+				if (enginetrace != nullptr)
+				{
+					const float sweepZ = (std::max)(ptA.z, ptB.z) + 2.0f;
+					Ray_t ray;
+					ray.Init(Vector(ptA.x, ptA.y, sweepZ), Vector(ptB.x, ptB.y, sweepZ),
+						Vector(-14.0f, -14.0f, 0.0f), Vector(14.0f, 14.0f, 54.0f));
+					trace_t tr;
+					enginetrace->TraceRay(ray, MASK_NPCSOLID_BRUSHONLY, &clearFilter, &tr);
+					if (tr.startsolid || tr.allsolid || tr.fraction < 1.0f)
+						continue;
+				}
+
+				a->ConnectTo(b, dir);
+				b->ConnectTo(a, oppDir);
+				++bridged;
+			}
+		}
+	}
+	if (bridged > 0)
+		RCBOT_DIAG("[RCBOT2] navmesh-breakable-bridge added=%d\n", bridged);
+	return bridged;
 }
 
 void EnsureNavComponents()
@@ -3361,6 +3565,8 @@ void EnsureNavComponents()
 	if (s_componentsValid && s_componentAreaCount == count)
 		return;
 	ResetNavComponents();
+
+	BridgeTriggerBrokenBreakableGaps();
 
 	std::unordered_map<unsigned, std::vector<unsigned>> links;
 	auto link = [&](CNavArea* a, CNavArea* b)
@@ -3495,43 +3701,57 @@ void EnsureNavComponents()
 		static_cast<int>(denseAreas.size()), dirAdj);
 
 	// TODO 5.16 (AP 6): Rescue unreachable high pockets (such as emp_dmz_b1 northflag rock,
-	// 31717 -> 18257 drop 60.7 HU) that have an outgoing drop <= 64 HU into the main graph
-	// by linking a reverse crouch-jump climb edge (Empires max crouch-jump is 68 HU).
+	// 31717 -> 18257 drop 60.7 HU) AND sunken low pockets/bases (such as emp_boohouse_b1 NF porch
+	// -> house window +50..63 HU) via crouch-jump climb edges (40..64 HU; Empires max is 68 HU).
 	s_crouchJumpRescueEdges.clear();
 	std::size_t rescuedEdges = 0;
-	for (std::size_t idx = 0; idx < denseAreas.size(); ++idx)
+	for (int pass = 0; pass < 4; ++pass)
 	{
-		if (idx < s_directedReach.reachableFromMain.size() && s_directedReach.reachableFromMain[idx])
-			continue;
-		CNavArea* highArea = denseAreas[idx];
-		for (int d = 0; d < NUM_DIRECTIONS; ++d)
+		std::size_t passAdded = 0;
+		auto tryRescuePair = [&](CNavArea* lowArea, int lowIdx, CNavArea* highArea, int highIdx,
+			NavDirType lowToHighDir, float riseFromLow)
 		{
-			const int n = highArea->GetAdjacentCount(static_cast<NavDirType>(d));
-			for (int k = 0; k < n; ++k)
+			if (!RCBotNavPerf::ShouldAddCrouchJumpRescueClimb(s_directedReach, lowIdx, highIdx, riseFromLow))
+				return;
+			if (!s_crouchJumpRescueEdges.insert({ lowArea->GetID(), highArea->GetID() }).second)
+				return;
+			lowArea->ConnectTo(highArea, lowToHighDir);
+			dirAdj[static_cast<std::size_t>(lowIdx)].push_back(highIdx);
+			++passAdded;
+			++rescuedEdges;
+		};
+
+		for (std::size_t idx = 0; idx < denseAreas.size(); ++idx)
+		{
+			CNavArea* area = denseAreas[idx];
+			for (int d = 0; d < NUM_DIRECTIONS; ++d)
 			{
-				CNavArea* lowArea = highArea->GetAdjacentArea(static_cast<NavDirType>(d), k);
-				if (lowArea == nullptr)
-					continue;
-				const auto lowIt = s_areaDenseIdx.find(lowArea->GetID());
-				if (lowIt == s_areaDenseIdx.end() ||
-					static_cast<std::size_t>(lowIt->second) >= s_directedReach.reachableFromMain.size() ||
-					!s_directedReach.reachableFromMain[lowIt->second])
-					continue;
-				const float riseFromLow = lowArea->ComputeAdjacentConnectionHeightChange(highArea);
-				if (!RCBotNavPerf::IsCrouchJumpRescueStep(riseFromLow))
-					continue;
+				const NavDirType dir = static_cast<NavDirType>(d);
 				const NavDirType oppDir = static_cast<NavDirType>((d + 2) & 3);
-				lowArea->ConnectTo(highArea, oppDir);
-				s_crouchJumpRescueEdges.insert({ lowArea->GetID(), highArea->GetID() });
-				dirAdj[lowIt->second].push_back(static_cast<int>(idx));
-				++rescuedEdges;
+				const int n = area->GetAdjacentCount(dir);
+				for (int k = 0; k < n; ++k)
+				{
+					CNavArea* other = area->GetAdjacentArea(dir, k);
+					if (other == nullptr)
+						continue;
+					const auto otherIt = s_areaDenseIdx.find(other->GetID());
+					if (otherIt == s_areaDenseIdx.end())
+						continue;
+					const float dh = area->ComputeAdjacentConnectionHeightChange(other);
+					if (dh > 0.0f)
+						tryRescuePair(area, static_cast<int>(idx), other, otherIt->second, dir, dh);
+					else if (dh < 0.0f)
+						tryRescuePair(other, otherIt->second, area, static_cast<int>(idx), oppDir, -dh);
+				}
 			}
 		}
+		if (passAdded == 0)
+			break;
+		s_directedReach = RCBotNavPerf::ComputeDirectedMainReachability(
+			static_cast<int>(denseAreas.size()), dirAdj);
 	}
 	if (rescuedEdges > 0)
 	{
-		s_directedReach = RCBotNavPerf::ComputeDirectedMainReachability(
-			static_cast<int>(denseAreas.size()), dirAdj);
 		RCBOT_DIAG("[RCBOT2] navmesh-crouch-jump-rescue added=%zu main_scc=%d\n",
 			rescuedEdges, s_directedReach.mainSccSize);
 	}
@@ -4362,10 +4582,83 @@ PathResult BuildPath(const Vector &from, const Vector &to, Path &path,
 		// After a drop the point must clear the ledge the bot walks off;
 		// otherwise it sits under the bot and can never be reached.
 		const bool drop = transition.z - next->GetZ(transition) > 24.0f;
+		bool narrowDoorwayCentered = false;
+		if (!drop && enginetrace != nullptr)
+		{
+			// Valve's 25 HU generation grid uses a 22.5 HU probe box, so a 44-48 HU brush
+			// doorway straddling a grid line produces a 1-cell (25 HU) NavArea offset up to
+			// 6-12 HU from the true doorway opening. Measure both physical jambs across the
+			// narrow strip and align the crossing coordinate with the actual opening center.
+			const bool moveAlongY = (direction == NORTH || direction == SOUTH);
+			const CNavArea *narrow = nullptr;
+			const float nextLat = moveAlongY ? next->GetSizeX() : next->GetSizeY();
+			const float curLat = moveAlongY ? current->GetSizeX() : current->GetSizeY();
+			if (nextLat < RCBotNavSpread::kNarrowCorridorAreaWidthMaxHU &&
+				nextLat <= curLat)
+			{
+				narrow = next;
+			}
+			else if (curLat < RCBotNavSpread::kNarrowCorridorAreaWidthMaxHU)
+			{
+				narrow = current;
+			}
+			if (narrow != nullptr)
+			{
+				const Vector nc = narrow->GetCenter();
+				const float nz = narrow->GetZ(nc);
+				const float spanAlong = moveAlongY ? narrow->GetSizeY() : narrow->GetSizeX();
+				const float halfAlong = (std::max)(2.0f, (std::min)(48.0f, 0.5f * spanAlong - 2.0f));
+				const Vector probeStart(nc.x, nc.y, nz);
+				CTraceFilterWorldOnly worldOnly;
+				trace_t trNeg, trPos;
+				Ray_t rayNeg, rayPos;
+				if (moveAlongY)
+				{
+					const Vector mins(-2.0f, -halfAlong, StepHeight + 1.0f);
+					const Vector maxs(2.0f, halfAlong, 68.0f);
+					rayNeg.Init(probeStart, Vector(nc.x - 36.0f, nc.y, nz), mins, maxs);
+					rayPos.Init(probeStart, Vector(nc.x + 36.0f, nc.y, nz), mins, maxs);
+					enginetrace->TraceRay(rayNeg, MASK_PLAYERSOLID_BRUSHONLY, &worldOnly, &trNeg);
+					enginetrace->TraceRay(rayPos, MASK_PLAYERSOLID_BRUSHONLY, &worldOnly, &trPos);
+					if (!trNeg.startsolid && !trPos.startsolid)
+					{
+						float centered = nc.x;
+						if (RCBotNavSpread::TryCenterNarrowCorridorCoord(
+							nc.x, trNeg.endpos.x - 2.0f, trPos.endpos.x + 2.0f,
+							trNeg.fraction < 1.0f, trPos.fraction < 1.0f, &centered))
+						{
+							transition.x = centered;
+							narrowDoorwayCentered = true;
+						}
+					}
+				}
+				else
+				{
+					const Vector mins(-halfAlong, -2.0f, StepHeight + 1.0f);
+					const Vector maxs(halfAlong, 2.0f, 68.0f);
+					rayNeg.Init(probeStart, Vector(nc.x, nc.y - 36.0f, nz), mins, maxs);
+					rayPos.Init(probeStart, Vector(nc.x, nc.y + 36.0f, nz), mins, maxs);
+					enginetrace->TraceRay(rayNeg, MASK_PLAYERSOLID_BRUSHONLY, &worldOnly, &trNeg);
+					enginetrace->TraceRay(rayPos, MASK_PLAYERSOLID_BRUSHONLY, &worldOnly, &trPos);
+					if (!trNeg.startsolid && !trPos.startsolid)
+					{
+						float centered = nc.y;
+						if (RCBotNavSpread::TryCenterNarrowCorridorCoord(
+							nc.y, trNeg.endpos.y - 2.0f, trPos.endpos.y + 2.0f,
+							trNeg.fraction < 1.0f, trPos.fraction < 1.0f, &centered))
+						{
+							transition.y = centered;
+							narrowDoorwayCentered = true;
+						}
+					}
+				}
+			}
+		}
 		// Playtest 10.12.: Spread infantry across wide portals (halfWidth >= 72 HU, >= 48 HU
 		// safety margin from edges, never on drops/doorways/ladders) so squads fan out naturally
 		// instead of clamping every bot to the exact same 18-HU corner rail.
-		if (spreadCtx.active && !drop && i > 0 && i + 2 < areaPath.size())
+		if (spreadCtx.active && !drop && !narrowDoorwayCentered &&
+			i > 0 && i + 2 < areaPath.size())
 		{
 			Vector portalCenter = vec3_origin;
 			float portalHalfWidth = 0.0f;
@@ -4392,7 +4685,8 @@ PathResult BuildPath(const Vector &from, const Vector &to, Path &path,
 				}
 			}
 		}
-		transition = InsetPortalPoint(next, transition, drop ? 56.0f : 18.0f);
+		transition = InsetPortalPoint(
+			next, transition, drop ? 56.0f : 18.0f, direction, narrowDoorwayCentered);
 		AppendPoint(path, transition);
 		previous = transition;
 	}

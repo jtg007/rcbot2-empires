@@ -757,6 +757,13 @@ int main()
 			ShouldUseBehindBoxBlockForObstacle("prop_door_rotating") &&
 			ShouldUseBehindBoxBlockForObstacle("emp_vehicle"),
 			"PB-2B-4 real doors/gates and vehicles preserve BlockEdgesBehindBox behavior");
+		Expect(!ShouldUseBehindBoxBlockForObstacle("prop_physics_override") &&
+			!ShouldUseBehindBoxBlockForObstacle("prop_dynamic"),
+			"PB-2B-5 physics/dynamic furniture props skip BlockEdgesBehindBox so room chairs/benches do not seal doorways");
+		Expect(ShouldSkipPropBoxBlockOnLedgeClimb("prop_physics_override", 50.0f, 22.0f) &&
+			!ShouldSkipPropBoxBlockOnLedgeClimb("prop_physics_override", 0.0f, 22.0f) &&
+			!ShouldSkipPropBoxBlockOnLedgeClimb("prop_physics_override", 50.0f, 95.0f),
+			"PB-2B-6 low stepping props on crouch-jump climbs are not 60s box-blocked, flat/tall props unchanged");
 	}
 
 	if (g_failures != 0)

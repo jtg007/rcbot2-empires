@@ -192,13 +192,31 @@ inline bool IsEngineerWallClass(const char* name)
 	return name != nullptr && std::strncmp(name, "emp_eng_wall", 12) == 0;
 }
 
+inline bool IsPhysicsOrDynamicPropClass(const char* name)
+{
+	return name != nullptr &&
+		(std::strncmp(name, "prop_physics", 12) == 0 ||
+		 std::strncmp(name, "prop_dynamic", 12) == 0);
+}
+
 // BlockEdgesBehindBox was built for wide func_door/prop_door gates spanning half of a giant nav
-// area (as_escort gate 228). On clustered engineer walls around a refinery (emp_eng_walls),
-// blocking all portals "behind" the wall AABB from a bot standing 8 HU outside seals adjacent
-// walkways and traps teammates inside the wall U-shape.
+// area (as_escort gate 228). On clustered engineer walls around a refinery (emp_eng_walls) or
+// indoor furniture props (emp_boohouse_b1 tables, chairs, benches), blocking all portals "behind"
+// the obstacle AABB seals adjacent walkways and doorways.
 inline bool ShouldUseBehindBoxBlockForObstacle(const char* className)
 {
-	return !IsEngineerWallClass(className);
+	return !IsEngineerWallClass(className) && !IsPhysicsOrDynamicPropClass(className);
+}
+
+// A low immovable stepping prop (e.g. emp_boohouse_b1 pi_bench.mdl in front of a +63 HU window sill)
+// hit at foot level while climbing to an elevated waypoint is part of the jump-up traversal, not a
+// closed door barrier; box-blocking it seals the jump-up bridge link for 60 s.
+inline bool ShouldSkipPropBoxBlockOnLedgeClimb(const char* hitClassName, float targetRiseDz,
+	float propTopAboveFeet)
+{
+	return IsPhysicsOrDynamicPropClass(hitClassName) &&
+		targetRiseDz > kWallStepMaxHeight &&
+		propTopAboveFeet <= kWallCrouchJumpMaxHeight;
 }
 
 inline WallObstacleClass ClassifyWallHeight(float wallTopAboveFeet)

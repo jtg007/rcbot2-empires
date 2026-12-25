@@ -523,41 +523,48 @@ private:
 		NavDirType direction;
 	};
 
-	void TryToConnect( CNavArea *jumpArea, const NavConnectVector *source, const NavConnectVector *dest, NavDirType outgoingDir )
+	void TryToConnect( CNavArea *jumpArea, const NavConnectVector *source, const NavConnectVector *dest, NavDirType outgoingDir, CNavArea *expectedNext = NULL, int depth = 0 )
 	{
+		if ( expectedNext == NULL )
+		{
+			expectedNext = jumpArea;
+		}
+
 		FOR_EACH_VEC( (*source), sourceIt )
 		{
 			CNavArea *sourceArea = const_cast< CNavArea * >( (*source)[ sourceIt ].area );
-			if ( !sourceArea->IsConnected( jumpArea, outgoingDir ) )
+			if ( !sourceArea->IsConnected( expectedNext, outgoingDir ) )
 			{
 				continue;
 			}
 
 			if ( sourceArea->HasAttributes( NAV_MESH_JUMP ) )
 			{
-				NavDirType incomingDir = OppositeDirection( outgoingDir );
-				const NavConnectVector *in1 = sourceArea->GetIncomingConnections( incomingDir );
-				const NavConnectVector *in2 = sourceArea->GetAdjacentAreas( incomingDir );
+				if ( depth < 1 )
+				{
+					NavDirType incomingDir = OppositeDirection( outgoingDir );
+					const NavConnectVector *in1 = sourceArea->GetIncomingConnections( incomingDir );
+					const NavConnectVector *in2 = sourceArea->GetAdjacentAreas( incomingDir );
 
-				TryToConnect( jumpArea, in1, dest, outgoingDir );
-				TryToConnect( jumpArea, in2, dest, outgoingDir );
+					TryToConnect( jumpArea, in1, dest, outgoingDir, sourceArea, depth + 1 );
+					TryToConnect( jumpArea, in2, dest, outgoingDir, sourceArea, depth + 1 );
+				}
 
 				continue;
 			}
 
-			TryToConnect( jumpArea, sourceArea, dest, outgoingDir );
+			TryToConnect( jumpArea, sourceArea, dest, outgoingDir, depth );
 		}
 	}
 
-	void TryToConnect( CNavArea *jumpArea, CNavArea *sourceArea, const NavConnectVector *dest, NavDirType outgoingDir )
+	void TryToConnect( CNavArea *jumpArea, CNavArea *sourceArea, const NavConnectVector *dest, NavDirType outgoingDir, int depth = 0 )
 	{
 		FOR_EACH_VEC( (*dest), destIt )
 		{
 			CNavArea *destArea = const_cast< CNavArea * >( (*dest)[ destIt ].area );
 			if ( destArea->HasAttributes( NAV_MESH_JUMP ) )
 			{
-				// Don't connect areas across 2 jump areas.  This means we'll have some missing links due to sampling errors.
-				// This is preferable to generating incorrect links across multiple jump areas, which is far more common.
+				// Multi-jump chains are traversed via the source-side recursion above (up to 2 consecutive jump areas).
 				continue;
 			}
 
@@ -582,6 +589,13 @@ private:
 
 				// No jumping up from stairs.
 				if ( sourceArea->HasAttributes( NAV_MESH_STAIRS ) && sourcePos.z + StepHeight < destPos.z )
+				{
+					continue;
+				}
+
+				// Across 2 consecutive jump areas, enforce that the combined vertical delta remains
+				// traversable by a single player crouch-jump up or safe drop down.
+				if ( depth > 0 && ( destPos.z - sourcePos.z > JumpCrouchHeight || sourcePos.z - destPos.z > DeathDrop ) )
 				{
 					continue;
 				}

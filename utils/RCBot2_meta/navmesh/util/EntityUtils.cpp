@@ -7,12 +7,59 @@
 #include "EntityUtils.h"
 
 #include "BasePlayer.h"
+#include "../../bot_empires_doors.h"
 #include <eiface.h>
 #include <iplayerinfo.h>
 #include <worldsize.h>
 
 extern IVEngineServer *engine;
 extern CGlobalVars *gpGlobals;
+
+namespace
+{
+bool IsTriggerBrokenBreakableEntity(edict_t* entity)
+{
+	if (entity == nullptr || entity->IsFree() || engine == nullptr)
+		return false;
+	const char* entitiesText = engine->GetMapEntitiesString();
+	if (entitiesText == nullptr || entitiesText[0] == '\0')
+		return false;
+
+	static std::string s_cachedMap;
+	static const char* s_cachedPtr = nullptr;
+	static std::vector<EmpiresDoors::TriggerBrokenBreakable> s_cached;
+	const char* curMap = (gpGlobals != nullptr) ? gpGlobals->mapname.ToCStr() : "";
+	if (curMap == nullptr)
+		curMap = "";
+	if (s_cachedPtr != entitiesText || s_cachedMap != curMap)
+	{
+		s_cachedMap = curMap;
+		s_cachedPtr = entitiesText;
+		s_cached = EmpiresDoors::ParseTriggerBrokenBreakables(entitiesText);
+	}
+	if (s_cached.empty())
+		return false;
+
+	IServerEntity* se = entity->GetIServerEntity();
+	const char* model = se != nullptr ? se->GetModelName().ToCStr() : nullptr;
+	ICollideable* col = entity->GetCollideable();
+	for (const EmpiresDoors::TriggerBrokenBreakable& b : s_cached)
+	{
+		if (model != nullptr && !b.model.empty() && b.model == model)
+			return true;
+		if (col != nullptr && b.hasOrigin)
+		{
+			const Vector org = col->GetCollisionOrigin();
+			const float dx = org.x - b.origin[0];
+			const float dy = org.y - b.origin[1];
+			const float dz = org.z - b.origin[2];
+			if (dx * dx + dy * dy + dz * dz <= 4.0f)
+				return true;
+		}
+	}
+	return false;
+}
+}
 
 template<typename Func>
 void forAllEntities(const Func& func,
@@ -134,7 +181,9 @@ bool IsEntityWalkable(edict_t *entity, unsigned int flags) {
 			return false;
 
 		const int* health = BaseEntity(entity).getHealth();
-		return health != nullptr && *health > 0;
+		if (health != nullptr && *health > 0)
+			return true;
+		return IsTriggerBrokenBreakableEntity(entity);
 	}
 
 	return FClassnameIs( entity, "func_playerinfected_clip" )

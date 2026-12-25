@@ -132,6 +132,25 @@ void TestDirectedMainReachability()
 	assert(RCBotNavPerf::NeedsLedgeCrouchJump(52.0f, 60.0f));
 	assert(!RCBotNavPerf::NeedsLedgeCrouchJump(28.0f, 60.0f));
 	assert(!RCBotNavPerf::NeedsLedgeCrouchJump(52.0f, 120.0f));
+
+	// Both high plateaus (1 -> 4, +60.7 HU) AND sunken low bases (5 -> 2, +50.0 HU, e.g. emp_boohouse_b1 NF porch)
+	// qualify for crouch-jump rescue climbs, while already-mutual mainScc pairs (0 -> 1) do not.
+	assert(RCBotNavPerf::ShouldAddCrouchJumpRescueClimb(r, 1, 4, 60.7f));
+	assert(RCBotNavPerf::ShouldAddCrouchJumpRescueClimb(r, 5, 2, 50.0f));
+	assert(!RCBotNavPerf::ShouldAddCrouchJumpRescueClimb(r, 0, 1, 50.0f));
+	assert(!RCBotNavPerf::ShouldAddCrouchJumpRescueClimb(r, 5, 2, 70.0f));
+
+	// Cardinal gap matching across a trigger-broken breakable doorway (emp_boohouse_b1 area 1964 -> area 54).
+	const RCBotNavPerf::NavArea2DBox porch{ -200.0f, 950.0f, -125.0f, 975.0f };
+	const RCBotNavPerf::NavArea2DBox house{ -175.0f, 1025.0f, -75.0f, 1150.0f };
+	int dir = -1;
+	float mx = 0.0f, my = 0.0f;
+	assert(RCBotNavPerf::MatchCardinalBreakableGap(porch, house, 64.0f, 20.0f, dir, mx, my));
+	assert(dir == 2 && std::fabs(mx - (-150.0f)) < 0.1f && std::fabs(my - 1000.0f) < 0.1f);
+	assert(RCBotNavPerf::MatchCardinalBreakableGap(house, porch, 64.0f, 20.0f, dir, mx, my));
+	assert(dir == 0);
+	const RCBotNavPerf::NavArea2DBox farAway{ -175.0f, 1060.0f, -75.0f, 1150.0f }; // 85 HU gap > 64
+	assert(!RCBotNavPerf::MatchCardinalBreakableGap(porch, farAway, 64.0f, 20.0f, dir, mx, my));
 }
 
 void TestLocalVisitedPointerSetAndGridEquivalence()

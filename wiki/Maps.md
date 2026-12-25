@@ -21,6 +21,7 @@ All 22 multiplayer maps in the test inventory have a generated navmesh (`empires
 | `con_district402`, `con_glycencity` | yes | Conquest smoke runs passed with 0 crashes (`20261122-130618`, `20261122-130917`). District changed maps after NF ticket depletion (`20261124-160100`). Sudden death remains open. |
 | `con_eastborough`, `emp_arid`, `emp_bush`, `emp_canyon`, `emp_chain`, `emp_duststorm`, `emp_isle`, `emp_midbridge`, `emp_money` | generated 22.11. | Started cleanly without crash/plan flood; not otherwise evaluated. |
 | `as_escort` | yes | PASS `20261122-130632`; all three doors including the `func_movelinear` pillar tunnel verified (`20261124-181431`). |
+| `emp_boohouse_b1` | yes (603 areas, 1 component) | Commanderless indoor infantry flag map: walk-trigger `func_breakable` (`reveal_eyes_break`), 2-area porch-window crouch-jump (`+50..63 HU`), 13 `SF_DOOR_PTOUCH` rotating doors, and `46 HU` interior doorways verified in a 10-bot 1× match (`20261225-171011`: `stuck_share=0.0%`, `63` kills, `0` door blocks). Pre-existing 2-component `.nav` files are also auto-bridged at map load. |
 | Training maps (`emp_tutorial_*`, `emp_vehicletraining_*`, `mm_crossroads`) | no `.nav` | Smoke-tested crash-free without a `.nav` file (`20261207-153157`/`153248`). |
 | `tg_*` generated test maps | - | Exported test maps (for example `tg_nfcv1_20261116`); NF CV entry failure was fixed in the map export by raising the vehicle origin. |
 
@@ -38,7 +39,7 @@ All 22 multiplayer maps in the test inventory have a generated navmesh (`empires
 - On the test server: `scripts/dev_navgen.sh <map>` (2 bots as seeds, ends when the file is saved, `-nowatchdog` because `CreateNavAreasFromNodes` runs in one
   frame and exceeds the watchdog on big maps; copy the map's own files first, as listed in `maps/<map>.res`). `DEV_NAVGEN_PRE="cmd;cmd"` runs commands first.
 - Generator specifics (`navmesh/nav_mesh/nav_generate.cpp`): floods from players, or without `info_player_*` from commanders/barracks/resource/cap points; seeds above every `emp_cap_point` (boat decks);
-  water-bottom ladders search 400 HU and are not dropped as "dangling"; doors and sliding gates (`func_door*`, `prop_door*`, `func_movelinear`) count as passable (routing blocks them while shut, `navmesh-gate`).
+  water-bottom ladders search 400 HU and are not dropped as "dangling"; doors, sliding gates (`func_door*`, `prop_door*`, `func_movelinear`), and walk-trigger `health=0` `func_breakable*` brushes broken by enabled `trigger_once`/`trigger_multiple` volumes count as passable (routing blocks closed doors while shut, `navmesh-gate`), and `JumpConnector` stitches up to two consecutive `NAV_MESH_JUMP` areas within `JumpCrouchHeight`.
   Improving unreachable areas and jump/climb edges is open (5.21).
 - Map sweep: `scripts/dev_maps.sh [out] ["map:min:timescale ..."]` (default list: streetsoffire 1x, crossroads, cyclopean, palmbay, coast at timescale 2).
 

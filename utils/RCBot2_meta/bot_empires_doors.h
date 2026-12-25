@@ -23,11 +23,22 @@ struct MapEntity
 {
 	std::string classname;
 	std::string targetname;
+	std::string model;
 	std::string filterteam;
 	std::string negated;
+	std::string startDisabled;
+	int spawnFlags = 0;
 	bool hasOrigin = false;
 	float origin[3] = {0.0f, 0.0f, 0.0f};
 	std::vector<std::pair<std::string, MapOutput>> outputs;
+};
+
+struct TriggerBrokenBreakable
+{
+	std::string targetName;
+	std::string model;
+	bool hasOrigin = false;
+	float origin[3] = {0.0f, 0.0f, 0.0f};
 };
 
 struct DoorButtonLink
@@ -72,6 +83,23 @@ inline bool ParseOriginString(const std::string& value, float out[3])
 	return true;
 }
 
+inline bool EqualsIgnoreCaseAscii(const std::string& a, const char* b)
+{
+	if (b == nullptr)
+		return false;
+	std::size_t i = 0;
+	for (; i < a.size() && b[i] != '\0'; ++i)
+	{
+		const unsigned char ca = static_cast<unsigned char>(a[i]);
+		const unsigned char cb = static_cast<unsigned char>(b[i]);
+		const int la = (ca >= 'A' && ca <= 'Z') ? (ca + ('a' - 'A')) : ca;
+		const int lb = (cb >= 'A' && cb <= 'Z') ? (cb + ('a' - 'A')) : cb;
+		if (la != lb)
+			return false;
+	}
+	return i == a.size() && b[i] == '\0';
+}
+
 inline std::vector<MapEntity> ParseMapEntities(const char* text)
 {
 	std::vector<MapEntity> entities;
@@ -94,17 +122,25 @@ inline std::vector<MapEntity> ParseMapEntities(const char* text)
 			{
 				const std::string& key = tokens[i];
 				const std::string& value = tokens[i + 1];
-				if (key == "classname")
+				if (EqualsIgnoreCaseAscii(key, "classname"))
 					current.classname = value;
-				else if (key == "targetname")
+				else if (EqualsIgnoreCaseAscii(key, "targetname"))
 					current.targetname = value;
-				else if (key == "filterteam")
+				else if (EqualsIgnoreCaseAscii(key, "model"))
+					current.model = value;
+				else if (EqualsIgnoreCaseAscii(key, "filterteam"))
 					current.filterteam = value;
-				else if (key == "Negated")
+				else if (EqualsIgnoreCaseAscii(key, "Negated"))
 					current.negated = value;
-				else if (key == "origin")
+				else if (EqualsIgnoreCaseAscii(key, "StartDisabled"))
+					current.startDisabled = value;
+				else if (EqualsIgnoreCaseAscii(key, "spawnflags"))
+					current.spawnFlags = std::atoi(value.c_str());
+				else if (EqualsIgnoreCaseAscii(key, "origin"))
 					current.hasOrigin = ParseOriginString(value, current.origin);
-				else if (key.size() > 2 && key[0] == 'O' && key[1] == 'n')
+				else if (key.size() > 2 &&
+					(key[0] == 'O' || key[0] == 'o') &&
+					(key[1] == 'n' || key[1] == 'N'))
 					current.outputs.emplace_back(key, ParseOutput(value));
 			}
 			entities.push_back(current);
@@ -120,6 +156,89 @@ inline std::vector<MapEntity> ParseMapEntities(const char* text)
 		}
 	}
 	return entities;
+}
+
+// Source Engine CBaseDoor spawnflags (hl2sdk doors.h, verified in server_srv.so CBaseDoor::Use @ 0x5f74c0).
+constexpr int kDoorSpawnFlagStartOpen = 1;
+constexpr int kDoorSpawnFlagUseOpens = 256;      // SF_DOOR_PUSE
+constexpr int kDoorSpawnFlagTouchOpens = 1024;   // SF_DOOR_PTOUCH
+constexpr int kDoorSpawnFlagIgnoreUse = 32768;   // SF_DOOR_IGNORE_USE
+
+inline bool FuncDoorOpensOnUse(int spawnFlags, bool locked)
+{
+	return !locked &&
+		(spawnFlags & kDoorSpawnFlagUseOpens) != 0 &&
+		(spawnFlags & kDoorSpawnFlagIgnoreUse) == 0;
+}
+
+inline bool FuncDoorOpensOnTouch(int spawnFlags, bool locked)
+{
+	return !locked && (spawnFlags & kDoorSpawnFlagTouchOpens) != 0;
+}
+
+inline bool IsWalkTriggerBreakOutputKey(const std::string& key)
+{
+	return EqualsIgnoreCaseAscii(key, "OnTrigger") ||
+		EqualsIgnoreCaseAscii(key, "OnStartTouch") ||
+		EqualsIgnoreCaseAscii(key, "OnStartTouchAll") ||
+		EqualsIgnoreCaseAscii(key, "OnTouching") ||
+		EqualsIgnoreCaseAscii(key, "OnEndTouch");
+}
+
+inline bool BreaksBrushInput(const std::string& input)
+{
+	return EqualsIgnoreCaseAscii(input, "Break") ||
+		EqualsIgnoreCaseAscii(input, "InputBreak") ||
+		EqualsIgnoreCaseAscii(input, "Kill");
+}
+
+// Collect func_breakable / func_breakable_surf brushes (including health=0 / SF_BREAK_TRIGGER_ONLY)
+// that are shattered automatically when a player walks through an enabled trigger_once / trigger_multiple
+// (e.g. emp_boohouse_b1 reveal_eyes_break across the main NF -> house entrance), while excluding
+// secret breakables triggered only by func_button or disabled triggers (e.g. secret_fake_painting).
+inline std::vector<TriggerBrokenBreakable> ParseTriggerBrokenBreakables(const char* entitiesText)
+{
+	std::vector<TriggerBrokenBreakable> result;
+	const std::vector<MapEntity> entities = ParseMapEntities(entitiesText);
+	std::vector<std::string> brokenNames;
+	for (const MapEntity& ent : entities)
+	{
+		if (!EqualsIgnoreCaseAscii(ent.classname, "trigger_once") &&
+			!EqualsIgnoreCaseAscii(ent.classname, "trigger_multiple"))
+			continue;
+		if (!ent.startDisabled.empty() && std::atoi(ent.startDisabled.c_str()) != 0)
+			continue;
+		for (const auto& out : ent.outputs)
+		{
+			if (!IsWalkTriggerBreakOutputKey(out.first) || !BreaksBrushInput(out.second.input) ||
+				out.second.target.empty())
+				continue;
+			if (std::find(brokenNames.begin(), brokenNames.end(), out.second.target) == brokenNames.end())
+				brokenNames.push_back(out.second.target);
+		}
+	}
+	if (brokenNames.empty())
+		return result;
+
+	for (const MapEntity& ent : entities)
+	{
+		if (!EqualsIgnoreCaseAscii(ent.classname, "func_breakable") &&
+			!EqualsIgnoreCaseAscii(ent.classname, "func_breakable_surf"))
+			continue;
+		if (ent.targetname.empty())
+			continue;
+		if (std::find(brokenNames.begin(), brokenNames.end(), ent.targetname) == brokenNames.end())
+			continue;
+		TriggerBrokenBreakable entry;
+		entry.targetName = ent.targetname;
+		entry.model = ent.model;
+		entry.hasOrigin = ent.hasOrigin;
+		entry.origin[0] = ent.origin[0];
+		entry.origin[1] = ent.origin[1];
+		entry.origin[2] = ent.origin[2];
+		result.push_back(entry);
+	}
+	return result;
 }
 
 inline bool OpensDoorInput(const std::string& input)
