@@ -373,8 +373,79 @@ inline void BlendedPitchLimits(float localYawDeg, float minFront, float maxFront
 	outMax = maxFront + t * (maxRear - maxFront);
 }
 
+// Long-range duels. Up to kArmourCloseFightRange the driver fights the enemy vehicle (closes in, weaves).
+// Farther away only the turret engages while the driver keeps his route, and near infantry stays first.
+// A vehicle that hits us from afar with its turret on us is shot back at up to kReturnFireRange.
+constexpr float kArmourCloseFightRange = 3500.0f;
+constexpr float kArmourFireRange = 4200.0f;
+constexpr float kLongShotRange = 5500.0f;
+constexpr float kReturnFireRange = 8000.0f;
+constexpr float kLongShotRangeSlack = 300.0f;      // target may drift out a little between two picks
+constexpr float kRecentHitSeconds = 1.5f;
+constexpr float kReturnFireSeconds = 8.0f;
+constexpr float kReturnFireCloseInSeconds = 6.0f;
+constexpr float kShooterAimToleranceDeg = 10.0f;   // his lead on a moving target at 6000 HU is up to 7 deg
+constexpr int kLongShotMinHeavyRounds = 12;        // below that keep the shells for the close fight
+
+struct ReturnFireState
+{
+	int shooter = -1;
+	float until = -1.0f;
+	float closeUntil = -1.0f;
+	float hitLogAt = -1.0f;
+	float shotLogAt = -1.0f;
+	bool longShot = false; // the current target is engaged from afar, the driver keeps his way
+
+	bool Active(int entity, float now) const { return entity > 0 && entity == shooter && now < until; }
+	void NoteShooter(int entity, float now)
+	{
+		shooter = entity;
+		until = now + kReturnFireSeconds;
+	}
+};
+
+inline bool WasHitRecently(float now, float lastDamageAt)
+{
+	return lastDamageAt > 0.0f && now >= lastDamageAt && now - lastDamageAt < kRecentHitSeconds;
+}
+
+// Which visible enemy vehicle shot at us? The one whose gun points at us best; lower wins, < 0 = not him.
+inline float ShooterScore(float distance, float gunYawErrorDeg)
+{
+	if (distance >= kReturnFireRange || !(gunYawErrorDeg <= kShooterAimToleranceDeg))
+		return -1.0f;
+	return gunYawErrorDeg * 300.0f + distance * 0.25f;
+}
+
+inline float ArmourFireLimit(bool longShot, bool returnFire)
+{
+	if (!longShot)
+		return kArmourFireRange;
+	return (returnFire ? kReturnFireRange : kLongShotRange) + kLongShotRangeSlack;
+}
+
+// A shell needs 1.1 s for 3500 and 2.4 s for 8000 HU: do not waste it on a target that is long gone by then.
+inline bool LongShotWorthwhile(float flightTime, float targetSpeed, bool returnFire)
+{
+	return flightTime * targetSpeed <= (returnFire ? 700.0f : 350.0f);
+}
+
+inline float LongShotToleranceDeg(float range)
+{
+	if (!(range > 0.0f))
+		return 2.0f;
+	return (std::max)(1.5f, std::atan2(150.0f, range) * (180.0f / 3.14159265f));
+}
+
+// Shot at from afar while standing around without a job: drive at the shooter instead of taking the hits.
+inline bool ShouldCloseInOnShooter(bool returnFire, bool hasWayToGo, bool holdingFlag)
+{
+	return returnFire && !hasWayToGo && !holdingFlag;
+}
+
 struct TurretAlignInput
 {
+	bool longShot = false;       // strict yaw window, no blind fallback fire
 	bool alignCheckEnabled = true;
 	bool hasRotatableTurret = true;
 	float turretYawDeg = 0.0f;   // turret models face local +X (runs 121856/121916)
@@ -404,6 +475,11 @@ inline TurretAlignResult TurretAlignedToFire(const TurretAlignInput& in)
 	}
 	if (in.aimedForSeconds <= kMinAimSettle)
 		return out;
+	if (in.longShot)
+	{
+		out.canFire = out.yawErrorDeg <= LongShotToleranceDeg(in.targetRange);
+		return out;
+	}
 	const float tolerance = in.infantryTarget ? MgAlignToleranceDeg(in.targetRange) : kCannonAlignToleranceDeg;
 	if (out.yawErrorDeg <= tolerance)
 	{
@@ -1011,9 +1087,9 @@ inline void VehicleInfantryScanLimits(bool hasAnyMg, bool allowCannonInf,
 // TODO 69: Classify an active heavy-weapon reload (clip=0, reserve>0 -> heavyLeft=true) as
 // "reloading" instead of logging a false "no-armour-weapon" audit FAIL.
 inline int SelectArmourWeaponButton(int activeArmourMask, bool heavyLeft, float distance,
-	const char*& outWhy)
+	const char*& outWhy, float maxRange = kArmourFireRange)
 {
-	if (distance >= 4200.0f)
+	if (distance >= maxRange)
 	{
 		outWhy = "too-far";
 		return 0;

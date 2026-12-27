@@ -936,7 +936,8 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 					pool, wages, money.vehicleCost, reserve,
 					arenaAllVehicles ? 0.0f : rcbot_empires_vehicle_min_res.GetFloat(),
 					arenaAllVehicles ? 0.0f : rcbot_empires_vehicle_heavy_min_res.GetFloat(),
-					sat.humanCommander, baseAlert, sat.needFirstApc);
+					sat.humanCommander, baseAlert, sat.needFirstApc,
+					team >= 0 && team < 4 && s_teamVehiclesBought[team] <= 0);
 			if (!lawlietBuyer && !v.billNye && !openingJeepCandidate && !arenaAllVehicles &&
 				!tierEval.allowCombatTank && !tierEval.apcOnlyException)
 			{
@@ -1202,6 +1203,37 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 						RCBOT_DIAG("[RCBOT2] vehicle buy-roll userid=%d personality=%s chance=%.2f pool=%.0f result=skip_infantry cooldown=%.0f\n",
 							userId, EmpiresHumanFeel::PersonalityName(personality), rollRes.chance, pool,
 							rollRes.nextCooldownUntil - now);
+					}
+					return true;
+				}
+			}
+			if (arenaAllVehicles && !lawlietBuyer && !v.billNye)
+			{
+				int flagEnt = -1;
+				float flagDist = 1.0e9f;
+				const CBotMod* mod = CBotGlobals::getCurrentMod();
+				if (mod != nullptr && mod->getBotType() == BOTTYPE_EMPIRES)
+				{
+					for (const CEmpiresMod::CapturePointObservation& pt : static_cast<const CEmpiresMod*>(mod)->getCapturePoints())
+					{
+						const bool open = pt.originKnown && !(pt.teamOwnerKnown && pt.teamOwner == team) && (team == EMP_TEAM_NF ?
+							(pt.nfCappableKnown && pt.nfCappable != 0) : (pt.beCappableKnown && pt.beCappable != 0));
+						const float d = open ? Dist2D(getOrigin(), pt.origin) : 1.0e9f;
+						if (d < flagDist)
+						{
+							flagDist = d;
+							flagEnt = pt.entityIndex;
+						}
+					}
+				}
+				const float factoryDist = Dist2D(getOrigin(), factoryOrigin);
+				if (v.flagCap.footFirst.Update(flagEnt, flagDist, factoryDist, now))
+				{
+					if (now >= v.nextLog)
+					{
+						v.nextLog = now + 20.0f;
+						RCBOT_DIAG("[RCBOT2] vehicle skip userid=%d reason=flag-on-foot-first flag=%d dist=%.0f vf_dist=%.0f\n",
+							userId, flagEnt, flagDist, factoryDist);
 					}
 					return true;
 				}
@@ -1785,7 +1817,8 @@ bool CBotEmpires::tickEmpiresVehicleAcquire(EmpiresVehicleTickContext& ctx)
 						poolNow, wagesNow, moneyNow.vehicleCost, reserveNow,
 						rcbot_empires_vehicle_min_res.GetFloat(),
 						rcbot_empires_vehicle_heavy_min_res.GetFloat(),
-						buySat.humanCommander, EmpiresTeamDirectorBaseAlertActive(team), buySat.needFirstApc);
+						buySat.humanCommander, EmpiresTeamDirectorBaseAlertActive(team), buySat.needFirstApc,
+						team >= 0 && team < 4 && s_teamVehiclesBought[team] <= 0);
 				if (!buyTier.allowCombatTank && !buyTier.apcOnlyException)
 				{
 					RCBOT_DIAG("[RCBOT2] vehicle skip userid=%d reason=min-res-abort pool=%.0f min=%.0f human_cmd=%d\n",

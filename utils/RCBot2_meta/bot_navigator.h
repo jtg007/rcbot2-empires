@@ -186,7 +186,7 @@ public:
 protected:
 	Vector m_vGoal;
 	float m_fGoalDistance = 0.0f;
-	Vector m_vPreviousPoint;
+	Vector m_vPreviousPoint = Vector(0, 0, 0);
 	Vector m_vDangerPoint;
 	bool m_bDangerPoint = false;
 	int m_iBeliefTeam = 0;

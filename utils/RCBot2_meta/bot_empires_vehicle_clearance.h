@@ -167,6 +167,30 @@ inline bool EdgeBlockAppliesToHeight(const float blockMinHeight, const float veh
 	return vehicleRequiredHeight >= blockMinHeight;
 }
 
+// Overhangs closer than this along the route close the route edge in front of them.
+constexpr float kOverhangRouteLookHU = 380.0f;
+constexpr float kOverhangBlockSeconds = 90.0f;
+constexpr float kOverhangBlockInterval = 1.0f;
+// Trapped behind its own overhang blocks: forget those within this radius and drive for a while
+// without setting new ones. Real contact is then left to the normal stuck handling.
+constexpr float kOverhangReleaseRadiusHU = 1200.0f;
+constexpr float kOverhangIgnoreSeconds = 20.0f;
+
+// Per-vehicle memory of the overhang probe. A tree branch beside the route once closed every exit
+// of the area a NF Heavy stood in; it parked there for five minutes (run 20261227-203928).
+struct OverhangWatch
+{
+	float logAt = 0.0f;
+	float nextBlockAt = 0.0f;
+	float ignoreUntil = 0.0f;
+
+	bool MayBlock(const float now) const { return now >= ignoreUntil && now >= nextBlockAt; }
+	void OnBlocked(const float now) { nextBlockAt = now + kOverhangBlockInterval; }
+	// No second release while the blocks are ignored anyway: the way out is closed for another reason.
+	bool MayRelease(const float now) const { return now >= ignoreUntil; }
+	void OnReleased(const float now) { ignoreUntil = now + kOverhangIgnoreSeconds; }
+};
+
 inline std::int16_t QuantizeHeightBucket(const float requiredHeight)
 {
 	if (requiredHeight <= 0.0f)

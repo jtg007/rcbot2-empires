@@ -716,6 +716,49 @@ inline CoverTriggerDecision EvaluateBuildingCoverTrigger(const CoverTriggerInput
 	return out;
 }
 
+// A shelter spot this close is the one the engineer already works from.
+constexpr float kShelterSameSpotDist2D = 68.0f;
+constexpr float kShelterExactDist2D = 24.0f;
+constexpr float kShelterSettleSeconds = 4.0f;
+
+struct ShelterRelocationInput
+{
+	bool settled = false;         // works from a shelter of this building right now
+	bool holdActive = false;      // kCoverHysteresisSeconds since the last shelter decision
+	bool hurt = false;            // took a hit (false: only sees the enemy)
+	bool shelterShielded = false; // chosen spot is trace-verified against the threat
+	float shelterDist2D = 0.0f;   // bot -> chosen spot
+};
+
+// Palmbay 20261227-213846: a visible enemy restarted the sprint every 0.5 s to a "new" spot within the
+// arrival radius, so the repair was cancelled 17 times without a step. Only leave the work for a spot
+// that is really somewhere else and really better.
+inline bool ShouldHoldShelter(const ShelterRelocationInput& in)
+{
+	return in.holdActive && !in.hurt;
+}
+
+inline bool ShouldRelocateToShelter(const ShelterRelocationInput& in)
+{
+	if (ShouldHoldShelter(in) || in.shelterDist2D <= kShelterExactDist2D)
+		return false;
+	if (in.settled || !in.shelterShielded)
+	{
+		if (in.shelterDist2D <= kShelterSameSpotDist2D)
+			return false;
+	}
+	return !in.settled || in.shelterShielded;
+}
+
+// Stopping up to 68 HU short left the engineer in the enemy's sight beside the verified spot. Walk on
+// while exposed, but accept the place after kShelterSettleSeconds (teammate or prop on the spot).
+inline bool HasArrivedAtShelter(float distToShelter2D, bool shieldedHere, float sprintSeconds)
+{
+	if (distToShelter2D > kShelterSameSpotDist2D)
+		return false;
+	return distToShelter2D <= kShelterExactDist2D || shieldedHere || sprintSeconds >= kShelterSettleSeconds;
+}
+
 inline EmpiresBuildingExit::BarracksObb ToBarracksExitObb(const BuildingObb& obb, int team, int entIndex)
 {
 	EmpiresBuildingExit::BarracksObb b;

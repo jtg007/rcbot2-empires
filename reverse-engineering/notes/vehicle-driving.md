@@ -185,6 +185,10 @@ Payment comes from wages if they suffice (0x6545bd), otherwise from team resourc
 `CheckWheelCollisions` 0x6969b0 (wheel traces) → `HandlePlayerInWheel` 0x6968d0:
 - Victim alive, **not on the same team** and the vehicle moves horizontally **> 5 mph** (|v_xy|·0.0568 > 5, i.e. > 88 u/s; velocity +0x1044/+0x1048) → `KillPlayerInWheel` 0x695e20: 1000 damage, type 0x80 (DMG_CLUB), force 85 in driving direction, attacker = driver.
 - Otherwise (teammate or slow) → `ForcePlayerOutOfWheels` (push away).
+- The wheel test is one thin vertical trace per wheel (centre down by the wheel radius, mask 0x200400b, group 5), so someone between the tracks is not hit by it.
+- Second way to die (2026-12-27): `CEmpGameMovement::CheckStuck` 0x394a90 (cvar `emp_sv_resolve_stuck_players`, default 1). A player whose hull is inside a live **enemy** vehicle takes 10000 damage (type 0x80, attacker = driver) at any speed. `CGameMovement::CheckInterval(STUCK)` 0x3f3b70 runs it only once per second per player (`(command_number + entindex) % 66`), so a fast vehicle can pass before the check.
+- Neither path looks at `FL_FAKECLIENT` (bit 10 of +0x11c, `IsFakeClient` 0x7d2f80). `emp_sv_resolve_players_under_tanks` (branch in `CategorizePosition` 0x393ad0) concerns teammates only.
+- Measured with bots as victims (NF Heavy, runs `20261227-213626` / `213633`, log `under-vehicle end`): 11 of 12 killed while the tank moved > 88 u/s (the survivor was grazed at the edge for 0.13 s); 9 of 17 at a standstill, the others walked out within about 0.6 s.
 
 ## 7. Scout sticky stun grenade
 

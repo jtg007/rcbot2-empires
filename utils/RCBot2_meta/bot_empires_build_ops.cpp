@@ -741,7 +741,7 @@ bool CBotEmpires::isPointShieldedFromThreat(const Vector& eyePos, const Vector& 
 }
 
 bool CBotEmpires::resolveEmpiresBuildingCoverShelter(edict_t* building, const Vector& threatPos,
-	EmpiresEngineerSurface::ShelterResolutionResult& outResult)
+	edict_t* threat, EmpiresEngineerSurface::ShelterResolutionResult& outResult)
 {
 	outResult = EmpiresEngineerSurface::ShelterResolutionResult{};
 	if (enginetrace == nullptr || engine == nullptr || building == nullptr || building->IsFree() ||
@@ -872,7 +872,7 @@ bool CBotEmpires::resolveEmpiresBuildingCoverShelter(edict_t* building, const Ve
 		if (!sp.hullClear)
 			return sp;
 		const Vector spotEye = Vector(pt.x, pt.y, sp.floorZ) + eyeOffset;
-		sp.shieldedFromThreat = isPointShieldedFromThreat(spotEye, threatEye);
+		sp.shieldedFromThreat = isPointShieldedFromThreat(spotEye, threatEye, threat);
 		if (!sp.shieldedFromThreat)
 			return sp;
 		Vector aim = vec3_origin;
@@ -931,7 +931,7 @@ bool CBotEmpires::resolveEmpiresBuildingCoverShelter(edict_t* building, const Ve
 			lr.stand.groundNormalZ = ground.plane.normal.z;
 			lr.stand.inWater = inWater;
 			lr.stand.hitsBuilding = true;
-			lr.shieldedFromThreat = isPointShieldedFromThreat(spotEye, threatEye);
+			lr.shieldedFromThreat = isPointShieldedFromThreat(spotEye, threatEye, threat);
 			return true;
 		};
 		for (int h = 0; h < 3; ++h)
@@ -997,19 +997,38 @@ bool CBotEmpires::resolveEmpiresBuildingCoverShelter(edict_t* building, const Ve
 }
 
 bool CBotEmpires::tryStartEmpiresBuildCoverRelocation(edict_t* building, const Vector& threatPos,
-	const char* reason)
+	edict_t* threat, bool hurt)
 {
 	if (building == nullptr || building->IsFree() || engine == nullptr || m_pSchedules == nullptr || !isAlive())
 		return false;
 	const float now = engine->Time();
-	if (m_buildAssign.stage > 0 && m_buildAssign.building.get() == building &&
-		now < m_buildAssign.cover.nextEvalAt)
+	const bool sameBuilding = m_buildAssign.stage > 0 && m_buildAssign.building.get() == building;
+	if (sameBuilding && now < m_buildAssign.cover.nextEvalAt)
+		return false;
+	EmpiresEngineerSurface::ShelterRelocationInput reloc;
+	reloc.hurt = hurt;
+	reloc.holdActive = sameBuilding && now < m_buildAssign.cover.shelterHoldUntil;
+	reloc.settled = sameBuilding && !m_buildAssign.cover.sprintingToShelter &&
+		m_buildAssign.cover.mode != EmpiresEngineerSurface::CoverShelterKind::None &&
+		(m_buildAssign.cover.shelterSpot - getOrigin()).Length2D() <= EmpiresEngineerSurface::kShelterSameSpotDist2D;
+	if (EmpiresEngineerSurface::ShouldHoldShelter(reloc))
 		return false;
 	m_buildAssign.cover.nextEvalAt = now + 0.5f;
 
 	EmpiresEngineerSurface::ShelterResolutionResult res;
-	if (!resolveEmpiresBuildingCoverShelter(building, threatPos, res))
+	if (!resolveEmpiresBuildingCoverShelter(building, threatPos, threat, res))
 		return false;
+	reloc.shelterShielded = res.shieldedFromThreat;
+	reloc.shelterDist2D = (Vector(res.shelterSpot.x, res.shelterSpot.y, res.shelterSpot.z) - getOrigin()).Length2D();
+	if (!EmpiresEngineerSurface::ShouldRelocateToShelter(reloc))
+	{
+		if (sameBuilding)
+			m_buildAssign.cover.shelterHoldUntil = now + EmpiresEngineerSurface::kCoverHysteresisSeconds;
+		RCBOT_DIAG("[RCBOT2] build-assign cover-stay userid=%d building=%d reason=%s settled=%d shielded=%d dist=%.0f\n",
+			engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(building), hurt ? "hurt" : "enemy-los",
+			reloc.settled ? 1 : 0, reloc.shelterShielded ? 1 : 0, reloc.shelterDist2D);
+		return false;
+	}
 
 	// If triggered from standalone nearby ENGINEER_REPAIR (not yet in m_buildAssign), promote cleanly
 	// into BUILD_ASSIGNMENT so ownership stays single-owner with zero conflicts.
@@ -1106,7 +1125,7 @@ bool CBotEmpires::tryStartEmpiresBuildCoverRelocation(edict_t* building, const V
 	}
 	RCBOT_DIAG("[RCBOT2] build-assign cover-sprint userid=%d building=%d reason=%s mode=%s door_phase=%d spot=(%.0f %.0f %.0f) door=(%.0f %.0f %.0f)\n",
 		engine->GetPlayerUserId(m_pEdict), engine->IndexOfEdict(building),
-		reason != nullptr ? reason : "threat",
+		hurt ? "hurt" : "enemy-los",
 		res.kind == EmpiresEngineerSurface::CoverShelterKind::BarracksInterior ? "barracks-interior" : "leeward-exterior",
 		m_buildAssign.cover.doorwayPhase ? 1 : 0,
 		m_buildAssign.cover.shelterSpot.x, m_buildAssign.cover.shelterSpot.y, m_buildAssign.cover.shelterSpot.z,
@@ -1960,7 +1979,12 @@ void CBotEmpires::tickEmpiresBuildAssignment()
 			// LeewardExterior cover sprint along verified external NavMesh route.
 			const Vector toShelter = m_buildAssign.cover.shelterSpot - here;
 			Vector leeAim = m_buildAssign.cover.shelterAim;
-			if (toShelter.Length2D() <= 68.0f &&
+			const float shelterDist = toShelter.Length2D();
+			const bool shieldedHere = shelterDist <= EmpiresEngineerSurface::kShelterSameSpotDist2D &&
+				isPointShieldedFromThreat(getEyePosition(),
+					m_buildAssign.cover.threatOrigin + Vector(0.0f, 0.0f, 48.0f), m_pEnemy.get());
+			if (EmpiresEngineerSurface::HasArrivedAtShelter(shelterDist, shieldedHere,
+					now - m_buildAssign.cover.sprintStartedAt) &&
 				findEmpiresKitAim(building, getEyePosition(), leeAim))
 			{
 				m_buildAssign.cover.sprintingToShelter = false;
@@ -1968,8 +1992,8 @@ void CBotEmpires::tickEmpiresBuildAssignment()
 				m_buildAssign.requireSpot = false;
 				m_buildAssign.kitAim = leeAim;
 				haltEmpiresFootLocomotion("build-cover-arrived");
-				RCBOT_DIAG("[RCBOT2] build-assign cover-arrived userid=%d building=%d mode=leeward-exterior pos=(%.0f %.0f %.0f)\n",
-					engine->GetPlayerUserId(m_pEdict), buildingEnt, here.x, here.y, here.z);
+				RCBOT_DIAG("[RCBOT2] build-assign cover-arrived userid=%d building=%d mode=leeward-exterior pos=(%.0f %.0f %.0f) dist=%.0f shielded=%d\n",
+					engine->GetPlayerUserId(m_pEdict), buildingEnt, here.x, here.y, here.z, shelterDist, shieldedHere ? 1 : 0);
 			}
 			else
 			{
@@ -2019,7 +2043,7 @@ void CBotEmpires::tickEmpiresBuildAssignment()
 				trigIn.threatDist2D = enemyDist;
 				trigIn.hasReachableShelter = true;
 				if (EmpiresEngineerSurface::EvaluateBuildingCoverTrigger(trigIn).triggerRelocation &&
-					tryStartEmpiresBuildCoverRelocation(building, enemyPos, "enemy-los"))
+					tryStartEmpiresBuildCoverRelocation(building, enemyPos, m_pEnemy.get(), false))
 				{
 					return;
 				}

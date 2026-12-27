@@ -329,6 +329,7 @@ bool CBotEmpires::tickEmpiresVehicleRepairAssist(EmpiresVehicleTickContext& ctx)
 				v.view.y = EmpiresActionArbitration::NormalizeAngleSignedDeg(v.view.y);
 				v.view.z = 0.0f;
 				v.assistOverride = true;
+				setLookVector(kitAim);
 				setLookAt(kitAim);
 				setLookAtTask(LOOK_VECTOR);
 				m_vViewAngles = v.view;
@@ -339,6 +340,7 @@ bool CBotEmpires::tickEmpiresVehicleRepairAssist(EmpiresVehicleTickContext& ctx)
 			}
 			else
 			{
+				setLookVector(walkTo);
 				setLookAt(walkTo);
 				setLookAtTask(LOOK_VECTOR);
 				if (m_pButtons != nullptr)
@@ -398,6 +400,7 @@ bool CBotEmpires::tickEmpiresVehicleRepairAssist(EmpiresVehicleTickContext& ctx)
 			{
 				haltEmpiresFootLocomotion("vehicle-repair-stand");
 			}
+			setLookVector(kitAim);
 			setLookAt(kitAim);
 			setLookAtTask(LOOK_VECTOR);
 			m_vViewAngles = v.view;

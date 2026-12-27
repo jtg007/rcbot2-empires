@@ -1459,7 +1459,7 @@ bool CBotEmpires::hurt(edict_t* pAttacker, const int iHealthNow,
 				return false;
 			}
 			if (trig.triggerRelocation && haveThreat &&
-				tryStartEmpiresBuildCoverRelocation(coverBuilding, threatPos, "hurt"))
+				tryStartEmpiresBuildCoverRelocation(coverBuilding, threatPos, pAttacker, true))
 			{
 				(void)CBot::hurt(pAttacker, iHealthNow, true);
 				return false;
@@ -2985,6 +2985,7 @@ void CBotEmpires::sendEmpiresClassSwitch()
 
 void CBotEmpires::died(edict_t* pKiller, const char* pszWeapon)
 {
+	endEmpiresUnderVehicle(pszWeapon != nullptr ? pszWeapon : "died");
 	m_engRepairAction.barracks = nullptr;
 	m_engRepairAction.barracksScanAt = 0.0f;
 	m_engRepairAction.barracksHoldUntil = 0.0f;
@@ -7145,6 +7146,7 @@ void CBotEmpires::modThink()
 
 	updateEmpiresEngineerSkills();
 	tickEmpiresZoomSafety();
+	tickEmpiresUnderVehicle();
 	tickEmpiresSprint();
 	// TODO 5.31 / 5.25: Scout Hide (m_bSkillHide at CEmpPlayer+0x1210, CanStealth 0x660460):
 	// crouch still in cover or when hurt/observing without a close enemy so Empires stealth engages.

@@ -1513,7 +1513,8 @@ bool CBotEmpires::handleEmpiresTurretRocketFallback(edict_t* turret, const float
 		{
 			Vector aimFwd;
 			AngleVectors(m_turretAttack.rocketAim, &aimFwd);
-			setLookAt(getEyePosition() + aimFwd * 256.0f);
+			setLookVector(getEyePosition() + aimFwd * 256.0f); // LOOK_VECTOR reads this one, unset it is the map origin
+			setLookAt(getLookVector());
 			setLookAtTask(LOOK_VECTOR);
 			m_vViewAngles = m_turretAttack.rocketAim;
 		}
@@ -1641,7 +1642,8 @@ void CBotEmpires::tickEmpiresTurretRocket()
 		m_turretAttack.rocketAim.z = 0.0f;
 		Vector aimFwd;
 		AngleVectors(m_turretAttack.rocketAim, &aimFwd);
-		setLookAt(getEyePosition() + aimFwd * 256.0f);
+		setLookVector(getEyePosition() + aimFwd * 256.0f); // LOOK_VECTOR reads this one, unset it is the map origin
+		setLookAt(getLookVector());
 		setLookAtTask(LOOK_VECTOR);
 		m_vViewAngles = m_turretAttack.rocketAim;
 	}
@@ -1705,7 +1707,8 @@ void CBotEmpires::tickEmpiresTurretRocket()
 		m_turretAttack.rocketAim.z = 0.0f;
 		Vector aimFwd;
 		AngleVectors(m_turretAttack.rocketAim, &aimFwd);
-		setLookAt(getEyePosition() + aimFwd * 256.0f);
+		setLookVector(getEyePosition() + aimFwd * 256.0f); // LOOK_VECTOR reads this one, unset it is the map origin
+		setLookAt(getLookVector());
 		setLookAtTask(LOOK_VECTOR);
 		m_vViewAngles = m_turretAttack.rocketAim;
 		m_pButtons->letGo(IN_RELOAD);
@@ -2485,7 +2488,8 @@ void CBotEmpires::armEmpiresRocket(edict_t* target, edict_t* launcher, int ammoT
 	{
 		Vector aimFwd;
 		AngleVectors(m_turretAttack.rocketAim, &aimFwd);
-		setLookAt(getEyePosition() + aimFwd * 256.0f);
+		setLookVector(getEyePosition() + aimFwd * 256.0f); // LOOK_VECTOR reads this one, unset it is the map origin
+		setLookAt(getLookVector());
 		setLookAtTask(LOOK_VECTOR);
 		m_vViewAngles = m_turretAttack.rocketAim;
 	}

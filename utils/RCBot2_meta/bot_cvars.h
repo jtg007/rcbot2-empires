@@ -244,6 +244,7 @@ extern ConVar rcbot_empires_engibot_start_count;
 extern ConVar rcbot_empires_cv_repair_threshold;
 extern ConVar rcbot_empires_vehicle_save_tier;
 extern ConVar rcbot_empires_vehicle_aim_error;
+extern ConVar rcbot_empires_vehicle_long_range;
 extern ConVar rcbot_empires_vehicle_buy_weight;
 extern ConVar rcbot_empires_vehicle_min_res;
 extern ConVar rcbot_empires_vehicle_heavy_min_res;

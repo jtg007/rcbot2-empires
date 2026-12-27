@@ -544,6 +544,75 @@ CBotWeapon* CBotEmpires::getBestWeapon(edict_t* pEnemy, const bool bAllowMelee, 
 		!empiresMortarUnusable(), mortarReadySoon) ? nullptr : best;
 }
 
+void CBotEmpires::endEmpiresUnderVehicle(const char* result)
+{
+	EmpiresUnderVehicleState& u = m_underVehicle;
+	if (u.vehicle > 0 && gpGlobals != nullptr && engine != nullptr && m_pEdict != nullptr)
+		RCBOT_DIAG("[RCBOT2] under-vehicle end userid=%d veh=%d result=%s dur=%.2f speed=%.0f lateral=%.0f\n",
+			engine->GetPlayerUserId(m_pEdict), u.vehicle, result, gpGlobals->curtime - u.since, u.speed, u.lateral);
+	u = EmpiresUnderVehicleState();
+}
+
+// The game kills a player under an enemy vehicle in two ways only: a thin vertical trace at each wheel
+// (CheckWheelCollisions 0x6969b0) and the stuck check of his own movement, which runs once per second
+// (CEmpGameMovement::CheckStuck 0x394a90). Measures how often a bot is driven over and gets away with it.
+void CBotEmpires::tickEmpiresUnderVehicle()
+{
+	if (gpGlobals == nullptr || engine == nullptr || m_pEdict == nullptr || m_pPlayerInfo == nullptr ||
+		m_pPlayerInfo->IsDead() || EmpiresVehiclePlayerVehicle(this, m_pEdict) >= 0)
+	{
+		endEmpiresUnderVehicle("boarded");
+		return;
+	}
+	constexpr float kHalfPlayer = 12.0f; // half width minus a little, so brushing past does not count
+	const float now = gpGlobals->curtime;
+	const Vector at = getOrigin();
+	EmpiresUnderVehicleState& u = m_underVehicle;
+	int inside = 0;
+	float lateral = 0.0f;
+	Vector vehicleAt(0, 0, 0);
+	for (const EmpiresSnapshotVehicle& s : GetEmpiresWorldSnapshot().vehicles)
+	{
+		if (!s.alive || s.isWreck || s.team == getTeam() || s.edict == nullptr || s.edict->IsFree() ||
+			(s.origin - at).Length2D() > 900.0f)
+			continue;
+		ICollideable* col = s.edict->GetCollideable();
+		if (col == nullptr)
+			continue;
+		const Vector delta = at + Vector(0, 0, 36) - col->GetCollisionOrigin();
+		Vector forward, right, up;
+		AngleVectors(col->GetCollisionAngles(), &forward, &right, &up);
+		const Vector local(DotProduct(delta, forward), -DotProduct(delta, right), DotProduct(delta, up));
+		const Vector lo = col->OBBMins(), hi = col->OBBMaxs();
+		if (local.x < lo.x - kHalfPlayer || local.x > hi.x + kHalfPlayer || local.y < lo.y - kHalfPlayer ||
+			local.y > hi.y + kHalfPlayer || local.z < lo.z - 30.0f || local.z > hi.z + 30.0f)
+			continue;
+		inside = s.entIndex;
+		lateral = std::fabs(local.x - (lo.x + hi.x) * 0.5f); // the vehicle front is entity +Y
+		vehicleAt = col->GetCollisionOrigin();
+		break;
+	}
+	if (inside != u.vehicle)
+	{
+		endEmpiresUnderVehicle("alive");
+		if (inside > 0)
+		{
+			u.vehicle = inside;
+			u.since = u.sampleAt = now;
+			u.lateral = lateral;
+			u.vehicleAt = vehicleAt;
+		}
+		return;
+	}
+	if (inside > 0 && now > u.sampleAt)
+	{
+		u.speed = (std::max)(u.speed, (vehicleAt - u.vehicleAt).Length2D() / (now - u.sampleAt));
+		u.lateral = (std::min)(u.lateral, lateral);
+		u.sampleAt = now;
+		u.vehicleAt = vehicleAt;
+	}
+}
+
 // Time acceleration bursts every shell at the muzzle (AGENTS.md); after two blocked arcs the rocket is better.
 bool CBotEmpires::empiresMortarUnusable() const
 {

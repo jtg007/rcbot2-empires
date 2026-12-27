@@ -140,6 +140,19 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 				tIdx > 0 && tIdx < gpGlobals->maxEntities ? engine->PEntityOfEntIndex(tIdx) : nullptr;
 			ReadVehicleWeapons(this, turret, v);
 		}
+		// Long-range duel candidates: who hits us from afar, and who is merely in sight out there.
+		const bool longRange = !v.billNye &&
+			EmpiresTeamIntel::FairIntelEnabledForTeam(rcbot_empires_vehicle_long_range.GetInt(), team);
+		const bool hitRecently = EmpiresVehicleAim::WasHitRecently(now, v.lastDamageAt);
+		edict_t* farShooter = nullptr;
+		float farShooterScore = 1.0e9f, farShooterDist = 0.0f, farShooterYawErr = 0.0f;
+		Vector farShooterAim(0, 0, 0);
+		bool farShooterAimValid = false;
+		edict_t* farSeen = nullptr;
+		float farSeenDist = EmpiresVehicleAim::kLongShotRange;
+		Vector farSeenAim(0, 0, 0);
+		bool farSeenAimValid = false;
+		bool bestIsFar = false;
 		int hOrderType = 0, hOrderTarget = 0;
 		const bool hasHumanAttack = hasActiveHumanCommanderOrder(&hOrderType, &hOrderTarget) &&
 			hOrderType == EmpiresPriority::kOrderAttackTarget && hOrderTarget > 0;
@@ -206,8 +219,37 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 					const bool isOrdered = hasHumanAttack && i == hOrderTarget;
 					// Enemy armour first, but only within cannon range (user: tanks first when in
 					// range, then infantry).
-					if ((!isOrdered && dist >= 3500.0f) || !inSight(e, candAim, candAimValid))
+					const bool farAway = !isOrdered && dist >= EmpiresVehicleAim::kArmourCloseFightRange;
+					const bool knownShooter = v.returnFire.Active(i, now);
+					if (farAway && (!hasOccupant || dist >= (hitRecently || knownShooter ?
+						EmpiresVehicleAim::kReturnFireRange : EmpiresVehicleAim::kLongShotRange)))
 						continue;
+					if (!inSight(e, candAim, candAimValid))
+						continue;
+					if (farAway)
+					{
+						const float gunErr = hitRecently ? EmpiresVehicleGunYawError(e, at, origin) : 180.0f;
+						float shooterScore = EmpiresVehicleAim::ShooterScore(dist, gunErr);
+						if (shooterScore < 0.0f && knownShooter)
+							shooterScore = 1.0e6f; // still him, unless another gun points at us now
+						if (shooterScore >= 0.0f && shooterScore < farShooterScore)
+						{
+							farShooter = e;
+							farShooterScore = shooterScore;
+							farShooterDist = dist;
+							farShooterYawErr = gunErr;
+							farShooterAim = candAim;
+							farShooterAimValid = candAimValid;
+						}
+						if (dist < farSeenDist)
+						{
+							farSeen = e;
+							farSeenDist = dist;
+							farSeenAim = candAim;
+							farSeenAimValid = candAimValid;
+						}
+						continue;
+					}
 					if (!hasOccupant)
 					{
 						const bool blockingOwnProgress = (v.slowSince > 0.0f && dist < 520.0f) ||
@@ -315,6 +357,26 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 				}
 			}
 		}
+		if (farShooter != nullptr && farShooterYawErr <= EmpiresVehicleAim::kShooterAimToleranceDeg)
+		{
+			if (now >= v.returnFire.hitLogAt)
+			{
+				v.returnFire.hitLogAt = now + 3.0f;
+				RCBOT_DIAG("[RCBOT2] vehicle far-hit userid=%d shooter=%d dist=%.0f gun_err=%.1f near_target=%d reacts=%d\n",
+					userId, engine->IndexOfEdict(farShooter), farShooterDist, farShooterYawErr,
+					best != nullptr ? engine->IndexOfEdict(best) : -1, longRange && best == nullptr ? 1 : 0);
+			}
+			if (longRange)
+				v.returnFire.NoteShooter(engine->IndexOfEdict(farShooter), now);
+		}
+		if (best == nullptr && longRange && farShooter != nullptr)
+		{
+			best = farShooter;
+			bestScore = farShooterDist;
+			bestAimPoint = farShooterAim;
+			bestAimValid = farShooterAimValid;
+			bestIsFar = true;
+		}
 		if (best == nullptr && bestEmpty != nullptr)
 		{
 			best = bestEmpty;
@@ -385,6 +447,17 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 				}
 			}
 		}
+		// Nothing else to shoot at: the turret engages what is in sight farther out.
+		if (best == nullptr && longRange && farSeen != nullptr && v.weaponsKnown &&
+			v.weaponHeavyTotal >= EmpiresVehicleAim::kLongShotMinHeavyRounds)
+		{
+			best = farSeen;
+			bestScore = farSeenDist;
+			bestAimPoint = farSeenAim;
+			bestAimValid = farSeenAimValid;
+			bestIsFar = true;
+		}
+		v.returnFire.longShot = bestIsFar;
 		if (best != v.target.get())
 		{
 			if (best != nullptr && bestIsApc)
@@ -705,7 +778,14 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 							continue;
 					}
 					// The front nearest to the own side first (own CV, else own VF/barracks, else this tank).
-					const float d = Dist2D(ownSideKnown ? ownSideOrigin : origin, pt.origin) - (attacked ? 1500.0f : 0.0f);
+					// An own flag under attack comes first only while this tank can still get there in time
+					// and is needed (run 20261227-203928: all tanks turned around for a flag 27,000 HU away).
+					const float selfDist = Dist2D(origin, pt.origin);
+					const bool worthDefending = attacked && EmpiresVehicleFlagCap::IsFlagDefenceWorthwhile(selfDist,
+						g_flagCapRegistry.CountCloserClaims(team, pt.entityIndex, v.vehicleIndex, selfDist, now),
+						v.goalKind == 2 && v.flagCap.flagEnt == pt.entityIndex);
+					const float d = EmpiresVehicleFlagCap::FrontScore(
+						Dist2D(ownSideKnown ? ownSideOrigin : origin, pt.origin), attacked, worthDefending);
 					if ((insideThis && !chosenInside) || (insideThis == chosenInside && d < bestFront))
 					{
 						bestFront = d;
@@ -906,11 +986,12 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 
 							const std::uint64_t navEpoch = RCBotNavMesh::VehicleNavWorldEpoch();
 							const float distToFlag = Dist2D(origin, front);
+							EmpiresVehicleFlagCap::CapSpotRejects capRej;
 							if (desiredVeh > 0 &&
 								EmpiresVehicleFlagCap::IsVehicleEligibleToInitiateCapture(
 									flagCapCvar, v.commanderCV, v.billNye, spawnApc, arenaMode, v.retreating) &&
 								now >= v.flagCap.overwatchFallbackUntil &&
-								!g_flagCapRegistry.IsFlagCachedUnreachable(team, chosenCapPt->entityIndex, now, navEpoch) &&
+								!g_flagCapRegistry.IsFlagCachedUnreachable(team, chosenCapPt->entityIndex, now, navEpoch, v.vehicleIndex) &&
 								g_flagCapRegistry.CanClaimOrKeepSlot(
 									team, chosenCapPt->entityIndex, v.vehicleIndex, distToFlag,
 									false, spawnApc, desiredVeh, now))
@@ -935,9 +1016,10 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 									const Vector fromBase = (ownSideKnown ? ownSideOrigin : origin) - front;
 									const float approachYaw = (fromBase.x * fromBase.x + fromBase.y * fromBase.y) > 1.0f ?
 										RAD2DEG(std::atan2(fromBase.y, fromBase.x)) : 0.0f;
-									float candXY[17][2];
+									float candXY[EmpiresVehicleFlagCap::kMaxCapSpotCandidates][2];
 									const int candCount = EmpiresVehicleFlagCap::BuildInZoneCandidatePoints2D(
-										bMinX, bMinY, bMaxX, bMaxY, approachYaw, candXY, 17);
+										bMinX, bMinY, bMaxX, bMaxY, approachYaw, desiredVeh, candXY,
+										EmpiresVehicleFlagCap::kMaxCapSpotCandidates);
 									const float baseZ = chosenCapPt->groundApproachKnown ? chosenCapPt->groundApproachOrigin.z :
 										(chosenCapPt->captureBoundsKnown ? chosenCapPt->captureMins.z : front.z);
 									bool ranRouteProbe = false;
@@ -946,21 +1028,37 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 									for (int ci = 0; ci < candCount && !haveCapSpot; ++ci)
 									{
 										if (v.flagCap.IsSpotMarkedBad(candXY[ci][0], candXY[ci][1]))
+										{
+											++capRej.bad;
 											continue;
+										}
 										if (!g_flagCapRegistry.IsSpotSpacingClear(
 											team, chosenCapPt->entityIndex, v.vehicleIndex, candXY[ci][0], candXY[ci][1], now, minSpacing))
+										{
+											++capRej.spacing;
 											continue;
+										}
 										Vector mesh;
 										if (!projectToMeshTerrain(Vector(candXY[ci][0], candXY[ci][1], baseZ), 180.0f, mesh))
+										{
+											++capRej.mesh;
 											continue;
+										}
 										if (!IsPointInsideCapPointBrush(capEdict, *chosenCapPt, mesh + Vector(0.0f, 0.0f, 44.0f), inset * 0.50f))
+										{
+											++capRej.brush;
 											continue;
+										}
 										if (!VehicleCapSpotFree(mesh, v.width, v.clearanceHeight, v.waterDepth, vehicle))
+										{
+											++capRej.occupied;
 											continue;
+										}
 										++geomCandidates;
 										if (!EmpiresHeavyBudgetCanStart(distToFlag <= 1200.0f, distToFlag))
 										{
 											budgetDenied = true;
+											capRej.budget = 1;
 											break;
 										}
 										ranRouteProbe = true;
@@ -973,15 +1071,21 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 											capSpot = mesh;
 											haveCapSpot = true;
 										}
+										else
+											++capRej.path;
 									}
 									// Cache unreachable infantry-only flags (emp_coast bunker, emp_palmbay boats,
 									// emp_slaughtered towers, emp_dmz rock) for 30 s so 12 tanks don't re-run A*.
 									// Never cache unreachable while still exiting the VF bay (origin is inside the VF box).
-									if (!haveCapSpot && !budgetDenied && v.exitUntil <= 0.0f &&
+									if (!haveCapSpot && !budgetDenied && v.LeftFactoryBay() &&
 										(geomCandidates == 0 || ranRouteProbe) &&
-										!g_flagCapRegistry.HasAnyLiveClaimForFlag(team, chosenCapPt->entityIndex, now))
+										!g_flagCapRegistry.HasAnyLiveClaimForFlag(team, chosenCapPt->entityIndex, now) &&
+										!(capRej.path > 0 && ReleaseVehicleOverhangTrap(v, origin, now, userId, "flag-cap")))
 									{
-										g_flagCapRegistry.MarkFlagUnreachable(team, chosenCapPt->entityIndex, now, navEpoch);
+										// Own bad spots and spacing are no property of the flag: only this vehicle waits then.
+										const bool noSpotFits = geomCandidates == 0 && capRej.bad == 0 && capRej.spacing == 0;
+										g_flagCapRegistry.MarkFlagUnreachable(team, chosenCapPt->entityIndex, now, navEpoch,
+											v.vehicleIndex, noSpotFits);
 										RCBOT_DIAG("[RCBOT2] vehicle flag-cap-unreachable userid=%d veh=%d flag=%d geom=%d probed=%d -> overwatch 30s\n",
 											userId, v.vehicleIndex, chosenCapPt->entityIndex, geomCandidates, ranRouteProbe ? 1 : 0);
 									}
@@ -1017,6 +1121,19 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 											effReq, friendlyFootNear, desiredVeh, arenaMode ? 1 : 0);
 									}
 								}
+							}
+							// Why a tank next to an open flag does not drive onto it (runs 20261223-131742/132310:
+							// overwatch tanks parked while a lone capturer waited for the second player).
+							if (!handledByFlagCap && now >= v.flagCap.nextWaitLogAt)
+							{
+								v.flagCap.nextWaitLogAt = now + 5.0f;
+								RCBOT_DIAG("[RCBOT2] vehicle flag-cap-wait userid=%d veh=%d flag=%d dist=%.0f req=%d quota=%d claims=%d inside=%d fallback=%.0f cached=%d rej=bad:%d,spacing:%d,mesh:%d,brush:%d,occupied:%d,path:%d,budget:%d\n",
+									userId, v.vehicleIndex, chosenCapPt->entityIndex, distToFlag, effReq, desiredVeh,
+									g_flagCapRegistry.CountLiveClaims(team, chosenCapPt->entityIndex, now, false),
+									g_flagCapRegistry.CountLiveClaims(team, chosenCapPt->entityIndex, now, true),
+									(std::max)(0.0f, v.flagCap.overwatchFallbackUntil - now),
+									g_flagCapRegistry.IsFlagCachedUnreachable(team, chosenCapPt->entityIndex, now, navEpoch, v.vehicleIndex) ? 1 : 0,
+									capRej.bad, capRej.spacing, capRej.mesh, capRej.brush, capRej.occupied, capRej.path, capRej.budget);
 							}
 						}
 					}
@@ -1394,8 +1511,12 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 					}
 					else if (!handledByFlagCap && !v.supportKnown)
 					{
+						// Still in the bay, or just freed from its own overhang blocks: ask again, blame no flag.
+						if (!v.LeftFactoryBay() || (supportRejDrive > 0 && !supportBudgetDenied &&
+							ReleaseVehicleOverhangTrap(v, origin, now, userId, "front")))
+							break;
 						if (!enemyAnchor && chosenCapPt != nullptr && chosenCapPt->entityIndex > 0 &&
-							!supportBudgetDenied && v.exitUntil <= 0.0f)
+							!supportBudgetDenied)
 						{
 							if (!v.retreating && v.stuckReverses == 0 && !v.kTurn.active && !v.localEscape.active)
 							{
@@ -1750,7 +1871,7 @@ void CBotEmpires::tickEmpiresVehicleCombatTarget(EmpiresVehicleTickContext& ctx)
 					{
 						v.goalValid = false;
 						goalKind = -1;
-						if (!pushBudgetDenied && v.exitUntil <= 0.0f)
+						if (!pushBudgetDenied && v.LeftFactoryBay())
 						{
 							v.pushAvoidFor = building;
 							v.pushAvoidUntil = now + 30.0f;
@@ -2267,6 +2388,7 @@ void CBotEmpires::tickEmpiresVehicleCombatFire(EmpiresVehicleTickContext& ctx)
 				alignIn.aimedForSeconds = now - v.aimSince;
 				alignIn.infantryTarget = infantry;
 				alignIn.targetRange = range;
+				alignIn.longShot = v.returnFire.longShot && targetIsVehicle;
 				const EmpiresVehicleAim::TurretAlignResult align = EmpiresVehicleAim::TurretAlignedToFire(alignIn);
 				aimReady = align.canFire;
 				if (lineClear && align.fallbackEscalated &&
@@ -2331,8 +2453,22 @@ void CBotEmpires::tickEmpiresVehicleCombatFire(EmpiresVehicleTickContext& ctx)
 				}
 				else if (v.weaponsKnown)
 				{
-					buttons |= EmpiresVehicleAim::SelectArmourWeaponButton(
-						v.weaponArmour, v.weaponHeavyLeft, distance, why);
+					const bool longShot = v.returnFire.longShot && targetIsVehicle;
+					const bool returnFire = longShot && v.returnFire.Active(targetIndex, now);
+					const float targetSpeed = Vector(v.aimVel.x, v.aimVel.y, 0.0f).Length();
+					if (longShot && !EmpiresVehicleAim::LongShotWorthwhile(flight, targetSpeed, returnFire))
+						why = "long-shot-wait";
+					else
+						buttons |= EmpiresVehicleAim::SelectArmourWeaponButton(
+							v.weaponArmour, v.weaponHeavyLeft, distance, why,
+							EmpiresVehicleAim::ArmourFireLimit(longShot, returnFire));
+					if (longShot && (buttons & (IN_ATTACK | IN_ATTACK2)) != 0 && now >= v.returnFire.shotLogAt)
+					{
+						v.returnFire.shotLogAt = now + 2.0f;
+						RCBOT_DIAG("[RCBOT2] vehicle far-fire userid=%d target=%d dist=%.0f flight=%.1f target_speed=%.0f "
+							"reason=%s rounds=%d\n", userId, targetIndex, distance, flight, targetSpeed,
+							returnFire ? "return-fire" : "in-sight", v.weaponHeavyTotal);
+					}
 				}
 				else if (distance < 4000.0f)
 					buttons |= kCannon;

@@ -1694,7 +1694,7 @@ bool EmpiresBotWantsVfSpawn(const CBotEmpires* bot, int team)
 			pool, wages, money.vehicleCost, reserve,
 			rcbot_empires_vehicle_min_res.GetFloat(),
 			rcbot_empires_vehicle_heavy_min_res.GetFloat(),
-			sat.humanCommander, EmpiresTeamDirectorBaseAlertActive(team), sat.needFirstApc);
+			sat.humanCommander, EmpiresTeamDirectorBaseAlertActive(team), sat.needFirstApc, boughtCount <= 0);
 	if (!tierEval.allowCombatTank && !tierEval.apcOnlyException)
 		return false;
 
@@ -3420,6 +3420,20 @@ bool IsPointInsideCapPointBrush(edict_t* capEdict, const CEmpiresMod::CapturePoi
 	return true;
 }
 
+bool ReleaseVehicleOverhangTrap(EmpiresVehicleBrain& v, const Vector& origin, float now, int userId, const char* where)
+{
+	if (!v.overhang.MayRelease(now))
+		return false;
+	const int released = RCBotNavMesh::ReleaseVehicleHeightBlocksNear(origin,
+		EmpiresVehicleClearance::kOverhangReleaseRadiusHU);
+	if (released <= 0)
+		return false;
+	v.overhang.OnReleased(now);
+	RCBOT_DIAG("[RCBOT2] stall-escalate who=vehicle stage=1 reason=overhang-trap userid=%d veh=%d where=%s released=%d pos=(%.0f %.0f %.0f)\n",
+		userId, v.vehicleIndex, where, released, origin.x, origin.y, origin.z);
+	return true;
+}
+
 bool VehicleCapSpotFree(const Vector& spot, float vehicleWidth, float clearanceHeight,
 	float waterDepth, const edict_t* selfVehicle)
 {
@@ -3529,6 +3543,25 @@ Vector EntityCenter(edict_t* e)
 }
 
 // TODO 59: Check ALL seats of an emp_vehicle (0..ChassisTotalSeats-1) for any living occupant.
+// How far the gun of a vehicle points past a spot, in degrees of yaw (turret, else hull + 90).
+float EmpiresVehicleGunYawError(const edict_t* vehicle, const Vector& from, const Vector& spot)
+{
+	if (vehicle == nullptr || engine == nullptr || gpGlobals == nullptr)
+		return 180.0f;
+	const float want = YawTo(from, spot);
+	int turretIndex = -1;
+	if (EmpiresPropCache::ReadEntityHandle(vehicle, "m_hTurret", 0, turretIndex) &&
+		turretIndex > 0 && turretIndex < gpGlobals->maxEntities)
+	{
+		edict_t* turret = engine->PEntityOfEntIndex(turretIndex);
+		if (turret != nullptr && !turret->IsFree() && turret->GetCollideable() != nullptr)
+			return EmpiresVehicleAim::YawErrorDeg(turret->GetCollideable()->GetCollisionAngles().y, want);
+	}
+	edict_t* hull = const_cast<edict_t*>(vehicle);
+	return hull->GetCollideable() != nullptr ?
+		EmpiresVehicleAim::YawErrorDeg(hull->GetCollideable()->GetCollisionAngles().y + 90.0f, want) : 180.0f;
+}
+
 bool EmpiresVehicleHasLivingOccupant(const CBotEmpires* bot, const edict_t* vehicle)
 {
 	if (vehicle == nullptr || vehicle->IsFree() || engine == nullptr || gpGlobals == nullptr)

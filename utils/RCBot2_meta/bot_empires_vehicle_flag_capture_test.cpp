@@ -123,8 +123,8 @@ void TestCombatWeaveSuppression()
 void TestCandidatePointsInsideBrush()
 {
 	// emp_vehicletraining_2013 Capture Point 2: X=[-480.3, 26.9], Y=[-11897.0, -11418.1]
-	float pts[17][2];
-	const int n = BuildInZoneCandidatePoints2D(-480.3f, -11897.0f, 26.9f, -11418.1f, 90.0f, pts, 17);
+	float pts[kMaxCapSpotCandidates][2];
+	const int n = BuildInZoneCandidatePoints2D(-480.3f, -11897.0f, 26.9f, -11418.1f, 90.0f, 2, pts, kMaxCapSpotCandidates);
 	Check(n >= 9, "generates center + flanking ring candidates");
 	const float inset = ComputeBrushSeatInset(507.2f, 478.9f);
 	for (int i = 0; i < n; ++i)
@@ -134,9 +134,71 @@ void TestCandidatePointsInsideBrush()
 		Check(pts[i][1] >= -11897.0f + inset - 0.1f && pts[i][1] <= -11418.1f - inset + 0.1f,
 			"candidate Y strictly inside inset brush bounds");
 	}
-	// Candidate 1 and 2 should flank on opposite sides of center (> 200 HU apart for Heavy Tanks).
-	const float flankSep = Dist2DXY(pts[1][0], pts[1][1], pts[2][0], pts[2][1]);
-	Check(flankSep >= 220.0f, "first two flanking candidates are well separated around central flagpole");
+	// The first two spots flank the center far enough apart for two Heavy Tanks.
+	const float flankSep = Dist2DXY(pts[0][0], pts[0][1], pts[1][0], pts[1][1]);
+	Check(flankSep >= MinCapSpotSpacing(218.0f), "first two flanking candidates fit two Heavy Tanks");
+
+	// A lone capturer still tries the center first.
+	const int lone = BuildInZoneCandidatePoints2D(-480.3f, -11897.0f, 26.9f, -11418.1f, 90.0f, 1, pts, kMaxCapSpotCandidates);
+	Check(lone >= 9 && Dist2DXY(pts[0][0], pts[0][1], -226.7f, -11657.55f) < 1.0f, "lone capturer takes the center first");
+}
+
+// Run 20261227-203928: with the center taken, all 17 spots failed the spacing check for the second tank.
+void TestSecondHeavyFitsWhereverTheFirstStands()
+{
+	const float spacing = MinCapSpotSpacing(218.0f);
+	const float minX = -480.3f, minY = -11897.0f, maxX = 26.9f, maxY = -11418.1f;
+	float pts[kMaxCapSpotCandidates][2];
+	const int n = BuildInZoneCandidatePoints2D(minX, minY, maxX, maxY, 90.0f, 2, pts, kMaxCapSpotCandidates);
+	for (int first = 0; first <= n; ++first)
+	{
+		// first == n: a tank holding exactly on the center.
+		const float hx = first < n ? pts[first][0] : 0.5f * (minX + maxX);
+		const float hy = first < n ? pts[first][1] : 0.5f * (minY + maxY);
+		FlagCaptureSlotRegistry reg;
+		reg.Claim(3, 117, 201, hx, hy, -6240.0f, 0.0f, true, false, 100.0f);
+		bool fits = false;
+		for (int i = 0; i < n && !fits; ++i)
+			fits = reg.IsSpotSpacingClear(3, 117, 202, pts[i][0], pts[i][1], 100.5f, spacing);
+		Check(fits, "a second Heavy finds a spot beside the first");
+	}
+}
+
+void TestFlagDefenceChoice()
+{
+	// Tanks 27,000 HU away do not turn around for an attacked home flag while the front is open.
+	Check(!IsFlagDefenceWorthwhile(27000.0f, 0, false), "too far to arrive in time");
+	Check(IsFlagDefenceWorthwhile(6000.0f, 0, false), "near tank defends");
+	Check(!IsFlagDefenceWorthwhile(6000.0f, kDefendFlagMaxVehicles, false), "two closer tanks are enough");
+	Check(IsFlagDefenceWorthwhile(13000.0f, 1, true) && !IsFlagDefenceWorthwhile(13000.0f, 1, false),
+		"a tank already on its way does not flip at the limit");
+
+	const float home = FrontScore(2000.0f, true, false);
+	const float front = FrontScore(25000.0f, false, false);
+	Check(front < home, "open front beats a pointless defence");
+	Check(home < 1.0e9f, "a pointless defence stays selectable as the only choice");
+	Check(FrontScore(9000.0f, true, true) < FrontScore(8000.0f, false, false), "worthwhile defence gets its bonus");
+
+	FlagCaptureSlotRegistry reg;
+	reg.Claim(2, 109, 1, 0.0f, 0.0f, 0.0f, 900.0f, false, false, 10.0f);
+	reg.Claim(2, 109, 2, 0.0f, 0.0f, 0.0f, 9000.0f, false, false, 10.0f);
+	reg.Claim(3, 109, 3, 0.0f, 0.0f, 0.0f, 100.0f, false, false, 10.0f);
+	Check(reg.CountCloserClaims(2, 109, 4, 5000.0f, 11.0f) == 1, "counts only closer teammates");
+	Check(reg.CountCloserClaims(2, 109, 1, 5000.0f, 11.0f) == 0, "does not count itself");
+}
+
+void TestFootFirst()
+{
+	FootFirstWatch w;
+	Check(!w.Update(-1, 0.0f, 24000.0f, 100.0f), "no open flag: walk to the factory");
+	Check(!w.Update(119, 2600.0f, 24000.0f, 100.0f), "flag too far for a detour on foot");
+	Check(!w.Update(119, 400.0f, 3000.0f, 100.0f), "factory is close: buy first");
+	Check(w.Update(119, 468.0f, 24000.0f, 100.0f), "flag next to the bot comes first");
+	Check(w.Update(119, 100.0f, 24000.0f, 174.0f), "still within the time limit");
+	Check(!w.Update(119, 100.0f, 24000.0f, 176.0f), "time is up: walk to the factory");
+	Check(!w.Update(119, 100.0f, 24000.0f, 200.0f), "and stay with that decision");
+	Check(w.Update(111, 100.0f, 24000.0f, 201.0f), "another flag starts anew");
+	Check(w.Update(119, 100.0f, 24000.0f, 10.0f), "clock restart after a map change");
 }
 
 void TestSlotRegistryQuotaHysteresisAndCache()
@@ -177,13 +239,30 @@ void TestSlotRegistryQuotaHysteresisAndCache()
 	reg.Claim(3, 77, 301, -350.0f, -11650.0f, -6280.0f, 500.0f, false, true, now); // APC
 	Check(reg.CanClaimOrKeepSlot(3, 77, 302, 1200.0f, false, false, 1, now),
 		"combat tank outranks approaching APC");
+	Check(!reg.CanClaimOrKeepSlot(3, 77, 302, 9000.0f, false, false, 1, now),
+		"a tank far away does not take the place of an APC at the flag");
+	reg.Clear();
+	reg.Claim(3, 77, 303, -350.0f, -11650.0f, -6280.0f, 15000.0f, false, false, now);
+	reg.Claim(3, 77, 304, -100.0f, -11650.0f, -6280.0f, 12000.0f, false, false, now);
+	Check(reg.CanClaimOrKeepSlot(3, 77, 305, 1490.0f, false, true, 2, now),
+		"APC next to the open flag does not wait for tanks still crossing the map");
 
 	// Unreachable flag cache (emp_coast bunker) respects 30 s TTL and navEpoch invalidation.
-	Check(!reg.IsFlagCachedUnreachable(2, 55, now, 10), "not cached initially");
-	reg.MarkFlagUnreachable(2, 55, now, 10);
-	Check(reg.IsFlagCachedUnreachable(2, 55, now + 15.0f, 10), "cached within 30 s on same navEpoch");
-	Check(!reg.IsFlagCachedUnreachable(2, 55, now + 15.0f, 11), "invalidated on navEpoch change");
-	Check(!reg.IsFlagCachedUnreachable(2, 55, now + 31.0f, 10), "expired after 30 s");
+	Check(!reg.IsFlagCachedUnreachable(2, 55, now, 10, 7), "not cached initially");
+	reg.MarkFlagUnreachable(2, 55, now, 10, 7, true);
+	Check(reg.IsFlagCachedUnreachable(2, 55, now + 15.0f, 10, 8), "no fitting spot counts for the whole team");
+	Check(!reg.IsFlagCachedUnreachable(2, 55, now + 15.0f, 11, 7), "invalidated on navEpoch change");
+	Check(!reg.IsFlagCachedUnreachable(2, 55, now + 31.0f, 10, 7), "expired after 30 s");
+
+	// A failed route is the problem of the vehicle that searched it until a second one agrees.
+	reg.MarkFlagUnreachable(2, 111, now, 10, 301, false);
+	reg.MarkFlagUnreachable(2, 111, now + 1.0f, 10, 301, false);
+	Check(reg.IsFlagCachedUnreachable(2, 111, now + 2.0f, 10, 301), "wedged vehicle skips the flag");
+	Check(!reg.IsFlagCachedUnreachable(2, 111, now + 2.0f, 10, 312), "wedged vehicle does not speak for the team");
+	reg.MarkFlagUnreachable(2, 111, now + 3.0f, 10, 312, false);
+	Check(reg.IsFlagCachedUnreachable(2, 111, now + 4.0f, 10, 320), "second failing vehicle makes it team-wide");
+	reg.MarkFlagUnreachable(2, 111, now + 40.0f, 10, 301, false);
+	Check(!reg.IsFlagCachedUnreachable(2, 111, now + 41.0f, 10, 320), "an expired verdict does not count as the second vote");
 }
 
 void TestRuntimeStallEscalation()
@@ -207,6 +286,17 @@ void TestRuntimeStallEscalation()
 	Check(st.TickProgress(30.0f, 800.0f, false) == 0, "2nd attempt start");
 	Check(st.TickProgress(48.5f, 790.0f, false) == 2, "2nd stall -> stage 2 fallback overwatch");
 	Check(st.overwatchFallbackUntil > 90.0f, "overwatch fallback lasts 45 s");
+
+	// On the way across the map the straight-line distance may stand still or grow.
+	RuntimeState far;
+	far.ResetForFlag(111, 10.0f);
+	far.activeInZoneGoal = true;
+	far.spotX = -10943.0f;
+	far.spotY = 11630.0f;
+	for (float t = 10.0f; t <= 70.0f; t += 5.0f)
+		Check(far.TickProgress(t, 23000.0f + t * 10.0f, false) == 0, "a long detour is no stall at the flag");
+	Check(far.TickProgress(75.0f, 2000.0f, false) == 0 && far.TickProgress(94.0f, 1990.0f, false) == 1,
+		"the watch starts on the last leg");
 }
 } // namespace
 
@@ -217,7 +307,10 @@ int main()
 	TestEligibilityAndAntiRunaway();
 	TestCombatWeaveSuppression();
 	TestCandidatePointsInsideBrush();
+	TestSecondHeavyFitsWhereverTheFirstStands();
+	TestFlagDefenceChoice();
 	TestSlotRegistryQuotaHysteresisAndCache();
+	TestFootFirst();
 	TestRuntimeStallEscalation();
 
 	if (g_failures > 0)

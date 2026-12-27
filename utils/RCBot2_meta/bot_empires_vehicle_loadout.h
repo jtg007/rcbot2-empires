@@ -895,6 +895,10 @@ struct TierSaveDecision
 //   below this threshold while allowing Light/AFV; bypassed during acute base defense (base-alert).
 constexpr float kHumanCommanderMinResBuffer = 350.0f;
 constexpr float kHumanCommanderHeavyMinResBuffer = 550.0f;
+// The very first vehicle of a team needs only its own price (Light 306, AFV 264). The 550 floor is
+// against tank spam; on Crossroads (run 20261216-165113) research kept the pool at 317-486 and the
+// first tank rolled out 235-290 s after the factory was finished.
+constexpr float kFirstVehicleMinRes = 330.0f;
 
 struct VehicleResourceTierDecision
 {
@@ -909,7 +913,7 @@ struct VehicleResourceTierDecision
 inline VehicleResourceTierDecision EvaluateVehicleResourceTiers(
 	float teamPool, float wages, float vehicleCost, float teamReserve,
 	float minResCvar, float heavyMinResCvar,
-	bool humanCommander, bool baseAlertActive, bool needFirstApc)
+	bool humanCommander, bool baseAlertActive, bool needFirstApc, bool needFirstVehicle = false)
 {
 	VehicleResourceTierDecision out;
 	const float clampedMin = minResCvar > 0.0f ? minResCvar : 0.0f;
@@ -921,6 +925,9 @@ inline VehicleResourceTierDecision EvaluateVehicleResourceTiers(
 		return out; // unknown pool: let the game decide
 
 	const float safeWages = wages > 0.0f ? wages : 0.0f;
+	// A human commander keeps the full floor: the money is theirs to plan.
+	if (needFirstVehicle && !humanCommander && out.effectiveMinRes > kFirstVehicleMinRes)
+		out.effectiveMinRes = kFirstVehicleMinRes;
 	const float safeCost = vehicleCost > 0.0f ? vehicleCost : 0.0f;
 	const float safeReserve = teamReserve > 0.0f ? teamReserve : 0.0f;
 	const float poolDrain = safeCost > safeWages ? (safeCost - safeWages) : 0.0f;

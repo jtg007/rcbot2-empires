@@ -180,6 +180,8 @@ bool VehicleFieldLeg(int slot, const Vector& goal, const Vector& from, float lea
 // that vertical clearance are blocked (shorter chassis such as Jeeps keep passing).
 int BlockVehicleEdgeAt(const Vector &position, const std::vector<unsigned int> &areaIds, float seconds,
 	float minBlockedHeight = 0.0f);
+// Drops height-scoped (overhang) vehicle blocks whose source area lies within radius. Returns how many.
+int ReleaseVehicleHeightBlocksNear(const Vector& position, float radius);
 bool HasBlockedVehicleEdgeOnAreas(const std::vector<unsigned int> &areaIds, float requiredHeight = 0.0f);
 // Composite 64-bit world obstacle/gate/clip/block epoch for vehicle pad-skip & replan invalidation.
 std::uint64_t VehicleNavWorldEpoch();

@@ -7964,6 +7964,30 @@ int BlockVehicleEdgeAt(const Vector &position, const std::vector<unsigned int> &
 	return static_cast<int>(best - 1);
 }
 
+int ReleaseVehicleHeightBlocksNear(const Vector& position, float radius)
+{
+	if (!IsLoaded() || s_vehicleBlockedEdges.empty())
+		return 0;
+	int released = 0;
+	for (auto it = s_vehicleBlockedEdges.begin(); it != s_vehicleBlockedEdges.end(); )
+	{
+		CNavArea* from = it->second.minHeight > 0.0f ? TheNavMesh->GetNavAreaByID(it->first.first) : nullptr;
+		Vector nearest;
+		if (from != nullptr)
+			from->GetClosestPointOnArea(position, &nearest);
+		if (from != nullptr && (nearest - position).Length2D() <= radius)
+		{
+			it = s_vehicleBlockedEdges.erase(it);
+			++released;
+		}
+		else
+			++it;
+	}
+	if (released > 0)
+		++s_vehicleBlockGen;
+	return released;
+}
+
 bool HasBlockedVehicleEdgeOnAreas(const std::vector<unsigned int> &areaIds, float requiredHeight)
 {
 	if (gpGlobals == nullptr || areaIds.size() < 2 || s_vehicleBlockedEdges.empty())

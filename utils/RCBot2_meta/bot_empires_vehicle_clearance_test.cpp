@@ -153,10 +153,25 @@ void TestLocalHullVsRoofProbesAndSweep()
 		"Jeep and Heavy quantize to distinct height cache buckets");
 }
 
+// Run 20261227-203928: a NF Heavy closed every exit of its own area and parked for five minutes.
+void TestOverhangWatchFreesTrappedVehicle()
+{
+	OverhangWatch w;
+	Expect(w.MayBlock(100.0f), "first overhang may close an edge");
+	w.OnBlocked(100.0f);
+	Expect(!w.MayBlock(100.5f) && w.MayBlock(101.0f), "one block per second, not one per tick");
+	Expect(w.MayRelease(101.0f), "no route: the blocks may go");
+	w.OnReleased(101.0f);
+	Expect(!w.MayBlock(120.0f), "no new block while driving out");
+	Expect(!w.MayRelease(110.0f), "no release loop when something else closes the way");
+	Expect(w.MayBlock(121.5f) && w.MayRelease(121.5f), "normal again after the way out");
+}
+
 } // namespace
 
 int main()
 {
+	TestOverhangWatchFreesTrappedVehicle();
 	TestAllChassisClearCrossroadsGates();
 	TestStreetsoffireOverhangHeavyVsJeep();
 	TestNavEdgeCeilingAndEscape();

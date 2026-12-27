@@ -271,6 +271,14 @@ void TestRepairPadApproachAndRampClimb()
 	}
 	Expect(!PadInsideStillAligned(600.0f, 180.0f),
 		"overshoot > 150 HU lateral before ramp resets padInside");
+	Expect(PadInsideStillAligned(1284.0f, 150.0f) && PadInsideStillAligned(764.0f, 160.0f),
+		"long run-up: 150 HU off the axis is corrected on the way in");
+	Expect(!PadInsideStillAligned(1284.0f, 300.0f), "far off the axis still starts over");
+
+	// BE Heavy (260 HU/s^2): full speed with room, slow enough to stop when a tree stands close.
+	Expect(ObstacleApproachSpeed(650.0f, 260.0f) > 600.0f, "no brake while there is room to stop");
+	Expect(ObstacleApproachSpeed(212.0f, 260.0f) < 380.0f, "brakes hard 212 HU before a tree");
+	Expect(ObstacleApproachSpeed(20.0f, 260.0f) == kObstacleCrawlSpeed, "crawls at the obstacle, never stops dead");
 	Expect(PadInsideStillAligned(300.0f, 180.0f),
 		"inside ramp range does not reset padInside");
 	Expect(PadCenterlineLookahead(5.0f) == 260.0f,

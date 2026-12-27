@@ -266,6 +266,20 @@ int main()
 		Require(!lowNeedApc.allowCombatTank && lowNeedApc.apcOnlyException,
 			"VL-W4B-2 1x economy below 550 still allows 1st Spawn-APC");
 
+		// First vehicle of the team: its own price is enough, every later one waits for the floor.
+		const VehicleResourceTierDecision first = EvaluateVehicleResourceTiers(
+			353.0f, 0.0f, 250.0f, 0.0f, 550.0f, 1350.0f, false, false, false, true);
+		Require(first.allowCombatTank && !first.allowHeavyOrMedium, "first vehicle at 353: Light/AFV only");
+		Require(ChoosePurchaseLoadout(true, false, fullTech, 353.0f, false, false, first.allowHeavyOrMedium).chassis == 2 &&
+			ChoosePurchaseLoadout(false, false, fullTech, 353.0f, false, false, first.allowHeavyOrMedium).chassis == 10,
+			"first vehicle at 353 is a Light Tank or an AFV");
+		Require(!EvaluateVehicleResourceTiers(300.0f, 0.0f, 250.0f, 0.0f, 550.0f, 1350.0f, false, false, false, true).allowCombatTank,
+			"first vehicle still needs its price");
+		Require(!EvaluateVehicleResourceTiers(353.0f, 0.0f, 250.0f, 200.0f, 550.0f, 1350.0f, false, false, false, true).allowCombatTank,
+			"first vehicle keeps the commander reserve");
+		Require(!EvaluateVehicleResourceTiers(600.0f, 0.0f, 250.0f, 0.0f, 550.0f, 1350.0f, true, false, false, true).allowCombatTank,
+			"human commander keeps the full floor");
+
 		// Protected team reserve respected even when pool >= min_res.
 		const VehicleResourceTierDecision reserveCut = EvaluateVehicleResourceTiers(
 			600.0f, 0.0f, 250.0f, 450.0f, 550.0f, 1350.0f, false, false, false);

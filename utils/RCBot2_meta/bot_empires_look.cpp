@@ -400,6 +400,21 @@ bool CBotEmpires::applyCustomLookAngles(const QAngle& requiredAngles, QAngle& vi
 	float targetPitch = requiredAngles.x;
 	float targetYaw = requiredAngles.y;
 
+	// "The bot stares at the sky as if something was there" (user 27.12., emp_vehicletraining_2013).
+	if (requiredAngles.x < -20.0f && !onLadder() && now >= m_look.skyLogAt)
+	{
+		m_look.skyLogAt = now + 3.0f;
+		const Vector at = getOrigin();
+		RCBOT_DIAG("[RCBOT2] look-sky userid=%d pitch=%.0f view=%.0f task=%s look=(%.0f %.0f %.0f) at=(%.0f %.0f %.0f) enemy=%d seen=%d last_enemy=(%.0f %.0f %.0f) last_ago=%.1f reported=%d move=%d route=%d\n",
+			engine->GetPlayerUserId(m_pEdict), requiredAngles.x, viewAngles.x,
+			m_iLookTask >= 0 && m_iLookTask < LOOK_MAX ? g_szLookTaskToString[m_iLookTask] : "?",
+			m_vLookAt.x, m_vLookAt.y, m_vLookAt.z, at.x, at.y, at.z,
+			m_pEnemy.get() != nullptr ? engine->IndexOfEdict(m_pEnemy.get()) : -1, combat ? 1 : 0,
+			m_vLastSeeEnemy.x, m_vLastSeeEnemy.y, m_vLastSeeEnemy.z,
+			m_fLastSeeEnemy > 0.0f ? now - m_fLastSeeEnemy : -1.0f, m_footCombat.lastEnemyReported ? 1 : 0,
+			moveToIsValid() ? 1 : 0, RCBotNavMeshProvider::IsActive(this) ? 1 : 0);
+	}
+
 	// Subtle per-bot idle drift when standing calmly (YaPB cv_aim_drift).
 	if (rcbot_empires_smart_idle_look.GetBool() && !combat && !urgent &&
 		m_iLookTask == LOOK_AROUND && !moveToIsValid())
@@ -457,6 +472,11 @@ bool CBotEmpires::resolveEmpiresRealisticLookVector()
 		setLookAt(m_vListenPosition + Vector(0.0f, 0.0f, EmpiresLookLogic::kLastEnemyChestLift));
 		return true;
 	}
+
+	// Without a waypoint route the generic LOOK_WAYPOINT falls back to the navigator's previous point, which
+	// only the old waypoints ever set: on navmesh maps that is the map origin (0 0 0). On
+	// emp_vehicletraining_2013 (ground at z -6300) it lies in the sky. Such a bot looks around instead.
+	const bool noWaypointRoute = m_pNavigator == nullptr || !m_pNavigator->hasNextPoint();
 
 	// Stage 2: Level navmesh lookahead + corner-bent chest-height LOS hold.
 	if (rcbot_empires_nav_lookahead.GetBool())
@@ -536,7 +556,8 @@ bool CBotEmpires::resolveEmpiresRealisticLookVector()
 	}
 
 	// Stage 3: Smart anti-wall idle look when standing/holding.
-	if (m_iLookTask == LOOK_AROUND && rcbot_empires_smart_idle_look.GetBool() && enginetrace != nullptr)
+	const bool idleWaypointLook = m_iLookTask == LOOK_WAYPOINT && noWaypointRoute;
+	if ((m_iLookTask == LOOK_AROUND || idleWaypointLook) && rcbot_empires_smart_idle_look.GetBool() && enginetrace != nullptr)
 	{
 		// Check whether we are currently staring straight into a close wall.
 		CTraceFilterWorldAndPropsOnly filter;
@@ -549,7 +570,11 @@ bool CBotEmpires::resolveEmpiresRealisticLookVector()
 		const float currentClear = curTr.startsolid ? 0.0f : curTr.fraction * EmpiresLookLogic::kIdleMaxRayDist;
 		const bool facingWallNow = currentClear < EmpiresLookLogic::kIdleMinWallClearance;
 
-		if (m_fLookAroundTime < now || facingWallNow)
+		// The remembered point is a world position: after a respawn or a fall it lies far above or below us
+		// (emp_crossroads 20261227-213839: 700 HU up, the bot looked at the sky).
+		const bool stalePoint = std::fabs(m_vLookAroundOffset.z - eye.z) > 200.0f;
+
+		if (m_fLookAroundTime < now || facingWallNow || stalePoint)
 		{
 			// If we recently saw an enemy ourselves (< 20 s), check if we can hold them or their corner.
 			const bool hasRecentOwnThreat = m_pLastEnemy.get() != nullptr && !m_footCombat.lastEnemyReported &&
@@ -614,6 +639,13 @@ bool CBotEmpires::resolveEmpiresRealisticLookVector()
 		return true;
 	}
 
+	if (idleWaypointLook)
+	{
+		Vector ahead;
+		AngleVectors(QAngle(0.0f, m_vViewAngles.y, 0.0f), &ahead);
+		setLookAt(eye + ahead * 512.0f);
+		return true;
+	}
 	return false;
 }
 

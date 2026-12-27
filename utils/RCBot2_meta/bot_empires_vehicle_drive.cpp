@@ -386,6 +386,26 @@ bool CBotEmpires::tickEmpiresVehicleDriveGoal(EmpiresVehicleTickContext& ctx)
 		ram = true;
 		arrive = 0.0f;
 	}
+	else if (target != nullptr && armed && v.returnFire.longShot)
+	{
+		// Far target: the turret duels, the driver keeps his way. Without a way to go he drives at the
+		// one who shoots at him; within 3500 HU the normal fight below takes over.
+		const bool hasWay = v.goalValid && Dist2D(origin, v.goal) > arrive + 150.0f;
+		const bool holdingFlag = v.goalValid && v.flagCap.holdingInsideBrush;
+		if (EmpiresVehicleAim::ShouldCloseInOnShooter(
+			v.returnFire.Active(engine->IndexOfEdict(target), now), hasWay, holdingFlag))
+			v.returnFire.closeUntil = now + EmpiresVehicleAim::kReturnFireCloseInSeconds;
+		if (holdingFlag)
+		{
+			driveTo = v.goal;
+			throttle = 0.0f;
+		}
+		else if (!v.goalValid || now < v.returnFire.closeUntil)
+		{
+			driveTo = targetAt;
+			arrive = 3000.0f;
+		}
+	}
 	else if (target != nullptr && armed && wantEmpiresRunOver(v, target, targetAt, origin, now, userId))
 	{
 		// Human test 26.11.: tanks never ran soldiers over. After MG fire without effect (or a soldier
@@ -704,7 +724,7 @@ bool CBotEmpires::tickEmpiresVehicleRoute(EmpiresVehicleTickContext& ctx)
 	}
 	closeManeuver = (v.billNye && targetIsVehicle) ||
 		(v.retreating && v.padInside && v.padEntryValid) ||
-		(target != nullptr && Dist2D(origin, driveTo) < 900.0f &&
+		(target != nullptr && !v.returnFire.longShot && Dist2D(origin, driveTo) < 900.0f &&
 			DriveLineClear(origin, driveTo, v.width * 0.5f, vehicle, nullptr, false, v.padInside ? -1 : chassis));
 	onRoute = false;
 	clipBlockedRoute = false;
@@ -824,9 +844,13 @@ bool CBotEmpires::tickEmpiresVehicleRoute(EmpiresVehicleTickContext& ctx)
 			v.lastReplanAt = now;
 			v.lastReplanEpoch = navEpochNow;
 			RCBotNavMesh::Path path;
-			const RCBotNavMesh::PathResult result =
-				RCBotNavMesh::BuildVehiclePath(origin, driveTo, path, v.width, true, v.waterDepth, vehicle,
+			const auto planRoute = [&]() {
+				return RCBotNavMesh::BuildVehiclePath(origin, driveTo, path, v.width, true, v.waterDepth, vehicle,
 					v.commanderCV ? rcbot_empires_cv_max_climb.GetFloat() : 0.0f, v.clearanceHeight);
+			};
+			RCBotNavMesh::PathResult result = planRoute();
+			if (result != RCBotNavMesh::PathResult::SUCCESS && ReleaseVehicleOverhangTrap(v, origin, now, userId, "route"))
+				result = planRoute();
 			const bool ok = result == RCBotNavMesh::PathResult::SUCCESS && path.points.size() >= 2;
 			// A crate the vehicle cannot reach (DMZ run 20261128-114103: NF crate on a ledge at z 1498, partial
 			// route ended 3469 short, then no-path; the tank pushed into a cliff for 3 minutes).
@@ -893,7 +917,8 @@ bool CBotEmpires::tickEmpiresVehicleRoute(EmpiresVehicleTickContext& ctx)
 			// 20261125-135810, game over at 7:14). Keep driving the last route to the same goal
 			// until a new plan succeeds; it leads back onto mesh the planner knows.
 			if (!ok && EmpiresVehicleGateWall::ShouldKeepPreviousRouteOnFailedReplan(
-				rcbot_empires_vehicle_keep_route.GetBool(), sameGoal, target != nullptr,
+				rcbot_empires_vehicle_keep_route.GetBool(), sameGoal,
+				target != nullptr && !v.returnFire.longShot,
 				v.route.size(), wallOrQuarantineInvalidated, prevRouteBlocked, false))
 			{
 				if (static_cast<int>(result) != v.routeResult)
@@ -1336,7 +1361,7 @@ bool CBotEmpires::tickEmpiresVehicleRoute(EmpiresVehicleTickContext& ctx)
 				if (rcbot_empires_vehicle_lane_pass.GetBool() &&
 					rcbot_empires_world_snapshot_cache.GetBool() &&
 					EmpiresVehicleHighway::ShouldApplyOncomingLanePass(
-						target != nullptr, v.fightMove, v.retreating, v.padInside, v.billNye,
+						target != nullptr && !v.returnFire.longShot, v.fightMove, v.retreating, v.padInside, v.billNye,
 						tightNow, speed, v.route.size(), distToRouteGoal2D))
 				{
 					const EmpiresWorldSnapshot& snap = GetEmpiresWorldSnapshot();
@@ -1723,9 +1748,30 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 		};
 		const float headingDangerNow = dangerAt(heading);
 		headingObstacleClose = headingDangerNow > 0.62f;
+		if (headingDangerNow > 0.02f && !v.padInside && !ram)
+		{
+			// Brake early enough for something solid ahead. Other vehicles move and are left to the traffic rules.
+			auto solidAhead = [&](const Vector& from) {
+				trace_t hit;
+				Ray_t ray;
+				ray.Init(from + Vector(0, 0, traceLift), from + hullDir * reach + Vector(0, 0, traceLift));
+				enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &solids, &hit);
+				const edict_t* hitEdict = hit.m_pEnt != nullptr ? servergameents->BaseEntityToEdict(hit.m_pEnt) : nullptr;
+				if (hit.startsolid || IsClass(const_cast<edict_t*>(hitEdict), "emp_vehicle"))
+					return reach;
+				return CtxWallFraction(hit) * reach;
+			};
+			const float freeAhead = (std::min)(solidAhead(cornerPts[0]), solidAhead(cornerPts[1]));
+			if (freeAhead < reach)
+			{
+				const float cap = CS::ObstacleApproachSpeed(freeAhead, CS::ProfileForChassis(chassis).brakeDecel);
+				curveSpeed = curveSpeed > 0.0f ? (std::min)(curveSpeed, cap) : cap;
+			}
+		}
 		// Chassis-specific overhang protection: if the lower hull sees open road ahead yet
-		// the turret/roof probe hits a low overhead structure, block this route edge for
-		// tall vehicles only (so flat Jeeps still pass) and trigger an immediate replan.
+		// the turret/roof probe hits a low overhead structure, block the route edge in front of it for
+		// tall vehicles only (so flat Jeeps still pass) and trigger an immediate replan. Only when the
+		// route itself runs under it: a branch in front of the nose is a matter for the steering.
 		const Vector headingTarget = origin + hullDir * reach;
 		const float headingHullFrac = traceHullFrac(headingTarget);
 		const float headingRoofFrac = traceRoofFrac(headingTarget);
@@ -1734,15 +1780,57 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 			roofHitDist < 380.0f)
 		{
 			headingObstacleClose = true;
-			const float minBlockH = EmpiresVehicleClearance::LowClearanceBlockMinHeight(v.clearanceHeight);
-			const int edge = RCBotNavMesh::BlockVehicleEdgeAt(origin, v.routeAreas, 90.0f, minBlockH);
-			if (now >= v.lowClearanceLogAt)
+			auto traceSegment = [&](const Vector& from, const Vector& to, float lift) {
+				trace_t hit;
+				Ray_t ray;
+				ray.Init(from + Vector(0, 0, lift), to + Vector(0, 0, lift));
+				enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &solids, &hit);
+				return hit.startsolid ? 0.0f : CtxWallFraction(hit);
+			};
+			// Last point on the route before the overhang.
+			auto routeOverhang = [&](Vector& before) {
+				const float rideHeight = origin.z - originGroundZ;
+				Vector from = origin;
+				float walked = 0.0f;
+				for (std::size_t k = v.routeIndex; k < v.route.size() && walked < EmpiresVehicleClearance::kOverhangRouteLookHU; ++k)
+				{
+					const Vector to = v.route[k] + Vector(0, 0, rideHeight);
+					const float seg = Dist2D(from, to);
+					if (seg < 1.0f)
+						continue;
+					const float hullFrac = traceSegment(from, to, traceLift);
+					const float roofFrac = traceSegment(from, to, roofLift);
+					if (EmpiresVehicleClearance::IsLowClearanceHit(hullFrac, roofFrac))
+					{
+						if (walked + roofFrac * seg >= EmpiresVehicleClearance::kOverhangRouteLookHU)
+							return false;
+						before = from + (to - from) * ((std::max)(0.0f, roofFrac * seg - 24.0f) / seg);
+						return true;
+					}
+					if (hullFrac < 0.99f)
+						return false;
+					walked += seg;
+					from = to;
+				}
+				return false;
+			};
+			Vector overhangAt;
+			if (v.overhang.MayBlock(now) && routeOverhang(overhangAt))
 			{
-				v.lowClearanceLogAt = now + 3.0f;
-				RCBOT_DIAG("[RCBOT2] vehicle low-clearance userid=%d veh=%d chassis=%d need_h=%.0f dist=%.0f edge=%d min_block_h=%.0f\n",
-					userId, v.vehicleIndex, chassis, v.clearanceHeight, roofHitDist, edge, minBlockH);
+				const float minBlockH = EmpiresVehicleClearance::LowClearanceBlockMinHeight(v.clearanceHeight);
+				const int edge = RCBotNavMesh::BlockVehicleEdgeAt(overhangAt, v.routeAreas,
+					EmpiresVehicleClearance::kOverhangBlockSeconds, minBlockH);
+				v.overhang.OnBlocked(now);
+				if (edge >= 0)
+					v.nextReplan = now;
+				if (now >= v.overhang.logAt)
+				{
+					v.overhang.logAt = now + 3.0f;
+					RCBOT_DIAG("[RCBOT2] vehicle low-clearance userid=%d veh=%d chassis=%d need_h=%.0f dist=%.0f edge=%d min_block_h=%.0f at=(%.0f %.0f)\n",
+						userId, v.vehicleIndex, chassis, v.clearanceHeight, Dist2D(origin, overhangAt), edge, minBlockH,
+						overhangAt.x, overhangAt.y);
+				}
 			}
-			v.nextReplan = now;
 		}
 		// Tight passage detected ahead by the cached route scan (above): line up early onto its axis
 		// and actively brake if arriving off-axis or off-centre.
@@ -2148,7 +2236,7 @@ bool CBotEmpires::tickEmpiresVehicleSteering(EmpiresVehicleTickContext& ctx)
 	holdIn.pushHoldKnown = v.pushHoldKnown;
 	holdIn.holdBrakeEnabled = rcbot_empires_vehicle_hold_brake.GetBool();
 	holdIn.escalateEnabled = rcbot_empires_vehicle_push_hold_escalate.GetBool();
-	holdIn.hasTarget = (target != nullptr);
+	holdIn.hasTarget = (target != nullptr && !v.returnFire.longShot);
 	holdIn.commanderCV = v.commanderCV;
 	holdIn.retreating = v.retreating;
 	holdIn.padInside = v.padInside;

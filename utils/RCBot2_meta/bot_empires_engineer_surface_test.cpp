@@ -626,6 +626,55 @@ void TestVfAndRefineryUnderFireLeewardBackside()
 		Require(!d3.triggerRelocation && !d3.suppressGenericCover,
 			"TRIG-3 critically low HP without reachable shelter yields to generic survival COVER");
 	}
+
+	// 5. Leave the work only for a shelter that is elsewhere and better (Palmbay 20261227-213846).
+	{
+		ShelterRelocationInput first;
+		first.shelterShielded = true;
+		first.shelterDist2D = 300.0f;
+		Require(ShouldRelocateToShelter(first), "RELOC-1 exposed engineer runs to a shielded spot");
+		first.shelterDist2D = 58.0f;
+		Require(ShouldRelocateToShelter(first), "RELOC-2 first shelter: short step to a shielded spot");
+		first.shelterDist2D = 11.0f;
+		Require(!ShouldRelocateToShelter(first), "RELOC-3 already on the chosen spot keeps building");
+		first.shelterShielded = false;
+		first.shelterDist2D = 58.0f;
+		Require(!ShouldRelocateToShelter(first), "RELOC-4 no short step to an unverified spot");
+		first.shelterDist2D = 300.0f;
+		Require(ShouldRelocateToShelter(first), "RELOC-5 geometric backside still used for the first run");
+
+		// userid=2 at (-2430 5601), chosen (-2374 5586), (-2430 5590), (-2454 5590).
+		ShelterRelocationInput settled;
+		settled.settled = true;
+		settled.shelterShielded = true;
+		for (const float dist : { 58.0f, 11.0f, 26.4f })
+		{
+			settled.shelterDist2D = dist;
+			settled.hurt = false;
+			Require(!ShouldRelocateToShelter(settled), "RELOC-6 settled engineer ignores the same place");
+			settled.hurt = true;
+			Require(!ShouldRelocateToShelter(settled), "RELOC-7 same place is no better when hit");
+		}
+		settled.shelterDist2D = 250.0f;
+		settled.hurt = false;
+		settled.holdActive = true;
+		Require(ShouldHoldShelter(settled) && !ShouldRelocateToShelter(settled),
+			"RELOC-8 seeing the enemy does not break the hold time");
+		settled.hurt = true;
+		Require(!ShouldHoldShelter(settled) && ShouldRelocateToShelter(settled),
+			"RELOC-9 a hit moves to another shielded spot at once");
+		settled.hurt = false;
+		settled.holdActive = false;
+		Require(ShouldRelocateToShelter(settled), "RELOC-10 after the hold another shielded spot is used");
+		settled.shelterShielded = false;
+		Require(!ShouldRelocateToShelter(settled), "RELOC-11 settled engineer never leaves for an open spot");
+
+		Require(!HasArrivedAtShelter(65.0f, false, 0.5f), "ARRIVE-1 exposed 65 HU short walks on");
+		Require(HasArrivedAtShelter(65.0f, true, 0.5f), "ARRIVE-2 shielded within the radius is enough");
+		Require(HasArrivedAtShelter(20.0f, false, 0.5f), "ARRIVE-3 on the spot");
+		Require(HasArrivedAtShelter(65.0f, false, 4.0f), "ARRIVE-4 blocked spot is accepted after 4 s");
+		Require(!HasArrivedAtShelter(90.0f, true, 9.0f), "ARRIVE-5 outside the radius never arrives");
+	}
 }
 
 void TestNearbyUnbuiltBuildingAssist()

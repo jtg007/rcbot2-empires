@@ -24,6 +24,9 @@ constexpr float kInZoneHoldArriveRadius = 180.0f;
 // Multi-vehicle slot coordination & anti-ping-pong hysteresis.
 constexpr float kClaimHoldSeconds = 3.5f;
 constexpr float kClaimDistHysteresisHU = 350.0f;
+// A combat tank goes onto the flag before an APC, but only when it is about as near (run 20261227-205229:
+// an APC parked 45 s at 1490 HU from an open flag, both places held by tanks still crossing the map).
+constexpr float kApcClaimHandicapHU = 3000.0f;
 constexpr float kMinCapVehicleSpacingFloor = 210.0f;
 constexpr float kMinCapVehicleSpacingPad = 24.0f;
 
@@ -35,6 +38,19 @@ constexpr float kCapStallNoProgressSeconds = 18.0f;
 constexpr float kCapProgressMinGainHU = 100.0f;
 constexpr float kBadSpotRadiusHU = 180.0f;
 constexpr float kFallbackOverwatchSeconds = 45.0f;
+// The stall watch only judges the last leg. Straight-line distance says nothing about progress on a
+// 20,000 HU route around hills (run 20261227-203928: tanks at full speed were sent to overwatch).
+constexpr float kCapStallWatchRadiusHU = 2500.0f;
+
+// Own flag under attack: neutralizing takes about 15 s and capturing 10 s more, so a tank farther
+// away than this arrives after the flag is lost and only leaves its own front empty.
+constexpr float kDefendFlagMaxDistHU = 12000.0f;
+constexpr float kDefendFlagKeepDistHU = 14000.0f; // already on the way back: no flip at the limit
+constexpr int kDefendFlagMaxVehicles = 2;
+constexpr float kFrontAttackedBonusHU = 1500.0f;
+constexpr float kFrontLastResortHU = 1.0e6f;
+
+constexpr int kMaxCapSpotCandidates = 21;
 
 // Nearby friendly on-foot capturer radius.
 constexpr float kFootCapturerNearRadiusHU = 900.0f;
@@ -104,6 +120,22 @@ inline int ComputeDesiredVehicleCapturers(bool flagCapEnabled, bool cappable, bo
 	return (std::min)(3, (std::max)(deficit, withMargin));
 }
 
+// Whether this vehicle should turn back for an own flag under attack.
+inline bool IsFlagDefenceWorthwhile(float selfDistToFlag, int closerFriendlyClaims, bool alreadyDefending)
+{
+	if (closerFriendlyClaims >= kDefendFlagMaxVehicles)
+		return false;
+	return selfDistToFlag <= (alreadyDefending ? kDefendFlagKeepDistHU : kDefendFlagMaxDistHU);
+}
+
+// Lower is better. A pointless defence stays selectable, but only when no other front is open.
+inline float FrontScore(float distFromOwnSide, bool attacked, bool defenceWorthwhile)
+{
+	if (!attacked)
+		return distFromOwnSide;
+	return defenceWorthwhile ? distFromOwnSide - kFrontAttackedBonusHU : distFromOwnSide + kFrontLastResortHU;
+}
+
 // Whether a vehicle may proactively initiate an in-zone capture approach.
 // Standard Commander maps keep Spawn APCs in protected apc-cover-park; commanderless
 // vehicle arenas (e.g. emp_vehicletraining_2013) allow APCs to capture as well.
@@ -116,6 +148,32 @@ inline bool IsVehicleEligibleToInitiateCapture(bool flagCapEnabled, bool isComma
 		return false;
 	return true;
 }
+
+// Vehicle arena, bot on foot (e.g. spawned at an APC): the open flag next to it comes before the long walk
+// to the factory. Run 20261227-205229: two bots got out on flag 119 (2 players needed) and walked off to the
+// factory 24,000 HU away while their APC waited there alone for 65 s.
+constexpr float kFootFirstFlagDistHU = 2500.0f;
+constexpr float kFootFirstMinFactoryDistHU = 6000.0f;
+constexpr float kFootFirstMaxSeconds = 75.0f;
+
+struct FootFirstWatch
+{
+	int flagEnt = -1;
+	float since = 0.0f;
+
+	// flagEnt <= 0: no open flag. True while the bot should capture on foot instead of walking to the factory.
+	bool Update(const int nearFlagEnt, const float flagDist, const float factoryDist, const float now)
+	{
+		if (nearFlagEnt <= 0 || flagDist > kFootFirstFlagDistHU || factoryDist < kFootFirstMinFactoryDistHU)
+			return false;
+		if (nearFlagEnt != flagEnt || now < since || now - since > 4.0f * kFootFirstMaxSeconds)
+		{
+			flagEnt = nearFlagEnt;
+			since = now;
+		}
+		return now - since <= kFootFirstMaxSeconds;
+	}
+};
 
 // Anti-runaway / pushed-onto-flag rule: ANY non-retreating friendly vehicle whose driver is
 // already inside an uncaptured or contested capture trigger holds inside the zone until
@@ -151,11 +209,14 @@ inline float ComputeBrushSeatInset(float sizeX, float sizeY)
 	return (std::max)(16.0f, (std::min)(68.0f, 0.20f * minSpan));
 }
 
-// Generates up to 17 deterministic 2D candidate stand spots inside [minX..maxX, minY..maxY],
+// Generates up to kMaxCapSpotCandidates deterministic 2D stand spots inside [minX..maxX, minY..maxY],
 // inset from the edges so the seated driver reliably stays inside the trigger brush while
 // flanking cleanly around a central emp_cap_model flagpole / cover prop.
+// With two or more desired vehicles the centre comes last: a tank parked there is closer than
+// MinCapSpotSpacing to every other spot of a 500 HU brush and locks the second capturer out
+// (run 20261227-203928, flags that need two players).
 inline int BuildInZoneCandidatePoints2D(float minX, float minY, float maxX, float maxY,
-	float approachYawDeg, float outXY[][2], int maxOut)
+	float approachYawDeg, int desiredVehicles, float outXY[][2], int maxOut)
 {
 	if (outXY == nullptr || maxOut <= 0)
 		return 0;
@@ -191,8 +252,9 @@ inline int BuildInZoneCandidatePoints2D(float minX, float minY, float maxX, floa
 		++count;
 	};
 
-	// 1. Center first (works when no solid central prop blocks the tank hull).
-	push(cx, cy);
+	// 1. A lone capturer takes the center (works when no solid central prop blocks the tank hull).
+	if (desiredVehicles < 2)
+		push(cx, cy);
 
 	// 2. Inner ring (~115..135 HU) ordered left/right of approach so 2 tanks naturally flank
 	// opposite sides of a central flagpole without overlapping.
@@ -213,8 +275,26 @@ inline int BuildInZoneCandidatePoints2D(float minX, float minY, float maxX, floa
 			push(cx + std::cos(rad) * radius, cy + std::sin(rad) * radius);
 		}
 	}
+	// 3. Corners: the only spots far enough from a tank that already holds near the center.
+	push(loX, loY);
+	push(hiX, hiY);
+	push(loX, hiY);
+	push(hiX, loY);
+	push(cx, cy);
 	return count;
 }
+
+// Reject counters of one in-zone spot search (diagnostics: vehicle flag-cap-wait).
+struct CapSpotRejects
+{
+	int bad = 0;
+	int spacing = 0;
+	int mesh = 0;
+	int brush = 0;
+	int occupied = 0;
+	int path = 0;
+	int budget = 0;
+};
 
 struct FlagCapClaim
 {
@@ -237,6 +317,8 @@ struct UnreachableFlagEntry
 	int flagEnt = -1;
 	float until = 0.0f;
 	std::uint64_t navEpoch = 0;
+	int reporter = -1;     // vehicle whose route search failed
+	bool teamWide = false; // no spot fits a tank, or a second vehicle failed as well
 };
 
 struct FlagCaptureSlotRegistry
@@ -273,8 +355,8 @@ struct FlagCaptureSlotRegistry
 	{
 		if (other.insideBrush != selfInsideBrush)
 			return other.insideBrush;
-		if (other.isApc != selfIsApc)
-			return !other.isApc;
+		otherEffDist += other.isApc ? kApcClaimHandicapHU : 0.0f;
+		selfEffDist += selfIsApc ? kApcClaimHandicapHU : 0.0f;
 		if (std::fabs(otherEffDist - selfEffDist) > 1.0f)
 			return otherEffDist < selfEffDist;
 		return other.vehicle < selfVehicle;
@@ -300,6 +382,32 @@ struct FlagCaptureSlotRegistry
 				return true;
 		}
 		return false;
+	}
+
+	int CountLiveClaims(int team, int flagEnt, float now, bool insideOnly) const
+	{
+		int count = 0;
+		for (int i = 0; i < kMaxClaims; ++i)
+		{
+			const FlagCapClaim& c = claims[i];
+			if (IsLive(c, now) && c.team == team && c.flagEnt == flagEnt && (c.insideBrush || !insideOnly))
+				++count;
+		}
+		return count;
+	}
+
+	// Friendly vehicles that claimed this flag and are closer to it than selfDist.
+	int CountCloserClaims(int team, int flagEnt, int selfVehicle, float selfDist, float now) const
+	{
+		int count = 0;
+		for (int i = 0; i < kMaxClaims; ++i)
+		{
+			const FlagCapClaim& c = claims[i];
+			if (IsLive(c, now) && c.team == team && c.flagEnt == flagEnt && c.vehicle != selfVehicle &&
+				(c.insideBrush || c.distToFlag < selfDist))
+				++count;
+		}
+		return count;
 	}
 
 	// Deterministic quota & anti-ping-pong arbitration for (team, flagEnt).
@@ -383,20 +491,22 @@ struct FlagCaptureSlotRegistry
 		return true;
 	}
 
-	bool IsFlagCachedUnreachable(int team, int flagEnt, float now, std::uint64_t navEpoch) const
+	// A failed route search only speaks for the vehicle that ran it: one wedged tank must not take the
+	// flag away from the whole team (run 20261227-203928: veh 301 did so for five minutes).
+	bool IsFlagCachedUnreachable(int team, int flagEnt, float now, std::uint64_t navEpoch, int vehicle) const
 	{
 		for (int i = 0; i < kMaxUnreachable; ++i)
 		{
 			const UnreachableFlagEntry& e = unreachable[i];
 			if (e.team == team && e.flagEnt == flagEnt && e.until > now &&
 				e.until <= now + kUnreachableFlagCacheSeconds + 5.0f &&
-				e.navEpoch == navEpoch)
+				e.navEpoch == navEpoch && (e.teamWide || e.reporter == vehicle))
 				return true;
 		}
 		return false;
 	}
 
-	void MarkFlagUnreachable(int team, int flagEnt, float now, std::uint64_t navEpoch)
+	void MarkFlagUnreachable(int team, int flagEnt, float now, std::uint64_t navEpoch, int vehicle, bool noSpotFits)
 	{
 		if (flagEnt <= 0)
 			return;
@@ -419,10 +529,14 @@ struct FlagCaptureSlotRegistry
 				if (unreachable[i].until < slot->until)
 					slot = &unreachable[i];
 		}
+		const bool confirmed = slot->team == team && slot->flagEnt == flagEnt && slot->until > now &&
+			slot->navEpoch == navEpoch && (slot->teamWide || slot->reporter != vehicle);
 		slot->team = team;
 		slot->flagEnt = flagEnt;
 		slot->until = now + kUnreachableFlagCacheSeconds;
 		slot->navEpoch = navEpoch;
+		slot->reporter = vehicle;
+		slot->teamWide = noSpotFits || confirmed;
 	}
 };
 
@@ -443,6 +557,8 @@ struct RuntimeState
 	int badSpotCount = 0;
 	int loggedFlagEnt = -1;
 	bool loggedHolding = false;
+	float nextWaitLogAt = 0.0f;
+	FootFirstWatch footFirst;
 
 	void ResetForFlag(int newFlagEnt, float now)
 	{
@@ -507,7 +623,7 @@ struct RuntimeState
 	{
 		if (!activeInZoneGoal)
 			return 0;
-		if (insideBrush || distToGoal <= kInZoneApproachArriveRadius + 25.0f)
+		if (insideBrush || distToGoal <= kInZoneApproachArriveRadius + 25.0f || distToGoal > kCapStallWatchRadiusHU)
 		{
 			bestDist = distToGoal;
 			progressAt = now;

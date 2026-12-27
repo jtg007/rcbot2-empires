@@ -6,6 +6,7 @@
 #include "bot_empires_combat_aim.h"
 #include "bot_empires_skirmish_logic.h"
 #include "bot_empires_team_intel.h"
+#include "bot_empires_vehicle_aim.h"
 #include "bot_empires_threat_map.h"
 #include "bot_empires_capture_retry.h"
 #include "bot_empires_anti_vehicle.h"
@@ -18,6 +19,7 @@
 #include "bot_empires_vehicle_context_steer.h"
 #include "bot_empires_vehicle_push_contract.h"
 #include "bot_empires_vehicle_flag_capture.h"
+#include "bot_empires_vehicle_clearance.h"
 #include "bot_empires_vehicle_retreat.h"
 #include "bot_empires_vehicle_corridor.h"
 #include "bot_empires_vehicle_highway.h"
@@ -381,6 +383,8 @@ struct EmpiresVehicleBrain
 	bool exitChecked = false;
 	Vector exitPoint = Vector(0, 0, 0);
 	float exitUntil = 0.0f;
+	// Inside the bay every route search fails on the own factory; such a result says nothing about the goal.
+	bool LeftFactoryBay() const { return exitChecked && exitUntil <= 0.0f; }
 	bool routeFailed = false;
 	bool routePartial = false; // route ends at the reachable area nearest the goal
 	int routeResult = -1;
@@ -388,7 +392,7 @@ struct EmpiresVehicleBrain
 	float waterDepth = 0.0f; // deepest water the body centre stays dry in (0 = not measured)
 	int chassis = -1;
 	float clearanceHeight = 0.0f; // verified hull+turret height + safety pad above ground (EmpiresVehicleClearance)
-	float lowClearanceLogAt = 0.0f;
+	EmpiresVehicleClearance::OverhangWatch overhang;
 	float bailLogAt = 0.0f; // diagnosis: log the bot's position after a bail-out (0.3 s, 1 s, 3 s)
 	int bailLogStep = 0;
 	float stageSince = 0.0f; // curtime of the last stage change (bail-out waits 1 s after boarding)
@@ -649,6 +653,7 @@ struct EmpiresVehicleBrain
 	bool hasClampedAnchor = false;
 	float lastClampedAnchorLogAt = -100.0f;
 	float lastHealthRise = 0.0f;
+	EmpiresVehicleAim::ReturnFireState returnFire;
 	float lastDamageAt = -1.0f;       // last hull/armor drop (10 s pad repair cooldown, CEmpTank::DoRepairs)
 	bool padDamageWaitLogged = false;
 	float nextRepairCall = 0.0f;
@@ -1054,9 +1059,9 @@ public:
 	bool isPointShieldedFromThreat(const Vector& eyePos, const Vector& threatPos,
 		edict_t* ignoreThreat = nullptr) const;
 	bool resolveEmpiresBuildingCoverShelter(edict_t* building, const Vector& threatPos,
-		EmpiresEngineerSurface::ShelterResolutionResult& outResult);
+		edict_t* threat, EmpiresEngineerSurface::ShelterResolutionResult& outResult);
 	bool tryStartEmpiresBuildCoverRelocation(edict_t* building, const Vector& threatPos,
-		const char* reason);
+		edict_t* threat, bool hurt);
 	bool findEmpiresKitAim(edict_t* building, const Vector& eye, Vector& aim, bool keepAim = false,
 		bool insideBarracks = false) const;
 	bool findEmpiresBuildStandSpot(edict_t* building, Vector& spot,
@@ -1275,6 +1280,7 @@ private:
 		float contentExpireAt = 0.0f;
 		float verticalHoldUntil = 0.0f;
 		float navLogAt = 0.0f;
+		float skyLogAt = 0.0f; // diagnosis: infantry looking far above the horizon
 		EmpiresLookLogic::WalkFaceState walkFace;
 		float smartIdleLogAt = 0.0f;
 		int smartIdleWallPicks = 0;
@@ -1597,6 +1603,18 @@ private:
 	bool startEmpiresAvTurret(edict_t* vehicle, const Vector& at, float dist);
 	bool startEmpiresAvWall(edict_t* vehicle, const Vector& at, float dist);
 	bool tickEmpiresAvWalls(float now);
+	// Inside the hull of a live enemy vehicle: how long, how far off its centre line, and did it kill?
+	void tickEmpiresUnderVehicle();
+	void endEmpiresUnderVehicle(const char* result);
+	struct EmpiresUnderVehicleState
+	{
+		int vehicle = 0;
+		float since = 0.0f;
+		float sampleAt = 0.0f;
+		float speed = 0.0f;
+		float lateral = 0.0f;
+		Vector vehicleAt = Vector(0, 0, 0);
+	} m_underVehicle;
 	struct EmpiresAntiVehicleState
 	{
 		bool turret = false;

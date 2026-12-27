@@ -584,12 +584,15 @@ bool ApcParkSpotFree(const Vector& spot, float vehicleWidth);
 Vector VehicleDriverWorldSeatPos(edict_t* driverEdict, const Vector& vehicleOrigin);
 bool IsPointInsideCapPointBrush(edict_t* capEdict, const CEmpiresMod::CapturePointObservation& pt,
 	const Vector& worldPt, float xyInset = 0.0f);
+// No route from where the vehicle stands: forget overhang blocks around it. True = search again.
+bool ReleaseVehicleOverhangTrap(EmpiresVehicleBrain& v, const Vector& origin, float now, int userId, const char* where);
 bool VehicleCapSpotFree(const Vector& spot, float vehicleWidth, float clearanceHeight,
 	float waterDepth, const edict_t* selfVehicle);
 bool EnemyCommanderOrigin(int enemyTeam, Vector& out);
 bool DebugBuildVehicles();
 Vector EntityCenter(edict_t* e);
 bool IsCommandVehicleEntity(const CBotEmpires* bot, const edict_t* e);
+float EmpiresVehicleGunYawError(const edict_t* vehicle, const Vector& from, const Vector& spot);
 bool EmpiresVehicleHasLivingOccupant(const CBotEmpires* bot, const edict_t* vehicle);
 bool IsFactoryBayBlockedByVehicle(const CBotEmpires* bot, edict_t* factory, int* outBlockerIndex = nullptr);
 EmpiresTeamEconomy::VehicleMapMode DetectEmpiresVehicleMapMode(const CBotEmpires* bot, int team);

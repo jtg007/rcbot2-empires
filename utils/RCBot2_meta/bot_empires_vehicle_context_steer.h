@@ -66,6 +66,19 @@ inline TurnProfile ProfileForChassis(int chassis)
 	}
 }
 
+// Speed from which the vehicle can still slow to a crawl before a solid obstacle `freeAhead` HU in
+// front of its nose corners. The steering alone reacted at a fixed distance: a BE Heavy came in at
+// 568 HU/s, met a tree and stayed wedged in it for 71 s (run 20261227-203935).
+constexpr float kObstacleCrawlSpeed = 140.0f;
+constexpr float kObstacleStopMargin = 60.0f;
+constexpr float kObstacleBrakeScale = 1.3f; // measured 348 HU/s^2 median against 260 in the Heavy profile
+
+inline float ObstacleApproachSpeed(float freeAhead, float brakeDecel)
+{
+	const float room = (std::max)(0.0f, freeAhead - kObstacleStopMargin);
+	return std::sqrt(kObstacleCrawlSpeed * kObstacleCrawlSpeed + 2.0f * kObstacleBrakeScale * brakeDecel * room);
+}
+
 inline float TurnRadiusFor(int chassis, float speed)
 {
 	const TurnProfile p = ProfileForChassis(chassis);
@@ -559,7 +572,9 @@ inline bool PadEntryAligned(float x, float y, float padX, float padY, float entr
 // If it overshoots far sideways before reaching the ramp (along > 450), drop back to padEntry.
 inline bool PadInsideStillAligned(float along, float absLateral)
 {
-	return !(along > 450.0f && absLateral > 150.0f);
+	// A long run-up leaves room to steer back onto the axis: with a flat 150 a BE Heavy turned around
+	// eight times with 750-1280 HU to go while the next one waited 83 s (run 20261227-203928).
+	return !(along > 450.0f && absLateral > 150.0f + 0.15f * (along - 450.0f));
 }
 
 // Pure-pursuit lookahead along the repair pad centerline: shrinks when laterally off-axis so

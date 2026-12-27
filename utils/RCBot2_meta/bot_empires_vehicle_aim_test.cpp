@@ -941,6 +941,46 @@ int main()
 			"TODO69-4 beyond 4200 HU reports too-far");
 	}
 
+	// Long-range duels: shoot back at whoever hits us from afar, engage far targets from the route.
+	{
+		Expect(WasHitRecently(10.0f, 9.0f) && !WasHitRecently(10.0f, 8.0f) && !WasHitRecently(10.0f, -1.0f),
+			"far-1 a hit counts as recent for 1.5 s, no hit never does");
+		Expect(ShooterScore(6000.0f, 7.0f) >= 0.0f && ShooterScore(6000.0f, 25.0f) < 0.0f &&
+			ShooterScore(8200.0f, 0.0f) < 0.0f, "far-2 only a gun pointing at us from within 8000 HU is the shooter");
+		Expect(ShooterScore(6500.0f, 1.0f) < ShooterScore(4000.0f, 8.0f),
+			"far-3 the gun aligned best wins over the nearer vehicle looking past us");
+		ReturnFireState rf;
+		Expect(!rf.Active(-1, 0.0f) && !rf.Active(40, 0.0f), "far-4 nobody shoots at a fresh vehicle");
+		rf.NoteShooter(40, 20.0f);
+		Expect(rf.Active(40, 27.5f) && !rf.Active(41, 21.0f) && !rf.Active(40, 28.5f),
+			"far-5 return fire lasts 8 s and only at the shooter");
+		Expect(Near(ArmourFireLimit(false, false), 4200.0f) && Near(ArmourFireLimit(false, true), 4200.0f) &&
+			ArmourFireLimit(true, false) > kLongShotRange && ArmourFireLimit(true, true) > kReturnFireRange,
+			"far-6 fire limit follows the kind of engagement, close fights keep 4200 HU");
+		Expect(LongShotWorthwhile(1.7f, 0.0f, false) && LongShotWorthwhile(1.7f, 200.0f, false) &&
+			!LongShotWorthwhile(1.7f, 400.0f, false) && LongShotWorthwhile(1.7f, 400.0f, true),
+			"far-7 no shells at a fast far target, unless it shoots at us");
+		const char* farWhy = nullptr;
+		Expect(SelectArmourWeaponButton(1, true, 6500.0f, farWhy, ArmourFireLimit(true, true)) == 1 &&
+			SelectArmourWeaponButton(1, true, 6500.0f, farWhy, ArmourFireLimit(true, false)) == 0,
+			"far-8 6500 HU is answered but not opened");
+		TurretAlignInput al;
+		al.longShot = true;
+		al.targetRange = 5000.0f;
+		al.turretYawDeg = 10.0f;
+		al.wantYawDeg = 0.0f;
+		al.aimedForSeconds = 5.0f;
+		Expect(!TurretAlignedToFire(al).canFire, "far-9 no blind fallback shot at long range");
+		al.turretYawDeg = 1.0f;
+		Expect(TurretAlignedToFire(al).canFire, "far-10 aligned turret fires at long range");
+		al.longShot = false;
+		al.turretYawDeg = 10.0f;
+		Expect(TurretAlignedToFire(al).canFire, "far-11 close fights keep the 12 deg window");
+		Expect(ShouldCloseInOnShooter(true, false, false) && !ShouldCloseInOnShooter(true, true, false) &&
+			!ShouldCloseInOnShooter(true, false, true) && !ShouldCloseInOnShooter(false, false, false),
+			"far-12 only a tank under fire without a job drives at the shooter");
+	}
+
 	// TODO 74 (Wave 3A): Tank target-priority & strategic push answer to upgraded enemy MG/ML turrets.
 	{
 		const float refScore = BuildingTargetScoreOffset("emp_building_refinery", 1, false, false, false);
